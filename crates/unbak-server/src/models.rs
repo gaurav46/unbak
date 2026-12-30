@@ -3782,6 +3782,9 @@ pub struct PolicyColumnRule {
     /// referencing foreign keys.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fk_override: bool,
+    /// When `true` on a parent policy, linked child policies cannot override or remove this column's rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub locked_for_children: bool,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -4182,6 +4185,21 @@ pub struct Policy {
     /// User ID that archived the policy (`None` if active).
     #[serde(default)]
     pub archived_by: Option<Uuid>,
+    /// Optional parent policy ID when this policy is a linked child inheriting rules from a parent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_id: Option<Uuid>,
+    /// Approved parent policy version number currently inherited by this child policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Server-enriched parent policy name for linked child policies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_name: Option<String>,
+    /// Server-enriched highest approved version number on the parent policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_latest_approved_version: Option<u32>,
+    /// Server-enriched flag indicating whether a newer approved parent policy version is available to sync.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_update_available: Option<bool>,
 }
 
 /// Request body for `POST /api/policies`.
@@ -4229,6 +4247,17 @@ const fn default_copy_rules() -> bool {
     true
 }
 
+/// Inheritance link mode when cloning an existing policy via `POST /api/policies/{id}/clone`.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInheritanceMode {
+    /// Standalone copy with no ongoing link to the source policy (default).
+    #[default]
+    Detached,
+    /// Linked child policy that inherits approved parent rules and stores targeted override patches.
+    LinkedChild,
+}
+
 /// Request body for `POST /api/policies/{id}/clone`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ClonePolicyRequest {
@@ -4252,6 +4281,232 @@ pub struct ClonePolicyRequest {
     /// Optional explicit source version to copy when `copy_rules` is `true` (defaults to latest version).
     #[serde(default)]
     pub source_version: Option<u32>,
+    /// Inheritance link mode (`detached` by default, or `linked_child` to derive a linked child policy).
+    #[serde(default)]
+    pub inheritance_mode: PolicyInheritanceMode,
+}
+
+/// Child table-level override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyTableOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// When `true`, removes a non-locked parent table from the child policy.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded: bool,
+    /// Optional overridden table execution mode.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<TableMode>,
+    /// Optional overridden incremental watermark configuration (`Some(None)` clears, `Some(Some(cfg))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<Option<PolicyIncrementalConfig>>,
+    /// Optional overridden primary entity type (`Some(None)` clears, `Some(Some(val))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_type: Option<Option<String>>,
+    /// Optional overridden entity key column (`Some(None)` clears, `Some(Some(val))` sets).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_key_column: Option<Option<String>>,
+}
+
+/// Child column-level override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyColumnOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column: String,
+    /// Replacement column rule (`None` removes a non-locked inherited column from the child allow-list).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rule: Option<PolicyColumnRule>,
+}
+
+/// Child row-rule override entry stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyRowOverride {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Replacement row rules for this table in the child policy.
+    #[serde(default)]
+    pub rows: Vec<PolicyRowRule>,
+}
+
+/// Child subsetting configuration override stored inside a [`PolicyOverridePatch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicySubsettingOverride {
+    /// Replacement subsetting config (`None` disables inherited subsetting in the child).
+    #[serde(default)]
+    pub config: Option<PolicySubsettingConfig>,
+}
+
+/// Structured child override patch layered deterministically onto an approved parent [`PolicyDefinition`].
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyOverridePatch {
+    /// Table-level additions, exclusions, or mode/entity overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub table_overrides: Vec<PolicyTableOverride>,
+    /// Column-level rule overrides, additions, or exclusions.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_overrides: Vec<PolicyColumnOverride>,
+    /// Per-table row-rule overrides.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_overrides: Vec<PolicyRowOverride>,
+    /// Optional policy-level subsetting override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subsetting_override: Option<PolicySubsettingOverride>,
+    /// Optional replacement virtual foreign keys list.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub virtual_foreign_keys_override: Option<Vec<PolicyVirtualForeignKey>>,
+}
+
+impl PolicyOverridePatch {
+    /// Returns `true` when this patch contains no table, column, row, subsetting, or VFK overrides.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.table_overrides.is_empty()
+            && self.column_overrides.is_empty()
+            && self.row_overrides.is_empty()
+            && self.subsetting_override.is_none()
+            && self.virtual_foreign_keys_override.is_none()
+    }
+}
+
+/// Category of inheritance conflict reported when resolving or syncing a child policy with its parent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyInheritanceConflictKind {
+    /// Child override attempted to modify or remove a parent-locked sensitivity rule.
+    LockedByParent,
+    /// Parent policy removed a table that the child policy had overridden.
+    ParentRemovedTable,
+    /// Parent policy removed a column that the child policy had overridden.
+    ParentRemovedColumn,
+    /// Parent policy updated a column rule that the child policy also overrides (child override kept for review).
+    ParentModifiedOverriddenColumn,
+    /// Newly inherited parent column was auto-hardened to satisfy child `lower-env` guardrails.
+    LowerEnvGuardrailAdjusted,
+}
+
+/// Structured conflict entry returned during parent-child sync or validation.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyInheritanceConflict {
+    /// Conflict category.
+    pub kind: PolicyInheritanceConflictKind,
+    /// Affected source schema name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schema_name: Option<String>,
+    /// Affected source table name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+    /// Affected source column name, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column: Option<String>,
+    /// Human-readable explanation of the conflict and resolution taken.
+    pub message: String,
+}
+
+/// Per-column rule origin label for linked child policies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PolicyColumnOriginKind {
+    /// Rule is inherited unchanged from the referenced parent policy version.
+    Inherited,
+    /// Rule is newly added in the parent policy version relative to the previous inherited version.
+    InheritedNew,
+    /// Rule is locally overridden in the child policy.
+    Overridden,
+    /// Rule is locked by the parent policy and cannot be overridden or removed in the child.
+    LockedByParent,
+    /// Column exists only in the child policy (not present in the parent policy).
+    ChildOnly,
+}
+
+/// Per-column origin metadata returned by `GET /api/policies/{id}/inheritance`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyColumnOrigin {
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Source column name.
+    pub column: String,
+    /// Origin classification of this column rule.
+    pub origin: PolicyColumnOriginKind,
+    /// Parent policy's column rule when present in the referenced parent version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_rule: Option<PolicyColumnRule>,
+    /// Parent version number where this column first appeared (populated for `inherited_new`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub introduced_in_parent_version: Option<u32>,
+}
+
+/// Request body for `POST /api/policies/{id}/sync-parent`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SyncPolicyWithParentRequest {
+    /// Optional explicit approved parent version to sync to (defaults to parent's `latest_approved_version`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version: Option<u32>,
+}
+
+/// Response returned by `POST /api/policies/{id}/sync-parent`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SyncPolicyWithParentResponse {
+    /// Updated child policy header (with updated `inherited_parent_version` and `latest_version`).
+    pub policy: Policy,
+    /// Newly staged child draft [`PolicyVersion`] containing the merged definition and updated override patch.
+    pub version: PolicyVersion,
+    /// Previously inherited parent version number (`None` if initial sync).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_parent_version: Option<u32>,
+    /// Target approved parent version number synced into the new child draft.
+    pub to_parent_version: u32,
+    /// Count of newly added parent column rules included in this sync.
+    pub added_parent_rules: usize,
+    /// Count of updated parent column rules propagated in this sync.
+    pub updated_parent_rules: usize,
+    /// Count of local child overrides preserved across the sync.
+    pub kept_overrides: usize,
+    /// Conflicts or adjustments flagged for author review before four-eyes submission.
+    #[serde(default)]
+    pub conflicts: Vec<PolicyInheritanceConflict>,
+}
+
+/// Response returned by `GET /api/policies/{id}/inheritance`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct PolicyInheritanceStatusResponse {
+    /// Child policy ID.
+    pub policy_id: Uuid,
+    /// Linked parent policy ID (`None` if standalone/detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_id: Option<Uuid>,
+    /// Linked parent policy name (`None` if standalone/detached).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_name: Option<String>,
+    /// Approved parent version currently inherited by the child policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Highest approved version currently available on the parent policy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_latest_approved_version: Option<u32>,
+    /// Whether a newer approved parent version exists beyond `inherited_parent_version`.
+    pub parent_update_available: bool,
+    /// Count of new parent column rules in `parent_latest_approved_version` relative to `inherited_parent_version`.
+    pub pending_new_parent_rules: usize,
+    /// Count of modified parent column rules in `parent_latest_approved_version` relative to `inherited_parent_version`.
+    pub pending_updated_parent_rules: usize,
+    /// Count of active local overrides on the child policy's latest version.
+    pub local_override_count: usize,
+    /// Approved parent definition at `inherited_parent_version` (used by the UI for `Revert to parent`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_definition: Option<PolicyDefinition>,
+    /// Per-column rule origins for the child policy's latest version.
+    #[serde(default)]
+    pub column_origins: Vec<PolicyColumnOrigin>,
 }
 
 /// Immutable policy version row.
@@ -4277,6 +4532,12 @@ pub struct PolicyVersion {
     pub definition: PolicyDefinition,
     /// SHA-256 hex digest of canonical serialized `definition`.
     pub definition_hash: String,
+    /// Approved parent policy version number this child version inherited from (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Structured child override patch layered onto the referenced parent version (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Timestamp when submitted for review.
@@ -4313,6 +4574,12 @@ pub struct PolicyVersionSummary {
     pub definition: Option<PolicyDefinition>,
     /// SHA-256 hex digest of canonical serialized `definition`.
     pub definition_hash: String,
+    /// Approved parent policy version number this child version inherited from (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_parent_version: Option<u32>,
+    /// Structured child override patch layered onto the referenced parent version (`None` for standalone policies).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Timestamp when submitted for review.
@@ -4326,6 +4593,9 @@ pub struct PolicyVersionSummary {
 pub struct CreatePolicyVersionRequest {
     /// Declarative table/column/row rules.
     pub definition: PolicyDefinition,
+    /// Optional explicit structured child override patch (computed automatically from `definition` when omitted on a linked child policy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub override_patch: Option<PolicyOverridePatch>,
 }
 
 /// Approval decision recorded in `approvals`.
@@ -5749,6 +6019,12 @@ pub struct Pipeline {
     /// Workspace-managed tags assigned to this pipeline.
     #[serde(default)]
     pub tags: Vec<PipelineTag>,
+    /// Optional parent pipeline ID when cloned as a linked child pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_pipeline_id: Option<Uuid>,
+    /// Server-enriched indicator that this pipeline's bound linked child policy has a newer approved parent policy version.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_policy_update_available: Option<bool>,
     /// Creator user ID.
     pub created_by: Uuid,
     /// Creation timestamp.
@@ -6492,6 +6768,9 @@ pub struct ClonePipelineRequest {
     /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
+    /// When `true`, links the cloned pipeline to the source pipeline via `parent_pipeline_id`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub link_to_parent: bool,
 }
 
 /// Request body for `POST /api/pipelines/bulk-schedule`.

@@ -105,25 +105,27 @@ use crate::models::{
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
     PipelineTimelineResponse, PipelineUsageRollup, PlannedReadMode, Policy, PolicyColumnRule,
     PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary,
-    PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState,
-    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
-    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
-    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PresetImportConflictMode,
-    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
-    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
-    PropagatePolicyDraftOutcome, PropagatePolicyDraftResult, PropagateTransformPresetRequest,
-    PropagateTransformPresetResponse, PushPartitionLogItem, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    ReportedLineageEdge, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
-    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SecretUsageRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
-    TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    PolicyInheritanceMode, PolicyInheritanceStatusResponse, PolicyOverridePatch, PolicyRowRule,
+    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
+    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
+    PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
+    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
+    PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
+    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
+    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
+    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
+    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -139,6 +141,10 @@ use crate::models::{
     WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
+use crate::policy_inheritance::{
+    compute_column_origins, compute_override_patch, count_parent_rule_deltas,
+    resolve_child_definition,
+};
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
 use crate::sample_dataset::{
     SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
@@ -5101,6 +5107,55 @@ impl StoreInner {
         enriched
     }
 
+    fn enrich_policy(&self, policy: &Policy) -> Policy {
+        let mut enriched = policy.clone();
+        enriched.latest_approved_version = self
+            .policy_versions
+            .range((policy.id, 0)..=(policy.id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        if let Some(parent_id) = policy.parent_policy_id {
+            if let Some(parent) = self.policies.get(&parent_id) {
+                let parent_latest_approved = self
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                enriched.parent_policy_name = Some(parent.name.clone());
+                enriched.parent_latest_approved_version = parent_latest_approved;
+                let update_available =
+                    match (parent_latest_approved, policy.inherited_parent_version) {
+                        (Some(parent_ver), Some(inherited_ver)) => parent_ver > inherited_ver,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    };
+                enriched.parent_update_available = Some(update_available);
+            }
+        } else {
+            enriched.parent_policy_name = None;
+            enriched.parent_latest_approved_version = None;
+            enriched.parent_update_available = None;
+        }
+        enriched
+    }
+
+    fn enrich_pipeline(&self, pipeline: &Pipeline) -> Pipeline {
+        let mut enriched = pipeline.clone();
+        if let Some(policy) = self.policies.get(&pipeline.policy_id) {
+            if policy.parent_policy_id.is_some() {
+                let enriched_policy = self.enrich_policy(policy);
+                enriched.parent_policy_update_available = enriched_policy.parent_update_available;
+            } else {
+                enriched.parent_policy_update_available = None;
+            }
+        } else {
+            enriched.parent_policy_update_available = None;
+        }
+        enriched
+    }
+
     fn enrich_policy_version_with_definition(
         &self,
         pv: &PolicyVersion,
@@ -5117,6 +5172,8 @@ impl StoreInner {
             author_username,
             definition,
             definition_hash: pv.definition_hash.clone(),
+            inherited_parent_version: pv.inherited_parent_version,
+            override_patch: pv.override_patch.clone(),
             created_at: pv.created_at,
             submitted_at: pv.submitted_at,
             finalized_at: pv.finalized_at,
@@ -5139,6 +5196,8 @@ impl StoreInner {
             author_username,
             definition: include_definition.then(|| pv.definition.clone()),
             definition_hash: pv.definition_hash.clone(),
+            inherited_parent_version: pv.inherited_parent_version,
+            override_patch: pv.override_patch.clone(),
             created_at: pv.created_at,
             submitted_at: pv.submitted_at,
             finalized_at: pv.finalized_at,
@@ -5979,6 +6038,55 @@ impl StoreInner {
             author_username: None,
             definition,
             definition_hash,
+            inherited_parent_version: None,
+            override_patch: None,
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+        let enriched_pv = self.enrich_policy_version_with_definition(&pv, response_definition);
+        self.insert_policy_version_with_target_index(pv, target_index);
+        Ok(enriched_pv)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn commit_draft_policy_version_with_inheritance(
+        &mut self,
+        policy_id: Uuid,
+        author_id: Uuid,
+        definition: PolicyDefinition,
+        response_definition: PolicyDefinition,
+        definition_hash: String,
+        target_index: PolicyTargetIndex,
+        inherited_parent_version: Option<u32>,
+        override_patch: Option<PolicyOverridePatch>,
+    ) -> Result<PolicyVersion> {
+        let policy = self
+            .policies
+            .get_mut(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let next_ver = policy
+            .latest_version
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
+        policy.latest_version = next_ver;
+        policy.latest_version_state = Some(PolicyVersionState::Draft);
+
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version: next_ver,
+            state: PolicyVersionState::Draft,
+            author_id,
+            author_display_name: None,
+            author_username: None,
+            definition,
+            definition_hash,
+            inherited_parent_version,
+            override_patch,
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
@@ -11619,6 +11727,7 @@ impl InMemoryStore {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -11659,6 +11768,11 @@ impl InMemoryStore {
                     created_at: now,
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
 
@@ -11680,6 +11794,8 @@ impl InMemoryStore {
                     created_at: now,
                     submitted_at: (v == last_version).then_some(now),
                     finalized_at: (v == last_version).then_some(now),
+                    inherited_parent_version: None,
+                    override_patch: None,
                 };
                 if i == num_pipelines - 1 && v == last_version {
                     target_pv = Some(pv.clone());
@@ -11732,6 +11848,8 @@ impl InMemoryStore {
                 tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
+                parent_pipeline_id: None,
+                parent_policy_update_available: None,
             };
             guard.index_pipeline(&pipeline);
             guard.pipelines.insert(pipeline.id, pipeline.clone());
@@ -13279,6 +13397,8 @@ struct ExistingPolicyVersionSnapshot {
     created_at: Timestamp,
     submitted_at: Option<Timestamp>,
     finalized_at: Option<Timestamp>,
+    inherited_parent_version: Option<u32>,
+    override_patch: Option<PolicyOverridePatch>,
     definition: PolicyDefinition,
 }
 
@@ -13403,6 +13523,8 @@ fn capture_preset_propagation_snapshot(
                 created_at: latest_pv.created_at,
                 submitted_at: latest_pv.submitted_at,
                 finalized_at: latest_pv.finalized_at,
+                inherited_parent_version: latest_pv.inherited_parent_version,
+                override_patch: latest_pv.override_patch.clone(),
                 definition: latest_pv.definition.clone(),
             };
             let fp = LatestPolicyVersionFingerprint {
@@ -13622,6 +13744,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
+                inherited_parent_version: latest_pv.inherited_parent_version,
+                override_patch: latest_pv.override_patch.clone(),
                 created_at: latest_pv.created_at,
                 submitted_at: latest_pv.submitted_at,
                 finalized_at: latest_pv.finalized_at,
@@ -13637,6 +13761,8 @@ fn precompute_preset_propagation(
                 author_username: None,
                 definition: next_def,
                 definition_hash,
+                inherited_parent_version: latest_pv.inherited_parent_version,
+                override_patch: latest_pv.override_patch.clone(),
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
@@ -14461,6 +14587,8 @@ impl InMemoryStore {
             environment: PolicyEnvironment,
             latest_version: u32,
             latest_approved_version: Option<u32>,
+            parent_policy_id: Option<Uuid>,
+            inherited_parent_version: Option<u32>,
         }
 
         struct PrecomputedCreatePolicyVersion {
@@ -14468,8 +14596,11 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         }
 
+        #[expect(clippy::too_many_arguments)]
         fn commit_create_policy_version(
             guard: &mut StoreInner,
             actor: &AuthUser,
@@ -14478,14 +14609,18 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
+            inherited_parent_version: Option<u32>,
+            override_patch: Option<PolicyOverridePatch>,
         ) -> Result<(PolicyVersion, AuditEvent)> {
-            let enriched_pv = guard.commit_draft_policy_version(
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
                 policy_id,
                 actor.id(),
                 definition,
                 response_definition,
                 definition_hash,
                 target_index,
+                inherited_parent_version,
+                override_patch,
             )?;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -14497,6 +14632,7 @@ impl InMemoryStore {
                     "policy_id": policy_id,
                     "version": enriched_pv.version,
                     "definition_hash": enriched_pv.definition_hash,
+                    "inherited_parent_version": enriched_pv.inherited_parent_version,
                 }),
                 ..Default::default()
             };
@@ -14504,6 +14640,7 @@ impl InMemoryStore {
         }
 
         let definition_slot = StdMutex::new(Some(req.definition));
+        let explicit_patch = req.override_patch;
 
         self.run_offloaded_optimistic_mutation(
             MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
@@ -14541,11 +14678,29 @@ impl InMemoryStore {
                         policy.name
                     )));
                 }
+                let parent_ref_def = if let Some(parent_id) = policy.parent_policy_id {
+                    let parent_ver = policy.inherited_parent_version.ok_or_else(|| {
+                        ServerError::Validation(
+                            "linked child policy is missing inherited_parent_version".to_owned(),
+                        )
+                    })?;
+                    let parent_pv = guard.policy_versions.get(&(parent_id, parent_ver)).ok_or(
+                        ServerError::NotFound {
+                            resource: "policy_version",
+                            id: format!("{parent_id}:v{parent_ver}"),
+                        },
+                    )?;
+                    Some((parent_ver, parent_pv.definition.clone()))
+                } else {
+                    None
+                };
                 let fp = CreatePolicyVersionFingerprint {
                     connection_id: policy.connection_id,
                     environment: policy.environment,
                     latest_version: policy.latest_version,
                     latest_approved_version: policy.latest_approved_version,
+                    parent_policy_id: policy.parent_policy_id,
+                    inherited_parent_version: policy.inherited_parent_version,
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
                     guard,
@@ -14556,6 +14711,7 @@ impl InMemoryStore {
                 let lower_env_for_blocking = lower_env.clone();
                 let connection_id = fp.connection_id;
                 let environment = fp.environment;
+                let patch_for_blocking = explicit_patch.clone();
                 Ok((
                     (fp, lower_env),
                     (
@@ -14563,12 +14719,54 @@ impl InMemoryStore {
                         connection_id,
                         environment,
                         lower_env_for_blocking,
+                        parent_ref_def,
+                        patch_for_blocking,
                     ),
                 ))
             },
-            |(mut definition, connection_id, environment, lower_env_for_blocking)| {
-                // Phase 2: Run validation, normalization, SHA-256 JSON hashing, and
-                // PolicyTargetIndex construction off-lock.
+            |(
+                mut definition,
+                connection_id,
+                environment,
+                lower_env_for_blocking,
+                parent_ref_def,
+                patch_for_blocking,
+            )| {
+                // Phase 2: Resolve/validate child overrides against parent locked rules, then
+                // run validation, normalization, SHA-256 JSON hashing, and PolicyTargetIndex
+                // construction off-lock.
+                let (inherited_parent_version, override_patch) = match parent_ref_def {
+                    Some((parent_ver, parent_def)) => {
+                        if let Some(patch) = patch_for_blocking {
+                            let merged =
+                                resolve_child_definition(&parent_def, &patch, None, environment);
+                            if let Some(locked_conflict) = merged.conflicts.iter().find(|c| {
+                                c.kind
+                                    == crate::models::PolicyInheritanceConflictKind::LockedByParent
+                            }) {
+                                return Err(ServerError::Validation(
+                                    locked_conflict.message.clone(),
+                                ));
+                            }
+                            definition = merged.definition;
+                            (Some(parent_ver), Some(merged.cleaned_patch))
+                        } else {
+                            let patch = compute_override_patch(&parent_def, &definition).map_err(
+                                |errs| {
+                                    let msg = errs
+                                        .into_iter()
+                                        .map(|e| e.message)
+                                        .collect::<Vec<_>>()
+                                        .join("; ");
+                                    ServerError::Validation(msg)
+                                },
+                            )?;
+                            (Some(parent_ver), Some(patch))
+                        }
+                    }
+                    None => (None, None),
+                };
+
                 validate_policy_definition_with_lookup(
                     environment,
                     &definition,
@@ -14591,6 +14789,8 @@ impl InMemoryStore {
                     response_definition,
                     definition_hash,
                     target_index,
+                    inherited_parent_version,
+                    override_patch,
                 })
             },
             |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
@@ -14602,6 +14802,9 @@ impl InMemoryStore {
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
                             && policy.latest_approved_version == fingerprint.latest_approved_version
+                            && policy.parent_policy_id == fingerprint.parent_policy_id
+                            && policy.inherited_parent_version
+                                == fingerprint.inherited_parent_version
                     }) && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
                 if !is_fresh {
@@ -14645,6 +14848,8 @@ impl InMemoryStore {
                         ready.response_definition,
                         fresh_hash,
                         fresh_target_index,
+                        ready.inherited_parent_version,
+                        ready.override_patch,
                     )?;
                     return Ok((
                         OptimisticCommitOutcome::Committed(enriched_pv),
@@ -14660,6 +14865,8 @@ impl InMemoryStore {
                     ready.response_definition,
                     ready.definition_hash,
                     ready.target_index,
+                    ready.inherited_parent_version,
+                    ready.override_patch,
                 )?;
                 Ok((
                     OptimisticCommitOutcome::Committed(enriched_pv),
@@ -14976,6 +15183,7 @@ impl InMemoryStore {
                         comment: None,
 
                         fk_override: false,
+                        locked_for_children: false,
                     }
                 } else {
                     let action = resolve_added_column_default_action(
@@ -15000,6 +15208,7 @@ impl InMemoryStore {
                         comment: None,
 
                         fk_override: false,
+                        locked_for_children: false,
                     }
                 }
             };
@@ -15626,7 +15835,69 @@ impl InMemoryStore {
                 .clone()
                 .unwrap_or_else(|| source.description.clone());
 
-            let (source_definition, source_pv_fp, lower_env_classifications) = if req.copy_rules {
+            let is_linked_child = req.inheritance_mode == PolicyInheritanceMode::LinkedChild;
+            if is_linked_child {
+                if source.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be used as an inheritance parent",
+                        source.name
+                    )));
+                }
+                if source.parent_policy_id.is_some() {
+                    return Err(ServerError::Validation(format!(
+                        "policy `{}` is already a linked child policy; inheritance depth is limited to one level (parent to child)",
+                        source.name
+                    )));
+                }
+            }
+
+            let (source_definition, source_pv_fp, lower_env_classifications) = if is_linked_child {
+                let target_ver = match req.source_version {
+                    Some(v) => v,
+                    None => guard
+                        .policy_versions
+                        .range((source_policy_id, 0)..=(source_policy_id, u32::MAX))
+                        .rev()
+                        .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                        .map(|((_, v), _)| *v)
+                        .ok_or_else(|| {
+                            ServerError::Validation(format!(
+                                "policy `{}` must have an approved version before creating a linked child policy",
+                                source.name
+                            ))
+                        })?,
+                };
+                let pv = guard
+                    .policy_versions
+                    .get(&(source_policy_id, target_ver))
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy_version",
+                        id: format!("{source_policy_id}:v{target_ver}"),
+                    })?;
+                if pv.state != PolicyVersionState::Approved {
+                    return Err(ServerError::Validation(format!(
+                        "linked child policies must inherit from an approved parent version (v{target_ver} is {:?})",
+                        pv.state
+                    )));
+                }
+                let lower_env = capture_lower_env_classifications_for_definition(
+                    guard,
+                    source.connection_id,
+                    target_environment,
+                    &pv.definition,
+                );
+                let pv_fp = LatestPolicyVersionFingerprint {
+                    id: pv.id,
+                    version: pv.version,
+                    state: pv.state,
+                    definition_hash: pv.definition_hash.clone(),
+                };
+                (
+                    Some((target_ver, pv.definition.clone())),
+                    Some(pv_fp),
+                    lower_env,
+                )
+            } else if req.copy_rules {
                 let target_ver = match req.source_version {
                     Some(v) => Some(v),
                     None if source.latest_version > 0 => Some(source.latest_version),
@@ -15770,6 +16041,7 @@ impl InMemoryStore {
         ) -> (Policy, AuditEvent) {
             let now = Timestamp::now();
             let new_policy_id = Uuid::new_v4();
+            let is_linked_child = req.inheritance_mode == PolicyInheritanceMode::LinkedChild;
             let (latest_version, latest_version_state, copied_from_version) =
                 if let Some((source_ver, definition, definition_hash, target_index)) =
                     ready.copied_source
@@ -15784,6 +16056,8 @@ impl InMemoryStore {
                         author_username: None,
                         definition,
                         definition_hash,
+                        inherited_parent_version: is_linked_child.then_some(source_ver),
+                        override_patch: is_linked_child.then(PolicyOverridePatch::default),
                         created_at: now,
                         submitted_at: None,
                         finalized_at: None,
@@ -15809,9 +16083,19 @@ impl InMemoryStore {
                 latest_approved_version: None,
                 archived_at: None,
                 archived_by: None,
+                parent_policy_id: is_linked_child.then_some(source_policy_id),
+                inherited_parent_version: if is_linked_child {
+                    copied_from_version
+                } else {
+                    None
+                },
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard.policies.insert(cloned.id, cloned.clone());
             guard.sync_policy_preset_index(cloned.id);
+            let enriched_cloned = guard.enrich_policy(&cloned);
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -15825,10 +16109,11 @@ impl InMemoryStore {
                     "source_policy_id": source_policy_id,
                     "source_version": copied_from_version,
                     "copy_rules": req.copy_rules,
+                    "inheritance_mode": req.inheritance_mode,
                 }),
                 ..Default::default()
             };
-            (cloned, audit_event)
+            (enriched_cloned, audit_event)
         }
 
         self.run_offloaded_optimistic_mutation(
@@ -21837,16 +22122,7 @@ impl MetadataStore for InMemoryStore {
             .policies
             .values()
             .filter(|p| include_archived || p.archived_at.is_none())
-            .cloned()
-            .map(|mut policy| {
-                policy.latest_approved_version = guard
-                    .policy_versions
-                    .range((policy.id, 0)..=(policy.id, u32::MAX))
-                    .rev()
-                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                    .map(|((_, v), _)| *v);
-                policy
-            })
+            .map(|policy| guard.enrich_policy(policy))
             .collect())
     }
 
@@ -21895,6 +22171,11 @@ impl MetadataStore for InMemoryStore {
                 latest_approved_version: None,
                 archived_at: None,
                 archived_by: None,
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard.policies.insert(policy.id, policy.clone());
             let audit_event = AuditEvent {
@@ -22053,6 +22334,16 @@ impl MetadataStore for InMemoryStore {
                     existing.name
                 )));
             }
+            if let Some(child) = guard
+                .policies
+                .values()
+                .find(|p| p.archived_at.is_none() && p.parent_policy_id == Some(policy_id))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "policy `{}` cannot be archived while active linked child policy `{}` depends on it; detach or archive child policies first",
+                    existing.name, child.name
+                )));
+            }
             if let Some(pipeline) = guard
                 .pipelines
                 .values()
@@ -22130,6 +22421,16 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
 
+                if let Some(parent_id) = existing.parent_policy_id
+                    && let Some(parent) = guard.policies.get(&parent_id)
+                    && parent.archived_at.is_some()
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot restore linked child policy `{}` while parent policy `{}` is archived; restore parent first",
+                        existing.name, parent.name
+                    )));
+                }
+
                 let restored = Policy {
                     archived_at: None,
                     archived_by: None,
@@ -22137,6 +22438,7 @@ impl MetadataStore for InMemoryStore {
                 };
                 guard.policies.insert(policy_id, restored.clone());
                 guard.sync_policy_preset_index(policy_id);
+                let enriched_restored = guard.enrich_policy(&restored);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -22146,8 +22448,345 @@ impl MetadataStore for InMemoryStore {
                     metadata: json!({"name": restored.name}),
                     ..Default::default()
                 };
-                Ok((restored, audit_event))
-}).await
+                Ok((enriched_restored, audit_event))
+        }).await
+    }
+
+    async fn get_policy_inheritance(
+        &self,
+        policy_id: Uuid,
+    ) -> Result<PolicyInheritanceStatusResponse> {
+        let guard = self.read()?;
+        let policy = guard
+            .policies
+            .get(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let Some(parent_id) = policy.parent_policy_id else {
+            return Ok(PolicyInheritanceStatusResponse {
+                policy_id,
+                parent_policy_id: None,
+                parent_policy_name: None,
+                inherited_parent_version: None,
+                parent_latest_approved_version: None,
+                parent_update_available: false,
+                pending_new_parent_rules: 0,
+                pending_updated_parent_rules: 0,
+                local_override_count: 0,
+                parent_definition: None,
+                column_origins: Vec::new(),
+            });
+        };
+        let parent = guard
+            .policies
+            .get(&parent_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: parent_id.to_string(),
+            })?;
+        let parent_latest_approved_version = guard
+            .policy_versions
+            .range((parent_id, 0)..=(parent_id, u32::MAX))
+            .rev()
+            .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+            .map(|((_, v), _)| *v);
+        let inherited_parent_version = policy.inherited_parent_version;
+        let parent_update_available =
+            match (parent_latest_approved_version, inherited_parent_version) {
+                (Some(latest), Some(inherited)) => latest > inherited,
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+
+        let inherited_parent_def = inherited_parent_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| pv.definition.clone());
+        let latest_parent_def = parent_latest_approved_version
+            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+            .map(|pv| &pv.definition);
+
+        let (pending_new_parent_rules, pending_updated_parent_rules) =
+            match (&inherited_parent_def, latest_parent_def) {
+                (Some(from_def), Some(to_def)) if parent_update_available => {
+                    count_parent_rule_deltas(from_def, to_def)
+                }
+                _ => (0, 0),
+            };
+
+        let latest_child_pv = if policy.latest_version > 0 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version))
+        } else {
+            None
+        };
+        let prev_parent_def = if policy.latest_version > 1 {
+            guard
+                .policy_versions
+                .get(&(policy_id, policy.latest_version - 1))
+                .and_then(|prev_child| prev_child.inherited_parent_version)
+                .filter(|prev_ver| Some(*prev_ver) != inherited_parent_version)
+                .and_then(|prev_ver| guard.policy_versions.get(&(parent_id, prev_ver)))
+                .map(|pv| &pv.definition)
+        } else {
+            None
+        };
+
+        let column_origins = match (&inherited_parent_def, latest_child_pv) {
+            (Some(p_def), Some(c_pv)) => compute_column_origins(
+                p_def,
+                &c_pv.definition,
+                prev_parent_def,
+                inherited_parent_version,
+            ),
+            _ => Vec::new(),
+        };
+        let local_override_count = column_origins
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.origin,
+                    crate::models::PolicyColumnOriginKind::Overridden
+                        | crate::models::PolicyColumnOriginKind::ChildOnly
+                )
+            })
+            .count();
+
+        Ok(PolicyInheritanceStatusResponse {
+            policy_id,
+            parent_policy_id: Some(parent_id),
+            parent_policy_name: Some(parent.name.clone()),
+            inherited_parent_version,
+            parent_latest_approved_version,
+            parent_update_available,
+            pending_new_parent_rules,
+            pending_updated_parent_rules,
+            local_override_count,
+            parent_definition: inherited_parent_def,
+            column_origins,
+        })
+    }
+
+    async fn sync_policy_with_parent(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: SyncPolicyWithParentRequest,
+    ) -> Result<SyncPolicyWithParentResponse> {
+        self.audited_write(|guard| {
+            let child = guard
+                .policies
+                .get(&policy_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            if child.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be synced with parent",
+                    child.name
+                )));
+            }
+            let parent_id = child.parent_policy_id.ok_or_else(|| {
+                ServerError::Validation(format!(
+                    "policy `{}` is not linked to a parent policy",
+                    child.name
+                ))
+            })?;
+            let parent = guard
+                .policies
+                .get(&parent_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: parent_id.to_string(),
+                })?;
+
+            let target_parent_ver = match req.parent_version {
+                Some(v) => v,
+                None => guard
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v)
+                    .ok_or_else(|| {
+                        ServerError::Validation(format!(
+                            "parent policy `{}` has no approved version to sync",
+                            parent.name
+                        ))
+                    })?,
+            };
+            let target_parent_pv = guard
+                .policy_versions
+                .get(&(parent_id, target_parent_ver))
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{parent_id}:v{target_parent_ver}"),
+                })?;
+            if target_parent_pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(format!(
+                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
+                    target_parent_pv.state
+                )));
+            }
+
+            let from_parent_version = child.inherited_parent_version;
+            let prev_parent_def = from_parent_version
+                .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
+                .map(|pv| pv.definition.clone());
+
+            let current_patch = if child.latest_version > 0 {
+                let latest_child_pv = guard
+                    .policy_versions
+                    .get(&(policy_id, child.latest_version))
+                    .cloned();
+                match (latest_child_pv, prev_parent_def.as_ref()) {
+                    (Some(pv), _) if pv.override_patch.is_some() => {
+                        pv.override_patch.unwrap_or_default()
+                    }
+                    (Some(pv), Some(prev_def)) => {
+                        compute_override_patch(prev_def, &pv.definition).unwrap_or_default()
+                    }
+                    _ => PolicyOverridePatch::default(),
+                }
+            } else {
+                PolicyOverridePatch::default()
+            };
+
+            let mut merged = resolve_child_definition(
+                &target_parent_pv.definition,
+                &current_patch,
+                prev_parent_def.as_ref(),
+                child.environment,
+            );
+
+            // Enforce all policy and lower-env guardrails on the effective merged child definition.
+            guard.validate_policy_definition(
+                child.connection_id,
+                child.environment,
+                &merged.definition,
+            )?;
+            normalize_policy_definition_output_names(&mut merged.definition);
+            let definition_hash = hash_policy_definition(&merged.definition)?;
+            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
+            let response_definition = merged.definition.clone();
+
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
+                policy_id,
+                actor.id(),
+                merged.definition,
+                response_definition,
+                definition_hash,
+                target_index,
+                Some(target_parent_ver),
+                Some(merged.cleaned_patch),
+            )?;
+
+            if let Some(policy_mut) = guard.policies.get_mut(&policy_id) {
+                policy_mut.inherited_parent_version = Some(target_parent_ver);
+            }
+            guard.sync_policy_preset_index(policy_id);
+            let updated_policy = guard
+                .policies
+                .get(&policy_id)
+                .map(|p| guard.enrich_policy(p))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.sync_parent".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": updated_policy.name,
+                    "parent_policy_id": parent_id,
+                    "from_parent_version": from_parent_version,
+                    "to_parent_version": target_parent_ver,
+                    "new_child_version": enriched_pv.version,
+                    "added_parent_rules": merged.added_parent_rules,
+                    "updated_parent_rules": merged.updated_parent_rules,
+                    "kept_overrides": merged.kept_overrides,
+                    "conflict_count": merged.conflicts.len(),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                SyncPolicyWithParentResponse {
+                    policy: updated_policy,
+                    version: enriched_pv,
+                    from_parent_version,
+                    to_parent_version: target_parent_ver,
+                    added_parent_rules: merged.added_parent_rules,
+                    updated_parent_rules: merged.updated_parent_rules,
+                    kept_overrides: merged.kept_overrides,
+                    conflicts: merged.conflicts,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .policies
+                    .get(&policy_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
+            if existing.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be detached",
+                    existing.name
+                )));
+            }
+            let previous_parent_id = existing.parent_policy_id.ok_or_else(|| {
+                ServerError::Conflict(format!(
+                    "policy `{}` is already standalone (not linked to a parent policy)",
+                    existing.name
+                ))
+            })?;
+            let previous_inherited_version = existing.inherited_parent_version;
+            let detached = Policy {
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
+                ..existing
+            };
+            guard.policies.insert(policy_id, detached.clone());
+            let enriched = guard.enrich_policy(&detached);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.detach".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": detached.name,
+                    "previous_parent_policy_id": previous_parent_id,
+                    "previous_inherited_parent_version": previous_inherited_version,
+                }),
+                ..Default::default()
+            };
+            Ok((enriched, audit_event))
+        })
+        .await
     }
 
     async fn create_policy_version(
@@ -23027,7 +23666,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 true
             })
-            .cloned()
+            .map(|p| guard.enrich_pipeline(p))
             .collect())
     }
 
@@ -23376,6 +24015,8 @@ impl MetadataStore for InMemoryStore {
                                 req_include_destination_metadata_columns,
                             post_job_scripts,
                             tags: resolved_tags,
+                            parent_pipeline_id: None,
+                            parent_policy_update_available: None,
                             created_by: actor.id(),
                             created_at: now,
                         };
@@ -23497,6 +24138,7 @@ impl MetadataStore for InMemoryStore {
         let req_destination_table_prefix = &req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
         let req_tag_ids = &req.tag_ids;
+        let req_link_to_parent = req.link_to_parent;
 
         self.run_pipeline_mutation_with_precompute(
             "clone_pipeline validation task failed",
@@ -23511,6 +24153,12 @@ impl MetadataStore for InMemoryStore {
                             resource: "pipeline",
                             id: source_pipeline_id.to_string(),
                         })?;
+                if req_link_to_parent && source.parent_pipeline_id.is_some() {
+                    return Err(ServerError::Validation(format!(
+                        "pipeline `{}` is already a linked child pipeline; inheritance depth is limited to one level",
+                        source.name
+                    )));
+                }
                 let connection_id = req_connection_id.unwrap_or(source.connection_id);
                 let sink_id = req_sink_id.unwrap_or(source.sink_id);
                 let policy_id = req_policy_id.unwrap_or(source.policy_id);
@@ -23778,6 +24426,8 @@ impl MetadataStore for InMemoryStore {
                             req_include_destination_metadata_columns
                                 .unwrap_or(source.include_destination_metadata_columns),
                         tags: resolved_tags,
+                        parent_pipeline_id: req_link_to_parent.then_some(source_pipeline_id),
+                        parent_policy_update_available: None,
                         created_by: actor.id(),
                         created_at: now,
                     };
@@ -24330,6 +24980,8 @@ impl MetadataStore for InMemoryStore {
                                     .unwrap_or(existing.include_destination_metadata_columns),
                             post_job_scripts: next_post_job_scripts,
                             tags: next_tags,
+                            parent_pipeline_id: existing.parent_pipeline_id,
+                            parent_policy_update_available: None,
                             created_by: existing.created_by,
                             created_at: existing.created_at,
                         };
@@ -24933,6 +25585,8 @@ impl MetadataStore for InMemoryStore {
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
+                                    parent_pipeline_id: prev.parent_pipeline_id,
+                                    parent_policy_update_available: None,
                                     created_by: prev.created_by,
                                     created_at: prev.created_at,
                                 };
@@ -24995,6 +25649,8 @@ impl MetadataStore for InMemoryStore {
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
                                     tags: resolved_tags,
+                                    parent_pipeline_id: None,
+                                    parent_policy_update_available: None,
                                     created_by: actor.id(),
                                     created_at: now,
                                 };
@@ -34279,6 +34935,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -34291,12 +34948,14 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                             ],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -36728,11 +37387,13 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -36939,6 +37600,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 })
@@ -37011,6 +37673,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "draft_only_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37068,6 +37731,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v1_approved_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37095,6 +37759,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v2_unapproved_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37141,6 +37806,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v1_old_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37167,6 +37833,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "v2_current_tbl")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -37956,6 +38623,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -38027,6 +38695,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -38231,6 +38900,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -38243,6 +38913,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -38255,6 +38926,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         },
                     ],
                     rows: vec![],
@@ -38277,6 +38949,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 },
@@ -38471,6 +39144,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         }]
@@ -39699,6 +40373,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -39782,6 +40457,7 @@ mod tests {
                 prod_policy.id,
                 CreatePolicyVersionRequest {
                     definition: prod_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39834,6 +40510,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: conflicting_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39850,6 +40527,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: city_keep_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -39909,6 +40587,7 @@ mod tests {
                 lower_policy.id,
                 CreatePolicyVersionRequest {
                     definition: safe_def,
+                    override_patch: None,
                 },
             )
             .await
@@ -40074,6 +40753,7 @@ mod tests {
                     lower_policy.id,
                     CreatePolicyVersionRequest {
                         definition: safe_lower_def.clone(),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -40100,6 +40780,7 @@ mod tests {
                     prod_policy.id,
                     CreatePolicyVersionRequest {
                         definition: prod_def.clone(),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -42600,6 +43281,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -43065,6 +43747,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             },
@@ -43709,6 +44392,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -44196,6 +44880,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -46239,6 +46924,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -46280,6 +46966,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -46305,7 +46992,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v3");
@@ -46522,6 +47212,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -46534,6 +47225,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -46544,7 +47236,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: v1_def },
+                CreatePolicyVersionRequest {
+                    definition: v1_def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v1");
@@ -46648,7 +47343,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: v2_def },
+                CreatePolicyVersionRequest {
+                    definition: v2_def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v2");
@@ -46902,6 +47600,7 @@ mod tests {
                         Some(ClassificationLabel::PhiDirect),
                         ColumnAction::Tokenize,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -47228,12 +47927,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -48471,6 +49172,7 @@ mod tests {
                         None,
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -48588,6 +49290,7 @@ mod tests {
                         None,
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -49256,6 +49959,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: vec![],
                 }],
@@ -49266,6 +49970,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
         {
             let mut guard = store.write().expect("write lock");
@@ -49286,6 +49992,11 @@ mod tests {
                     latest_approved_version: Some(1),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             guard.insert_policy_version(pv);
@@ -49354,6 +50065,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -49709,6 +50421,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -49721,6 +50434,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -49733,6 +50447,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49743,6 +50458,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49769,6 +50485,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(None),
+                    override_patch: None,
                 },
             )
             .await
@@ -49779,6 +50496,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: make_def(Some(&tok_secret.name)),
+                    override_patch: None,
                 },
             )
             .await
@@ -49801,6 +50519,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
+                inherited_parent_version: None,
+                override_patch: None,
             });
         }
 
@@ -49999,6 +50719,11 @@ mod tests {
                         latest_approved_version: Some(10),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -50018,6 +50743,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     }
                                 })
                                 .collect();
@@ -50050,6 +50776,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: Some(Timestamp::now()),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -50166,6 +50894,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -50176,6 +50905,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: Some(Timestamp::now()),
             finalized_at: Some(Timestamp::now()),
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let policy_id = Uuid::new_v4();
@@ -50198,6 +50929,11 @@ mod tests {
                     latest_approved_version: Some(2),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             // v1 references key-alpha across three columns -> deduplicated to count 1.
@@ -50517,6 +51253,7 @@ mod tests {
                                 preset_id: Some(preset_a.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![PolicyRowRule {
                                 exclude_when: None,
@@ -50526,6 +51263,7 @@ mod tests {
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50576,11 +51314,13 @@ mod tests {
                                 preset_id: Some(preset_a.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: Vec::new(),
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50655,6 +51395,7 @@ mod tests {
                     target_mode: None,
                     source_version: None,
                     copy_rules: true,
+                    inheritance_mode: Default::default(),
                 },
             )
             .await
@@ -50769,11 +51510,13 @@ mod tests {
                                 preset_id: Some(preset_b.id),
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: Vec::new(),
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -50968,6 +51711,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "bare_action_col".to_owned(),
@@ -50981,6 +51725,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "other_preset_col".to_owned(),
@@ -50994,6 +51739,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_date".to_owned(),
@@ -51007,6 +51753,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "col_entity_id".to_owned(),
@@ -51020,6 +51767,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "row_entity_id".to_owned(),
@@ -51033,6 +51781,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_entity_id".to_owned(),
@@ -51046,6 +51795,7 @@ mod tests {
                                     comment: None,
 
                                     fk_override: false,
+                                    locked_for_children: false,
                                 },
                             ],
                             rows: vec![PolicyRowRule {
@@ -51057,6 +51807,7 @@ mod tests {
 
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -51393,6 +52144,11 @@ mod tests {
                         latest_approved_version: Some(10),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -51412,6 +52168,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     }
                                 })
                                 .collect();
@@ -51444,6 +52201,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: Some(Timestamp::now()),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -51541,6 +52300,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -51792,6 +52552,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -52062,6 +52823,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -54493,6 +55255,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -55069,6 +55832,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -55434,6 +56198,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -56020,6 +56785,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -56121,6 +56887,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -56143,6 +56910,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -56186,6 +56954,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
         let inner = StoreInner::new();
 
@@ -56373,6 +57143,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(5, 4),
+                    override_patch: None,
                 },
             )
             .await
@@ -56594,6 +57365,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(500, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -56776,6 +57548,7 @@ mod tests {
                 small_pol.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(10, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -56816,6 +57589,7 @@ mod tests {
                 large_pol.id,
                 CreatePolicyVersionRequest {
                     definition: build_multi_table_policy_def(500, 10),
+                    override_patch: None,
                 },
             )
             .await
@@ -57178,6 +57952,11 @@ mod tests {
                         latest_approved_version: Some(if is_target { 9 } else { 10 }),
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
                 for version in 1..=10u32 {
@@ -57212,6 +57991,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -57242,6 +58022,8 @@ mod tests {
                         created_at: Timestamp::now(),
                         submitted_at: Some(Timestamp::now()),
                         finalized_at: (state != PolicyVersionState::InReview).then(Timestamp::now),
+                        inherited_parent_version: None,
+                        override_patch: None,
                     });
                 }
             }
@@ -57559,6 +58341,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: None,
             finalized_at: None,
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let mut guard = store.write().expect("write lock");
@@ -57650,6 +58434,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -57713,6 +58498,11 @@ mod tests {
                         latest_approved_version: latest_approved,
                         archived_at: None,
                         archived_by: None,
+                        parent_policy_id: None,
+                        inherited_parent_version: None,
+                        parent_policy_name: None,
+                        parent_latest_approved_version: None,
+                        parent_update_available: None,
                     },
                 );
             }
@@ -57730,6 +58520,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
                 finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+                inherited_parent_version: None,
+                override_patch: None,
             };
             guard.insert_policy_version(mk_pv(pol_a, 1, PolicyVersionState::Approved));
             guard.insert_policy_version(mk_pv(pol_a, 2, PolicyVersionState::InReview));
@@ -57783,6 +58575,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: None,
                 finalized_at: None,
+                inherited_parent_version: None,
+                override_patch: None,
             });
             let p = guard.policies.get_mut(&pol_a).expect("policy A");
             p.latest_version = 3;
@@ -57847,6 +58641,11 @@ mod tests {
                 latest_approved_version: None,
                 archived_at: archived.then(Timestamp::now),
                 archived_by: archived.then(|| author.id()),
+                parent_policy_id: None,
+                inherited_parent_version: None,
+                parent_policy_name: None,
+                parent_latest_approved_version: None,
+                parent_update_available: None,
             };
             guard
                 .policies
@@ -57900,6 +58699,8 @@ mod tests {
                     created_at: Timestamp::now(),
                     submitted_at: (state != PolicyVersionState::Draft).then(Timestamp::now),
                     finalized_at: (state == PolicyVersionState::Approved).then(Timestamp::now),
+                    inherited_parent_version: None,
+                    override_patch: None,
                 }
             };
             guard.insert_policy_version(mk_pv(
@@ -58076,6 +58877,11 @@ mod tests {
                     latest_approved_version: Some(1),
                     archived_at: None,
                     archived_by: None,
+                    parent_policy_id: None,
+                    inherited_parent_version: None,
+                    parent_policy_name: None,
+                    parent_latest_approved_version: None,
+                    parent_update_available: None,
                 },
             );
             guard.insert_policy_version(PolicyVersion {
@@ -58107,6 +58913,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -58119,6 +58926,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                         ],
                         rows: Vec::new(),
@@ -58129,6 +58937,8 @@ mod tests {
                 created_at: Timestamp::now(),
                 submitted_at: Some(Timestamp::now()),
                 finalized_at: Some(Timestamp::now()),
+                inherited_parent_version: None,
+                override_patch: None,
             });
         }
 
@@ -58636,6 +59446,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(10.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -58646,6 +59457,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(25.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -58656,6 +59468,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(50.0),
+                    override_patch: None,
                 },
             )
             .await
@@ -59214,7 +60027,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create pv");
@@ -59394,7 +60210,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -59599,7 +60418,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -59772,7 +60594,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create policy version");
@@ -60007,7 +60832,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def_v1 },
+                CreatePolicyVersionRequest {
+                    definition: def_v1,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v1");
@@ -60083,6 +60911,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -60104,6 +60933,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -60114,7 +60944,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def_v2 },
+                CreatePolicyVersionRequest {
+                    definition: def_v2,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create v2");
@@ -60293,7 +61126,10 @@ mod tests {
             .create_policy_version(
                 &author,
                 policy.id,
-                CreatePolicyVersionRequest { definition: def },
+                CreatePolicyVersionRequest {
+                    definition: def,
+                    override_patch: None,
+                },
             )
             .await
             .expect("create pv");
@@ -60485,6 +61321,7 @@ mod tests {
                                 Some(ClassificationLabel::Public),
                                 ColumnAction::Keep,
                             ),
+                            override_patch: None,
                         },
                     )
                     .await
@@ -60500,6 +61337,7 @@ mod tests {
                 target_policy.id,
                 CreatePolicyVersionRequest {
                     definition: target_pv1.definition.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -63752,6 +64590,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -63764,6 +64603,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -64567,6 +65407,7 @@ mod tests {
                                     preset_id: None,
                                     comment: None,
                                     fk_override: false,
+                                    locked_for_children: false,
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
@@ -64589,6 +65430,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     },
                                     PolicyColumnRule {
                                         column: "customer_id".to_owned(),
@@ -64601,6 +65443,7 @@ mod tests {
                                         preset_id: None,
                                         comment: None,
                                         fk_override: false,
+                                        locked_for_children: false,
                                     },
                                 ],
                                 rows: Vec::new(),
@@ -64623,6 +65466,7 @@ mod tests {
                         }),
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -65211,6 +66055,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
@@ -65223,6 +66068,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
@@ -65235,6 +66081,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
@@ -65247,6 +66094,7 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             },
                         ],
                         rows: vec![],
@@ -65269,6 +66117,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         }],
                         rows: vec![],
                     },
@@ -65283,6 +66132,8 @@ mod tests {
             created_at: Timestamp::now(),
             submitted_at: Some(Timestamp::now()),
             finalized_at: Some(Timestamp::now()),
+            inherited_parent_version: None,
+            override_patch: None,
         };
 
         let mut selected = HashSet::new();
@@ -65391,6 +66242,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             });
             for c in 0..COLS_PER_TABLE {
                 let key_name = if t == 0 && c == 0 {
@@ -65409,6 +66261,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 });
             }
             tables.push(PolicyTableRule {
@@ -65433,6 +66286,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -67484,6 +68338,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -67605,6 +68460,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -67976,6 +68832,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -67988,6 +68845,7 @@ mod tests {
                         preset_id,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![],
@@ -68017,6 +68875,7 @@ mod tests {
                 policy_approved.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(Some(preset.id)),
+                    override_patch: None,
                 },
             )
             .await
@@ -68058,6 +68917,7 @@ mod tests {
                 policy_draft.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(Some(preset.id)),
+                    override_patch: None,
                 },
             )
             .await
@@ -68084,6 +68944,7 @@ mod tests {
                 policy_skipped.id,
                 CreatePolicyVersionRequest {
                     definition: mk_def(None),
+                    override_patch: None,
                 },
             )
             .await
@@ -68294,6 +69155,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: v1_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -68304,6 +69166,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: v2_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -68514,6 +69377,7 @@ mod tests {
                         preset_id: Some(preset_id),
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "col_b".to_owned(),
@@ -68526,6 +69390,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: vec![],
@@ -68554,6 +69419,7 @@ mod tests {
                 policy_a.id,
                 CreatePolicyVersionRequest {
                     definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                    override_patch: None,
                 },
             )
             .await
@@ -68579,6 +69445,7 @@ mod tests {
                 policy_b.id,
                 CreatePolicyVersionRequest {
                     definition: mk_policy_def(preset.id, ColumnAction::Keep),
+                    override_patch: None,
                 },
             )
             .await
@@ -68616,6 +69483,7 @@ mod tests {
                             policy_a.id,
                             CreatePolicyVersionRequest {
                                 definition: mk_policy_def(preset.id, ColumnAction::Null),
+                                override_patch: None,
                             },
                         )
                         .await
@@ -69712,6 +70580,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -69860,6 +70729,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70169,6 +71039,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: vec![],
         }];
@@ -70197,6 +71068,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70241,6 +71113,7 @@ mod tests {
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70582,12 +71455,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -70844,12 +71719,14 @@ mod tests {
                                 preset_id: None,
                                 comment: None,
                                 fk_override: false,
+                                locked_for_children: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await
@@ -71019,6 +71896,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -71180,6 +72058,7 @@ mod tests {
                     policy_id,
                     CreatePolicyVersionRequest {
                         definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                        override_patch: None,
                     },
                 )
                 .await
@@ -71395,6 +72274,7 @@ mod tests {
                         target_mode: None,
                         copy_rules: true,
                         source_version: None,
+                        inheritance_mode: Default::default(),
                     },
                 )
                 .await
@@ -71439,6 +72319,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "visits")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -71617,6 +72498,7 @@ mod tests {
                     comment: None,
 
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             }],
@@ -71648,6 +72530,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
                 || async {
                     store
@@ -71656,6 +72539,7 @@ mod tests {
                             policy.id,
                             CreatePolicyVersionRequest {
                                 definition: keep_col_a_def.clone(),
+                                override_patch: None,
                             },
                         )
                         .await
@@ -71688,6 +72572,7 @@ mod tests {
                 prod_policy.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
             )
             .await
@@ -71705,6 +72590,7 @@ mod tests {
                     target_mode: None,
                     copy_rules: true,
                     source_version: None,
+                    inheritance_mode: Default::default(),
                 },
                 || async {
                     store
@@ -71864,6 +72750,7 @@ mod tests {
                 archivable.id,
                 CreatePolicyVersionRequest {
                     definition: keep_col_a_def.clone(),
+                    override_patch: None,
                 },
                 || async {
                     store
@@ -71942,6 +72829,7 @@ mod tests {
                         Some(ClassificationLabel::Public),
                         ColumnAction::Keep,
                     ),
+                    override_patch: None,
                 },
             )
             .await
@@ -73041,6 +73929,7 @@ mod tests {
                 policy.id,
                 CreatePolicyVersionRequest {
                     definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                    override_patch: None,
                 },
             )
             .await
@@ -75503,6 +76392,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             }],
             rows: Vec::new(),
         })
@@ -75517,6 +76407,7 @@ mod tests {
                         tables,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await

@@ -3145,6 +3145,23 @@ pub trait MetadataStore: Send + Sync {
     /// Restore a soft-archived policy if its name does not collide with an active policy.
     async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
 
+    /// Return parent-child inheritance status, pending parent deltas, and per-column origins.
+    async fn get_policy_inheritance(
+        &self,
+        policy_id: Uuid,
+    ) -> Result<crate::models::PolicyInheritanceStatusResponse>;
+
+    /// Stage a new child draft `PolicyVersion` synced against the parent's latest (or requested) approved version.
+    async fn sync_policy_with_parent(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: crate::models::SyncPolicyWithParentRequest,
+    ) -> Result<crate::models::SyncPolicyWithParentResponse>;
+
+    /// Detach a linked child policy into a standalone policy while keeping its resolved rules and history.
+    async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy>;
+
     /// List versions of a policy sorted by version descending, optionally filtered by lifecycle state.
     ///
     /// When `include_definition` is `false`, `definition` is omitted without cloning rule trees.
@@ -9731,6 +9748,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -10159,6 +10177,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         }],
                         rows: vec![],
                     },
@@ -10180,6 +10199,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         }],
                         rows: vec![],
                     },
@@ -10940,6 +10960,11 @@ mod tests {
             latest_approved_version: Some(version),
             archived_at: None,
             archived_by: None,
+            parent_policy_id: None,
+            inherited_parent_version: None,
+            parent_policy_name: None,
+            parent_latest_approved_version: None,
+            parent_update_available: None,
         };
         let definition = PolicyDefinition {
             subsetting: None,
@@ -10965,6 +10990,7 @@ mod tests {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         })
                         .collect(),
                     rows: Vec::new(),
@@ -10985,6 +11011,8 @@ mod tests {
             created_at: now,
             submitted_at: Some(now),
             finalized_at: Some(now),
+            inherited_parent_version: None,
+            override_patch: None,
         };
         (policy, policy_version)
     }
@@ -12824,6 +12852,7 @@ mod tests {
                     preset_id: None,
                     comment,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![],
             }],
@@ -12900,6 +12929,7 @@ mod tests {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: vec![crate::models::PolicyRowRule {
                     when: Some("status = 'VIP'".to_owned()),
@@ -13562,6 +13592,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -13583,6 +13614,7 @@ mod tests {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -13862,6 +13894,7 @@ mod tests {
                 preset_id: None,
                 comment: None,
                 fk_override: false,
+                locked_for_children: false,
             };
         let make_def = |columns: Vec<PolicyColumnRule>| PolicyDefinition {
             tables: vec![PolicyTableRule {

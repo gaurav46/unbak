@@ -98,6 +98,7 @@ pub async fn setup_bench_pipeline(
             preset_id: None,
             comment: None,
             fk_override: false,
+            locked_for_children: false,
         }],
         rows: vec![],
     }];
@@ -111,6 +112,7 @@ pub async fn setup_bench_pipeline(
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await

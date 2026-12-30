@@ -483,6 +483,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         preset_id: None,
         comment: None,
         fk_override: false,
+        locked_for_children: false,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "zip_code".to_owned(),
@@ -495,6 +496,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         preset_id: None,
         comment: None,
         fk_override: false,
+        locked_for_children: false,
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "api_secret".to_owned(),
@@ -507,6 +509,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
         preset_id: None,
         comment: None,
         fk_override: false,
+        locked_for_children: false,
     });
 
     let (status, after_body) = send_json(
@@ -871,6 +874,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     });
                 }
             }
@@ -1579,6 +1583,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -1591,6 +1596,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -1603,6 +1609,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "updated_at".to_owned(),
@@ -1615,6 +1622,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -1646,6 +1654,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "patient_id".to_owned(),
@@ -1658,6 +1667,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                     PolicyColumnRule {
                         column: "updated_at".to_owned(),
@@ -1670,6 +1680,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                         transform_params: None,
                         preset_id: None,
                         fk_override: false,
+                        locked_for_children: false,
                     },
                 ],
                 rows: Vec::new(),

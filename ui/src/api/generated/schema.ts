@@ -1426,8 +1426,25 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Atomically clone a policy and optionally copy rules as draft v1 (policies:author) */
+        /** Atomically clone a policy and optionally copy rules as draft v1 or link as a child policy (policies:author) */
         post: operations["clonePolicy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/detach": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Detach a linked child policy into a standalone policy while retaining its resolved definition and version history (policies:author) */
+        post: operations["detachPolicy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1443,6 +1460,23 @@ export interface paths {
         };
         /** Export policy and version metadata for backup or environment promotion */
         get: operations["exportPolicy"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/inheritance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get parent-child inheritance status, column origins, and pending parent updates for a policy */
+        get: operations["getPolicyInheritance"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1513,6 +1547,23 @@ export interface paths {
         put?: never;
         /** Compute stateless server-side subset row and byte volume estimates for a policy draft or version (catalog:read) */
         post: operations["estimatePolicySubset"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/policies/{id}/sync-parent": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Sync a linked child policy with a newer approved parent version by staging a new child draft version (policies:author) */
+        post: operations["syncPolicyWithParent"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2974,6 +3025,7 @@ export interface components {
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
             include_destination_metadata_columns?: boolean;
+            link_to_parent?: boolean;
             name: string;
             /** Format: uuid */
             policy_id?: string;
@@ -2993,6 +3045,7 @@ export interface components {
             copy_rules?: boolean;
             description?: string | null;
             environment?: components["schemas"]["PolicyEnvironment"] | null;
+            inheritance_mode?: components["schemas"]["PolicyInheritanceMode"];
             name: string;
             /** Format: uuid */
             sink_id?: string | null;
@@ -3278,6 +3331,7 @@ export interface components {
         };
         CreatePolicyVersionRequest: {
             definition: components["schemas"]["PolicyDefinition"];
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
         };
         CreateRoleRequest: {
             description?: string;
@@ -3907,6 +3961,9 @@ export interface components {
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
+            /** Format: uuid */
+            parent_pipeline_id?: string | null;
+            parent_policy_update_available?: boolean | null;
             partition_timeout_secs?: number | null;
             /** Format: uuid */
             pending_freshness_discovery_job_id?: string | null;
@@ -4154,13 +4211,35 @@ export interface components {
             environment: components["schemas"]["PolicyEnvironment"];
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
             latest_approved_version?: number | null;
             latest_version: number;
             latest_version_state?: components["schemas"]["PolicyVersionState"] | null;
             name: string;
+            parent_latest_approved_version?: number | null;
+            /** Format: uuid */
+            parent_policy_id?: string | null;
+            parent_policy_name?: string | null;
+            parent_update_available?: boolean | null;
             /** Format: uuid */
             sink_id: string;
             target_mode: components["schemas"]["TargetMode"];
+        };
+        PolicyColumnOrigin: {
+            column: string;
+            introduced_in_parent_version?: number | null;
+            origin: components["schemas"]["PolicyColumnOriginKind"];
+            parent_rule?: components["schemas"]["PolicyColumnRule"] | null;
+            schema_name: string;
+            table_name: string;
+        };
+        /** @enum {string} */
+        PolicyColumnOriginKind: "inherited" | "inherited_new" | "overridden" | "locked_by_parent" | "child_only";
+        PolicyColumnOverride: {
+            column: string;
+            rule?: components["schemas"]["PolicyColumnRule"] | null;
+            schema_name: string;
+            table_name: string;
         };
         PolicyColumnRule: {
             action: components["schemas"]["ColumnAction"];
@@ -4170,6 +4249,7 @@ export interface components {
             entity_type?: string | null;
             fk_override?: boolean;
             key_name?: string | null;
+            locked_for_children?: boolean;
             output_name?: string | null;
             /** Format: uuid */
             preset_id?: string | null;
@@ -4210,6 +4290,39 @@ export interface components {
             replication_method?: components["schemas"]["IncrementalReplicationMethod"];
             watermark_column?: string;
             write_strategy?: components["schemas"]["IncrementalWriteStrategy"];
+        };
+        PolicyInheritanceConflict: {
+            column?: string | null;
+            kind: components["schemas"]["PolicyInheritanceConflictKind"];
+            message: string;
+            schema_name?: string | null;
+            table_name?: string | null;
+        };
+        /** @enum {string} */
+        PolicyInheritanceConflictKind: "locked_by_parent" | "parent_removed_table" | "parent_removed_column" | "parent_modified_overridden_column" | "lower_env_guardrail_adjusted";
+        /** @enum {string} */
+        PolicyInheritanceMode: "detached" | "linked_child";
+        PolicyInheritanceStatusResponse: {
+            column_origins: components["schemas"]["PolicyColumnOrigin"][];
+            inherited_parent_version?: number | null;
+            local_override_count: number;
+            parent_definition?: components["schemas"]["PolicyDefinition"] | null;
+            parent_latest_approved_version?: number | null;
+            /** Format: uuid */
+            parent_policy_id?: string | null;
+            parent_policy_name?: string | null;
+            parent_update_available: boolean;
+            pending_new_parent_rules: number;
+            pending_updated_parent_rules: number;
+            /** Format: uuid */
+            policy_id: string;
+        };
+        PolicyOverridePatch: {
+            column_overrides?: components["schemas"]["PolicyColumnOverride"][];
+            row_overrides?: components["schemas"]["PolicyRowOverride"][];
+            subsetting_override?: components["schemas"]["PolicySubsettingOverride"] | null;
+            table_overrides?: components["schemas"]["PolicyTableOverride"][];
+            virtual_foreign_keys_override?: components["schemas"]["PolicyVirtualForeignKey"][] | null;
         };
         PolicyPreviewRequest: {
             column?: string | null;
@@ -4262,6 +4375,11 @@ export interface components {
             total_columns: number;
             total_recommendations: number;
         };
+        PolicyRowOverride: {
+            rows: components["schemas"]["PolicyRowRule"][];
+            schema_name: string;
+            table_name: string;
+        };
         PolicyRowRule: {
             column_overrides?: {
                 [key: string]: components["schemas"]["RowColumnOverride"];
@@ -4310,6 +4428,18 @@ export interface components {
             targets: components["schemas"]["PolicySubsetTarget"][];
             virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
+        PolicySubsettingOverride: {
+            config?: components["schemas"]["PolicySubsettingConfig"] | null;
+        };
+        PolicyTableOverride: {
+            entity_key_column?: string | null;
+            entity_type?: string | null;
+            excluded?: boolean;
+            incremental?: components["schemas"]["PolicyIncrementalConfig"] | null;
+            mode?: components["schemas"]["TableMode"] | null;
+            schema_name: string;
+            table_name: string;
+        };
         PolicyTableRef: {
             schema_name: string;
             table_name: string;
@@ -4337,6 +4467,8 @@ export interface components {
             finalized_at?: string | null;
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
             /** Format: uuid */
             policy_id: string;
             state: components["schemas"]["PolicyVersionState"];
@@ -4359,6 +4491,8 @@ export interface components {
             finalized_at?: string | null;
             /** Format: uuid */
             id: string;
+            inherited_parent_version?: number | null;
+            override_patch?: components["schemas"]["PolicyOverridePatch"] | null;
             /** Format: uuid */
             policy_id: string;
             state: components["schemas"]["PolicyVersionState"];
@@ -5127,6 +5261,19 @@ export interface components {
         SubsetEstimateRole: "root" | "downstream" | "upstream_lookup" | "full" | "truncate" | "preserve_destination" | "incremental";
         /** @enum {string} */
         SuggestionStatus: "pending" | "accepted" | "rejected" | "overridden";
+        SyncPolicyWithParentRequest: {
+            parent_version?: number | null;
+        };
+        SyncPolicyWithParentResponse: {
+            added_parent_rules: number;
+            conflicts: components["schemas"]["PolicyInheritanceConflict"][];
+            from_parent_version?: number | null;
+            kept_overrides: number;
+            policy: components["schemas"]["Policy"];
+            to_parent_version: number;
+            updated_parent_rules: number;
+            version: components["schemas"]["PolicyVersion"];
+        };
         SystemStatusResponse: {
             active_workers_count: number;
             ephemeral: boolean;
@@ -13557,6 +13704,81 @@ export interface operations {
             };
         };
     };
+    detachPolicy: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Policy"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
     exportPolicy: {
         parameters: {
             query?: {
@@ -13579,6 +13801,81 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["PolicyExport"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getPolicyInheritance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["PolicyInheritanceStatusResponse"];
                 };
             };
             /** @description Unauthorized */
@@ -13956,6 +14253,85 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    syncPolicyWithParent: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SyncPolicyWithParentRequest"];
+            };
+        };
+        responses: {
+            /** @description Success */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SyncPolicyWithParentResponse"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
             };
             /** @description Validation error */
             422: {

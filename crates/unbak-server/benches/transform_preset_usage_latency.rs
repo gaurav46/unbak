@@ -170,6 +170,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                     preset_id: attach_preset.then_some(assigned_preset),
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 });
             }
 
@@ -219,6 +220,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
                     },
+                    override_patch: None,
                 },
             )
             .await

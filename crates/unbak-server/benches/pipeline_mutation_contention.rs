@@ -292,6 +292,7 @@ async fn run_benchmark() {
                     preset_id: None,
                     comment: None,
                     fk_override: false,
+                    locked_for_children: false,
                 }],
                 rows: Vec::new(),
             })
@@ -305,6 +306,7 @@ async fn run_benchmark() {
             policy.id,
             CreatePolicyVersionRequest {
                 definition: wide_definition,
+                override_patch: None,
             },
         )
         .await
@@ -399,6 +401,7 @@ async fn run_benchmark() {
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
                         tag_ids: None,
+                        link_to_parent: false,
                     },
                 )
                 .await

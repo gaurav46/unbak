@@ -21,6 +21,7 @@ pub mod models;
 pub mod notifications;
 pub mod oidc;
 pub mod openapi;
+pub mod policy_inheritance;
 pub mod preview;
 pub mod privacy;
 pub mod probes;

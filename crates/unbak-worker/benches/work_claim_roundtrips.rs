@@ -127,7 +127,10 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
         .create_policy_version(
             &operator,
             policy.id,
-            CreatePolicyVersionRequest { definition },
+            CreatePolicyVersionRequest {
+                definition,
+                override_patch: None,
+            },
         )
         .await
         .expect("create policy version");

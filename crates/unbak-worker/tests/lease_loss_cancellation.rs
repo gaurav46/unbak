@@ -1008,7 +1008,10 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
         .create_policy_version(
             &operator,
             policy.id,
-            CreatePolicyVersionRequest { definition },
+            CreatePolicyVersionRequest {
+                definition,
+                override_patch: None,
+            },
         )
         .await
         .expect("create policy version");

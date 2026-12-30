@@ -1317,7 +1317,25 @@ fn build_paths() -> Value {
     add(
         "/api/policies/{id}/clone",
         json!({
-            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+            "post": op("clonePolicy", "policies", "Atomically clone a policy and optionally copy rules as draft v1 or link as a child policy (policies:author)", true, json!([id_param.clone()]), Some(req_body("ClonePolicyRequest")), "201", ref_schema("Policy"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/inheritance",
+        json!({
+            "get": op("getPolicyInheritance", "policies", "Get parent-child inheritance status, column origins, and pending parent updates for a policy", true, json!([id_param.clone()]), None, "200", ref_schema("PolicyInheritanceStatusResponse"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/sync-parent",
+        json!({
+            "post": op("syncPolicyWithParent", "policies", "Sync a linked child policy with a newer approved parent version by staging a new child draft version (policies:author)", true, json!([id_param.clone()]), Some(req_body("SyncPolicyWithParentRequest")), "201", ref_schema("SyncPolicyWithParentResponse"))
+        }),
+    );
+    add(
+        "/api/policies/{id}/detach",
+        json!({
+            "post": op("detachPolicy", "policies", "Detach a linked child policy into a standalone policy while retaining its resolved definition and version history (policies:author)", true, json!([id_param.clone()]), None, "200", ref_schema("Policy"))
         }),
     );
     add(
@@ -5420,7 +5438,8 @@ fn build_schemas() -> Value {
                     "type": ["string", "null"],
                     "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
                 },
-                "fk_override": { "type": "boolean" }
+                "fk_override": { "type": "boolean" },
+                "locked_for_children": { "type": "boolean" }
             }
         }),
     );
@@ -5618,7 +5637,12 @@ fn build_schemas() -> Value {
                 "latest_version_state": { "anyOf": [ref_schema("PolicyVersionState"), { "type": "null" }] },
                 "latest_approved_version": { "anyOf": [{ "type": "integer", "minimum": 1 }, { "type": "null" }] },
                 "archived_at": { "type": ["string", "null"], "format": "date-time" },
-                "archived_by": { "type": ["string", "null"], "format": "uuid" }
+                "archived_by": { "type": ["string", "null"], "format": "uuid" },
+                "parent_policy_id": { "type": ["string", "null"], "format": "uuid" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_policy_name": { "type": ["string", "null"] },
+                "parent_latest_approved_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_update_available": { "type": ["boolean", "null"] }
             }
         }),
     );
@@ -5652,6 +5676,13 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "PolicyInheritanceMode",
+        json!({
+            "type": "string",
+            "enum": ["detached", "linked_child"]
+        }),
+    );
+    add(
         "ClonePolicyRequest",
         json!({
             "type": "object",
@@ -5663,7 +5694,186 @@ fn build_schemas() -> Value {
                 "sink_id": { "type": ["string", "null"], "format": "uuid" },
                 "target_mode": { "anyOf": [ref_schema("TargetMode"), { "type": "null" }] },
                 "copy_rules": { "type": "boolean" },
-                "source_version": { "type": ["integer", "null"], "minimum": 1 }
+                "source_version": { "type": ["integer", "null"], "minimum": 1 },
+                "inheritance_mode": ref_schema("PolicyInheritanceMode")
+            }
+        }),
+    );
+    add(
+        "PolicyTableOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "excluded": { "type": "boolean" },
+                "mode": { "anyOf": [ref_schema("TableMode"), { "type": "null" }] },
+                "incremental": { "anyOf": [ref_schema("PolicyIncrementalConfig"), { "type": "null" }] },
+                "entity_type": { "type": ["string", "null"] },
+                "entity_key_column": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "PolicyColumnOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column": { "type": "string" },
+                "rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PolicyRowOverride",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "rows"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "rows": { "type": "array", "items": ref_schema("PolicyRowRule") }
+            }
+        }),
+    );
+    add(
+        "PolicySubsettingOverride",
+        json!({
+            "type": "object",
+            "properties": {
+                "config": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "PolicyOverridePatch",
+        json!({
+            "type": "object",
+            "properties": {
+                "table_overrides": { "type": "array", "items": ref_schema("PolicyTableOverride") },
+                "column_overrides": { "type": "array", "items": ref_schema("PolicyColumnOverride") },
+                "row_overrides": { "type": "array", "items": ref_schema("PolicyRowOverride") },
+                "subsetting_override": { "anyOf": [ref_schema("PolicySubsettingOverride"), { "type": "null" }] },
+                "virtual_foreign_keys_override": {
+                    "anyOf": [
+                        { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") },
+                        { "type": "null" }
+                    ]
+                }
+            }
+        }),
+    );
+    add(
+        "PolicyInheritanceConflictKind",
+        json!({
+            "type": "string",
+            "enum": [
+                "locked_by_parent",
+                "parent_removed_table",
+                "parent_removed_column",
+                "parent_modified_overridden_column",
+                "lower_env_guardrail_adjusted"
+            ]
+        }),
+    );
+    add(
+        "PolicyInheritanceConflict",
+        json!({
+            "type": "object",
+            "required": ["kind", "message"],
+            "properties": {
+                "kind": ref_schema("PolicyInheritanceConflictKind"),
+                "schema_name": { "type": ["string", "null"] },
+                "table_name": { "type": ["string", "null"] },
+                "column": { "type": ["string", "null"] },
+                "message": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "PolicyColumnOriginKind",
+        json!({
+            "type": "string",
+            "enum": ["inherited", "inherited_new", "overridden", "locked_by_parent", "child_only"]
+        }),
+    );
+    add(
+        "PolicyColumnOrigin",
+        json!({
+            "type": "object",
+            "required": ["schema_name", "table_name", "column", "origin"],
+            "properties": {
+                "schema_name": { "type": "string" },
+                "table_name": { "type": "string" },
+                "column": { "type": "string" },
+                "origin": ref_schema("PolicyColumnOriginKind"),
+                "parent_rule": { "anyOf": [ref_schema("PolicyColumnRule"), { "type": "null" }] },
+                "introduced_in_parent_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SyncPolicyWithParentRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "parent_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "SyncPolicyWithParentResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy",
+                "version",
+                "to_parent_version",
+                "added_parent_rules",
+                "updated_parent_rules",
+                "kept_overrides",
+                "conflicts"
+            ],
+            "properties": {
+                "policy": ref_schema("Policy"),
+                "version": ref_schema("PolicyVersion"),
+                "from_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "to_parent_version": { "type": "integer", "minimum": 1 },
+                "added_parent_rules": { "type": "integer", "minimum": 0 },
+                "updated_parent_rules": { "type": "integer", "minimum": 0 },
+                "kept_overrides": { "type": "integer", "minimum": 0 },
+                "conflicts": { "type": "array", "items": ref_schema("PolicyInheritanceConflict") }
+            }
+        }),
+    );
+    add(
+        "PolicyInheritanceStatusResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "policy_id",
+                "parent_update_available",
+                "pending_new_parent_rules",
+                "pending_updated_parent_rules",
+                "local_override_count",
+                "column_origins"
+            ],
+            "properties": {
+                "policy_id": { "type": "string", "format": "uuid" },
+                "parent_policy_id": { "type": ["string", "null"], "format": "uuid" },
+                "parent_policy_name": { "type": ["string", "null"] },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_latest_approved_version": { "type": ["integer", "null"], "minimum": 1 },
+                "parent_update_available": { "type": "boolean" },
+                "pending_new_parent_rules": { "type": "integer", "minimum": 0 },
+                "pending_updated_parent_rules": { "type": "integer", "minimum": 0 },
+                "local_override_count": { "type": "integer", "minimum": 0 },
+                "parent_definition": { "anyOf": [ref_schema("PolicyDefinition"), { "type": "null" }] },
+                "column_origins": { "type": "array", "items": ref_schema("PolicyColumnOrigin") }
             }
         }),
     );
@@ -5682,6 +5892,8 @@ fn build_schemas() -> Value {
                 "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "submitted_at": { "type": ["string", "null"], "format": "date-time" },
                 "finalized_at": { "type": ["string", "null"], "format": "date-time" }
@@ -5703,6 +5915,8 @@ fn build_schemas() -> Value {
                 "author_username": { "type": ["string", "null"] },
                 "definition": ref_schema("PolicyDefinition"),
                 "definition_hash": { "type": "string" },
+                "inherited_parent_version": { "type": ["integer", "null"], "minimum": 1 },
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] },
                 "created_at": { "type": "string", "format": "date-time" },
                 "submitted_at": { "type": ["string", "null"], "format": "date-time" },
                 "finalized_at": { "type": ["string", "null"], "format": "date-time" }
@@ -5714,7 +5928,10 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": ["definition"],
-            "properties": { "definition": ref_schema("PolicyDefinition") }
+            "properties": {
+                "definition": ref_schema("PolicyDefinition"),
+                "override_patch": { "anyOf": [ref_schema("PolicyOverridePatch"), { "type": "null" }] }
+            }
         }),
     );
     add(
@@ -6793,6 +7010,14 @@ fn build_schemas() -> Value {
                 "pending_freshness_snapshot_at",
                 json!({ "type": ["string", "null"], "format": "date-time" }),
             ),
+            (
+                "parent_pipeline_id",
+                json!({ "type": ["string", "null"], "format": "uuid" }),
+            ),
+            (
+                "parent_policy_update_available",
+                json!({ "type": ["boolean", "null"] }),
+            ),
         ],
     );
     insert_properties(
@@ -7342,6 +7567,7 @@ fn build_schemas() -> Value {
             "maxItems": 10
         }),
     );
+    clone_pipeline_props.insert("link_to_parent".to_owned(), json!({ "type": "boolean" }));
     add(
         "ClonePipelineRequest",
         json!({

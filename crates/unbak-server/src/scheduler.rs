@@ -559,6 +559,8 @@ mod tests {
             tags: Vec::new(),
             created_by: Uuid::new_v4(),
             created_at: Timestamp::UNIX_EPOCH,
+            parent_pipeline_id: None,
+            parent_policy_update_available: None,
         }
     }
 

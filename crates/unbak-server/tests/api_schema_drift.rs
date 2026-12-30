@@ -2986,6 +2986,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                         preset_id: None,
                         comment: None,
                         fk_override: false,
+                        locked_for_children: false,
                     }
                 })
                 .collect(),
@@ -3003,6 +3004,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await
