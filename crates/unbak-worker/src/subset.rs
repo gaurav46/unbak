@@ -3051,13 +3051,14 @@ struct WavePartitionTask {
     partition: Partition,
 }
 
-/// Maximum number of rows cached in [`DestinationMetadataTransform`]'s reusable constant metadata
-/// arrays.
+/// Maximum total Arrow buffer size cached in [`DestinationMetadataTransform`]'s reusable constant
+/// metadata arrays (256 KiB).
 ///
 /// Arrow's [`RecordBatch::get_array_memory_size`] reports the full backing buffer size of a sliced
-/// array, so capping the cached high-water mark prevents a single oversized batch from inflating
-/// `ByteBudget` permits for subsequent small batches.
-const DESTINATION_METADATA_CACHE_MAX_ROWS: usize = 65_536;
+/// array, so bounding cached array bytes (and only slicing when `num_rows * 2 >= cached_len`)
+/// prevents per-table transforms from retaining unbounded memory or inflating `ByteBudget` permits
+/// on tiny batches.
+const DESTINATION_METADATA_CACHE_MAX_BYTES: usize = 256 * 1024;
 
 type CachedMetadataSchema = (SchemaRef, SchemaRef);
 type CachedMetadataArrays = (Arc<dyn Array>, Arc<dyn Array>);
@@ -3113,7 +3114,7 @@ impl DestinationMetadataTransform {
                 if cached_len == num_rows {
                     return Ok((Arc::clone(cached_run_id), Arc::clone(cached_extracted_at)));
                 }
-                if cached_len > num_rows {
+                if cached_len > num_rows && num_rows.saturating_mul(2) >= cached_len {
                     return Ok((
                         cached_run_id.slice(0, num_rows),
                         cached_extracted_at.slice(0, num_rows),
@@ -3135,7 +3136,10 @@ impl DestinationMetadataTransform {
             num_rows,
         ));
 
-        if num_rows <= DESTINATION_METADATA_CACHE_MAX_ROWS {
+        let cached_bytes = run_id_array
+            .get_array_memory_size()
+            .saturating_add(extracted_at_array.get_array_memory_size());
+        if cached_bytes <= DESTINATION_METADATA_CACHE_MAX_BYTES {
             let mut guard = self
                 .array_cache
                 .write()
@@ -7935,15 +7939,24 @@ mod tests {
             .apply(make_metadata_test_batch(&schema, 16))
             .expect("second batch");
         let third = transform
+            .apply(make_metadata_test_batch(&equal_schema, 8))
+            .expect("third batch with equal schema and half rows");
+        let tiny = transform
             .apply(make_metadata_test_batch(&equal_schema, 4))
-            .expect("third batch with equal schema and fewer rows");
+            .expect("tiny batch below half cached length");
+        let fourth = transform
+            .apply(make_metadata_test_batch(&schema, 16))
+            .expect("fourth batch still hits 16-row cache");
 
         assert!(Arc::ptr_eq(first.schema_ref(), second.schema_ref()));
         assert!(Arc::ptr_eq(first.schema_ref(), third.schema_ref()));
+        assert!(Arc::ptr_eq(first.schema_ref(), tiny.schema_ref()));
         assert!(Arc::ptr_eq(first.column(2), second.column(2)));
         assert!(Arc::ptr_eq(first.column(3), second.column(3)));
+        assert!(Arc::ptr_eq(first.column(2), fourth.column(2)));
+        assert!(Arc::ptr_eq(first.column(3), fourth.column(3)));
 
-        // Shrinking batch should zero-copy slice the cached backing buffers.
+        // Shrinking batch within 2x of cached_len should zero-copy slice the cached buffers.
         assert_eq!(
             first.column(2).to_data().buffers()[0].as_ptr(),
             third.column(2).to_data().buffers()[0].as_ptr()
@@ -7952,9 +7965,23 @@ mod tests {
             first.column(3).to_data().buffers()[0].as_ptr(),
             third.column(3).to_data().buffers()[0].as_ptr()
         );
+        // Tiny batch (< cached_len / 2) should allocate exact buffers instead of inflating
+        // ByteBudget permits with the larger cached backing buffers.
+        assert_ne!(
+            first.column(2).to_data().buffers()[0].as_ptr(),
+            tiny.column(2).to_data().buffers()[0].as_ptr()
+        );
+        assert_ne!(
+            first.column(3).to_data().buffers()[0].as_ptr(),
+            tiny.column(3).to_data().buffers()[0].as_ptr()
+        );
+        assert!(tiny.column(2).get_array_memory_size() < first.column(2).get_array_memory_size());
+        assert!(tiny.column(3).get_array_memory_size() < first.column(3).get_array_memory_size());
         assert_metadata_columns(&first, "run-cache-1", extracted_at_us);
         assert_metadata_columns(&second, "run-cache-1", extracted_at_us);
         assert_metadata_columns(&third, "run-cache-1", extracted_at_us);
+        assert_metadata_columns(&tiny, "run-cache-1", extracted_at_us);
+        assert_metadata_columns(&fourth, "run-cache-1", extracted_at_us);
     }
 
     #[test]
@@ -7979,7 +8006,7 @@ mod tests {
     }
 
     #[test]
-    fn destination_metadata_transform_caps_cached_array_length_for_oversized_batches() {
+    fn destination_metadata_transform_caps_cached_array_bytes_for_oversized_batches() {
         let schema = Arc::new(Schema::new(vec![
             Field::new("id", DataType::Int64, false),
             Field::new("label", DataType::Utf8, true),
@@ -7990,7 +8017,8 @@ mod tests {
         let small_before = transform
             .apply(make_metadata_test_batch(&schema, 4))
             .expect("small batch before");
-        let oversized_rows = DESTINATION_METADATA_CACHE_MAX_ROWS + 1;
+        // 20,000 rows * (7B run_id + 4B offset + 8B timestamp) = ~380 KiB > 256 KiB cap.
+        let oversized_rows = 20_000;
         let oversized_ids: Vec<i64> = vec![1; oversized_rows];
         let oversized_labels: Vec<&str> = vec!["x"; oversized_rows];
         let oversized_batch = RecordBatch::try_new(
@@ -8003,6 +8031,11 @@ mod tests {
         .expect("oversized batch");
         let oversized_out = transform.apply(oversized_batch).expect("oversized apply");
         assert_eq!(oversized_out.num_rows(), oversized_rows);
+        assert!(
+            oversized_out.column(2).get_array_memory_size()
+                + oversized_out.column(3).get_array_memory_size()
+                > DESTINATION_METADATA_CACHE_MAX_BYTES
+        );
         let run_ids = oversized_out
             .column(2)
             .as_any()
@@ -8020,6 +8053,34 @@ mod tests {
             small_before.get_array_memory_size(),
             small_after.get_array_memory_size()
         );
+
+        // Long run_id with small row count also respects DESTINATION_METADATA_CACHE_MAX_BYTES.
+        let long_run_id = "r".repeat(10 * 1024);
+        let long_transform =
+            DestinationMetadataTransform::new(long_run_id.clone(), extracted_at_us);
+        let long_small_before = long_transform
+            .apply(make_metadata_test_batch(&schema, 4))
+            .expect("small batch with long run_id");
+        let long_oversized = long_transform
+            .apply(make_metadata_test_batch(&schema, 32))
+            .expect("32-row batch exceeding byte cap");
+        assert!(
+            long_oversized.column(2).get_array_memory_size()
+                + long_oversized.column(3).get_array_memory_size()
+                > DESTINATION_METADATA_CACHE_MAX_BYTES
+        );
+        let long_small_after = long_transform
+            .apply(make_metadata_test_batch(&schema, 4))
+            .expect("small batch after oversized long run_id batch");
+        assert!(Arc::ptr_eq(
+            long_small_before.column(2),
+            long_small_after.column(2)
+        ));
+        assert!(Arc::ptr_eq(
+            long_small_before.column(3),
+            long_small_after.column(3)
+        ));
+        assert_metadata_columns(&long_small_after, &long_run_id, extracted_at_us);
     }
 
     #[test]
