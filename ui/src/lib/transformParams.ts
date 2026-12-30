@@ -1315,6 +1315,8 @@ export const FAKE_KINDS: readonly FakeKind[] = [
   'state',
   'zip',
   'country',
+  'iban',
+  'sin',
 ];
 
 export const SIMPLE_CAST_TYPES: readonly Extract<LogicalTypeParam, string>[] = [
@@ -1402,6 +1404,10 @@ export function formatFakeKind(kind: FakeKind): string {
       return 'ZIP code';
     case 'country':
       return 'Country';
+    case 'iban':
+      return 'IBAN';
+    case 'sin':
+      return 'SIN';
   }
 }
 

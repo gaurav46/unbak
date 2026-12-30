@@ -4786,7 +4786,9 @@ fn build_schemas() -> Value {
                 "uuid",
                 "state",
                 "zip",
-                "country"
+                "country",
+                "iban",
+                "sin"
             ]
         }),
     );
