@@ -1,16 +1,22 @@
 import { focusManager } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
-import { API_BASE, SERVER_UNREACHABLE_MESSAGE } from '../api/client';
+import { API_BASE, SERVER_UNREACHABLE_MESSAGE, apiCall, setBearerToken } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 
 const PQC_KEYS_URL = `${API_BASE}/crypto/pqc-keys`;
 const PQC_CHALLENGE_URL = `${API_BASE}/crypto/pqc-challenge`;
+const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
+const SIGNUP_STATUS_URL = `${API_BASE}/auth/signup/status`;
 
 describe('LoginScreen', () => {
+  afterEach(() => {
+    window.history.replaceState(null, '', '/');
+  });
   it('shows neutral loading status and disables Sign in until the PQC key loads', async () => {
     let releaseKeys!: () => void;
     const keysGate = new Promise<void>((resolve) => {
@@ -997,5 +1003,284 @@ describe('LoginScreen', () => {
     await screen.findByRole('button', { name: /sign in with sso \(okta\)/i });
     expect(screen.queryByRole('region', { name: /reset password/i })).not.toBeInTheDocument();
     expect(document.title).toBe('Sign in - unbak');
+  });
+
+  it('automatically retries transient 503 on OIDC status and renders the SSO button without reload', async () => {
+    let oidcCalls = 0;
+
+    server.use(
+      http.get(OIDC_STATUS_URL, () => {
+        oidcCalls += 1;
+        if (oidcCalls === 1) {
+          return new HttpResponse('Service Unavailable', {
+            status: 503,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: false,
+        });
+      }),
+    );
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole('button', { name: /sign in with sso \(okta\)/i }),
+    ).toBeInTheDocument();
+    expect(oidcCalls).toBe(2);
+  });
+
+  it('refetches OIDC and signup status when PQC key recovery succeeds after a full server outage', async () => {
+    const user = userEvent.setup();
+    let offline = true;
+
+    server.use(
+      http.get(PQC_KEYS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          credential_kem: {
+            algorithm: 'ML-KEM-768',
+            key_id: 'kem-recovered-auth',
+            public_key_b64: 'AAAA',
+            fingerprint_sha256: '0123456789abcdef0123456789abcdef',
+          },
+          audit_signature: {
+            algorithm: 'ML-DSA-65',
+            key_id: 'dsa-recovered-auth',
+            public_key_b64: 'BBBB',
+            fingerprint_sha256: 'fedcba9876543210fedcba9876543210',
+          },
+        });
+      }),
+      http.get(OIDC_STATUS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: false,
+        });
+      }),
+      http.get(SIGNUP_STATUS_URL, () => {
+        if (offline) {
+          return new HttpResponse('Bad Gateway', {
+            status: 502,
+            headers: { 'Content-Type': 'text/plain' },
+          });
+        }
+        return HttpResponse.json({ enabled: true });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(within(statusRegion).getByRole('alert')).toHaveTextContent(/server unreachable/i);
+    });
+    // While the offline PQC banner is displayed, do not show a duplicate auth-status error banner.
+    expect(screen.queryByText(/unable to check/i)).not.toBeInTheDocument();
+
+    // Server comes back; clicking Retry on PQC banner recovers SSO and signup controls without reload.
+    offline = false;
+    await user.click(within(statusRegion).getByRole('button', { name: /^retry$/i }));
+
+    expect(
+      await screen.findByRole('button', { name: /sign in with sso \(okta\)/i }),
+    ).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /create account/i })).toBeInTheDocument();
+  });
+
+  it('surfaces an inline error banner with Retry when OIDC status fails persistently while PQC is healthy, and does not retry 4xx errors', async () => {
+    const user = userEvent.setup();
+    let oidcCalls = 0;
+    let mode: 'client_error' | 'recovered' = 'client_error';
+
+    server.use(
+      http.get(OIDC_STATUS_URL, () => {
+        oidcCalls += 1;
+        if (mode === 'client_error') {
+          return HttpResponse.json(
+            { error: { code: 'bad_request', message: 'Invalid OIDC discovery request' } },
+            { status: 400 },
+          );
+        }
+        return HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: false,
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const statusRegion = await screen.findByRole('region', { name: /sign-in security status/i });
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent(/encrypted sign-in active/i);
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to check sso sign-in availability/i);
+    expect(alert).toHaveTextContent(/invalid oidc discovery request/i);
+    expect(oidcCalls).toBe(1);
+
+    mode = 'recovered';
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    expect(
+      await screen.findByRole('button', { name: /sign in with sso \(okta\)/i }),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/unable to check sso sign-in availability/i)).not.toBeInTheDocument();
+    expect(oidcCalls).toBe(2);
+  });
+
+  it('preserves full deep-link path and query parameters in SSO return_to after involuntary session expiry, but not after voluntary sign-out', async () => {
+    const user = userEvent.setup();
+    const adminSession = issueMockSession('casey.admin');
+    const assignedUrls: string[] = [];
+    const originalLocation = window.location;
+    const mockAssign = vi.fn((url: string | URL) => {
+      assignedUrls.push(String(url));
+    });
+
+    const locationProxy = new Proxy({} as Location, {
+      get(_target, prop): unknown {
+        if (prop === 'assign') {
+          return mockAssign;
+        }
+        const value: unknown = Reflect.get(originalLocation, prop, originalLocation);
+        if (typeof value === 'function') {
+          return (...args: unknown[]): unknown =>
+            Reflect.apply(value as (...fnArgs: unknown[]) => unknown, originalLocation, args);
+        }
+        return value;
+      },
+    });
+
+    Object.defineProperty(window, 'location', {
+      configurable: true,
+      value: locationProxy,
+    });
+
+    try {
+      server.use(
+        http.get(OIDC_STATUS_URL, () =>
+          HttpResponse.json({
+            enabled: true,
+            provider_label: 'Okta',
+            require_sso_auth: false,
+          }),
+        ),
+      );
+
+      window.history.replaceState(
+        null,
+        '',
+        '/catalog?connectionId=conn-1&snapshotId=snap-2&view=changes',
+      );
+      const { unmount } = render(<App initialSession={adminSession} />);
+
+      expect(
+        await screen.findByRole('heading', { name: /catalog explorer/i, level: 1 }),
+      ).toBeInTheDocument();
+
+      // Trigger an involuntary 401 expiry while on the deep-linked catalog route.
+      setBearerToken('revoked-token');
+      await act(async () => {
+        await apiCall('get', '/auth/me').catch(() => undefined);
+      });
+
+      const ssoButton = await screen.findByRole('button', { name: /sign in with sso \(okta\)/i });
+      await waitFor(() => {
+        expect(screen.getByText(/session expired\./i)).toBeInTheDocument();
+      });
+
+      await user.click(ssoButton);
+      expect(mockAssign).toHaveBeenCalledTimes(1);
+      const expiredAuthorizeUrl = new URL(assignedUrls[0]!, window.location.origin);
+      expect(expiredAuthorizeUrl.pathname).toBe(`${API_BASE}/auth/oidc/authorize`);
+      expect(expiredAuthorizeUrl.searchParams.get('return_to')).toBe(
+        '/catalog?connectionId=conn-1&snapshotId=snap-2&view=changes',
+      );
+
+      unmount();
+
+      // Voluntary sign-out resets the URL and must not preserve the previous user's deep link.
+      server.resetHandlers();
+      server.use(
+        http.get(OIDC_STATUS_URL, () =>
+          HttpResponse.json({
+            enabled: true,
+            provider_label: 'Okta',
+            require_sso_auth: false,
+          }),
+        ),
+      );
+      window.history.replaceState(
+        null,
+        '',
+        '/catalog?connectionId=conn-1&snapshotId=snap-2&view=changes',
+      );
+      render(<App initialSession={adminSession} />);
+
+      const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
+      await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+      await user.click(
+        within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
+          name: /sign out/i,
+        }),
+      );
+
+      const postSignOutSsoButton = await screen.findByRole('button', {
+        name: /sign in with sso \(okta\)/i,
+      });
+      await user.click(postSignOutSsoButton);
+      expect(mockAssign).toHaveBeenCalledTimes(2);
+      const voluntaryAuthorizeUrl = new URL(assignedUrls[1]!, window.location.origin);
+      expect(voluntaryAuthorizeUrl.pathname).toBe(`${API_BASE}/auth/oidc/authorize`);
+      expect(voluntaryAuthorizeUrl.searchParams.get('return_to')).toBeNull();
+    } finally {
+      Object.defineProperty(window, 'location', {
+        configurable: true,
+        value: originalLocation,
+      });
+    }
+  });
+
+  it('hides the ready-state PqcKeyStatusBanner when require_sso_auth is true', async () => {
+    server.use(
+      http.get(OIDC_STATUS_URL, () =>
+        HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: true,
+        }),
+      ),
+    );
+
+    render(<App />);
+
+    expect(
+      await screen.findByRole('button', { name: /sign in with sso \(okta\)/i }),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(screen.queryByText(/encrypted sign-in active/i)).not.toBeInTheDocument();
+      expect(
+        screen.queryByRole('region', { name: /sign-in security status/i }),
+      ).not.toBeInTheDocument();
+    });
   });
 });

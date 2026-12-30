@@ -18,7 +18,7 @@ Arrow `RecordBatch`es with 19 de-identification techniques:
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key, column_name]`, or `ENTITY_KEY_ABSENT_TAG`
    when the key is `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
    `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
-   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 20
+   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 22
    `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
    `@synthetic.invalid`), `UniqueEmail` (deterministic RFC 4122 v4 UUID `{uuid}@{domain}` safe for
    `UNIQUE` constraints), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
@@ -26,7 +26,8 @@ Arrow `RecordBatch`es with 19 de-identification techniques:
    BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Url` (RFC 2606
    `https://*.example/...`), `Hostname` (RFC 2606 `*.example`), `MacAddress` (locally administered
    unicast MAC-48), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code), `Zip` (5-digit US
-   ZIP), and `Country` (ISO 3166-1 country name).
+   ZIP), `Country` (ISO 3166-1 country name), `Iban` (ISO 13616 mod-97 valid European IBAN), and
+   `Sin` (Luhn-valid Canadian SIN `NNN-NNN-NNN`).
 3. **Per-Entity Date Shift** (`date_shift.rs`): domain-separated, `u32` big-endian length-prefixed
    `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_DATE_SHIFT` over
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key]`, or `ENTITY_KEY_ABSENT_TAG` when the key is

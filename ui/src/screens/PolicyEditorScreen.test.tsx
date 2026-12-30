@@ -7699,7 +7699,7 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(mrnOutputInput).toHaveAttribute('aria-invalid', 'true');
 
     const mrnRow = mrnOutputInput.closest('[role="row"]') as HTMLElement;
-    expect(parseInt(mrnRow.style.height, 10)).toBeGreaterThanOrEqual(88);
+    expect(parseInt(mrnRow.style.minHeight, 10)).toBeGreaterThanOrEqual(88);
 
     // Clearing the colliding alias removes the error.
     await user.click(

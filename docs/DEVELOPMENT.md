@@ -231,7 +231,9 @@ unset and failing closed at startup if configured and unreadable or invalid (per
 `UNBAK_SESSION_TTL_HOURS` fallbacks) for OIDC SSO configuration, and both `unbak-server` and
 `unbak-worker` load optional external secret store backends via
 `ExternalSecretStoreRegistry::from_env()` from `UNBAK_AWS_SECRETS_*`, `UNBAK_GCP_SECRETS_*`,
-`UNBAK_AZURE_KEYVAULT_*`, and `UNBAK_VAULT_*`.
+`UNBAK_AZURE_KEYVAULT_*`, and `UNBAK_VAULT_*`. External secret stores are opt-in: ambient
+`VAULT_ADDR` and `AWS_REGION` are ignored unless explicitly enabled via `UNBAK_VAULT_ADDR` /
+`UNBAK_VAULT_ENABLED=true` or `UNBAK_AWS_SECRETS_REGION` / `UNBAK_AWS_SECRETS_ENABLED=true`.
 Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker

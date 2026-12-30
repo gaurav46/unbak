@@ -44,6 +44,8 @@ export interface LiveStatusRegionProps {
   fallbackToMainContent?: boolean;
   /** Optional class applied only when a visible banner is rendered. */
   className?: string;
+  /** Optional `aria-label` applied to the active `role="status"` container when visible. */
+  ariaLabel?: string;
   /** Optional `data-testid` applied to the persistent `role="status"` container. */
   testId?: string;
   /** Optional `data-testid` applied to the outer polite banner wrapper only when visible. */
@@ -217,6 +219,7 @@ export function LiveStatusRegion({
   fallbackRef,
   fallbackToMainContent = true,
   className,
+  ariaLabel,
   testId,
   bannerTestId,
   alertTestId,
@@ -359,6 +362,7 @@ export function LiveStatusRegion({
               role="status"
               aria-live="polite"
               aria-atomic="true"
+              aria-label={politeMessage ? ariaLabel : undefined}
               data-testid={testId}
               className={statusClassName}
             >

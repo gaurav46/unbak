@@ -33,7 +33,7 @@ import {
   focusFirstCheckbox,
 } from '../../components/FormControls';
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
-import { LoadingStatus } from '../../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
@@ -103,6 +103,7 @@ export interface FreshInviteLink {
 export interface PendingInvitationsCardProps {
   invitations: readonly UserInvitation[];
   smtpConfigured: boolean;
+  requireSsoAuth?: boolean;
   freshLinksById: Readonly<Record<string, string>>;
   latestFreshLink: FreshInviteLink | null;
   onDismissFreshLink: () => void;
@@ -116,6 +117,7 @@ export interface PendingInvitationsCardProps {
 export function PendingInvitationsCard({
   invitations,
   smtpConfigured,
+  requireSsoAuth = false,
   freshLinksById,
   latestFreshLink,
   onDismissFreshLink,
@@ -244,9 +246,11 @@ export function PendingInvitationsCard({
             )}
           </div>
           <p className="mt-0.5 text-xs text-slate-600">
-            {smtpConfigured
-              ? 'Email invites expire after 72 hours · SMTP relay active'
-              : 'Workspace SMTP is not configured · Share one-time manual activation links'}
+            {requireSsoAuth
+              ? 'SSO authentication is required · Local invitation resends are disabled; legacy pending invitations can still be revoked'
+              : smtpConfigured
+                ? 'Email invites expire after 72 hours · SMTP relay active'
+                : 'Workspace SMTP is not configured · Share one-time manual activation links'}
           </p>
         </div>
       </div>
@@ -474,10 +478,18 @@ export function PendingInvitationsCard({
                         <OutlinedButton
                           type="button"
                           pending={isResending}
-                          disabled={isRevoking}
+                          disabled={isRevoking || requireSsoAuth}
+                          title={
+                            requireSsoAuth
+                              ? 'Invitation resends are disabled because SSO authentication is required.'
+                              : undefined
+                          }
                           aria-label={formatRowActionLabel(resendLabel, inv.email)}
                           pendingAriaLabel={formatRowActionLabel(resendingLabel, inv.email)}
-                          onClick={() => void onResend(inv)}
+                          onClick={() => {
+                            if (requireSsoAuth) return;
+                            void onResend(inv);
+                          }}
                           size="sm"
                         >
                           <RefreshCw
@@ -546,6 +558,7 @@ export interface InviteUserFormProps {
   permissions: readonly PermissionInfo[];
   callerPermissions: readonly Permission[];
   smtpConfigured: boolean;
+  requireSsoAuth?: boolean;
   pending: boolean;
   onSubmit: (payload: CreateUserInvitationRequest) => Promise<void>;
   onCancel: () => void;
@@ -560,6 +573,7 @@ export function InviteUserForm({
   permissions,
   callerPermissions,
   smtpConfigured,
+  requireSsoAuth = false,
   pending,
   onSubmit,
   onCancel,
@@ -600,6 +614,10 @@ export function InviteUserForm({
 
   const submitInvite = async (effectiveOverrides: PermissionOverride[]) => {
     setError(null);
+    if (requireSsoAuth) {
+      setError('Local user invitations are disabled because SSO authentication is required.');
+      return;
+    }
     if (rolesUnavailable) return;
     const trimmedEmail = email.trim().toLowerCase();
     const trimmedDisplayName = displayName.trim();
@@ -686,7 +704,18 @@ export function InviteUserForm({
         </span>
       </div>
 
-      {!smtpConfigured && (
+      <LiveStatusRegion
+        tone="warning"
+        variant="compact"
+        icon={null}
+        message={
+          requireSsoAuth
+            ? 'Local user invitations are disabled because SSO authentication is required.'
+            : null
+        }
+      />
+
+      {!requireSsoAuth && !smtpConfigured && (
         <div className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900">
           Workspace SMTP is not configured. Creating this invitation will generate a one-time
           copyable activation link to share securely.
@@ -906,7 +935,7 @@ export function InviteUserForm({
           type="submit"
           tone="primary"
           pending={pending}
-          disabled={rolesUnavailable}
+          disabled={rolesUnavailable || requireSsoAuth}
           pendingLabel={smtpConfigured ? 'Sending invite…' : 'Creating link…'}
           icon={<Send className="h-4 w-4" aria-hidden="true" />}
           size="lg"

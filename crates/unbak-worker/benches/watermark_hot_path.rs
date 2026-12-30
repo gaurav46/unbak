@@ -204,7 +204,13 @@ fn main() {
         .map(|batch| {
             let mut cols = batch.columns().to_vec();
             let wms: Vec<i64> = (0..BATCH_ROWS)
-                .map(|i| if i % 2 == 0 { 100 + i as i64 } else { 10 })
+                .map(|i| {
+                    if i.is_multiple_of(2) {
+                        100 + i as i64
+                    } else {
+                        10
+                    }
+                })
                 .collect();
             cols[1] = Arc::new(Int64Array::from(wms));
             RecordBatch::try_new(batch.schema(), cols).expect("partial batch")

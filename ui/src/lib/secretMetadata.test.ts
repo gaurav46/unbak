@@ -2,8 +2,11 @@ import { describe, expect, it } from 'vitest';
 import type { SecretUsageRef } from '../api/types';
 import {
   CREATABLE_SECRET_PURPOSES,
+  EXTERNAL_SECRET_BACKENDS,
   formatSecretPurposeLabel,
+  formatSecretUpdatedStatusMessage,
   formatUsageChipLabel,
+  getSecretDeleteWarningCopy,
   getSecretEditImpactCopy,
   getSecretPurposeBadgeClass,
   humanizeIdentifier,
@@ -180,5 +183,52 @@ describe('secretMetadata', () => {
       usageSummary: null,
       detail: 'Not currently referenced by any active resource.',
     });
+  });
+
+  it('formats backend-aware secret update status messages without encryption copy for external refs', () => {
+    expect(
+      formatSecretUpdatedStatusMessage(
+        { name: 'internal-db-pass', version: 3, storage_backend: 'internal_envelope' },
+        true,
+      ),
+    ).toBe('Updated "internal-db-pass" to v3 with a newly encrypted secret value.');
+
+    expect(
+      formatSecretUpdatedStatusMessage(
+        { name: 'internal-db-pass', version: 3, storage_backend: 'internal_envelope' },
+        false,
+      ),
+    ).toBe('Updated "internal-db-pass" metadata.');
+
+    for (const backend of EXTERNAL_SECRET_BACKENDS) {
+      const updated = formatSecretUpdatedStatusMessage(
+        { name: 'prod-external-cred', version: 4, storage_backend: backend.value },
+        true,
+      );
+      expect(updated).toContain('Updated "prod-external-cred" to v4');
+      expect(updated).toContain('external secret reference');
+      expect(updated).toContain(backend.label);
+      expect(updated.toLowerCase()).not.toContain('encrypt');
+
+      expect(
+        formatSecretUpdatedStatusMessage(
+          { name: 'prod-external-cred', version: 4, storage_backend: backend.value },
+          false,
+        ),
+      ).toBe('Updated "prod-external-cred" metadata.');
+    }
+  });
+
+  it('returns backend-aware delete confirmation warnings preserving remote secrets for external backends', () => {
+    const internalWarning = getSecretDeleteWarningCopy('internal_envelope');
+    expect(internalWarning).toContain('envelope-encrypted material');
+    expect(getSecretDeleteWarningCopy(undefined)).toBe(internalWarning);
+
+    for (const backend of EXTERNAL_SECRET_BACKENDS) {
+      const externalWarning = getSecretDeleteWarningCopy(backend.value);
+      expect(externalWarning).toContain('removes only the stored reference pointer in Unbak');
+      expect(externalWarning).toContain(`remote secret in ${backend.label} is not deleted`);
+      expect(externalWarning.toLowerCase()).not.toContain('envelope');
+    }
   });
 });
