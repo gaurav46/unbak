@@ -140,7 +140,9 @@ func (r *SinkResource) Read(ctx context.Context, req resource.ReadRequest, resp 
 
 func (r *SinkResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan sinkResourceModel
+	var state sinkResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -156,10 +158,10 @@ func (r *SinkResource) Update(ctx context.Context, req resource.UpdateRequest, r
 	updated, err := r.client.UpdateSink(ctx, plan.ID.ValueString(), client.UpdateSinkRequest{
 		Name:              &name,
 		Kind:              &kind,
-		ObjectStoreURL:    optionalStringPointer(plan.ObjectStoreURL),
+		ObjectStoreURL:    nullableStringPatch(plan.ObjectStoreURL, state.ObjectStoreURL),
 		Config:            &cfgRaw,
-		SecretID:          optionalStringPointer(plan.SecretID),
-		SSHTunnelSecretID: optionalStringPointer(plan.SSHTunnelSecretID),
+		SecretID:          nullableStringPatch(plan.SecretID, state.SecretID),
+		SSHTunnelSecretID: nullableStringPatch(plan.SSHTunnelSecretID, state.SSHTunnelSecretID),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update unbak_sink", err.Error())

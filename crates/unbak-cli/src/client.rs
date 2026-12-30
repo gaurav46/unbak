@@ -449,6 +449,35 @@ impl UnbakClient {
     }
 }
 
+fn sanitize_error_snippet(body: &[u8], max_chars: usize) -> String {
+    let preview = String::from_utf8_lossy(body);
+    let mut out = String::new();
+    let mut count = 0usize;
+    let mut prev_space = true;
+    for ch in preview.chars() {
+        let normalized = if ch.is_control() || ch.is_whitespace() {
+            ' '
+        } else {
+            ch
+        };
+        if normalized == ' ' {
+            if prev_space {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        if count >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(normalized);
+        count += 1;
+    }
+    out.trim_end().to_owned()
+}
+
 fn format_api_error(method: Method, path: &str, status: StatusCode, body: &[u8]) -> anyhow::Error {
     if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
         anyhow::anyhow!(
@@ -458,16 +487,30 @@ fn format_api_error(method: Method, path: &str, status: StatusCode, body: &[u8])
             env.error.message
         )
     } else {
-        let preview = String::from_utf8_lossy(body);
-        let snippet: String = preview.chars().take(200).collect();
-        if snippet.trim().is_empty() {
+        let snippet = sanitize_error_snippet(body, 200);
+        if snippet.is_empty() {
             anyhow::anyhow!("{method} {path} failed with HTTP {}", status.as_u16())
         } else {
             anyhow::anyhow!(
-                "{method} {path} failed with HTTP {}: {}",
-                status.as_u16(),
-                snippet.trim()
+                "{method} {path} failed with HTTP {}: {snippet}",
+                status.as_u16()
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_error_snippet_strips_control_chars_and_truncates_utf8_safely() {
+        let raw = format!("\x1b[31merror\r\nline2\t{}", "é".repeat(250));
+        let snippet = sanitize_error_snippet(raw.as_bytes(), 200);
+        assert!(!snippet.contains('\x1b'));
+        assert!(!snippet.contains('\r'));
+        assert!(!snippet.contains('\n'));
+        assert!(snippet.ends_with("..."));
+        assert!(snippet.chars().count() <= 203);
     }
 }

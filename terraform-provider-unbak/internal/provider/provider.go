@@ -28,6 +28,7 @@ type providerModel struct {
 	Endpoint           types.String `tfsdk:"endpoint"`
 	Token              types.String `tfsdk:"token"`
 	InsecureSkipVerify types.Bool   `tfsdk:"insecure_skip_verify"`
+	AllowInsecureHTTP  types.Bool   `tfsdk:"allow_insecure_http"`
 }
 
 // New returns a provider constructor function.
@@ -57,6 +58,10 @@ func (p *UnbakProvider) Schema(_ context.Context, _ provider.SchemaRequest, resp
 			},
 			"insecure_skip_verify": schema.BoolAttribute{
 				Description: "Disable TLS certificate verification (for local development only).",
+				Optional:    true,
+			},
+			"allow_insecure_http": schema.BoolAttribute{
+				Description: "Allow plain http:// endpoints for non-loopback hosts (not recommended; bearer tokens will be sent unencrypted).",
 				Optional:    true,
 			},
 		},
@@ -98,11 +103,24 @@ func (p *UnbakProvider) Configure(ctx context.Context, req provider.ConfigureReq
 	if !cfg.InsecureSkipVerify.IsNull() && !cfg.InsecureSkipVerify.IsUnknown() {
 		insecure = cfg.InsecureSkipVerify.ValueBool()
 	}
+	allowInsecureHTTP := false
+	if !cfg.AllowInsecureHTTP.IsNull() && !cfg.AllowInsecureHTTP.IsUnknown() {
+		allowInsecureHTTP = cfg.AllowInsecureHTTP.ValueBool()
+	}
 
-	c, err := client.New(endpoint, token, insecure)
+	c, err := client.NewWithOptions(endpoint, token, client.Options{
+		InsecureSkipVerify: insecure,
+		AllowInsecureHTTP:  allowInsecureHTTP,
+	})
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to create unbak API client", err.Error())
 		return
+	}
+	if allowInsecureHTTP && client.IsNonLoopbackHTTP(endpoint) {
+		resp.Diagnostics.AddWarning(
+			"Plaintext HTTP endpoint enabled",
+			"allow_insecure_http is enabled for a non-loopback http:// endpoint. Bearer tokens and API payloads will be transmitted without TLS encryption.",
+		)
 	}
 	resp.DataSourceData = c
 	resp.ResourceData = c
@@ -168,6 +186,19 @@ func optionalStringPointer(val types.String) *string {
 	}
 	s := val.ValueString()
 	return &s
+}
+
+func nullableStringPatch(plan, state types.String) *client.NullableString {
+	if plan.IsUnknown() {
+		return nil
+	}
+	if plan.IsNull() {
+		if !state.IsNull() && !state.IsUnknown() {
+			return client.ClearString()
+		}
+		return nil
+	}
+	return client.SetString(plan.ValueString())
 }
 
 func stringValueOrNull(ptr *string) types.String {

@@ -162,8 +162,8 @@ func (r *PipelineResource) Update(ctx context.Context, req resource.UpdateReques
 		PolicyID:         &policyID,
 		PolicyVersion:    &policyVer,
 		TargetMode:       &targetMode,
-		ScheduleCron:     optionalStringPointer(plan.ScheduleCron),
-		ScheduleTimezone: optionalStringPointer(plan.ScheduleTimezone),
+		ScheduleCron:     nullableStringPatch(plan.ScheduleCron, state.ScheduleCron),
+		ScheduleTimezone: nullableStringPatch(plan.ScheduleTimezone, state.ScheduleTimezone),
 	}
 
 	updated, err := r.client.UpdatePipeline(ctx, plan.ID.ValueString(), patchReq)

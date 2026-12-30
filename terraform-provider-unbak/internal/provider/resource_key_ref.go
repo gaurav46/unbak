@@ -73,16 +73,16 @@ func (r *KeyRefResource) Schema(_ context.Context, _ resource.SchemaRequest, res
 				Optional: true,
 			},
 			"ciphertext_hex": schema.StringAttribute{
-				Description:   "Write-only hex-encoded ciphertext material (never returned by the server).",
-				Optional:      true,
-				Sensitive:     true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description: "Write-only hex-encoded ciphertext material (never returned by the server and never stored in terraform.tfstate; requires Terraform 1.11+).",
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
 			},
 			"wrapped_dek_hex": schema.StringAttribute{
-				Description:   "Write-only hex-encoded wrapped DEK material (never returned by the server).",
-				Optional:      true,
-				Sensitive:     true,
-				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
+				Description: "Write-only hex-encoded wrapped DEK material (never returned by the server and never stored in terraform.tfstate; requires Terraform 1.11+).",
+				Optional:    true,
+				Sensitive:   true,
+				WriteOnly:   true,
 			},
 			"update_reason": schema.StringAttribute{
 				Description: "Audit reason supplied on PATCH /api/keys/{id}.",
@@ -115,7 +115,9 @@ func (r *KeyRefResource) Configure(_ context.Context, req resource.ConfigureRequ
 
 func (r *KeyRefResource) Create(ctx context.Context, req resource.CreateRequest, resp *resource.CreateResponse) {
 	var plan keyRefResourceModel
+	var config keyRefResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -125,8 +127,8 @@ func (r *KeyRefResource) Create(ctx context.Context, req resource.CreateRequest,
 		Purpose:       plan.Purpose.ValueString(),
 		KekID:         optionalStringPointer(plan.KekID),
 		ExternalRef:   optionalStringPointer(plan.ExternalRef),
-		CiphertextHex: optionalStringPointer(plan.CiphertextHex),
-		WrappedDekHex: optionalStringPointer(plan.WrappedDekHex),
+		CiphertextHex: optionalStringPointer(config.CiphertextHex),
+		WrappedDekHex: optionalStringPointer(config.WrappedDekHex),
 	}
 	if !plan.StorageBackend.IsNull() && !plan.StorageBackend.IsUnknown() {
 		createReq.StorageBackend = plan.StorageBackend.ValueString()
@@ -139,6 +141,8 @@ func (r *KeyRefResource) Create(ctx context.Context, req resource.CreateRequest,
 	}
 
 	mapKeyRefToModel(created, &plan)
+	plan.CiphertextHex = types.StringNull()
+	plan.WrappedDekHex = types.StringNull()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
@@ -165,7 +169,9 @@ func (r *KeyRefResource) Read(ctx context.Context, req resource.ReadRequest, res
 
 func (r *KeyRefResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan keyRefResourceModel
+	var state keyRefResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -180,7 +186,7 @@ func (r *KeyRefResource) Update(ctx context.Context, req resource.UpdateRequest,
 		Name:           &name,
 		KekID:          optionalStringPointer(plan.KekID),
 		StorageBackend: optionalStringPointer(plan.StorageBackend),
-		ExternalRef:    optionalStringPointer(plan.ExternalRef),
+		ExternalRef:    nullableStringPatch(plan.ExternalRef, state.ExternalRef),
 		Reason:         reason,
 	})
 	if err != nil {
@@ -189,6 +195,8 @@ func (r *KeyRefResource) Update(ctx context.Context, req resource.UpdateRequest,
 	}
 
 	mapKeyRefToModel(updated, &plan)
+	plan.CiphertextHex = types.StringNull()
+	plan.WrappedDekHex = types.StringNull()
 	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 

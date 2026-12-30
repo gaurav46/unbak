@@ -9,10 +9,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 )
 
 // ErrNotFound is returned when the control plane responds with HTTP 404.
@@ -41,8 +44,70 @@ type Client struct {
 	http    *http.Client
 }
 
-// New creates a new unbak-server API client.
+// Options configures optional transport security settings for Client.
+type Options struct {
+	// InsecureSkipVerify disables TLS certificate verification (local development only).
+	InsecureSkipVerify bool
+	// AllowInsecureHTTP permits plain http:// requests to non-loopback hosts.
+	AllowInsecureHTTP bool
+}
+
+// NullableString represents a tri-state JSON PATCH string field:
+//   - nil *NullableString: omitted from JSON (leave server value unchanged)
+//   - &NullableString{Value: nil}: serialized as JSON `null` (clear server value)
+//   - &NullableString{Value: &s}: serialized as JSON string `s`
+type NullableString struct {
+	Value *string
+}
+
+// SetString returns a NullableString that sets the field to s.
+func SetString(s string) *NullableString {
+	return &NullableString{Value: &s}
+}
+
+// ClearString returns a NullableString that marshals as JSON `null`.
+func ClearString() *NullableString {
+	return &NullableString{Value: nil}
+}
+
+// MarshalJSON implements json.Marshaler.
+func (n NullableString) MarshalJSON() ([]byte, error) {
+	if n.Value == nil {
+		return []byte("null"), nil
+	}
+	return json.Marshal(*n.Value)
+}
+
+// IsNonLoopbackHTTP reports whether endpoint uses plain http:// targeting a non-loopback host.
+func IsNonLoopbackHTTP(endpoint string) bool {
+	trimmed := strings.TrimRight(strings.TrimSpace(endpoint), "/")
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "http" {
+		return false
+	}
+	return !isLoopbackHost(parsed.Hostname())
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	if h == "localhost" {
+		return true
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+// New creates a new unbak-server API client with default transport security options.
 func New(endpoint, token string, insecureSkipVerify bool) (*Client, error) {
+	return NewWithOptions(endpoint, token, Options{
+		InsecureSkipVerify: insecureSkipVerify,
+	})
+}
+
+// NewWithOptions creates a new unbak-server API client with explicit security options.
+func NewWithOptions(endpoint, token string, opts Options) (*Client, error) {
 	trimmed := strings.TrimRight(strings.TrimSpace(endpoint), "/")
 	parsed, err := url.Parse(trimmed)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
@@ -51,8 +116,14 @@ func New(endpoint, token string, insecureSkipVerify bool) (*Client, error) {
 	if parsed.RawQuery != "" || parsed.Fragment != "" {
 		return nil, fmt.Errorf("invalid unbak endpoint %q: query strings and fragments are not allowed", endpoint)
 	}
+	if parsed.Scheme == "http" && !isLoopbackHost(parsed.Hostname()) && !opts.AllowInsecureHTTP {
+		return nil, fmt.Errorf(
+			"refusing plain http:// endpoint %q for non-loopback host: use https:// or explicitly set allow_insecure_http = true",
+			trimmed,
+		)
+	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if insecureSkipVerify {
+	if opts.InsecureSkipVerify {
 		transport.TLSClientConfig = &tls.Config{InsecureSkipVerify: true} //nolint:gosec // opt-in for local dev self-signed TLS
 	}
 	return &Client{
@@ -61,6 +132,9 @@ func New(endpoint, token string, insecureSkipVerify bool) (*Client, error) {
 		http: &http.Client{
 			Timeout:   30 * time.Second,
 			Transport: transport,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return errors.New("HTTP redirects are not permitted for unbak API requests")
+			},
 		},
 	}, nil
 }
@@ -118,11 +192,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 			apiErr.Code = env.Error.Code
 			apiErr.Message = env.Error.Message
 		} else {
-			snippet := strings.TrimSpace(string(rawResp))
-			if len(snippet) > 200 {
-				snippet = snippet[:200]
-			}
-			apiErr.Message = snippet
+			apiErr.Message = sanitizeErrorSnippet(rawResp, 200)
 		}
 		return apiErr
 	}
@@ -132,6 +202,37 @@ func (c *Client) doJSON(ctx context.Context, method, path string, reqBody any, r
 		}
 	}
 	return nil
+}
+
+// sanitizeErrorSnippet converts raw non-JSON response bytes into a single-line,
+// control-character-free UTF-8 string truncated safely at maxRunes runes.
+func sanitizeErrorSnippet(raw []byte, maxRunes int) string {
+	var b strings.Builder
+	count := 0
+	prevSpace := true
+	for len(raw) > 0 {
+		r, size := utf8.DecodeRune(raw)
+		raw = raw[size:]
+		if r == utf8.RuneError && size == 1 {
+			r = ' '
+		}
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			if prevSpace {
+				continue
+			}
+			prevSpace = true
+			r = ' '
+		} else {
+			prevSpace = false
+		}
+		if count >= maxRunes {
+			b.WriteString("...")
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	return strings.TrimSpace(b.String())
 }
 
 // ---------------- Connections ----------------
@@ -158,8 +259,8 @@ type UpdateConnectionRequest struct {
 	Name              *string          `json:"name,omitempty"`
 	Kind              *string          `json:"kind,omitempty"`
 	Config            *json.RawMessage `json:"config,omitempty"`
-	SecretID          *string          `json:"secret_id,omitempty"`
-	SSHTunnelSecretID *string          `json:"ssh_tunnel_secret_id,omitempty"`
+	SecretID          *NullableString  `json:"secret_id,omitempty"`
+	SSHTunnelSecretID *NullableString  `json:"ssh_tunnel_secret_id,omitempty"`
 }
 
 func (c *Client) GetConnection(ctx context.Context, id string) (*Connection, error) {
@@ -215,10 +316,10 @@ type CreateSinkRequest struct {
 type UpdateSinkRequest struct {
 	Name              *string          `json:"name,omitempty"`
 	Kind              *string          `json:"kind,omitempty"`
-	ObjectStoreURL    *string          `json:"object_store_url,omitempty"`
+	ObjectStoreURL    *NullableString  `json:"object_store_url,omitempty"`
 	Config            *json.RawMessage `json:"config,omitempty"`
-	SecretID          *string          `json:"secret_id,omitempty"`
-	SSHTunnelSecretID *string          `json:"ssh_tunnel_secret_id,omitempty"`
+	SecretID          *NullableString  `json:"secret_id,omitempty"`
+	SSHTunnelSecretID *NullableString  `json:"ssh_tunnel_secret_id,omitempty"`
 }
 
 func (c *Client) GetSink(ctx context.Context, id string) (*Sink, error) {
@@ -384,14 +485,14 @@ type CreatePipelineRequest struct {
 }
 
 type UpdatePipelineRequest struct {
-	Name             *string `json:"name,omitempty"`
-	ConnectionID     *string `json:"connection_id,omitempty"`
-	SinkID           *string `json:"sink_id,omitempty"`
-	PolicyID         *string `json:"policy_id,omitempty"`
-	PolicyVersion    *int64  `json:"policy_version,omitempty"`
-	TargetMode       *string `json:"target_mode,omitempty"`
-	ScheduleCron     *string `json:"schedule_cron,omitempty"`
-	ScheduleTimezone *string `json:"schedule_timezone,omitempty"`
+	Name             *string         `json:"name,omitempty"`
+	ConnectionID     *string         `json:"connection_id,omitempty"`
+	SinkID           *string         `json:"sink_id,omitempty"`
+	PolicyID         *string         `json:"policy_id,omitempty"`
+	PolicyVersion    *int64          `json:"policy_version,omitempty"`
+	TargetMode       *string         `json:"target_mode,omitempty"`
+	ScheduleCron     *NullableString `json:"schedule_cron,omitempty"`
+	ScheduleTimezone *NullableString `json:"schedule_timezone,omitempty"`
 }
 
 func (c *Client) GetPipeline(ctx context.Context, id string) (*Pipeline, error) {
@@ -447,11 +548,11 @@ type CreateSecretRequest struct {
 }
 
 type UpdateSecretRequest struct {
-	Name           *string `json:"name,omitempty"`
-	KekID          *string `json:"kek_id,omitempty"`
-	StorageBackend *string `json:"storage_backend,omitempty"`
-	ExternalRef    *string `json:"external_ref,omitempty"`
-	Reason         string  `json:"reason"`
+	Name           *string         `json:"name,omitempty"`
+	KekID          *string         `json:"kek_id,omitempty"`
+	StorageBackend *string         `json:"storage_backend,omitempty"`
+	ExternalRef    *NullableString `json:"external_ref,omitempty"`
+	Reason         string          `json:"reason"`
 }
 
 func (c *Client) GetKey(ctx context.Context, id string) (*SecretRef, error) {
@@ -511,15 +612,15 @@ type CreateNotificationChannelRequest struct {
 }
 
 type UpdateNotificationChannelRequest struct {
-	Name         *string  `json:"name,omitempty"`
-	Kind         *string  `json:"kind,omitempty"`
-	URL          *string  `json:"url,omitempty"`
-	Recipients   []string `json:"recipients,omitempty"`
-	Events       []string `json:"events,omitempty"`
-	PipelineIDs  []string `json:"pipeline_ids,omitempty"`
-	Environments []string `json:"environments,omitempty"`
-	Enabled      *bool    `json:"enabled,omitempty"`
-	SecretID     *string  `json:"secret_id,omitempty"`
+	Name         *string         `json:"name,omitempty"`
+	Kind         *string         `json:"kind,omitempty"`
+	URL          *string         `json:"url,omitempty"`
+	Recipients   []string        `json:"recipients,omitempty"`
+	Events       []string        `json:"events,omitempty"`
+	PipelineIDs  []string        `json:"pipeline_ids,omitempty"`
+	Environments []string        `json:"environments,omitempty"`
+	Enabled      *bool           `json:"enabled,omitempty"`
+	SecretID     *NullableString `json:"secret_id,omitempty"`
 }
 
 func (c *Client) GetNotificationChannel(ctx context.Context, id string) (*NotificationChannel, error) {

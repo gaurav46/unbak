@@ -73,10 +73,11 @@ func (r *PolicyVersionResource) Schema(_ context.Context, _ resource.SchemaReque
 				PlanModifiers: []planmodifier.String{stringplanmodifier.RequiresReplace()},
 			},
 			"submit_for_review": schema.BoolAttribute{
-				Description: "When true, transitions the newly created draft into `in_review` for four-eyes approval by a distinct approver.",
-				Optional:    true,
-				Computed:    true,
-				Default:     booldefault.StaticBool(false),
+				Description:   "One-way write intent: when true, submits a draft version into `in_review` for four-eyes approval by a distinct approver. Changing from true to false forces replacement.",
+				Optional:      true,
+				Computed:      true,
+				Default:       booldefault.StaticBool(false),
+				PlanModifiers: []planmodifier.Bool{requiresReplaceOnTrueToFalse{}},
 			},
 			"state": schema.StringAttribute{
 				Description: "Server-enforced lifecycle state (draft, in_review, approved, rejected, superseded).",
@@ -186,14 +187,12 @@ func (r *PolicyVersionResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	if plan.SubmitForReview.ValueBool() && !state.SubmitForReview.ValueBool() && state.State.ValueString() == "draft" {
-		submitted, err := r.client.SubmitPolicyVersion(ctx, state.PolicyID.ValueString(), state.Version.ValueInt64())
-		if err != nil {
-			resp.Diagnostics.AddError("Failed to submit unbak_policy_version for review", err.Error())
-			return
-		}
-		mapPolicyVersionToModel(submitted, &plan)
-		resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
+	if state.SubmitForReview.ValueBool() && !plan.SubmitForReview.ValueBool() {
+		resp.Diagnostics.AddAttributeError(
+			path.Root("submit_for_review"),
+			"Cannot revert submitted policy version",
+			"Policy version submission is one-way in unbak-server; replace the resource to create a new draft version.",
+		)
 		return
 	}
 
@@ -202,14 +201,30 @@ func (r *PolicyVersionResource) Update(ctx context.Context, req resource.UpdateR
 		resp.Diagnostics.AddError("Failed to refresh unbak_policy_version", err.Error())
 		return
 	}
+
+	var current *client.PolicyVersion
 	for i := range versions {
 		if versions[i].Version == state.Version.ValueInt64() {
-			mapPolicyVersionToModel(&versions[i], &plan)
-			resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
-			return
+			current = &versions[i]
+			break
 		}
 	}
-	resp.Diagnostics.AddError("Policy version not found", fmt.Sprintf("policy %s version %d no longer exists", state.PolicyID.ValueString(), state.Version.ValueInt64()))
+	if current == nil {
+		resp.Diagnostics.AddError("Policy version not found", fmt.Sprintf("policy %s version %d no longer exists", state.PolicyID.ValueString(), state.Version.ValueInt64()))
+		return
+	}
+
+	if plan.SubmitForReview.ValueBool() && current.State == "draft" {
+		submitted, err := r.client.SubmitPolicyVersion(ctx, state.PolicyID.ValueString(), state.Version.ValueInt64())
+		if err != nil {
+			resp.Diagnostics.AddError("Failed to submit unbak_policy_version for review", err.Error())
+			return
+		}
+		current = submitted
+	}
+
+	mapPolicyVersionToModel(current, &plan)
+	resp.Diagnostics.Append(resp.State.Set(ctx, &plan)...)
 }
 
 func (r *PolicyVersionResource) Delete(_ context.Context, _ resource.DeleteRequest, _ *resource.DeleteResponse) {
@@ -244,10 +259,34 @@ func mapPolicyVersionToModel(pv *client.PolicyVersion, m *policyVersionResourceM
 	m.PolicyID = types.StringValue(pv.PolicyID)
 	m.Version = types.Int64Value(pv.Version)
 	m.DefinitionJSON = types.StringValue(normalizeJSON(pv.Definition))
-	m.SubmitForReview = types.BoolValue(pv.State != "draft")
+	// Preserve caller's write intent across Read/Update so external transitions
+	// (e.g. draft -> in_review -> approved in the UI) do not conflict with
+	// submit_for_review = false in HCL. Only infer from server state on import.
+	if m.SubmitForReview.IsNull() || m.SubmitForReview.IsUnknown() {
+		m.SubmitForReview = types.BoolValue(pv.State != "draft")
+	}
 	m.State = types.StringValue(pv.State)
 	m.DefinitionHash = types.StringValue(pv.DefinitionHash)
 	m.CreatedAt = types.StringValue(pv.CreatedAt)
 	m.SubmittedAt = stringValueOrNull(pv.SubmittedAt)
 	m.FinalizedAt = stringValueOrNull(pv.FinalizedAt)
+}
+
+type requiresReplaceOnTrueToFalse struct{}
+
+func (m requiresReplaceOnTrueToFalse) Description(_ context.Context) string {
+	return "Forces replacement when submit_for_review changes from true to false."
+}
+
+func (m requiresReplaceOnTrueToFalse) MarkdownDescription(_ context.Context) string {
+	return "Forces replacement when `submit_for_review` changes from `true` to `false`."
+}
+
+func (m requiresReplaceOnTrueToFalse) PlanModifyBool(_ context.Context, req planmodifier.BoolRequest, resp *planmodifier.BoolResponse) {
+	if req.StateValue.IsNull() || req.StateValue.IsUnknown() || req.PlanValue.IsNull() || req.PlanValue.IsUnknown() {
+		return
+	}
+	if req.StateValue.ValueBool() && !req.PlanValue.ValueBool() {
+		resp.RequiresReplace = true
+	}
 }

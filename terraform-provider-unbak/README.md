@@ -25,6 +25,12 @@ export UNBAK_TOKEN="unbak_pqt_..."
 
 All secret attributes (`provider.token`, `unbak_key_ref.ciphertext_hex`, `unbak_key_ref.wrapped_dek_hex`, and `unbak_notification_channel.url`) are marked `Sensitive: true` so raw values never appear in Terraform plan or apply diffs.
 
+### State Security & Transport Hardening
+
+- **`terraform.tfstate` plaintext storage**: In Terraform, `Sensitive: true` suppresses values from CLI plan/apply output, **not** from `terraform.tfstate`. Attributes such as `unbak_notification_channel.url` are persisted in plaintext in state. Always store Terraform state in an encrypted remote backend (for example S3 with KMS, GCS with CMEK, or HCP Terraform) with strict access controls.
+- **Write-only key material**: `unbak_key_ref.ciphertext_hex` and `unbak_key_ref.wrapped_dek_hex` are marked `WriteOnly: true` (in addition to `Sensitive: true`), so Terraform 1.11+ never persists them to `terraform.tfstate`. For production credentials, prefer external secret backends (`aws_secrets_manager`, `gcp_secret_manager`, `hashicorp_vault`) or PQC-sealed uploads via the UI/CLI.
+- **HTTPS & redirects**: Non-loopback `http://` endpoints are rejected by default to prevent transmitting bearer tokens in plaintext. Set `allow_insecure_http = true` only for isolated test environments (which emits a provider warning). HTTP redirects are refused on all API requests to prevent token leakage or scheme downgrade.
+
 ## Four-Eyes Policy Governance
 
 `unbak-server` enforces four-eyes separation of duties for policy approval. `unbak_policy_version` can create drafts and optionally submit them for review (`submit_for_review = true`), transitioning the version to `in_review`. A separate approver must approve the version via the UI or API before an `unbak_pipeline` binds to it. Neither the CLI nor the Terraform provider can self-approve a policy version.

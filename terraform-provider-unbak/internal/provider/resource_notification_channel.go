@@ -62,7 +62,7 @@ func (r *NotificationChannelResource) Schema(_ context.Context, _ resource.Schem
 				Required:    true,
 			},
 			"url": schema.StringAttribute{
-				Description: "Webhook or destination URL (marked sensitive to avoid leaking tokens in plan output).",
+				Description: "Webhook or destination URL (marked sensitive to redact plan/apply output; note that Terraform still persists Sensitive attributes in plaintext in terraform.tfstate — use an encrypted remote state backend).",
 				Optional:    true,
 				Computed:    true,
 				Sensitive:   true,
@@ -178,7 +178,9 @@ func (r *NotificationChannelResource) Read(ctx context.Context, req resource.Rea
 
 func (r *NotificationChannelResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan notificationChannelResourceModel
+	var state notificationChannelResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -209,7 +211,7 @@ func (r *NotificationChannelResource) Update(ctx context.Context, req resource.U
 		PipelineIDs:  pipelineIDs,
 		Environments: envs,
 		Enabled:      &enabled,
-		SecretID:     optionalStringPointer(plan.SecretID),
+		SecretID:     nullableStringPatch(plan.SecretID, state.SecretID),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update unbak_notification_channel", err.Error())

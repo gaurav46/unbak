@@ -138,17 +138,23 @@ impl fmt::Debug for ResolvedRemoteContext {
 }
 
 /// Resolve the path to the CLI configuration file.
-pub fn resolve_config_path(overrides: &RemoteOverrides, env: &RemoteContextEnv) -> PathBuf {
+///
+/// Refuses to fall back to the current working directory so credentials are
+/// never accidentally written into a project workspace.
+pub fn resolve_config_path(
+    overrides: &RemoteOverrides,
+    env: &RemoteContextEnv,
+) -> anyhow::Result<PathBuf> {
     if let Some(path) = &overrides.config_path {
-        return path.clone();
+        return Ok(path.clone());
     }
     if let Some(path) = &env.config_path {
-        return path.clone();
+        return Ok(path.clone());
     }
     if let Some(home) = &env.home_dir {
-        return home.join(".config").join("unbak").join("config.json");
+        return Ok(home.join(".config").join("unbak").join("config.json"));
     }
-    PathBuf::from(".unbak-config.json")
+    bail!("cannot determine CLI config path: set `--config`, `UNBAK_CONFIG`, or `HOME`")
 }
 
 /// Load the CLI configuration file, returning an empty default if it does not exist yet.
@@ -180,7 +186,22 @@ fn write_restricted_file(path: &Path, content: &str) -> anyhow::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+            let existed = parent.exists();
+            let mut builder = std::fs::DirBuilder::new();
+            builder.recursive(true).mode(0o700);
+            builder.create(parent)?;
+            if !existed {
+                std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700))?;
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::create_dir_all(parent)?;
+        }
     }
     #[cfg(unix)]
     {
@@ -209,7 +230,7 @@ pub fn resolve_remote_context(
     overrides: &RemoteOverrides,
     env: &RemoteContextEnv,
 ) -> anyhow::Result<ResolvedRemoteContext> {
-    let config_path = resolve_config_path(overrides, env);
+    let config_path = resolve_config_path(overrides, env)?;
     let cfg = load_config(&config_path)?;
     let profile_name = overrides
         .profile
@@ -274,4 +295,42 @@ pub fn normalize_server_url(raw: &str) -> anyhow::Result<String> {
         bail!("invalid server URL `{trimmed}`: query strings and fragments are not allowed");
     }
     Ok(trimmed.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_config_path_refuses_cwd_fallback_when_unset() {
+        let err = resolve_config_path(&RemoteOverrides::default(), &RemoteContextEnv::default())
+            .expect_err("must refuse CWD fallback when --config, UNBAK_CONFIG, and HOME are unset");
+        assert!(err.to_string().contains("HOME"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_config_creates_parent_dir_with_0700_and_file_with_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base =
+            std::env::temp_dir().join(format!("unbak-cli-cfg-test-{}", uuid::Uuid::new_v4()));
+        let nested_parent = base.join("unbak-cfg-dir");
+        let cfg_path = nested_parent.join("config.json");
+        save_config(&cfg_path, &CliConfigFile::default()).expect("save_config");
+
+        let dir_mode = std::fs::metadata(&nested_parent)
+            .expect("parent metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let file_mode = std::fs::metadata(&cfg_path)
+            .expect("file metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+    }
 }

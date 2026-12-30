@@ -294,9 +294,16 @@ func TestProviderSchemaAndSensitivity(t *testing.T) {
 	if !schemaAttr(t, schemas.ResourceSchemas["unbak_key_ref"], "ciphertext_hex").Sensitive {
 		t.Errorf("unbak_key_ref.ciphertext_hex must be marked Sensitive")
 	}
+	if !schemaAttr(t, schemas.ResourceSchemas["unbak_key_ref"], "ciphertext_hex").WriteOnly {
+		t.Errorf("unbak_key_ref.ciphertext_hex must be marked WriteOnly")
+	}
 	if !schemaAttr(t, schemas.ResourceSchemas["unbak_key_ref"], "wrapped_dek_hex").Sensitive {
 		t.Errorf("unbak_key_ref.wrapped_dek_hex must be marked Sensitive")
 	}
+	if !schemaAttr(t, schemas.ResourceSchemas["unbak_key_ref"], "wrapped_dek_hex").WriteOnly {
+		t.Errorf("unbak_key_ref.wrapped_dek_hex must be marked WriteOnly")
+	}
+	_ = schemaAttr(t, schemas.Provider, "allow_insecure_http")
 	if !schemaAttr(t, schemas.ResourceSchemas["unbak_notification_channel"], "url").Sensitive {
 		t.Errorf("unbak_notification_channel.url must be marked Sensitive")
 	}
@@ -427,6 +434,309 @@ func TestProtocol6OfflineLifecycle(t *testing.T) {
 
 	// Delete
 	applyDelete(t, ctx, srv, schemas, "unbak_connection", stateDV)
+}
+
+func TestProviderPlainHTTPPolicy(t *testing.T) {
+	ctx := context.Background()
+	srv := newTestServer(t)
+	schemas, err := srv.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatalf("GetProviderSchema failed: %v", err)
+	}
+	provType := schemaToObjectType(schemas.Provider)
+
+	// Non-loopback http:// rejected by default.
+	cfgDenied := makeDynamicValue(t, provType, map[string]tftypes.Value{
+		"endpoint":             tftypes.NewValue(tftypes.String, "http://unbak.internal:8080"),
+		"token":                tftypes.NewValue(tftypes.String, "unbak_pqt_test"),
+		"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, false),
+		"allow_insecure_http":  tftypes.NewValue(tftypes.Bool, false),
+	})
+	respDenied, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: cfgDenied})
+	if err != nil {
+		t.Fatalf("ConfigureProvider RPC failed: %v", err)
+	}
+	hasErr := false
+	for _, d := range respDenied.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityError {
+			hasErr = true
+		}
+	}
+	if !hasErr {
+		t.Fatalf("expected error diagnostic for non-loopback plain http:// without allow_insecure_http")
+	}
+
+	// Non-loopback http:// allowed with opt-in and emits warning diagnostic.
+	cfgAllowed := makeDynamicValue(t, provType, map[string]tftypes.Value{
+		"endpoint":             tftypes.NewValue(tftypes.String, "http://unbak.internal:8080"),
+		"token":                tftypes.NewValue(tftypes.String, "unbak_pqt_test"),
+		"insecure_skip_verify": tftypes.NewValue(tftypes.Bool, false),
+		"allow_insecure_http":  tftypes.NewValue(tftypes.Bool, true),
+	})
+	respAllowed, err := srv.ConfigureProvider(ctx, &tfprotov6.ConfigureProviderRequest{Config: cfgAllowed})
+	if err != nil {
+		t.Fatalf("ConfigureProvider RPC failed: %v", err)
+	}
+	assertNoDiagErrors(t, "ConfigureProvider(allow_insecure_http)", respAllowed.Diagnostics)
+	hasWarn := false
+	for _, d := range respAllowed.Diagnostics {
+		if d.Severity == tfprotov6.DiagnosticSeverityWarning {
+			hasWarn = true
+		}
+	}
+	if !hasWarn {
+		t.Fatalf("expected warning diagnostic when allow_insecure_http = true on non-loopback http://")
+	}
+}
+
+func TestPolicyVersionSubmitForReviewOneWayIntent(t *testing.T) {
+	var mu sync.Mutex
+	policyID := "22222222-2222-2222-2222-222222222222"
+	pv := &client.PolicyVersion{
+		ID:             "33333333-3333-3333-3333-333333333333",
+		PolicyID:       policyID,
+		Version:        1,
+		State:          "draft",
+		Definition:     json.RawMessage(`{"tables":[]}`),
+		DefinitionHash: "sha256:abc",
+		CreatedAt:      "2026-01-01T00:00:00Z",
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/policies/"+policyID+"/versions":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(pv)
+		case r.Method == http.MethodGet && r.URL.Path == "/api/policies/"+policyID+"/versions":
+			_ = json.NewEncoder(w).Encode([]*client.PolicyVersion{pv})
+		case r.Method == http.MethodPost && r.URL.Path == "/api/policies/"+policyID+"/versions/1/submit":
+			pv.State = "in_review"
+			_ = json.NewEncoder(w).Encode(pv)
+		default:
+			http.Error(w, `{"error":{"code":"not_found","message":"unhandled"}}`, http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	srv := newTestServer(t)
+	schemas, err := srv.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatalf("GetProviderSchema failed: %v", err)
+	}
+	configureProvider(t, ctx, srv, schemas, ts.URL, "unbak_pqt_testtoken")
+
+	// Create draft with submit_for_review = false.
+	stateDV, state := applyCreate(t, ctx, srv, schemas, "unbak_policy_version", map[string]tftypes.Value{
+		"policy_id":         tftypes.NewValue(tftypes.String, policyID),
+		"definition_json":   tftypes.NewValue(tftypes.String, `{"tables":[]}`),
+		"submit_for_review": tftypes.NewValue(tftypes.Bool, false),
+	})
+	var submitBool bool
+	_ = state["submit_for_review"].As(&submitBool)
+	if submitBool {
+		t.Fatalf("expected submit_for_review=false after create")
+	}
+
+	// Simulate external UI submission and approval.
+	mu.Lock()
+	pv.State = "approved"
+	mu.Unlock()
+
+	// ReadResource must preserve submit_for_review=false (no conflict with HCL) while updating state="approved".
+	readResp, err := srv.ReadResource(ctx, &tfprotov6.ReadResourceRequest{
+		TypeName:     "unbak_policy_version",
+		CurrentState: stateDV,
+	})
+	if err != nil {
+		t.Fatalf("ReadResource failed: %v", err)
+	}
+	assertNoDiagErrors(t, "ReadResource", readResp.Diagnostics)
+	pvType := schemaToObjectType(schemas.ResourceSchemas["unbak_policy_version"])
+	refreshed := decodeDynamicValue(t, pvType, readResp.NewState)
+	if got := strAttr(t, refreshed, "state"); got != "approved" {
+		t.Fatalf("expected state=approved, got %q", got)
+	}
+	_ = refreshed["submit_for_review"].As(&submitBool)
+	if submitBool {
+		t.Fatalf("expected submit_for_review to remain false after external transition, got true")
+	}
+
+	// Updating submit_for_review false -> true on an already-approved version succeeds without error.
+	stateDV, state = applyUpdate(t, ctx, srv, schemas, "unbak_policy_version", readResp.NewState, map[string]tftypes.Value{
+		"policy_id":         tftypes.NewValue(tftypes.String, policyID),
+		"definition_json":   tftypes.NewValue(tftypes.String, `{"tables":[]}`),
+		"submit_for_review": tftypes.NewValue(tftypes.Bool, true),
+	})
+	_ = state["submit_for_review"].As(&submitBool)
+	if !submitBool {
+		t.Fatalf("expected submit_for_review=true after update")
+	}
+
+	// Planning true -> false must trigger RequiresReplace.
+	priorMap := decodeDynamicValue(t, pvType, stateDV)
+	proposed := make(map[string]tftypes.Value, len(priorMap))
+	for k, v := range priorMap {
+		proposed[k] = v
+	}
+	proposed["submit_for_review"] = tftypes.NewValue(tftypes.Bool, false)
+	planResp, err := srv.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "unbak_policy_version",
+		PriorState:       stateDV,
+		ProposedNewState: makeDynamicValue(t, pvType, proposed),
+		Config: makeDynamicValue(t, pvType, map[string]tftypes.Value{
+			"policy_id":         tftypes.NewValue(tftypes.String, policyID),
+			"definition_json":   tftypes.NewValue(tftypes.String, `{"tables":[]}`),
+			"submit_for_review": tftypes.NewValue(tftypes.Bool, false),
+		}),
+	})
+	if err != nil {
+		t.Fatalf("PlanResourceChange(true->false) failed: %v", err)
+	}
+	assertNoDiagErrors(t, "PlanResourceChange(true->false)", planResp.Diagnostics)
+	if len(planResp.RequiresReplace) == 0 {
+		t.Fatalf("expected RequiresReplace when submit_for_review transitions true -> false")
+	}
+}
+
+func TestPatchClearsOptionalFieldsAndKeyRefWriteOnly(t *testing.T) {
+	var mu sync.Mutex
+	var lastPatchBody map[string]any
+	var lastKeyCreate map[string]any
+	secID := "44444444-4444-4444-4444-444444444444"
+	sshID := "55555555-5555-5555-5555-555555555555"
+	conn := &client.Connection{
+		ID:                "66666666-6666-6666-6666-666666666666",
+		Name:              "pg-with-secrets",
+		Kind:              "postgres",
+		Config:            json.RawMessage(`{"host":"localhost"}`),
+		SecretID:          &secID,
+		SSHTunnelSecretID: &sshID,
+		CreatedAt:         "2026-01-01T00:00:00Z",
+	}
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/api/connections":
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(conn)
+		case r.Method == http.MethodPatch && r.URL.Path == "/api/connections/"+conn.ID:
+			lastPatchBody = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&lastPatchBody)
+			if v, ok := lastPatchBody["secret_id"]; ok && v == nil {
+				conn.SecretID = nil
+			}
+			if v, ok := lastPatchBody["ssh_tunnel_secret_id"]; ok && v == nil {
+				conn.SSHTunnelSecretID = nil
+			}
+			_ = json.NewEncoder(w).Encode(conn)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/keys":
+			lastKeyCreate = map[string]any{}
+			_ = json.NewDecoder(r.Body).Decode(&lastKeyCreate)
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(&client.SecretRef{
+				ID:             "77777777-7777-7777-7777-777777777777",
+				Name:           "wo-key",
+				Purpose:        "connection_credential",
+				KekID:          "default",
+				Algorithm:      "AES-256-GCM",
+				StorageBackend: "internal_envelope",
+				Version:        1,
+				CreatedAt:      "2026-01-01T00:00:00Z",
+			})
+		default:
+			http.Error(w, `{"error":{"code":"not_found","message":"unhandled"}}`, http.StatusNotFound)
+		}
+	}))
+	defer ts.Close()
+
+	ctx := context.Background()
+	srv := newTestServer(t)
+	schemas, err := srv.GetProviderSchema(ctx, &tfprotov6.GetProviderSchemaRequest{})
+	if err != nil {
+		t.Fatalf("GetProviderSchema failed: %v", err)
+	}
+	configureProvider(t, ctx, srv, schemas, ts.URL, "unbak_pqt_testtoken")
+
+	// Create connection with secret_id & ssh_tunnel_secret_id, then clear both.
+	connStateDV, _ := applyCreate(t, ctx, srv, schemas, "unbak_connection", map[string]tftypes.Value{
+		"name":                 tftypes.NewValue(tftypes.String, "pg-with-secrets"),
+		"kind":                 tftypes.NewValue(tftypes.String, "postgres"),
+		"config_json":          tftypes.NewValue(tftypes.String, `{"host":"localhost"}`),
+		"secret_id":            tftypes.NewValue(tftypes.String, secID),
+		"ssh_tunnel_secret_id": tftypes.NewValue(tftypes.String, sshID),
+	})
+	_, clearedState := applyUpdate(t, ctx, srv, schemas, "unbak_connection", connStateDV, map[string]tftypes.Value{
+		"name":                 tftypes.NewValue(tftypes.String, "pg-with-secrets"),
+		"kind":                 tftypes.NewValue(tftypes.String, "postgres"),
+		"config_json":          tftypes.NewValue(tftypes.String, `{"host":"localhost"}`),
+		"secret_id":            tftypes.NewValue(tftypes.String, nil),
+		"ssh_tunnel_secret_id": tftypes.NewValue(tftypes.String, nil),
+	})
+
+	mu.Lock()
+	secVal, secPresent := lastPatchBody["secret_id"]
+	sshVal, sshPresent := lastPatchBody["ssh_tunnel_secret_id"]
+	mu.Unlock()
+	if !secPresent || secVal != nil {
+		t.Fatalf("expected PATCH to send explicit secret_id: null, got present=%v val=%v", secPresent, secVal)
+	}
+	if !sshPresent || sshVal != nil {
+		t.Fatalf("expected PATCH to send explicit ssh_tunnel_secret_id: null, got present=%v val=%v", sshPresent, sshVal)
+	}
+	if !clearedState["secret_id"].IsNull() || !clearedState["ssh_tunnel_secret_id"].IsNull() {
+		t.Fatalf("expected secret_id and ssh_tunnel_secret_id to be null in updated state")
+	}
+
+	// Verify unbak_key_ref reads write-only ciphertext_hex & wrapped_dek_hex from Config and keeps them null in state.
+	keyObjType := schemaToObjectType(schemas.ResourceSchemas["unbak_key_ref"])
+	nullKeyState, err := tfprotov6.NewDynamicValue(keyObjType, tftypes.NewValue(keyObjType, nil))
+	if err != nil {
+		t.Fatalf("null key state: %v", err)
+	}
+	keyCfgDV := makeDynamicValue(t, keyObjType, map[string]tftypes.Value{
+		"name":            tftypes.NewValue(tftypes.String, "wo-key"),
+		"purpose":         tftypes.NewValue(tftypes.String, "connection_credential"),
+		"ciphertext_hex":  tftypes.NewValue(tftypes.String, "deadbeef"),
+		"wrapped_dek_hex": tftypes.NewValue(tftypes.String, "cafebabe"),
+	})
+	keyPlanResp, err := srv.PlanResourceChange(ctx, &tfprotov6.PlanResourceChangeRequest{
+		TypeName:         "unbak_key_ref",
+		PriorState:       &nullKeyState,
+		ProposedNewState: keyCfgDV,
+		Config:           keyCfgDV,
+	})
+	if err != nil {
+		t.Fatalf("PlanResourceChange(key_ref) failed: %v", err)
+	}
+	assertNoDiagErrors(t, "PlanResourceChange(key_ref)", keyPlanResp.Diagnostics)
+	keyApplyResp, err := srv.ApplyResourceChange(ctx, &tfprotov6.ApplyResourceChangeRequest{
+		TypeName:     "unbak_key_ref",
+		PriorState:   &nullKeyState,
+		PlannedState: keyPlanResp.PlannedState,
+		Config:       keyCfgDV,
+	})
+	if err != nil {
+		t.Fatalf("ApplyResourceChange(key_ref) failed: %v", err)
+	}
+	assertNoDiagErrors(t, "ApplyResourceChange(key_ref)", keyApplyResp.Diagnostics)
+	keyNewState := decodeDynamicValue(t, keyObjType, keyApplyResp.NewState)
+	if !keyNewState["ciphertext_hex"].IsNull() || !keyNewState["wrapped_dek_hex"].IsNull() {
+		t.Fatalf("write-only attributes must remain null in Terraform state")
+	}
+	mu.Lock()
+	gotCipher := lastKeyCreate["ciphertext_hex"]
+	gotDek := lastKeyCreate["wrapped_dek_hex"]
+	mu.Unlock()
+	if gotCipher != "deadbeef" || gotDek != "cafebabe" {
+		t.Fatalf("expected server to receive write-only ciphertext_hex & wrapped_dek_hex, got %v / %v", gotCipher, gotDek)
+	}
 }
 
 // TestAccLiveUnbakServer exercises all 7 resources, all 7 data sources, import,

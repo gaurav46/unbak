@@ -135,7 +135,9 @@ func (r *ConnectionResource) Read(ctx context.Context, req resource.ReadRequest,
 
 func (r *ConnectionResource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
 	var plan connectionResourceModel
+	var state connectionResourceModel
 	resp.Diagnostics.Append(req.Plan.Get(ctx, &plan)...)
+	resp.Diagnostics.Append(req.State.Get(ctx, &state)...)
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -152,8 +154,8 @@ func (r *ConnectionResource) Update(ctx context.Context, req resource.UpdateRequ
 		Name:              &name,
 		Kind:              &kind,
 		Config:            &cfgRaw,
-		SecretID:          optionalStringPointer(plan.SecretID),
-		SSHTunnelSecretID: optionalStringPointer(plan.SSHTunnelSecretID),
+		SecretID:          nullableStringPatch(plan.SecretID, state.SecretID),
+		SSHTunnelSecretID: nullableStringPatch(plan.SSHTunnelSecretID, state.SSHTunnelSecretID),
 	})
 	if err != nil {
 		resp.Diagnostics.AddError("Failed to update unbak_connection", err.Error())
