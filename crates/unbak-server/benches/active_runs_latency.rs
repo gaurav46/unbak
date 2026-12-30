@@ -99,6 +99,7 @@ fn make_run(
         diagnostic_logging: false,
         diagnostic_expires_at: None,
         diagnostic_reason: None,
+        worker_zone: None,
     }
 }
 
@@ -160,6 +161,7 @@ async fn run_benchmark() {
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -358,6 +360,7 @@ async fn run_benchmark() {
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
                         tag_ids: None,
+                        worker_zone: None,
                     },
                 )
                 .await

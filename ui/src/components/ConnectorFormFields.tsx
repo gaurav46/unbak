@@ -11,7 +11,8 @@ import {
   ShieldCheck,
   TriangleExclamationPoint,
 } from 'lucide-react';
-import type { SecretRef } from '../api/types';
+import type { SecretRef, WorkerStatus } from '../api/types';
+import { WorkerZoneSelector } from './WorkerZoneSelector';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
   ALL_CONNECTOR_SECRET_PURPOSES,
@@ -847,9 +848,20 @@ function ConnectorTailFields(props: {
   showSshTunnel: boolean;
   isBastionLocked?: boolean;
   advancedJsonPlaceholder: string;
-  value: SshTunnelFormFields & { kind: string; advancedJson: string; secretId: string };
+  value: SshTunnelFormFields & {
+    kind: string;
+    advancedJson: string;
+    secretId: string;
+    workerZone?: string | null;
+  };
   onPatch: (
-    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+    patch: Partial<
+      SshTunnelFormFields & {
+        advancedJson: string;
+        secretId: string;
+        workerZone?: string | null;
+      }
+    >,
   ) => void;
   fieldErrors: Partial<Record<'advancedJson' | 'secretId' | SshTunnelFieldKey, string>>;
   clearedSecretNotice?: string | null;
@@ -857,6 +869,8 @@ function ConnectorTailFields(props: {
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {
@@ -870,6 +884,8 @@ function ConnectorTailFields(props: {
     onPatch,
     fieldErrors,
     clearedSecretNotice,
+    workers,
+    workersLoaded,
     onCreateSecret,
     onCreateSshTunnelSecret,
     ...keyAccess
@@ -887,6 +903,19 @@ function ConnectorTailFields(props: {
           onCreateSshTunnelSecret={onCreateSshTunnelSecret}
         />
       )}
+      <WorkerZoneSelector
+        id={`${idPrefix}-worker-zone`}
+        testIdPrefix={`${idPrefix}-worker-zone`}
+        value={value.workerZone ?? null}
+        onChange={(workerZone) => onPatch({ workerZone })}
+        workers={workers}
+        workersLoaded={workersLoaded ?? workers !== undefined}
+        hint={
+          targetKind === 'connection'
+            ? 'Routes connection probes and snapshot discovery scans strictly to workers in this zone.'
+            : 'Routes sink connectivity probes strictly to workers in this zone.'
+        }
+      />
       <AdvancedJsonDisclosure
         id={`${idPrefix}-advanced-json`}
         value={value.advancedJson}
@@ -1169,6 +1198,8 @@ export function ConnectionStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
   onCreateTlsSecret?: () => void;
@@ -1586,6 +1617,8 @@ export function SinkStructuredFields({
   canManageKeys: boolean;
   keys: readonly SecretRef[];
   keysQueryStatus?: PickerQueryStatus;
+  workers?: readonly WorkerStatus[];
+  workersLoaded?: boolean;
   onCreateSecret?: () => void;
   onCreateSshTunnelSecret?: () => void;
 }) {

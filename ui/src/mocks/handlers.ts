@@ -656,6 +656,7 @@ function createDefaultMockWorkers(): WorkerStatus[] {
   return [
     {
       worker_id: 'worker-prod-east-1',
+      zone: 'us-east-vpc',
       status: 'online',
       first_seen_at: new Date(now - (4 * 3600 + 18 * 60) * 1000).toISOString(),
       last_seen_at: new Date(now - 2_000).toISOString(),
@@ -667,6 +668,7 @@ function createDefaultMockWorkers(): WorkerStatus[] {
     },
     {
       worker_id: 'worker-prod-east-2',
+      zone: null,
       status: 'online',
       first_seen_at: new Date(now - (4 * 3600 + 12 * 60) * 1000).toISOString(),
       last_seen_at: new Date(now - 1_000).toISOString(),
@@ -6124,6 +6126,7 @@ export const handlers: HttpHandler[] = [
         config: body.config ?? {},
         secret_id: body.secret_id ?? null,
         ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6185,6 +6188,9 @@ export const handlers: HttpHandler[] = [
       } else {
         existing.ssh_tunnel_secret_id = null;
       }
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -6332,6 +6338,7 @@ export const handlers: HttpHandler[] = [
         object_store_url: body.object_store_url ?? null,
         secret_id: body.secret_id ?? null,
         ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -6403,6 +6410,9 @@ export const handlers: HttpHandler[] = [
       } else {
         existing.ssh_tunnel_secret_id = null;
       }
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -11907,6 +11917,7 @@ export const handlers: HttpHandler[] = [
         destination_table_prefix: destPrefix,
         include_destination_metadata_columns: Boolean(body.include_destination_metadata_columns),
         tags: resolveMockPipelineTags(state, body.tag_ids ?? []),
+        worker_zone: body.worker_zone?.trim().toLowerCase() || null,
         created_by: caller.id,
         created_at: new Date().toISOString(),
       };
@@ -12258,6 +12269,9 @@ export const handlers: HttpHandler[] = [
     }
     if (body.tag_ids !== undefined) {
       existing.tags = resolveMockPipelineTags(state, body.tag_ids);
+    }
+    if ('worker_zone' in body) {
+      existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
     }
 
     await appendMockAuditEntry(state, {

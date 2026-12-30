@@ -48,6 +48,7 @@ pub async fn setup_bench_pipeline(
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -62,6 +63,7 @@ pub async fn setup_bench_pipeline(
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some(object_store_url.to_owned()),
+                worker_zone: None,
             },
         )
         .await
@@ -160,6 +162,7 @@ pub async fn setup_bench_pipeline(
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await

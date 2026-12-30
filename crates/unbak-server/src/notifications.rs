@@ -4096,6 +4096,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4110,6 +4111,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4208,6 +4210,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4242,6 +4245,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4458,6 +4462,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4471,6 +4476,7 @@ mod tests {
                     config: json!({}),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4485,6 +4491,7 @@ mod tests {
                     secret_id: None,
                     object_store_url: None,
                     ssh_tunnel_secret_id: None,
+                    worker_zone: None,
                 },
             )
             .await
@@ -4572,6 +4579,7 @@ mod tests {
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
                     memory_limit_bytes: None,
+                    worker_zone: None,
                 },
             )
             .await

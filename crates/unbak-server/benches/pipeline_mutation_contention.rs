@@ -218,6 +218,7 @@ async fn run_benchmark() {
                 run_id: Some(run.id),
                 default_memory_limit_bytes: None,
                 effective_memory_ceiling_bytes: None,
+                zone: None,
             },
             Timestamp::now(),
         )
@@ -239,6 +240,7 @@ async fn run_benchmark() {
                 config: json!({ "path": "/backups/wide.bak" }),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -253,6 +255,7 @@ async fn run_benchmark() {
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: None,
+                worker_zone: None,
             },
         )
         .await
@@ -362,6 +365,7 @@ async fn run_benchmark() {
                         destination_table_prefix: Some("p_".to_owned()),
                         include_destination_metadata_columns: false,
                         tag_ids: Vec::new(),
+                        worker_zone: None,
                     },
                 )
                 .await
@@ -441,6 +445,7 @@ async fn run_benchmark() {
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
                         tag_ids: None,
+                        worker_zone: None,
                     },
                 )
                 .await

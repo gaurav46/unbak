@@ -1,4 +1,5 @@
 import type { Connection, SecretRef, SinkRecord } from '../api/types';
+import { normalizeWorkerZoneOrNull } from './workerZone';
 import { hasPemCertificateBlock } from './pemValidation';
 import type { SecretPurposeValue } from './secretMetadata';
 import {
@@ -117,6 +118,7 @@ export interface ConnectionFormState extends SshTunnelFormFields {
   publicationName: string;
   initialSnapshotMode: string;
   secretId: string;
+  workerZone?: string | null;
   advancedJson: string;
   aliasConflicts?: Partial<Record<ConnectionAliasFieldKey, UrlAliasConflict>>;
 }
@@ -133,6 +135,7 @@ export interface SinkFormState extends SshTunnelFormFields {
   catalogUri: string;
   endpointUrl: string;
   secretId: string;
+  workerZone?: string | null;
   advancedJson: string;
   aliasConflicts?: Partial<Record<SinkAliasFieldKey, UrlAliasConflict>>;
 }
@@ -303,6 +306,7 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     publicationName: '',
     initialSnapshotMode: 'initial',
     secretId: '',
+    workerZone: null,
     ...emptySshTunnelFields(),
     advancedJson: '',
     aliasConflicts: {},
@@ -343,6 +347,7 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     publicationName: isPostgres ? asString(cfg.publication_name) : '',
     initialSnapshotMode: isPostgres ? asString(cfg.initial_snapshot_mode) || 'initial' : 'initial',
     secretId: conn.secret_id ?? '',
+    workerZone: normalizeWorkerZoneOrNull(conn.worker_zone),
     ...(isPostgres
       ? hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id)
       : emptySshTunnelFields()),
@@ -584,6 +589,7 @@ export function validateAndBuildConnectionPayload(
   config: Record<string, unknown>;
   secret_id: string | null;
   ssh_tunnel_secret_id: string | null;
+  worker_zone: string | null;
 } {
   const { fieldErrors, getFirstInvalidField, recordError, name, secretId, config } =
     validateCommonConnectorFields<ConnectionFieldKey>(form, {
@@ -752,6 +758,7 @@ export function validateAndBuildConnectionPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
+  const workerZone = normalizeWorkerZoneOrNull(form.workerZone);
   const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {
@@ -763,6 +770,7 @@ export function validateAndBuildConnectionPayload(
       config: {},
       secret_id: fieldErrors.secretId ? null : secretId,
       ssh_tunnel_secret_id: fieldErrors.sshTunnelSecretId ? null : sshTunnelSecretId,
+      worker_zone: workerZone,
     };
   }
 
@@ -772,6 +780,7 @@ export function validateAndBuildConnectionPayload(
     config,
     secret_id: secretId,
     ssh_tunnel_secret_id: sshTunnelSecretId,
+    worker_zone: workerZone,
   };
 }
 
@@ -788,6 +797,7 @@ export function emptySinkForm(kind: string = SINK_KINDS[0].value): SinkFormState
     catalogUri: '',
     endpointUrl: '',
     secretId: '',
+    workerZone: null,
     ...emptySshTunnelFields(),
     advancedJson: '',
     aliasConflicts: {},
@@ -830,6 +840,7 @@ export function sinkToForm(sink: SinkRecord): SinkFormState {
     catalogUri,
     endpointUrl,
     secretId: sink.secret_id ?? '',
+    workerZone: normalizeWorkerZoneOrNull(sink.worker_zone),
     ...(isClickhouse
       ? hydrateSshTunnelFields(cfg, sink.ssh_tunnel_secret_id)
       : emptySshTunnelFields()),
@@ -880,6 +891,7 @@ export function validateAndBuildSinkPayload(
   object_store_url: string | null;
   secret_id: string | null;
   ssh_tunnel_secret_id: string | null;
+  worker_zone: string | null;
 } {
   const { fieldErrors, getFirstInvalidField, recordError, name, secretId, config } =
     validateCommonConnectorFields<SinkFieldKey>(form, {
@@ -955,6 +967,7 @@ export function validateAndBuildSinkPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
+  const workerZone = normalizeWorkerZoneOrNull(form.workerZone);
   const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {
@@ -967,6 +980,7 @@ export function validateAndBuildSinkPayload(
       object_store_url: null,
       secret_id: fieldErrors.secretId ? null : secretId,
       ssh_tunnel_secret_id: fieldErrors.sshTunnelSecretId ? null : sshTunnelSecretId,
+      worker_zone: workerZone,
     };
   }
 
@@ -977,6 +991,7 @@ export function validateAndBuildSinkPayload(
     object_store_url: objectStoreUrl,
     secret_id: secretId,
     ssh_tunnel_secret_id: sshTunnelSecretId,
+    worker_zone: workerZone,
   };
 }
 

@@ -71,6 +71,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 config: json!({}),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -85,6 +86,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
                 object_store_url: Some("s3://bucket/preset-usage-bench".to_owned()),
+                worker_zone: None,
             },
         )
         .await

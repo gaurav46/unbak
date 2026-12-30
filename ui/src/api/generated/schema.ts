@@ -3149,6 +3149,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         ConnectionOverview: {
             connection: components["schemas"]["Connection"];
@@ -3208,6 +3209,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         CreateNotificationChannelRequest: {
             custom_headers?: components["schemas"]["WebhookCustomHeader"][];
@@ -3261,6 +3263,8 @@ export interface components {
             sink_id: string;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         CreatePipelineTagRequest: {
             color: components["schemas"]["PipelineTagColor"];
@@ -3304,6 +3308,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         CreateTransformPresetRequest: {
             action: components["schemas"]["ColumnAction"];
@@ -3437,6 +3442,7 @@ export interface components {
             suggestions_registered: number;
             tables_discovered: number;
             trigger_source: components["schemas"]["DiscoveryJobTrigger"];
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
@@ -3631,6 +3637,7 @@ export interface components {
         LeaseDiscoveryJobRequest: {
             lease_ttl_secs?: number | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeaseDiscoveryJobResponse: {
             lease: components["schemas"]["LeasedDiscoveryJob"] | null;
@@ -3642,6 +3649,7 @@ export interface components {
             /** Format: uuid */
             run_id?: string | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeasePartitionResponse: {
             partition: components["schemas"]["RunPartition"] | null;
@@ -3649,6 +3657,7 @@ export interface components {
         LeaseProbeJobRequest: {
             lease_ttl_secs?: number | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeaseProbeJobResponse: {
             lease?: components["schemas"]["LeasedProbeJob"] | null;
@@ -3660,6 +3669,7 @@ export interface components {
             /** Format: uuid */
             run_id?: string | null;
             worker_id: string;
+            zone?: string | null;
         };
         LeasedDiscoveryJob: {
             connection: components["schemas"]["Connection"];
@@ -3933,6 +3943,8 @@ export interface components {
             sink_id: string;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         PipelineExport: {
             /** @enum {string} */
@@ -3975,6 +3987,8 @@ export interface components {
             sink_id: string;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         PipelineExportReferences: {
             connection_name?: string | null;
@@ -4505,6 +4519,7 @@ export interface components {
             /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         ProbeJobStatus: "pending" | "leased" | "completed" | "failed";
@@ -4523,6 +4538,7 @@ export interface components {
             /** Format: uuid */
             target_id?: string | null;
             target_kind: components["schemas"]["ProbeJobTargetKind"];
+            worker_zone?: string | null;
         };
         ProbeStepResult: {
             hint?: string | null;
@@ -4832,6 +4848,7 @@ export interface components {
             /** Format: uuid */
             triggered_by: string;
             wave_order?: string[][];
+            worker_zone?: string | null;
         };
         RunDestinationTarget: {
             destination_namespace: string;
@@ -5091,6 +5108,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         /** @enum {string} */
         SmtpTestMode: "connection_check" | "test_email";
@@ -5218,6 +5236,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         TestNotificationChannelDraftRequest: {
             /** Format: uuid */
@@ -5260,6 +5279,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         TestWorkspaceSmtpSettingsRequest: {
             /** Format: email */
@@ -5426,6 +5446,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         UpdateNotificationChannelRequest: {
             custom_headers?: components["schemas"]["WebhookCustomHeader"][] | null;
@@ -5472,6 +5493,8 @@ export interface components {
             sink_id?: string;
             tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         UpdatePipelineScheduleRequest: {
             failure_auto_disable_count?: number | null;
@@ -5490,6 +5513,8 @@ export interface components {
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
+            /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
+            worker_zone?: string | null;
         };
         UpdatePipelineTagRequest: {
             color?: components["schemas"]["PipelineTagColor"];
@@ -5530,6 +5555,7 @@ export interface components {
             secret_id?: string | null;
             /** Format: uuid */
             ssh_tunnel_secret_id?: string | null;
+            worker_zone?: string | null;
         };
         UpdateTransformPresetRequest: {
             action?: components["schemas"]["ColumnAction"] | null;
@@ -5690,6 +5716,7 @@ export interface components {
             status: components["schemas"]["WorkerHealthStatus"];
             uptime_secs: number;
             worker_id: string;
+            zone?: string | null;
         };
         WorkspacePipelineHealthSummaryResponse: {
             counts: components["schemas"]["PipelineHealthCounts"];

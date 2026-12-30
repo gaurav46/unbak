@@ -573,15 +573,69 @@ pub struct WorkerMemoryTelemetry {
     pub effective_memory_ceiling_bytes: Option<u64>,
 }
 
+/// Maximum allowed length (in ASCII bytes) for a worker zone label.
+pub const MAX_WORKER_ZONE_LEN: usize = 63;
+
+/// Normalize and validate a worker zone label.
+///
+/// Trims leading/trailing whitespace and lowercases ASCII characters. Empty or whitespace-only
+/// strings normalize to `Ok(None)`. Non-empty values must be 1..=63 characters containing only
+/// lowercase ASCII letters (`a-z`), digits (`0-9`), and hyphens (`-`), and must start and end
+/// with an alphanumeric character.
+///
+/// # Errors
+/// Returns a descriptive validation message if the zone label exceeds 63 characters or contains
+/// disallowed characters.
+pub fn normalize_worker_zone(raw: &str) -> std::result::Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let normalized = trimmed.to_ascii_lowercase();
+    if normalized.len() > MAX_WORKER_ZONE_LEN {
+        return Err(format!(
+            "worker zone must be at most {MAX_WORKER_ZONE_LEN} characters"
+        ));
+    }
+    if normalized.starts_with('-')
+        || normalized.ends_with('-')
+        || !normalized
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(
+            "worker zone must contain only lowercase ASCII letters, digits, and hyphens, and start and end with a letter or digit".to_owned(),
+        );
+    }
+    Ok(Some(normalized))
+}
+
+/// Normalize and validate an optional worker zone label.
+///
+/// # Errors
+/// Returns a descriptive validation message if `raw` is `Some` and fails [`normalize_worker_zone`].
+pub fn normalize_optional_worker_zone(
+    raw: Option<&str>,
+) -> std::result::Result<Option<String>, String> {
+    match raw {
+        None => Ok(None),
+        Some(value) => normalize_worker_zone(value),
+    }
+}
+
 /// Public status record for a passively tracked `unbak-worker` instance returned by
 /// `GET /api/system/workers`.
 ///
-/// Security invariant: exposes worker identifier, timestamps, health state, opaque job IDs, and
-/// numeric byte memory limits only — never secrets, bearer tokens, or host file paths.
+/// Security invariant: exposes worker identifier, timestamps, health state, opaque job IDs,
+/// optional zone tag, and numeric byte memory limits only — never secrets, bearer tokens, or host
+/// file paths.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerStatus {
     /// Worker instance identifier reported on lease/heartbeat payloads.
     pub worker_id: String,
+    /// Optional worker zone label reported on lease payloads (`None` for unzoned default workers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
     /// Derived worker health state (`online`, `stale`, or `offline`).
     pub status: WorkerHealthStatus,
     /// UTC timestamp when the worker started its current online session.
@@ -1864,6 +1918,9 @@ pub struct Connection {
     /// Optional reference to an envelope-encrypted SSH tunnel secret (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes and discovery scans for this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -1931,6 +1988,9 @@ pub struct CreateConnectionRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes and discovery scans for this connection.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `PATCH /api/connections/{id}`.
@@ -1959,6 +2019,13 @@ pub struct UpdateConnectionRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/connections/{id}`.
@@ -1988,6 +2055,9 @@ pub struct SinkRecord {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes for this sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Creator user ID.
     pub created_by: Option<Uuid>,
     /// Creation timestamp.
@@ -2014,6 +2084,9 @@ pub struct CreateSinkRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting probes for this sink.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `PATCH /api/sinks/{id}`.
@@ -2049,6 +2122,13 @@ pub struct UpdateSinkRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub ssh_tunnel_secret_id: Option<Option<Uuid>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
 }
 
 /// Response returned by `DELETE /api/sinks/{id}`.
@@ -2099,6 +2179,9 @@ pub struct TestConnectionRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/sinks/test`.
@@ -2119,6 +2202,9 @@ pub struct TestSinkRequest {
     /// Optional encrypted SSH tunnel secret reference ID (`ssh_tunnel_credential`).
     #[serde(default)]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this draft probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Outcome severity for a single connection/sink probe step.
@@ -5733,6 +5819,9 @@ pub struct Pipeline {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting which workers may lease partitions for runs of this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5821,6 +5910,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting which workers may lease partitions for runs of this pipeline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -5934,6 +6026,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub memory_limit_bytes: Option<Option<u64>>,
+    /// Optional updated worker zone label (`null` clears to default unzoned; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub worker_zone: Option<Option<String>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -6536,6 +6635,10 @@ pub struct BulkPipelineScheduleResponse {
 
 /// Outcome recorded by the in-process cron scheduler for a single due pipeline.
 #[derive(Debug, Clone)]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "Deferred carries unboxed Pipeline + DiscoveryJob to preserve existing enum API"
+)]
 pub enum ScheduledTickOutcome {
     /// The scheduler started a new run in `Planned` status and advanced `next_run_at`.
     Started {
@@ -6896,6 +6999,9 @@ pub struct Run {
     /// Optional operator-supplied troubleshooting reason recorded when diagnostic logging was enabled.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_reason: Option<String>,
+    /// Optional worker zone label snapshotted from the pipeline at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -7202,6 +7308,9 @@ pub struct LeasePartitionRequest {
     /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_ceiling_bytes: Option<u64>,
+    /// Optional worker zone label for strict zone-isolated partition leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Response returned by `POST /api/worker/lease`.
@@ -7227,6 +7336,9 @@ pub struct LeaseWorkRequest {
     /// Optional worker effective memory ceiling in bytes for per-pipeline overrides.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_memory_ceiling_bytes: Option<u64>,
+    /// Optional worker zone label for strict zone-isolated leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Tagged work item returned by `POST /api/worker/work/lease` in strict priority order
@@ -7556,6 +7668,9 @@ pub struct DiscoveryJob {
     pub started_at: Option<Timestamp>,
     /// Completion or failure timestamp.
     pub finished_at: Option<Timestamp>,
+    /// Optional worker zone label snapshotted from the source connection at enqueue time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/discovery/lease`.
@@ -7565,6 +7680,9 @@ pub struct LeaseDiscoveryJobRequest {
     pub worker_id: String,
     /// Lease duration in seconds (clamped to `[5, 3600]`, default `60`).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker zone label for strict zone-isolated discovery leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/discovery/{job_id}/heartbeat`.
@@ -7939,6 +8057,9 @@ pub struct ProbeJobTargetSpec {
     /// Optional envelope-encrypted SSH tunnel secret reference ID (ADR 0008).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh_tunnel_secret_id: Option<Uuid>,
+    /// Optional worker zone label restricting which workers may execute this probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Worker-dispatched connection or sink probe job record returned by `GET /api/probe-jobs/{job_id}`.
@@ -7980,6 +8101,9 @@ pub struct ProbeJob {
     /// Completion or failure timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<Timestamp>,
+    /// Optional worker zone label restricting which workers may execute this probe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
 }
 
 /// Request body for `POST /api/worker/probes/lease`.
@@ -7989,6 +8113,9 @@ pub struct LeaseProbeJobRequest {
     pub worker_id: String,
     /// Lease duration in seconds (clamped to `[5, 120]`, default `30`).
     pub lease_ttl_secs: Option<i64>,
+    /// Optional worker zone label for strict zone-isolated probe leasing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
 }
 
 /// Non-sensitive external secret pointer delivered to `unbak-worker` inside a [`LeasedProbeJob`]

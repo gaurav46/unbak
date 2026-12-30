@@ -1879,6 +1879,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
                 object_store_url: None,
                 secret_id: Some(tok_secret_id),
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
             vec![],
         )
@@ -1890,6 +1891,7 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
             unbak_server::models::LeaseProbeJobRequest {
                 worker_id: "worker-purpose-guard".to_owned(),
                 lease_ttl_secs: Some(30),
+                zone: None,
             },
             jiff::Timestamp::now(),
         )
@@ -4077,6 +4079,7 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
                 unbak_server::models::LeaseProbeJobRequest {
                     worker_id: format!("worker-probe-{idx}"),
                     lease_ttl_secs: Some(60),
+                    zone: None,
                 },
                 jiff::Timestamp::now(),
             )

@@ -958,6 +958,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 config: serde_json::json!({ "backup_path": "/tmp/synthetic-abort.bak" }),
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -973,6 +974,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 object_store_url: None,
                 secret_id: None,
                 ssh_tunnel_secret_id: None,
+                worker_zone: None,
             },
         )
         .await
@@ -1058,6 +1060,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
                 memory_limit_bytes: None,
+                worker_zone: None,
             },
         )
         .await

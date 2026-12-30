@@ -559,6 +559,7 @@ mod tests {
             tags: Vec::new(),
             created_by: Uuid::new_v4(),
             created_at: Timestamp::UNIX_EPOCH,
+            worker_zone: None,
         }
     }
 
@@ -604,6 +605,7 @@ mod tests {
             diagnostic_expires_at: None,
             diagnostic_reason: None,
             partitions: Vec::new(),
+            worker_zone: None,
         }
     }
 

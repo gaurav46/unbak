@@ -114,6 +114,7 @@ fn make_lease(
             created_at: now,
             started_at: Some(now),
             finished_at: None,
+            worker_zone: None,
         },
         target: ProbeJobTargetSpec {
             target_kind,
@@ -123,6 +124,7 @@ fn make_lease(
             object_store_url,
             secret_id,
             ssh_tunnel_secret_id: None,
+            worker_zone: None,
         },
         wrapped_secret,
         wrapped_ssh_tunnel_secret: None,

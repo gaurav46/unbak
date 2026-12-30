@@ -41,6 +41,7 @@ import {
   useSeedSampleDataset,
   useSinks,
   useSnapshots,
+  useSystemWorkers,
   useTestConnection,
   useTestConnectionById,
   useTestSink,
@@ -633,6 +634,7 @@ export function ConnectionsSnapshotsScreen({
         config: built.config,
         secret_id: built.secret_id,
         ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
+        worker_zone: built.worker_zone,
       };
       return {
         create: payload,
@@ -642,6 +644,7 @@ export function ConnectionsSnapshotsScreen({
           config: built.config,
           secret_id: built.secret_id,
           ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
+          worker_zone: built.worker_zone,
         },
       };
     },
@@ -678,6 +681,7 @@ export function ConnectionsSnapshotsScreen({
         object_store_url: built.object_store_url,
         secret_id: built.secret_id,
         ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
+        worker_zone: built.worker_zone,
       };
       return {
         create: payload,
@@ -688,6 +692,7 @@ export function ConnectionsSnapshotsScreen({
           object_store_url: built.object_store_url,
           secret_id: built.secret_id,
           ssh_tunnel_secret_id: built.ssh_tunnel_secret_id,
+          worker_zone: built.worker_zone,
         },
       };
     },
@@ -698,6 +703,13 @@ export function ConnectionsSnapshotsScreen({
     testByIdMutation: testSinkById,
     onRequestNavigation,
   });
+
+  const isConnectorFormOpen =
+    connCrud.showForm ||
+    connCrud.editingId !== null ||
+    sinkCrud.showForm ||
+    sinkCrud.editingId !== null;
+  const workersQuery = useSystemWorkers({ enabled: canRegister && isConnectorFormOpen });
 
   const connSaveRef = useRef(connCrud.saveEditAsync);
   const connDiscardRef = useRef(connCrud.discardEdit);
@@ -1578,6 +1590,8 @@ export function ConnectionsSnapshotsScreen({
                 canManageKeys={canManageKeys}
                 keys={connectorKeys}
                 keysQueryStatus={keysQueryStatus}
+                workers={workersQuery.data ?? []}
+                workersLoaded={workersQuery.isSuccess}
                 onCreateSecret={onCreateSecret}
                 onCreateSshTunnelSecret={onCreateSshTunnelSecret}
                 onCreateTlsSecret={() =>
@@ -1706,6 +1720,8 @@ export function ConnectionsSnapshotsScreen({
                 canManageKeys={canManageKeys}
                 keys={connectorKeys}
                 keysQueryStatus={keysQueryStatus}
+                workers={workersQuery.data ?? []}
+                workersLoaded={workersQuery.isSuccess}
                 onCreateSecret={onCreateSecret}
                 onCreateSshTunnelSecret={onCreateSshTunnelSecret}
               />
