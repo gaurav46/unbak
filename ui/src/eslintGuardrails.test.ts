@@ -691,8 +691,11 @@ describe('ESLint disclosure aria-controls guardrails', () => {
   });
 });
 
-describe('ESLint hover-only badge span title guardrails', () => {
-  async function lintBadgeTitles(code: string, relativePath = 'src/components/SsoIdentity.tsx') {
+describe('ESLint hover-only non-interactive title guardrails', () => {
+  async function lintNonInteractiveTitles(
+    code: string,
+    relativePath = 'src/components/SsoIdentity.tsx',
+  ) {
     const results = await sharedEslint.lintText(code, {
       filePath: resolve(UI_ROOT, relativePath),
     });
@@ -701,44 +704,50 @@ describe('ESLint hover-only badge span title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-focusable rounded-full badge spans', async () => {
-    const violations = await lintBadgeTitles(`
-      export function BadBadges({ issuer, active }: { issuer: string; active: boolean }) {
+  it('rejects hover-only title attributes on non-interactive span, div, code, and p elements in screens and components', async () => {
+    const violations = await lintNonInteractiveTitles(
+      `
+      export function BadHoverTitles({ label, secretId }: { label: string; secretId: string }) {
         return (
           <div>
-            <span title={\`SSO (\${issuer})\`} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
+            <span title={label} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
               SSO
             </span>
-            <span
-              title="Dynamic pill badge"
-              className={\`inline-flex items-center rounded-full px-2 py-0.5 \${active ? 'bg-emerald-50' : 'bg-slate-100'}\`}
-            >
-              Active
-            </span>
+            <div title={label} className="max-w-[200px] truncate text-xs">
+              {label}
+            </div>
+            <code title={secretId} className="font-mono text-xs">
+              {secretId.slice(0, 8)}
+            </code>
+            <p title={label} className="truncate text-xs">
+              {label}
+            </p>
           </div>
         );
       }
-    `);
+    `,
+      'src/screens/user-management/ApplicationsTab.tsx',
+    );
 
-    expect(violations).toHaveLength(2);
+    expect(violations).toHaveLength(4);
     for (const v of violations) {
-      expect(v.message).toContain('rounded-full');
+      expect(v.message).toContain('DetailPopover');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });
 
-  it('allows rounded-full badges without title, truncated pills/spans, and role=img/group status indicators', async () => {
-    const violations = await lintBadgeTitles(`
+  it('allows non-interactive text elements without title and role=img/group status indicators', async () => {
+    const violations = await lintNonInteractiveTitles(`
       export function GoodElements({ label }: { label: string }) {
         return (
           <div>
-            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">SSO</span>
-            <span title={label} className="max-w-[180px] truncate rounded-full px-2 py-0.5 text-xs">
-              {label}
+            <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
+              SSO
+              <span className="sr-only"> ({label})</span>
             </span>
-            <span title={label} className="font-mono text-xs truncate">
-              {label}
-            </span>
+            <div className="max-w-[180px] truncate text-xs">{label}</div>
+            <code className="font-mono text-xs">{label}</code>
+            <p className="text-xs">{label}</p>
             <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
             <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
               Live
@@ -749,5 +758,53 @@ describe('ESLint hover-only badge span title guardrails', () => {
     `);
 
     expect(violations).toEqual([]);
+  });
+});
+
+describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
+  async function lintClipboardUsage(code: string, relativePath: string) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects direct navigator.clipboard.writeText calls in screens and components', async () => {
+    const violations = await lintClipboardUsage(
+      `
+      export async function copyDirectly(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/screens/user-management/ApplicationsTab.tsx',
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('CopyButton');
+    expect(violations[0]?.message).toContain('useCopyFeedback');
+  });
+
+  it('allows navigator.clipboard.writeText inside useCopyFeedback.ts and test files', async () => {
+    const hookViolations = await lintClipboardUsage(
+      `
+      export async function writeClipboard(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/lib/useCopyFeedback.ts',
+    );
+    expect(hookViolations).toEqual([]);
+
+    const testViolations = await lintClipboardUsage(
+      `
+      export async function testClipboard(value: string) {
+        await navigator.clipboard.writeText(value);
+      }
+    `,
+      'src/screens/user-management/ApplicationsTab.test.tsx',
+    );
+    expect(testViolations).toEqual([]);
   });
 });

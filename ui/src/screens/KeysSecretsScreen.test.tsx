@@ -466,9 +466,22 @@ describe('KeysSecretsScreen', () => {
     });
     expect(copyRowBtn).toBeInTheDocument();
     const row = copyRowBtn.closest('tr')!;
-    const truncatedCode = within(row).getByTitle(/^[0-9a-f-]{36}$/i);
-    const fullRowId = truncatedCode.getAttribute('title')!;
-    expect(truncatedCode).toHaveTextContent(`${fullRowId.slice(0, 8)}…${fullRowId.slice(-4)}`);
+    const idTrigger = within(row)
+      .getAllByRole('button')
+      .find((btn) => btn.hasAttribute('aria-expanded') && btn.querySelector('code'));
+    expect(idTrigger).toBeDefined();
+    expect(idTrigger).not.toHaveAttribute('title');
+    await user.click(idTrigger!);
+    const idPopover = await screen.findByRole('dialog', {
+      name: /full secret id for pg-claims-readonly-cred/i,
+    });
+    const fullRowIdMatch = idPopover.textContent?.match(
+      /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+    );
+    expect(fullRowIdMatch).not.toBeNull();
+    const fullRowId = fullRowIdMatch![0];
+    expect(idTrigger).toHaveTextContent(`${fullRowId.slice(0, 8)}…${fullRowId.slice(-4)}`);
+    await user.keyboard('{Escape}');
 
     await user.click(copyRowBtn);
     expect(writeText).toHaveBeenCalledWith(fullRowId);
@@ -639,9 +652,17 @@ describe('KeysSecretsScreen', () => {
         name: /^copy id for secret pg-claims-readonly-cred$/i,
       });
       const row = copyRowBtn.closest('tr')!;
-      const fullRowId = within(row)
-        .getByTitle(/^[0-9a-f-]{36}$/i)
-        .getAttribute('title')!;
+      const idTrigger = within(row)
+        .getAllByRole('button')
+        .find((btn) => btn.hasAttribute('aria-expanded') && btn.querySelector('code'))!;
+      await user.click(idTrigger);
+      const idPopover = await screen.findByRole('dialog', {
+        name: /full secret id for pg-claims-readonly-cred/i,
+      });
+      const fullRowId = idPopover.textContent.match(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+      )![0];
+      await user.keyboard('{Escape}');
 
       await user.click(copyRowBtn);
       expect(execCommand).toHaveBeenCalledWith('copy');
@@ -733,9 +754,17 @@ describe('KeysSecretsScreen', () => {
         name: /^copy id for secret pg-claims-readonly-cred$/i,
       });
       const row = copyRowBtn.closest('tr')!;
-      const fullRowId = within(row)
-        .getByTitle(/^[0-9a-f-]{36}$/i)
-        .getAttribute('title')!;
+      const idTrigger = within(row)
+        .getAllByRole('button')
+        .find((btn) => btn.hasAttribute('aria-expanded') && btn.querySelector('code'))!;
+      await user.click(idTrigger);
+      const idPopover = await screen.findByRole('dialog', {
+        name: /full secret id for pg-claims-readonly-cred/i,
+      });
+      const fullRowId = idPopover.textContent.match(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+      )![0];
+      await user.keyboard('{Escape}');
 
       await user.click(copyRowBtn);
       expect(execCommand).toHaveBeenCalledWith('copy');
@@ -2219,6 +2248,37 @@ describe('KeysSecretsScreen', () => {
       expect(
         within(deleteDialog).queryByText(/envelope-encrypted material/i),
       ).not.toBeInTheDocument();
+    });
+
+    it('exposes full secret UUID in a keyboard-accessible DetailPopover without hover-only title on code elements', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'keys');
+
+      const table = await screen.findByRole('table');
+      expect(table.querySelectorAll('code[title]')).toHaveLength(0);
+
+      const firstRow = (await within(table).findByText('pg-claims-readonly-cred')).closest('tr');
+      expect(firstRow).not.toBeNull();
+      const idTrigger = within(firstRow!)
+        .getAllByRole('button')
+        .find((btn) => btn.hasAttribute('aria-expanded') && btn.querySelector('code'));
+      expect(idTrigger).toBeDefined();
+
+      idTrigger!.focus();
+      await user.keyboard('{Enter}');
+      const dialog = await screen.findByRole('dialog', {
+        name: /full secret id for pg-claims-readonly-cred/i,
+      });
+      expect(dialog).toHaveTextContent(/secret id/i);
+      expect(dialog.textContent).toMatch(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+      );
+
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: /full secret id for pg-claims-readonly-cred/i }),
+      ).not.toBeInTheDocument();
+      expect(idTrigger).toHaveFocus();
     });
   });
 });

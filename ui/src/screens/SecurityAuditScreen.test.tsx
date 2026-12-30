@@ -1418,11 +1418,17 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       name: /post-quantum signed audit log/i,
     });
 
-    const knownActorSpan = await within(auditSection).findByTitle(adminUser.id);
-    expect(knownActorSpan).toHaveTextContent('casey.admin');
+    const knownActorRow = await within(auditSection).findByRole('button', {
+      name: /casey\.admin/i,
+    });
+    expect(knownActorRow).toHaveTextContent(`casey.admin (${adminUser.id})`);
+    expect(knownActorRow.querySelectorAll('[title]')).toHaveLength(0);
 
-    const unknownActorSpan = within(auditSection).getByTitle(unknownActorUuid);
-    expect(unknownActorSpan).toHaveTextContent('00000000…9999');
+    const unknownActorRow = within(auditSection).getByRole('button', {
+      name: /00000000…9999/i,
+    });
+    expect(unknownActorRow).toHaveTextContent(`00000000…9999 (${unknownActorUuid})`);
+    expect(unknownActorRow.querySelectorAll('[title]')).toHaveLength(0);
   });
 
   it('closes the detail drawer on filter changes, sort order changes, reset, and pagination, and surfaces clipboard errors', async () => {
@@ -3374,5 +3380,26 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         'Showing 1 matching audit entry, sorted newest first.',
       );
     });
+  });
+
+  it('exposes full actor UUID via sr-only text without hover-only title or nested buttons in audit rows', async () => {
+    renderAppAs('casey.admin', 'security');
+
+    const auditButtons = await screen.findAllByRole('button', { name: /actor:/i });
+    expect(auditButtons.length).toBeGreaterThan(0);
+
+    for (const rowBtn of auditButtons) {
+      expect(
+        rowBtn.querySelectorAll('span[title], div[title], code[title], p[title]'),
+      ).toHaveLength(0);
+      expect(rowBtn.querySelectorAll('button')).toHaveLength(0);
+    }
+
+    const withSrOnlyUuid = auditButtons.find((btn) =>
+      Array.from(btn.querySelectorAll('span.sr-only')).some((el) =>
+        /\([0-9a-f-]{8,}\)/i.test(el.textContent ?? ''),
+      ),
+    );
+    expect(withSrOnlyUuid).toBeDefined();
   });
 });

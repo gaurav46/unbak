@@ -3878,4 +3878,24 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('exposes user group inheritance context via sr-only text without hover-only title attributes', async () => {
+    renderAppAs('casey.admin', 'users');
+
+    const userCards = await screen.findAllByRole('article', { name: /^user /i });
+    expect(userCards.length).toBeGreaterThan(0);
+
+    for (const card of userCards) {
+      expect(card.querySelectorAll('span[title], div[title], code[title], p[title]')).toHaveLength(
+        0,
+      );
+    }
+
+    const srOnlyTexts = userCards.flatMap((card) =>
+      Array.from(card.querySelectorAll('span.sr-only')).map((el) => el.textContent ?? ''),
+    );
+    expect(srOnlyTexts.some((text) => /inherited via (oidc-synced|user) group/i.test(text))).toBe(
+      true,
+    );
+  });
 });

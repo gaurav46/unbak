@@ -1672,28 +1672,30 @@ const AuditEntryRow = memo(function AuditEntryRow({
           <span className="rounded-full bg-slate-100 border border-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-700">
             {formatRoleLabel(entry.actor_role)}
           </span>
-          {entry.actor_id && (
-            <span className="inline-flex items-center gap-1 text-slate-600 min-w-0">
-              <span aria-hidden="true" className="text-slate-500">
-                ·
-              </span>
-              <span>actor:</span>
-              <span
-                className="font-mono text-slate-800 truncate max-w-[180px]"
-                title={entry.actor_id}
-              >
-                {formatActorLabel(entry.actor_id, actorUsername)}
-              </span>
-            </span>
-          )}
+          {entry.actor_id &&
+            (() => {
+              const actorLabel = formatActorLabel(entry.actor_id, actorUsername);
+              return (
+                <span className="inline-flex items-center gap-1 text-slate-600 min-w-0">
+                  <span aria-hidden="true" className="text-slate-500">
+                    ·
+                  </span>
+                  <span>actor:</span>
+                  <span className="font-mono text-slate-800 truncate max-w-[180px]">
+                    {actorLabel}
+                    {actorLabel !== entry.actor_id && (
+                      <span className="sr-only"> ({entry.actor_id})</span>
+                    )}
+                  </span>
+                </span>
+              );
+            })()}
           {justification && (
             <span className="inline-flex items-center gap-1.5 min-w-0">
               <span aria-hidden="true" className="text-slate-500">
                 ·
               </span>
-              <span className="text-slate-600 truncate max-w-[360px]" title={justification}>
-                {justification}
-              </span>
+              <span className="text-slate-600 truncate max-w-[360px]">{justification}</span>
             </span>
           )}
         </div>

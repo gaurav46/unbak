@@ -1,7 +1,7 @@
 import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
 
@@ -315,5 +315,133 @@ describe('ApplicationsTab in Users & Access', () => {
     expect(
       within(dialog).queryByText(/select at least one permission scope\./i),
     ).not.toBeInTheDocument();
+  });
+
+  it('exposes distinct copy button labels, announces copy status and errors, opens DetailPopovers, and announces filtered counts', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    // 1. No hover-only title attributes on non-focusable table cells (descriptions or timestamps).
+    const table = screen.getByRole('table');
+    expect(table.querySelectorAll('div[title], span[title], code[title], p[title]')).toHaveLength(
+      0,
+    );
+
+    // 2. Description and Last Used DetailPopovers open on activation and close on Escape returning focus.
+    const descTrigger = within(table).getByRole('button', {
+      name: /nightly orchestrator triggering approved de-identification runs/i,
+    });
+    descTrigger.focus();
+    await user.keyboard('{Enter}');
+    const descDialog = await screen.findByRole('dialog', {
+      name: /full description for airflow-nightly-sync/i,
+    });
+    expect(descDialog).toHaveTextContent(
+      /nightly orchestrator triggering approved de-identification runs/i,
+    );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /full description for airflow-nightly-sync/i }),
+    ).not.toBeInTheDocument();
+    expect(descTrigger).toHaveFocus();
+
+    const airflowRow = screen.getByText('airflow-nightly-sync').closest('tr');
+    expect(airflowRow).not.toBeNull();
+    const lastUsedButtons = within(airflowRow!).getAllByRole('button');
+    const lastUsedTrigger = lastUsedButtons.find(
+      (btn) => btn.hasAttribute('aria-expanded') && btn !== descTrigger,
+    );
+    expect(lastUsedTrigger).toBeDefined();
+    lastUsedTrigger!.focus();
+    await user.keyboard('{Enter}');
+    const lastUsedDialog = await screen.findByRole('dialog', {
+      name: /exact last-used timestamp for airflow-nightly-sync/i,
+    });
+    expect(lastUsedDialog).toHaveTextContent(/last used/i);
+    await user.keyboard('{Escape}');
+    expect(lastUsedTrigger).toHaveFocus();
+
+    // 3. Filtering announces updated application counts via LiveAnnouncerProvider.
+    const statusSelect = screen.getByLabelText(/filter by status/i);
+    await user.selectOptions(statusSelect, 'revoked');
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        /showing 1 of 3 applications\./i,
+      );
+    });
+
+    await user.selectOptions(statusSelect, 'all');
+    const searchInput = screen.getByLabelText(/search application name or client id/i);
+    await user.type(searchInput, 'nonexistent-app-xyz');
+    await waitFor(
+      () => {
+        expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+          /no oauth2 applications match the current filters\./i,
+        );
+      },
+      { timeout: 2000 },
+    );
+    await user.clear(searchInput);
+
+    // 4. One-time credential reveal banner exposes three distinct CopyButton aria-labels with live feedback.
+    await user.click(screen.getByRole('button', { name: /rotate secret.*github-actions-deploy/i }));
+    const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+    await user.click(within(rotateDialog).getByRole('button', { name: /^rotate secret$/i }));
+
+    const banner = await screen.findByRole('region', { name: /one-time client secret reveal/i });
+    const copyClientIdBtn = within(banner).getByRole('button', { name: 'Copy Client ID' });
+    const copyClientSecretBtn = within(banner).getByRole('button', { name: 'Copy Client Secret' });
+    const copyCurlBtn = within(banner).getByRole('button', { name: 'Copy curl command' });
+
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      await user.click(copyClientIdBtn);
+      await waitFor(() => {
+        expect(copyClientIdBtn).toHaveAccessibleName('Copied Client ID');
+      });
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent('Copied Client ID');
+
+      await user.click(copyClientSecretBtn);
+      await waitFor(() => {
+        expect(copyClientSecretBtn).toHaveAccessibleName('Copied Client Secret');
+      });
+
+      await user.click(copyCurlBtn);
+      await waitFor(() => {
+        expect(copyCurlBtn).toHaveAccessibleName('Copied curl command');
+      });
+
+      // Clipboard rejection surfaces a role="alert" error inside the credential banner.
+      Object.defineProperty(navigator, 'clipboard', {
+        value: { writeText: vi.fn().mockRejectedValue(new Error('Clipboard blocked')) },
+        configurable: true,
+      });
+      Object.defineProperty(document, 'execCommand', {
+        value: vi.fn().mockReturnValue(false),
+        configurable: true,
+      });
+
+      await user.click(copyClientIdBtn);
+      const alert = await within(banner).findByRole('alert');
+      expect(alert).toHaveTextContent(/unable to copy client id automatically/i);
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
   });
 });

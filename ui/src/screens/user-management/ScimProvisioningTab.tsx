@@ -1,15 +1,5 @@
 import { useRef, useState } from 'react';
-import {
-  Check,
-  Copy,
-  KeyRound,
-  LinkHorizontal,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash,
-  Users,
-} from 'lucide-react';
+import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateScimToken,
@@ -21,6 +11,7 @@ import {
   useUpdateScimGroupMapping,
 } from '../../api/hooks';
 import type { CreateScimTokenResponse, ScimGroupSummary, ScimTokenSummary } from '../../api/types';
+import { CopyButton } from '../../components/CopyButton';
 import {
   ActionButton,
   FormField,
@@ -36,7 +27,6 @@ import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { formatRowActionLabel } from '../../lib/format';
-import { useCopyFeedback } from '../../lib/useCopyFeedback';
 
 interface SectionFeedback {
   tone: 'success' | 'error';
@@ -89,30 +79,6 @@ export function ScimProvisioningTab() {
   const tokenStatusRef = useRef<HTMLDivElement | null>(null);
   const groupsHeadingRef = useRef<HTMLHeadingElement | null>(null);
 
-  const { copiedKey, copy: copyToClipboard } = useCopyFeedback<'base-url' | 'revealed-token'>({
-    allowExecCommandFallback: true,
-    onSuccess: (_value, key) => {
-      if (key === 'base-url') {
-        setEndpointFeedback({ tone: 'success', text: 'SCIM Base URL copied to clipboard.' });
-      } else if (key === 'revealed-token') {
-        setTokenFeedback({ tone: 'success', text: 'SCIM bearer token copied to clipboard.' });
-      }
-    },
-    onError: (_err, key) => {
-      if (key === 'base-url') {
-        setEndpointFeedback({
-          tone: 'error',
-          text: 'Unable to copy SCIM Base URL automatically. Select the URL field and copy it manually.',
-        });
-      } else if (key === 'revealed-token') {
-        setTokenFeedback({
-          tone: 'error',
-          text: 'Unable to copy SCIM bearer token automatically. Select the token and copy it manually.',
-        });
-      }
-    },
-  });
-
   const baseUrl = getScimBaseUrl();
   const tokens: ScimTokenSummary[] = tokensQuery.data ?? [];
   const groups: ScimGroupSummary[] = groupsQuery.data ?? [];
@@ -126,14 +92,6 @@ export function ScimProvisioningTab() {
     if (!nextOpen) {
       setTokenName('');
     }
-  };
-
-  const handleCopyBaseUrl = () => {
-    void copyToClipboard(baseUrl, 'base-url');
-  };
-
-  const handleCopyRevealedToken = (secret: string) => {
-    void copyToClipboard(secret, 'revealed-token');
   };
 
   const handleCreateToken = (e: React.FormEvent) => {
@@ -258,25 +216,23 @@ export function ScimProvisioningTab() {
               className="w-full rounded-lg bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900"
             />
           </div>
-          <OutlinedButton
+          <CopyButton
             ref={copyBaseUrlBtnRef}
-            type="button"
-            size="sm"
-            onClick={handleCopyBaseUrl}
-            className="inline-flex items-center gap-1.5 shrink-0 h-9"
-          >
-            {copiedKey === 'base-url' ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                Copy URL
-              </>
-            )}
-          </OutlinedButton>
+            value={baseUrl}
+            itemLabel="URL for SCIM 2.0 endpoint"
+            label="Copy URL"
+            announceError={false}
+            onSuccess={() =>
+              setEndpointFeedback({ tone: 'success', text: 'SCIM Base URL copied to clipboard.' })
+            }
+            onError={() =>
+              setEndpointFeedback({
+                tone: 'error',
+                text: 'Unable to copy SCIM Base URL automatically. Select the URL field and copy it manually.',
+              })
+            }
+            className="shrink-0 h-9"
+          />
         </div>
 
         <LiveStatusRegion
@@ -414,22 +370,26 @@ export function ScimProvisioningTab() {
                     <code className="flex-1 rounded-lg border border-emerald-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all">
                       {revealedToken.bearer_token}
                     </code>
-                    <ActionButton
-                      type="button"
-                      tone="primary"
-                      size="sm"
-                      icon={
-                        copiedKey === 'revealed-token' ? (
-                          <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                        ) : (
-                          <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                        )
+                    <CopyButton
+                      variant="primary"
+                      value={revealedToken.bearer_token}
+                      itemLabel="token for SCIM provisioning"
+                      label="Copy Token"
+                      announceError={false}
+                      onSuccess={() =>
+                        setTokenFeedback({
+                          tone: 'success',
+                          text: 'SCIM bearer token copied to clipboard.',
+                        })
                       }
-                      onClick={() => handleCopyRevealedToken(revealedToken.bearer_token)}
+                      onError={() =>
+                        setTokenFeedback({
+                          tone: 'error',
+                          text: 'Unable to copy SCIM bearer token automatically. Select the token and copy it manually.',
+                        })
+                      }
                       className="shrink-0 whitespace-nowrap"
-                    >
-                      {copiedKey === 'revealed-token' ? 'Copied' : 'Copy Token'}
-                    </ActionButton>
+                    />
                   </div>
                 )}
               </LiveStatusRegion>
