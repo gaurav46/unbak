@@ -398,13 +398,43 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     const violations = await lintLiveRegionRules(`
       import { LoadingStatus } from './LiveStatusRegion';
 
-      export function BadLoading({ loading }: { loading: boolean }) {
-        return <div>{loading && <LoadingStatus>Loading…</LoadingStatus>}</div>;
+      export function BadLoading() {
+        return <div><LoadingStatus>Loading…</LoadingStatus></div>;
       }
     `);
 
     expect(violations).toHaveLength(1);
     expect(violations[0]?.message).toContain('active={...}');
+  });
+
+  it('rejects conditionally mounted <LoadingStatus> inside && or ternary branches outside Suspense fallbacks', async () => {
+    const violations = await lintLiveRegionRules(`
+      import { LoadingStatus } from './LiveStatusRegion';
+
+      export function BadConditionalLoading({
+        loading,
+        hasError,
+      }: {
+        loading: boolean;
+        hasError: boolean;
+      }) {
+        return (
+          <div>
+            {loading && <LoadingStatus active={loading}>Loading…</LoadingStatus>}
+            {hasError ? (
+              <LoadingStatus active={false}>Loading…</LoadingStatus>
+            ) : (
+              <LoadingStatus active={loading}>Loading…</LoadingStatus>
+            )}
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('Do not conditionally mount <LoadingStatus>');
+    }
   });
 
   it('allows persistent role="status", actionSlot siblings, <LoadingStatus active={...}>, Suspense fallbacks, and approved fallback files', async () => {

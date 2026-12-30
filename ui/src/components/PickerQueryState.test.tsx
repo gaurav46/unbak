@@ -426,6 +426,146 @@ describe('QueryBackedSelect', () => {
     expect(document.activeElement).not.toBe(document.getElementById('main-content'));
     expect(document.activeElement).not.toBe(document.body);
   });
+
+  it('preserves the same persistent role="status" DOM node across error-with-fallback, loading, and ready transitions', () => {
+    const { rerender } = render(
+      <div>
+        <label htmlFor="fallback-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="fallback-secret-select"
+          isLoading={false}
+          error={new Error('Key service down')}
+          errorTitle="Could not load signing secrets"
+          loadingLabel="Loading signing secrets…"
+          fallbackContent={
+            <input id="fallback-secret-select" type="text" defaultValue="sec-existing" />
+          }
+        >
+          <option value="">None</option>
+          <option value="sec-1">prod-hmac (v1)</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    const statusNode = screen.getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
+    expect(screen.getByRole('alert')).toHaveTextContent('Could not load signing secrets');
+
+    // Retry from error-with-fallback into loading: status node must stay mounted in place.
+    rerender(
+      <div>
+        <label htmlFor="fallback-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="fallback-secret-select"
+          isLoading
+          loadingLabel="Loading signing secrets…"
+          fallbackContent={
+            <input id="fallback-secret-select" type="text" defaultValue="sec-existing" />
+          }
+        >
+          <option value="">None</option>
+          <option value="sec-1">prod-hmac (v1)</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).not.toHaveClass('sr-only');
+    expect(statusNode).toHaveTextContent('Loading signing secrets…');
+    expect(screen.getByLabelText('Signing secret').tagName).toBe('SELECT');
+
+    // Ready state: status node stays mounted and returns to idle sr-only.
+    rerender(
+      <div>
+        <label htmlFor="fallback-secret-select">Signing secret</label>
+        <QueryBackedSelect
+          id="fallback-secret-select"
+          isLoading={false}
+          loadingLabel="Loading signing secrets…"
+          value="sec-1"
+          onChange={vi.fn()}
+        >
+          <option value="">None</option>
+          <option value="sec-1">prod-hmac (v1)</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
+    expect(screen.getByLabelText('Signing secret')).toBeEnabled();
+  });
+
+  it('preserves the same persistent role="status" DOM node across empty-with-content, loading, and ready transitions', () => {
+    const { rerender } = render(
+      <div>
+        <label htmlFor="empty-pipeline-select">Pipeline</label>
+        <QueryBackedSelect
+          id="empty-pipeline-select"
+          isLoading={false}
+          isEmpty
+          loadingLabel="Loading pipelines…"
+          emptyContent={<p>No pipelines configured yet.</p>}
+        >
+          <option value="">None</option>
+          <option value="pipe-1">nightly-sync</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    const statusNode = screen.getByRole('status');
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
+    expect(screen.getByText('No pipelines configured yet.')).toBeInTheDocument();
+
+    // Reload from empty state into loading: status node must stay mounted in place.
+    rerender(
+      <div>
+        <label htmlFor="empty-pipeline-select">Pipeline</label>
+        <QueryBackedSelect
+          id="empty-pipeline-select"
+          isLoading
+          isEmpty
+          loadingLabel="Loading pipelines…"
+          emptyContent={<p>No pipelines configured yet.</p>}
+        >
+          <option value="">None</option>
+          <option value="pipe-1">nightly-sync</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).not.toHaveClass('sr-only');
+    expect(statusNode).toHaveTextContent('Loading pipelines…');
+    expect(screen.getByLabelText('Pipeline').tagName).toBe('SELECT');
+
+    // Ready state: status node stays mounted and returns to idle sr-only.
+    rerender(
+      <div>
+        <label htmlFor="empty-pipeline-select">Pipeline</label>
+        <QueryBackedSelect
+          id="empty-pipeline-select"
+          isLoading={false}
+          isEmpty={false}
+          loadingLabel="Loading pipelines…"
+          emptyContent={<p>No pipelines configured yet.</p>}
+          value="pipe-1"
+          onChange={vi.fn()}
+        >
+          <option value="">None</option>
+          <option value="pipe-1">nightly-sync</option>
+        </QueryBackedSelect>
+      </div>,
+    );
+
+    expect(screen.getByRole('status')).toBe(statusNode);
+    expect(statusNode).toBeEmptyDOMElement();
+    expect(statusNode).toHaveClass('sr-only');
+    expect(screen.getByLabelText('Pipeline')).toBeEnabled();
+  });
 });
 
 describe('usePickerQueryStatus', () => {
