@@ -50,12 +50,32 @@ describe('WorkerZoneSelector', () => {
     // Switch to custom zone and test validation + valid normalization.
     await user.selectOptions(select, '__custom__');
     const customInput = screen.getByTestId('worker-zone-custom-input');
+    expect(screen.getByLabelText('Worker Zone (optional) custom name')).toBe(customInput);
+
     await user.clear(customInput);
     await user.type(customInput, '-bad_zone');
-    expect(screen.getByText(/use lowercase letters, digits, and hyphens/i)).toBeInTheDocument();
+    const errorMessage = screen.getByText(/use lowercase letters, digits, and hyphens/i);
+    expect(errorMessage).toBeInTheDocument();
+
+    // Custom input is marked invalid and linked to its polite FieldError live region.
+    expect(customInput).toHaveAttribute('aria-invalid', 'true');
+    const customDescribedBy = customInput.getAttribute('aria-describedby');
+    expect(customDescribedBy).toBeTruthy();
+    const errorContainer = document.getElementById(customDescribedBy!);
+    expect(errorContainer).toHaveAttribute('aria-live', 'polite');
+    expect(errorContainer).toHaveTextContent(/use lowercase letters, digits, and hyphens/i);
+
+    // Primary Select remains valid and carries only the zone hint.
+    expect(select).not.toHaveAttribute('aria-invalid');
+    const selectDescribedBy = select.getAttribute('aria-describedby');
+    expect(selectDescribedBy).toBeTruthy();
+    expect(document.getElementById(selectDescribedBy!)).toHaveTextContent(
+      /leave as default \(unzoned\)/i,
+    );
 
     await user.clear(customInput);
     await user.type(customInput, 'AP-South-1');
+    expect(customInput).not.toHaveAttribute('aria-invalid');
     expect(onChange).toHaveBeenLastCalledWith('ap-south-1');
   });
 });

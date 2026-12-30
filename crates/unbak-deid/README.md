@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 20 de-identification techniques:
+Arrow `RecordBatch`es with 21 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -159,6 +159,13 @@ Arrow `RecordBatch`es with 20 de-identification techniques:
     scalar leaves (honoring `preserve_nulls`), supporting both unkeyed counter-mode `HMAC-SHA256`
     CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256` (`DOMAIN_RANDOM_BOOLEAN`
     / `DOMAIN_RANDOM_BOOLEAN_REF`, optionally seeded by `consistent_with`).
+21. **Element-Wise Array Mapping** (`array_map.rs`): executes `ColumnRule::ArrayMap` over 1D
+    `LogicalType::List` / Arrow `ListArray` columns by flattening the contiguous child values
+    array, broadcasting row-level entity/consistency helper columns to element alignment under
+    `ByteBudget`, applying the configured single-pass `element_rule` (honoring
+    `preserve_null_elements` and `on_element_error` via `ParseErrorFallback`), and reconstructing
+    the output `ListArray` while preserving list offsets, row `NULL`s, empty arrays, and optional
+    element `NULL`s.
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across

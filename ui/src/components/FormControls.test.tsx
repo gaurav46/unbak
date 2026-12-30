@@ -1,5 +1,5 @@
 import { createRef, useState } from 'react';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Play, Search } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -10,6 +10,8 @@ import {
   Checkbox,
   CheckboxGroup,
   ClearableTextInput,
+  CompactPillButton,
+  CopyButton,
   FieldError,
   FormErrorSummary,
   FormField,
@@ -1718,5 +1720,152 @@ describe('FormControls', () => {
     expect(screen.getByTestId('live-announcer')).toHaveTextContent(
       'Moved Gamma to position 1 of 3',
     );
+  });
+
+  it('wraps Checkbox in a 24x24px clickable label when minTargetSize is enabled without leaking props', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+
+    const { rerender } = render(
+      <Checkbox
+        minTargetSize
+        aria-label="Select pipeline claims-nightly"
+        checked={false}
+        onChange={onChange}
+        wrapperClassName="-mt-0.5"
+        title="Select row"
+      />,
+    );
+
+    const checkbox = screen.getByRole('checkbox', { name: 'Select pipeline claims-nightly' });
+    const wrapper = checkbox.closest('label');
+    expect(wrapper).not.toBeNull();
+    expect(wrapper).toHaveClass(
+      'inline-flex',
+      'min-h-6',
+      'min-w-6',
+      'items-center',
+      'justify-center',
+      'cursor-pointer',
+      '-mt-0.5',
+    );
+    expect(wrapper).toHaveAttribute('title', 'Select row');
+    expect(checkbox).toHaveClass('h-4', 'w-4', 'focus-ring-visible');
+    expect(checkbox).not.toHaveAttribute('minTargetSize');
+    expect(checkbox).not.toHaveAttribute('wrapperClassName');
+
+    // Clicking the outer 24x24 label toggles the nested checkbox.
+    await user.click(wrapper!);
+    expect(onChange).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <CheckboxGroup legend="Pipelines" error="Select at least one pipeline." errorId="pipe-err">
+        <Checkbox
+          minTargetSize
+          aria-label="Select pipeline claims-nightly"
+          checked={false}
+          onChange={onChange}
+          disabled
+          title="Operator role required"
+        />
+      </CheckboxGroup>,
+    );
+    const disabledCheckbox = screen.getByRole('checkbox', {
+      name: 'Select pipeline claims-nightly',
+    });
+    expect(disabledCheckbox).toBeDisabled();
+    expect(disabledCheckbox.closest('label')).toHaveClass('cursor-not-allowed');
+    expect(disabledCheckbox).not.toHaveAttribute('aria-invalid');
+  });
+
+  it('renders CompactPillButton with 24x24px minimum target floor and tone/shape presets', async () => {
+    const user = userEvent.setup();
+    const onClick = vi.fn();
+
+    const { rerender } = render(
+      <CompactPillButton tone="ghost" shape="pill" onClick={onClick}>
+        Catalog
+      </CompactPillButton>,
+    );
+
+    const btn = screen.getByRole('button', { name: 'Catalog' });
+    expect(btn).toHaveAttribute('type', 'button');
+    expect(btn).toHaveClass('min-h-6', 'min-w-6', 'rounded-full', 'focus-ring-visible');
+    await user.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <CompactPillButton
+        tone="soft-primary"
+        shape="rounded"
+        aria-label="View 2 pipelines using prod-pg"
+        onClick={onClick}
+      >
+        2 pipelines
+      </CompactPillButton>,
+    );
+
+    const badgeBtn = screen.getByRole('button', { name: 'View 2 pipelines using prod-pg' });
+    expect(badgeBtn).toHaveClass(
+      'min-h-6',
+      'min-w-6',
+      'rounded-md',
+      'bg-indigo-50',
+      'text-indigo-700',
+    );
+  });
+
+  it('renders CopyButton with 24x24px minimum target floor, clipboard feedback, and live announcements', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+    const onStatusChange = vi.fn();
+
+    render(
+      <LiveAnnouncerProvider>
+        <CopyButton
+          value="GRANT SELECT ON ALL TABLES IN SCHEMA public TO unbak_ro;"
+          itemLabel="SQL grants"
+          surface="subtle"
+          onStatusChange={onStatusChange}
+        />
+      </LiveAnnouncerProvider>,
+    );
+
+    const copyBtn = screen.getByRole('button', { name: 'Copy SQL grants' });
+    expect(copyBtn).toHaveAttribute('type', 'button');
+    expect(copyBtn).toHaveClass('min-h-6', 'min-w-6', 'border-outline', 'focus-ring-visible');
+    expect(copyBtn).toHaveTextContent('Copy');
+
+    await user.click(copyBtn);
+    expect(writeText).toHaveBeenCalledWith(
+      'GRANT SELECT ON ALL TABLES IN SCHEMA public TO unbak_ro;',
+    );
+    await waitFor(() => {
+      expect(copyBtn).toHaveTextContent('Copied');
+    });
+    expect(copyBtn).toHaveAttribute('aria-label', 'Copied SQL grants');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('Copied SQL grants');
+    expect(onStatusChange).toHaveBeenCalledWith('copied');
+
+    // Simulate clipboard failure (both navigator.clipboard and execCommand unavailable).
+    writeText.mockRejectedValueOnce(new Error('Clipboard blocked'));
+    const execSpy = vi.fn().mockReturnValue(false);
+    Object.defineProperty(document, 'execCommand', {
+      value: execSpy,
+      configurable: true,
+    });
+
+    await user.click(copyBtn);
+    await waitFor(() => {
+      expect(copyBtn).toHaveTextContent('Copy failed');
+    });
+    expect(copyBtn).toHaveAttribute('aria-label', 'Failed to copy SQL grants');
+    expect(copyBtn).toHaveClass('border-rose-600', 'bg-rose-50', 'text-rose-700');
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent('Failed to copy SQL grants');
+    expect(onStatusChange).toHaveBeenCalledWith('failed');
   });
 });

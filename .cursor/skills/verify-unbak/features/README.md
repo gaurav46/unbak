@@ -12,9 +12,9 @@ Before driving any feature:
 
 ## Driving Conventions
 
-- **Web UI (Playwright):** Target accessible roles (`getByRole`), form labels (`getByLabel`), headings, and route paths (`/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/alerts`, `/security`, `/system`, `/account`). Avoid fragile pixel coordinates or utility CSS classes. Wait until `Loading screen…` is gone before asserting lazy-loaded screen content.
+- **Web UI (Playwright):** Target accessible roles (`getByRole`), form labels (`getByLabel`), headings, and route paths (`/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/usage`, `/keys`, `/users`, `/alerts`, `/security`, `/system`, `/account`). Public paths include `/auth/oidc/callback`. Avoid fragile pixel coordinates or utility CSS classes. Wait until the lazy-load status is gone (`Loading ${screen label}…` such as `Loading Data Usage…`, or the generic `Loading screen…`) before asserting lazy-loaded screen content.
 - **Control-Plane API (`curl`/`jq`):** Authenticate via `POST /api/auth/login` reading passwords from `$ADMIN_PW_FILE` or `$APPROVER_PW_FILE` (never inline secrets in shell history). Pass `Authorization: Bearer ${TOKEN}` and assert HTTP status + JSON fields with `jq -e`.
-- **CLI (`unbak`):** Always pass `--json` when capturing machine-verifiable proof artifacts (`schema_version = "1"`). Remember that `catalog`, `plan`, and `run` require `--demo` in standalone mode, while `verify`, `openapi`, and `lake views` run without `--demo`.
+- **CLI (`unbak`):** Always pass `--json` when capturing machine-verifiable proof artifacts (`schema_version = "1"`). Remember that `catalog`, `plan`, and `run` require `--demo` in standalone mode, while `verify`, `openapi`, and `lake views` run without `--demo`. Remote commands (`auth`, `connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, `system`) talk to a live `unbak-server` via `--server` / `UNBAK_SERVER_URL` and `UNBAK_TOKEN` or `unbak auth login`.
 
 ## Proof and Skip Reporting
 
@@ -40,4 +40,5 @@ Every feature file in this directory follows the same structure:
 | Deny-by-Default Policies & Four-Eyes Approvals | Web UI, REST API | `live` + `mock` (seeded v2/v3 queue) | [policies-and-four-eyes-approvals.md](policies-and-four-eyes-approvals.md) |
 | Transform Presets | Web UI, REST API | `live` (built-in presets) | [transform-presets.md](transform-presets.md) |
 | Pipelines & Runs | Web UI, REST API | `live` (empty until a pipeline exists) + `mock` | [pipelines-and-runs.md](pipelines-and-runs.md) |
-| Offline CLI: Plan, Run, Verify & OpenAPI | CLI (`unbak`) | `live` or standalone binary | [cli-plan-run-verify.md](cli-plan-run-verify.md) |
+| Data Usage | Web UI, REST API | `live` (empty until committed runs) | [data-usage.md](data-usage.md) |
+| Offline and remote CLI: Plan, Run, Verify, OpenAPI & System | CLI (`unbak`) | `live` or standalone binary | [cli-plan-run-verify.md](cli-plan-run-verify.md) |

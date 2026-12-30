@@ -74,70 +74,70 @@ export function WorkerZoneSelector({
 
   return (
     <div className="space-y-2" data-testid={`${testIdPrefix}-selector`}>
-      <FormField
-        id={id}
-        label={label}
-        hint={hint}
-        error={customMode && !customValidation.ok ? customValidation.error : null}
-        errorLive="polite"
-      >
+      <FormField id={id} label={label} hint={hint} error={null}>
         {(controlProps) => (
-          <div className="space-y-2">
-            <Select
-              {...controlProps}
-              data-testid={`${testIdPrefix}-select`}
-              value={selectValue}
-              disabled={disabled}
-              onChange={(e) => {
-                const next = e.target.value;
-                if (next === CUSTOM_ZONE_OPTION) {
-                  setCustomMode(true);
-                  setCustomDraft(normalizedValue ?? '');
-                  return;
-                }
-                setCustomMode(false);
-                setCustomDraft(next);
-                onChange(next ? next : null);
-              }}
-              className="w-full"
-            >
-              <option value="">
-                Default (Unzoned)
-                {workersLoaded ? ` (${countOnlineWorkersInZone(workers, null)} online)` : ''}
+          <Select
+            {...controlProps}
+            data-testid={`${testIdPrefix}-select`}
+            value={selectValue}
+            disabled={disabled}
+            onChange={(e) => {
+              const next = e.target.value;
+              if (next === CUSTOM_ZONE_OPTION) {
+                setCustomMode(true);
+                setCustomDraft(normalizedValue ?? '');
+                return;
+              }
+              setCustomMode(false);
+              setCustomDraft(next);
+              onChange(next ? next : null);
+            }}
+            className="w-full"
+          >
+            <option value="">
+              Default (Unzoned)
+              {workersLoaded ? ` (${countOnlineWorkersInZone(workers, null)} online)` : ''}
+            </option>
+            {zoneOptions.map((zone) => (
+              <option key={zone} value={zone}>
+                {zone}
+                {workersLoaded ? ` (${countOnlineWorkersInZone(workers, zone)} online)` : ''}
               </option>
-              {zoneOptions.map((zone) => (
-                <option key={zone} value={zone}>
-                  {zone}
-                  {workersLoaded ? ` (${countOnlineWorkersInZone(workers, zone)} online)` : ''}
-                </option>
-              ))}
-              <option value={CUSTOM_ZONE_OPTION}>Custom zone…</option>
-            </Select>
-
-            {customMode && (
-              <TextInput
-                type="text"
-                data-testid={`${testIdPrefix}-custom-input`}
-                aria-label={`${label} custom name`}
-                value={customDraft}
-                disabled={disabled}
-                placeholder="e.g. us-east-vpc"
-                onChange={(e) => {
-                  const raw = e.target.value;
-                  setCustomDraft(raw);
-                  const validated = validateWorkerZone(raw);
-                  if (validated.ok) {
-                    onChange(validated.value);
-                  }
-                }}
-                className={`w-full font-mono text-xs ${
-                  customValidation.ok ? '' : 'border-rose-600'
-                }`}
-              />
-            )}
-          </div>
+            ))}
+            <option value={CUSTOM_ZONE_OPTION}>Custom zone…</option>
+          </Select>
         )}
       </FormField>
+
+      {customMode && (
+        <FormField
+          id={id ? `${id}-custom` : undefined}
+          srOnlyLabel
+          label={`${label} custom name`}
+          error={!customValidation.ok ? customValidation.error : null}
+          errorLive="polite"
+        >
+          {(controlProps) => (
+            <TextInput
+              {...controlProps}
+              type="text"
+              data-testid={`${testIdPrefix}-custom-input`}
+              value={customDraft}
+              disabled={disabled}
+              placeholder="e.g. us-east-vpc"
+              onChange={(e) => {
+                const raw = e.target.value;
+                setCustomDraft(raw);
+                const validated = validateWorkerZone(raw);
+                if (validated.ok) {
+                  onChange(validated.value);
+                }
+              }}
+              className="w-full font-mono text-xs"
+            />
+          )}
+        </FormField>
+      )}
 
       <div
         role="status"
