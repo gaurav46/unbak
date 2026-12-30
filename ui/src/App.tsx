@@ -337,7 +337,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     if (publicRoute?.kind === 'oidc-callback') {
       return (
         <ErrorBoundary
-          key={`oidc-callback:${publicRoute.code ?? ''}:${publicRoute.error ?? ''}`}
+          key={`oidc-callback:${publicRoute.code ?? ''}:${publicRoute.errorCode ?? ''}:${publicRoute.error ?? ''}`}
           fullScreen
           title="Unable to complete Single Sign-On."
           description="This screen could not be loaded. Click Try again to retry."
@@ -349,6 +349,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
             <OidcCallbackScreen
               code={publicRoute.code}
               returnTo={publicRoute.returnTo}
+              errorCode={publicRoute.errorCode}
               error={publicRoute.error}
               onBackToSignIn={handleBackToSignIn}
               onExchanged={handleInviteActivated}

@@ -1,12 +1,16 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { SessionProvider } from '../context/SessionContext';
+import { ThemeProvider } from '../context/ThemeContext';
 import { parsePublicAuthRoute } from '../lib/router';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
+import { OidcCallbackScreen } from './OidcCallbackScreen';
 
 const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
 const OIDC_EXCHANGE_URL = `${API_BASE}/auth/oidc/exchange`;
@@ -17,19 +21,33 @@ describe('OIDC SSO frontend flows', () => {
     window.history.replaceState(null, '', '/');
   });
 
-  it('parses /auth/oidc/callback public route with code, return_to, and error query params', () => {
+  it('parses /auth/oidc/callback public route with code, return_to, error_code, and error query params', () => {
     expect(
       parsePublicAuthRoute('/auth/oidc/callback', '?code=one-time-code&return_to=%2Fpipelines'),
     ).toEqual({
       kind: 'oidc-callback',
       code: 'one-time-code',
       returnTo: '/pipelines',
+      errorCode: null,
+      error: null,
+    });
+    expect(
+      parsePublicAuthRoute(
+        '/auth/oidc/callback',
+        '?error_code=session_expired&return_to=%2Fpolicies',
+      ),
+    ).toEqual({
+      kind: 'oidc-callback',
+      code: null,
+      returnTo: '/policies',
+      errorCode: 'session_expired',
       error: null,
     });
     expect(parsePublicAuthRoute('/auth/oidc/callback', '?error=access_denied')).toEqual({
       kind: 'oidc-callback',
       code: null,
       returnTo: null,
+      errorCode: null,
       error: 'access_denied',
     });
   });
@@ -136,10 +154,145 @@ describe('OIDC SSO frontend flows', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/unable to complete sso sign-in/i);
     expect(alert).toHaveTextContent(/invalid or expired oidc exchange code/i);
+    expect(screen.getByRole('button', { name: /try sso again/i })).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /back to sign in/i }));
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/');
+  });
+
+  it.each([
+    {
+      errorCode: 'consent_canceled',
+      expectedText: /canceled before your identity provider granted access/i,
+      retryable: true,
+    },
+    {
+      errorCode: 'session_expired',
+      expectedText: /session expired before your identity provider responded/i,
+      retryable: true,
+    },
+    {
+      errorCode: 'rate_limited',
+      expectedText: /too many single sign-on attempts are in progress/i,
+      retryable: true,
+    },
+    {
+      errorCode: 'provider_error',
+      expectedText: /could not verify your sign-in with the identity provider/i,
+      retryable: true,
+    },
+    {
+      errorCode: 'sso_disabled',
+      expectedText: /single sign-on is not enabled for this workspace/i,
+      retryable: false,
+    },
+    {
+      errorCode: 'account_disabled',
+      expectedText: /currently disabled and cannot sign in with sso/i,
+      retryable: false,
+    },
+    {
+      errorCode: 'role_mapping_missing',
+      expectedText: /groups do not match any configured unbak workspace role/i,
+      retryable: false,
+    },
+  ])(
+    'maps typed error_code=$errorCode to vetted copy, scrubs history, and shows expected recovery actions',
+    async ({ errorCode, expectedText, retryable }) => {
+      window.history.replaceState(
+        null,
+        '',
+        `/auth/oidc/callback?error_code=${errorCode}&return_to=%2Fpipelines`,
+      );
+      render(<App />);
+
+      const alert = await screen.findByRole('alert');
+      expect(alert).toHaveTextContent(/unable to complete sso sign-in/i);
+      expect(alert).toHaveTextContent(expectedText);
+
+      // Query parameters must be scrubbed from browser history on mount.
+      await waitFor(() => {
+        expect(window.location.pathname).toBe('/auth/oidc/callback');
+        expect(window.location.search).toBe('');
+      });
+
+      const backButton = screen.getByRole('button', { name: /back to sign in/i });
+      expect(backButton).toBeInTheDocument();
+      if (retryable) {
+        expect(screen.getByRole('button', { name: /try sso again/i })).toBeInTheDocument();
+      } else {
+        expect(screen.queryByRole('button', { name: /try sso again/i })).not.toBeInTheDocument();
+      }
+    },
+  );
+
+  it('ignores arbitrary injected query text and renders generic vetted fallback copy', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      '/auth/oidc/callback?error_code=Visit+phishing.example+to+reset+password&error=Injected+text',
+    );
+    render(<App />);
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/single sign-on could not be completed/i);
+    expect(alert).not.toHaveTextContent(/phishing\.example/i);
+    expect(alert).not.toHaveTextContent(/injected text/i);
+    expect(window.location.search).toBe('');
+    expect(screen.getByRole('button', { name: /try sso again/i })).toBeInTheDocument();
+  });
+
+  it('preserves validated return_to when retrying SSO and drops unsafe return_to values', async () => {
+    const user = userEvent.setup();
+    const onRetrySso = vi.fn();
+    const onBackToSignIn = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <SessionProvider>
+            <OidcCallbackScreen
+              code={null}
+              returnTo="/pipelines?runId=42"
+              errorCode="session_expired"
+              error={null}
+              onBackToSignIn={onBackToSignIn}
+              onRetrySso={onRetrySso}
+            />
+          </SessionProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /try sso again/i }));
+    expect(onRetrySso).toHaveBeenCalledWith(
+      `${API_BASE}/auth/oidc/authorize?return_to=%2Fpipelines%3FrunId%3D42`,
+    );
+
+    onRetrySso.mockClear();
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ThemeProvider>
+          <SessionProvider>
+            <OidcCallbackScreen
+              code={null}
+              returnTo="//evil.example/steal"
+              errorCode="session_expired"
+              error={null}
+              onBackToSignIn={onBackToSignIn}
+              onRetrySso={onRetrySso}
+            />
+          </SessionProvider>
+        </ThemeProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /try sso again/i }));
+    expect(onRetrySso).toHaveBeenCalledWith(`${API_BASE}/auth/oidc/authorize`);
   });
 
   it('renders read-only Single Sign-On summary card in Users & Access for users:manage admins', async () => {
