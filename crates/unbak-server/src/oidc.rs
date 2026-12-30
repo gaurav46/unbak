@@ -695,13 +695,6 @@ impl OidcRuntime {
 
         let groups = extract_groups_claim(&claims, &self.config.groups_claim);
         let mapped_roles = self.config.resolve_roles_for_groups(&groups);
-        if mapped_roles.is_empty() {
-            return Err(OidcCallbackFailure {
-                code: OidcErrorCode::RoleMappingMissing,
-                detail: "no IdP groups matched any configured unbak RBAC role".to_owned(),
-                return_to,
-            });
-        }
 
         Ok(VerifiedOidcCallback {
             user_upsert: OidcUserUpsert {
@@ -711,6 +704,7 @@ impl OidcRuntime {
                 display_name,
                 email,
                 roles: mapped_roles,
+                idp_groups: groups.clone(),
             },
             groups,
             return_to,

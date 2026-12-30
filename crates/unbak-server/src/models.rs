@@ -469,8 +469,11 @@ pub struct RoleRecord {
     pub built_in: bool,
     /// Granular permissions granted by this role.
     pub permissions: Vec<Permission>,
-    /// Number of user accounts currently assigned this role.
+    /// Number of user accounts currently assigned this role directly.
     pub user_count: u32,
+    /// Number of user groups currently bound to this role.
+    #[serde(default)]
+    pub group_count: u32,
     /// Creation timestamp.
     pub created_at: Timestamp,
     /// Last modification timestamp.
@@ -509,6 +512,142 @@ pub struct DeleteRoleResponse {
     pub role_id: Uuid,
     /// Always `true`.
     pub deleted: bool,
+}
+
+/// Origin of a user's membership in a user group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GroupMembershipSource {
+    /// Added locally by an administrator.
+    Local,
+    /// Synchronized automatically from an OIDC identity provider group claim.
+    Oidc,
+}
+
+/// Compact summary of a user group attached to a [`UserProfile`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserGroupSummary {
+    /// Unique group identifier.
+    pub id: Uuid,
+    /// Canonical lowercase group slug.
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional external OIDC claim bound to this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_claim: Option<String>,
+    /// Assigned RBAC role slugs inherited by group members.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// How this user became a member (`local` or `oidc`).
+    pub source: GroupMembershipSource,
+}
+
+/// Member entry returned inside [`UserGroupRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GroupMemberSummary {
+    /// Member user UUID.
+    pub user_id: Uuid,
+    /// Member login username.
+    pub username: String,
+    /// Member display name.
+    pub display_name: String,
+    /// Whether the member account is currently active.
+    pub active: bool,
+    /// How this member was added (`local` or `oidc`).
+    pub source: GroupMembershipSource,
+    /// Timestamp when the membership was recorded.
+    pub added_at: Timestamp,
+}
+
+/// Named user group with assigned RBAC roles, members, optional OIDC claim binding,
+/// and resolved effective permissions.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UserGroupRecord {
+    /// Unique group identifier.
+    pub id: Uuid,
+    /// Unique lowercase slug (`^[a-z][a-z0-9_-]{1,63}$`).
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional group description.
+    pub description: String,
+    /// Optional OIDC `groups_claim` value bound to this group.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_claim: Option<String>,
+    /// Assigned RBAC role slugs inherited by all members.
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Union of granular permissions granted by `roles`.
+    #[serde(default)]
+    pub effective_permissions: Vec<Permission>,
+    /// Current members of this group.
+    #[serde(default)]
+    pub members: Vec<GroupMemberSummary>,
+    /// Number of members currently in this group.
+    pub member_count: u32,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `POST /api/groups` to create a named user group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateGroupRequest {
+    /// Unique lowercase group slug (`^[a-z][a-z0-9_-]{1,63}$`).
+    pub slug: String,
+    /// Human-readable group display name.
+    pub display_name: String,
+    /// Optional description.
+    #[serde(default)]
+    pub description: String,
+    /// Optional external OIDC group claim binding.
+    #[serde(default)]
+    pub external_claim: Option<String>,
+    /// Optional initial RBAC role slugs (requires `roles:manage` when non-empty).
+    #[serde(default)]
+    pub roles: Vec<String>,
+}
+
+/// Request body for `PATCH /api/groups/{id}` to update group metadata, claim binding, or roles.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpdateGroupRequest {
+    /// Updated display name.
+    pub display_name: Option<String>,
+    /// Updated description.
+    pub description: Option<String>,
+    /// Updated external OIDC claim (pass empty string to clear).
+    #[serde(default)]
+    pub external_claim: Option<String>,
+    /// Replacement assigned RBAC role slugs (requires `roles:manage`).
+    pub roles: Option<Vec<String>>,
+}
+
+/// Request body for `POST /api/groups/{id}/members` to add a user to a group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddGroupMemberRequest {
+    /// User UUID to add to the group.
+    pub user_id: Uuid,
+}
+
+/// Request body for `PUT /api/groups/{id}/roles` to replace a group's assigned RBAC roles.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetGroupRolesRequest {
+    /// Replacement assigned RBAC role slugs.
+    pub roles: Vec<String>,
+}
+
+/// Response returned by `DELETE /api/groups/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DeleteGroupResponse {
+    /// Deleted group ID.
+    pub group_id: Uuid,
+    /// Always `true`.
+    pub deleted: bool,
+    /// Number of active member sessions revoked immediately on deletion.
+    #[serde(default)]
+    pub revoked_sessions: u32,
 }
 
 /// Active storage mode label for the built-in in-memory metadata store.
@@ -769,8 +908,33 @@ pub enum AuthSource {
     Oidc,
 }
 
+/// Provisioning origin of a user account.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningSource {
+    /// Locally created or invited user account.
+    #[default]
+    Local,
+    /// Just-in-time user provisioned via OIDC sign-in.
+    Oidc,
+    /// Directory-provisioned user managed via SCIM 2.0 (`/scim/v2/Users`).
+    Scim,
+}
+
+impl ProvisioningSource {
+    /// Stable lowercase identifier string.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Local => "local",
+            Self::Oidc => "oidc",
+            Self::Scim => "scim",
+        }
+    }
+}
+
 /// Public user profile (never contains password hash or bearer token).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserProfile {
     /// Unique user identifier.
     pub id: Uuid,
@@ -781,9 +945,12 @@ pub struct UserProfile {
     /// Optional contact email address for invitations and self-service password recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub email: Option<String>,
-    /// Assigned RBAC role slugs (built-in or custom).
+    /// Assigned direct RBAC role slugs (built-in or custom).
     pub roles: Vec<String>,
-    /// Server-resolved effective granular permissions (`(role_perms U grants) \ denies`).
+    /// User groups this account belongs to (local and OIDC-synced).
+    #[serde(default)]
+    pub groups: Vec<UserGroupSummary>,
+    /// Server-resolved effective granular permissions (`(direct_role_perms U group_role_perms U grants) \ denies`).
     #[serde(default)]
     pub permissions: Vec<Permission>,
     /// Explicit per-user permission grants or denies.
@@ -800,6 +967,12 @@ pub struct UserProfile {
     /// OIDC identity provider issuer URL for SSO-managed accounts (never exposes raw OIDC `sub`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sso_issuer: Option<String>,
+    /// Provisioning source (`local`, `oidc`, or `scim`).
+    #[serde(default)]
+    pub provisioning_source: ProvisioningSource,
+    /// Optional SCIM 2.0 `externalId` assigned by the identity provider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scim_external_id: Option<String>,
     /// Account creation timestamp.
     pub created_at: Timestamp,
 }
@@ -1442,8 +1615,10 @@ pub struct OidcUserUpsert {
     pub display_name: String,
     /// Optional email claim.
     pub email: Option<String>,
-    /// Canonical Unbak RBAC role slugs mapped from IdP groups.
+    /// Canonical Unbak RBAC role slugs mapped from IdP groups via `UNBAK_OIDC_ROLE_MAPPING_JSON`.
     pub roles: Vec<String>,
+    /// Raw IdP group claim strings from the ID token for local group `external_claim` sync.
+    pub idp_groups: Vec<String>,
 }
 
 /// Login request body for `POST /api/auth/login`.
@@ -1594,6 +1769,476 @@ pub struct RevokeApiTokenResponse {
     pub revoked_at: Timestamp,
     /// Updated lifecycle status (`revoked`).
     pub status: ApiTokenStatus,
+}
+
+/// Default short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 15;
+
+/// Minimum allowed short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const MIN_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 5;
+
+/// Maximum allowed short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const MAX_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 60;
+
+/// Maximum allowed overlap window in minutes when rotating an OAuth2 application client secret.
+pub const MAX_OAUTH_SECRET_OVERLAP_MINUTES: u16 = 60;
+
+/// Lifecycle status of a workspace OAuth2 application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthApplicationStatus {
+    /// Active application able to exchange client credentials for bearer tokens.
+    Active,
+    /// Permanently revoked application; credentials and active tokens are invalidated.
+    Revoked,
+}
+
+/// Metadata summary for a workspace-owned OAuth2 application (never exposes `client_secret` or its hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthApplicationSummary {
+    /// Unique non-human principal identifier for this application.
+    pub id: Uuid,
+    /// Human-readable application name (e.g. `"github-actions-deploy"`).
+    pub name: String,
+    /// Optional operator description of the automation workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Explicit deny-by-default permissions granted to tokens minted for this application.
+    pub scopes: Vec<Permission>,
+    /// Lifetime in minutes of `ML-DSA-65` bearer tokens minted via `client_credentials` (5..=60).
+    pub token_ttl_minutes: u16,
+    /// Lifecycle status (`active` or `revoked`).
+    pub status: OAuthApplicationStatus,
+    /// User UUID of the administrator who created this application (informational audit metadata only).
+    pub created_by: Uuid,
+    /// Username of the administrator who created this application.
+    pub created_by_username: String,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Last metadata/scope/secret update timestamp in UTC.
+    pub updated_at: Timestamp,
+    /// Last UTC timestamp when this application exchanged credentials or authenticated a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<Timestamp>,
+    /// Expiration timestamp of a rotated previous secret still valid during an overlap window, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<Timestamp>,
+    /// Revocation timestamp in UTC, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
+    /// Administrator UUID who revoked the application, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<Uuid>,
+}
+
+/// Request body for `POST /api/auth/applications`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateOAuthApplicationRequest {
+    /// Human-readable application name (1..=80 characters).
+    pub name: String,
+    /// Optional short description (up to 256 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Explicit non-empty permission scopes (cannot include `users:manage` or `roles:manage`).
+    pub scopes: Vec<Permission>,
+    /// Short-lived bearer token TTL in minutes (`5..=60`, defaults to `15`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_minutes: Option<u16>,
+}
+
+/// One-time response returned by `POST /api/auth/applications`.
+///
+/// Custom [`fmt::Debug`] redacts `client_secret` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateOAuthApplicationResponse {
+    /// Persisted application metadata summary.
+    pub application: OAuthApplicationSummary,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Cleartext OAuth2 `client_secret` (`unbak_sec_...`), returned once on creation.
+    pub client_secret: String,
+}
+
+impl fmt::Debug for CreateOAuthApplicationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateOAuthApplicationResponse")
+            .field("application", &self.application)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Request body for `PATCH /api/auth/applications/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOAuthApplicationRequest {
+    /// Optional updated application name (1..=80 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated description (`Some("")` clears the description).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional replacement permission scopes (non-empty; cannot include `users:manage` or `roles:manage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Permission>>,
+    /// Optional updated bearer token TTL in minutes (`5..=60`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_minutes: Option<u16>,
+}
+
+/// Optional request body for `POST /api/auth/applications/{id}/rotate-secret`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotateOAuthApplicationSecretRequest {
+    /// Optional overlap window in minutes (`0..=60`, default `0`) during which the previous
+    /// client secret remains valid alongside the newly generated secret.
+    #[serde(default)]
+    pub overlap_minutes: u16,
+}
+
+/// One-time response returned by `POST /api/auth/applications/{id}/rotate-secret`.
+///
+/// Custom [`fmt::Debug`] redacts `client_secret` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotateOAuthApplicationSecretResponse {
+    /// Updated application metadata summary.
+    pub application: OAuthApplicationSummary,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Newly generated cleartext OAuth2 `client_secret` (`unbak_sec_...`), returned once on rotation.
+    pub client_secret: String,
+    /// Expiration timestamp of the previous client secret when rotated with an overlap window, or
+    /// `None` when the previous secret was revoked immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<Timestamp>,
+}
+
+impl fmt::Debug for RotateOAuthApplicationSecretResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotateOAuthApplicationSecretResponse")
+            .field("application", &self.application)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field(
+                "previous_secret_expires_at",
+                &self.previous_secret_expires_at,
+            )
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/auth/applications/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeOAuthApplicationResponse {
+    /// Revoked application ID.
+    pub id: Uuid,
+    /// Application name.
+    pub name: String,
+    /// Public OAuth2 `client_id`.
+    pub client_id: String,
+    /// UTC timestamp when the application was revoked.
+    pub revoked_at: Timestamp,
+    /// Updated lifecycle status (`revoked`).
+    pub status: OAuthApplicationStatus,
+    /// Number of active minted bearer tokens immediately invalidated by revocation.
+    pub revoked_tokens: u32,
+}
+
+/// Request payload for `POST /api/auth/oauth/token` (supports both `application/x-www-form-urlencoded`
+/// and `application/json`).
+///
+/// Custom [`fmt::Debug`] redacts `client_secret`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthTokenRequest {
+    /// OAuth2 grant type; must be `"client_credentials"`.
+    #[serde(default)]
+    pub grant_type: String,
+    /// Public OAuth2 `client_id`.
+    #[serde(default)]
+    pub client_id: String,
+    /// Cleartext OAuth2 `client_secret` (redacted in logs).
+    #[serde(default)]
+    pub client_secret: String,
+    /// Optional space-delimited subset of the application's configured permission scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Standard RFC 6749 OAuth2 token response returned by `POST /api/auth/oauth/token`.
+///
+/// Custom [`fmt::Debug`] redacts `access_token`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthTokenResponse {
+    /// Short-lived `ML-DSA-65` signed bearer access token (`unbak_pqt_...`).
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Access token lifetime in seconds (e.g. `900` for 15 minutes).
+    pub expires_in: u64,
+    /// Space-delimited list of granted permission scopes.
+    pub scope: String,
+}
+
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Request body for `POST /api/scim/tokens` to generate a scoped SCIM 2.0 bearer token.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateScimTokenRequest {
+    /// Human-readable label for the token (e.g. `"IdP Production"` or `"Rotation Token"`).
+    pub name: String,
+    /// Optional expiration window in days (`1..=3650`). When omitted, the token does not expire
+    /// until explicitly revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_days: Option<u16>,
+}
+
+/// Persisted metadata summary for a SCIM 2.0 bearer token (never contains plaintext or SHA-256 hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimTokenSummary {
+    /// Unique SCIM token identifier.
+    pub id: Uuid,
+    /// Human-readable token label.
+    pub name: String,
+    /// Non-sensitive display prefix (e.g. `scim_live_8f2a...`).
+    pub token_prefix: String,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Optional expiration timestamp in UTC (`None` = non-expiring until revoked).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<Timestamp>,
+    /// Last UTC timestamp when this token authenticated a `/scim/v2/*` request (`None` = never used).
+    pub last_used_at: Option<Timestamp>,
+    /// Revocation timestamp in UTC, if revoked.
+    pub revoked_at: Option<Timestamp>,
+    /// Whether the token is currently active (not revoked and not expired).
+    pub active: bool,
+}
+
+/// One-time response returned by `POST /api/scim/tokens`.
+///
+/// Custom [`fmt::Debug`] redacts `bearer_token` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateScimTokenResponse {
+    /// Persisted SCIM token metadata.
+    pub token: ScimTokenSummary,
+    /// Plaintext SCIM bearer token (`scim_live_...`), revealed once at creation time.
+    pub bearer_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+}
+
+impl fmt::Debug for CreateScimTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateScimTokenResponse")
+            .field("token", &self.token)
+            .field("bearer_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .finish()
+    }
+}
+
+/// Summary of a synced SCIM 2.0 group and its mapped unbak RBAC role.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimGroupSummary {
+    /// Unique SCIM group identifier.
+    pub id: Uuid,
+    /// Identity provider group display name (e.g. `unbak-approvers`).
+    pub display_name: String,
+    /// Optional identity provider `externalId`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_id: Option<String>,
+    /// Current count of member users in this SCIM group.
+    pub member_count: u32,
+    /// Mapped unbak RBAC role slug (or `None` when unmapped).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mapped_role: Option<String>,
+    /// Group creation timestamp.
+    pub created_at: Timestamp,
+    /// Last group update timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Request body for `PUT /api/scim/groups/{id}/mapping`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateScimGroupMappingRequest {
+    /// Target unbak RBAC role slug, or `None` to clear the mapping.
+    #[serde(default)]
+    pub mapped_role: Option<String>,
+}
+
+/// Recent SCIM lifecycle activity entry derived from the tamper-evident audit log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScimActivityEntry {
+    /// Monotonic audit log sequence number.
+    pub seq: u64,
+    /// UTC timestamp when the SCIM event occurred.
+    pub timestamp: Timestamp,
+    /// Audit action identifier (e.g. `scim.user.deactivated`).
+    pub action: String,
+    /// Human-readable event label (e.g. `"User deactivated"`).
+    pub event_label: String,
+    /// Target user or group identifier/name.
+    pub target: String,
+    /// Concise outcome summary (e.g. `"Account disabled, 2 active sessions revoked"`).
+    pub outcome: String,
+    /// Actor label (SCIM token name/prefix or admin username).
+    pub actor: String,
+}
+
+/// Authenticated SCIM bearer token metadata returned by [`crate::store::MetadataStore::authenticate_scim_token`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimTokenAuth {
+    /// Unique SCIM token ID.
+    pub token_id: Uuid,
+    /// Human-readable token name.
+    pub token_name: String,
+    /// Non-sensitive token prefix for audit metadata.
+    pub token_prefix: String,
+}
+
+/// Lightweight SCIM group membership reference attached to a SCIM user record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupRef {
+    /// SCIM group UUID.
+    pub id: Uuid,
+    /// SCIM group display name.
+    pub display_name: String,
+}
+
+/// Lightweight SCIM user reference attached to a SCIM group record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupMemberRef {
+    /// Member user UUID.
+    pub user_id: Uuid,
+    /// Member login username.
+    pub username: String,
+    /// Member display name.
+    pub display_name: String,
+}
+
+/// Full SCIM user representation stored and returned by store methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimUserRecord {
+    /// Underlying user profile.
+    pub profile: UserProfile,
+    /// SCIM groups this user currently belongs to.
+    pub groups: Vec<ScimGroupRef>,
+}
+
+/// Full SCIM group representation stored and returned by store methods.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupRecord {
+    /// Unique group UUID.
+    pub id: Uuid,
+    /// Group display name.
+    pub display_name: String,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Mapped unbak RBAC role slug.
+    pub mapped_role: Option<String>,
+    /// Current members of the group.
+    pub members: Vec<ScimGroupMemberRef>,
+    /// Creation timestamp.
+    pub created_at: Timestamp,
+    /// Last modification timestamp.
+    pub updated_at: Timestamp,
+}
+
+/// Input payload for creating a SCIM user via `POST /scim/v2/Users`.
+#[derive(Debug, Clone)]
+pub struct ScimUserCreateInput {
+    /// SCIM `userName` (often an email address).
+    pub username: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional contact email.
+    pub email: Option<String>,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Initial active state (defaults to `true`).
+    pub active: bool,
+}
+
+/// Input payload for replacing or patching a SCIM user.
+#[derive(Debug, Clone, Default)]
+pub struct ScimUserPatchInput {
+    /// Updated `userName`, if provided.
+    pub username: Option<String>,
+    /// Updated `displayName`, if provided.
+    pub display_name: Option<String>,
+    /// Updated `email` (`Some(None)` clears email).
+    pub email: Option<Option<String>>,
+    /// Updated `externalId` (`Some(None)` clears externalId).
+    pub external_id: Option<Option<String>>,
+    /// Updated `active` state, if provided.
+    pub active: Option<bool>,
+}
+
+/// Result of a SCIM user update or deactivation, including revoked credential counts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimUserMutationResult {
+    /// Updated SCIM user record.
+    pub user: ScimUserRecord,
+    /// Number of interactive bearer sessions revoked by this mutation.
+    pub revoked_sessions: u32,
+    /// Number of personal API tokens revoked by this mutation.
+    pub revoked_api_tokens: u32,
+}
+
+/// Input payload for creating or replacing a SCIM group.
+#[derive(Debug, Clone)]
+pub struct ScimGroupWriteInput {
+    /// Group display name.
+    pub display_name: String,
+    /// Optional IdP `externalId`.
+    pub external_id: Option<String>,
+    /// Member user UUIDs.
+    pub member_ids: Vec<Uuid>,
+}
+
+/// Input payload for patching a SCIM group via `PATCH /scim/v2/Groups/{id}`.
+#[derive(Debug, Clone, Default)]
+pub struct ScimGroupPatchInput {
+    /// Updated display name, if provided.
+    pub display_name: Option<String>,
+    /// Updated `externalId`, if provided.
+    pub external_id: Option<Option<String>>,
+    /// Full replacement of member IDs, if a `replace` operation targeted `members`.
+    pub replace_members: Option<Vec<Uuid>>,
+    /// Member IDs to add.
+    pub add_members: Vec<Uuid>,
+    /// Member IDs to remove.
+    pub remove_members: Vec<Uuid>,
+}
+
+/// Result of a SCIM group mutation including affected user IDs for live notifications.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScimGroupMutationResult {
+    /// Updated SCIM group record (or final state before deletion).
+    pub group: ScimGroupRecord,
+    /// User IDs whose effective roles were updated by this mutation.
+    pub affected_user_ids: Vec<Uuid>,
 }
 
 /// Request body for `POST /api/auth/change-password` (self-service for any authenticated active user).
@@ -10138,12 +10783,15 @@ mod tests {
                 display_name: "Op".to_owned(),
                 email: None,
                 roles: vec!["operator".to_owned()],
+                groups: vec![],
                 permissions: Role::Operator.default_permissions().to_vec(),
                 permission_overrides: vec![],
                 active: true,
                 active_sessions: 1,
                 auth_source: AuthSource::Local,
                 sso_issuer: None,
+                provisioning_source: ProvisioningSource::Local,
+                scim_external_id: None,
                 created_at: now,
             },
         };
@@ -10352,12 +11000,15 @@ mod tests {
             display_name: "Local User".to_owned(),
             email: Some("local@example.com".to_owned()),
             roles: vec!["viewer".to_owned()],
+            groups: vec![],
             permissions: vec![Permission::CatalogRead],
             permission_overrides: vec![],
             active: true,
             active_sessions: 1,
             auth_source: AuthSource::Local,
             sso_issuer: None,
+            provisioning_source: ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: now,
         };
         let local_json = serde_json::to_value(&local_profile).expect("serialize local profile");

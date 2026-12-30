@@ -26,6 +26,7 @@ import {
 } from './invalidationRegistry';
 import type {
   AbortRunRequest,
+  AddGroupMemberRequest,
   ApprovalDecisionRequest,
   ApprovalQueueEntry,
   BulkPipelineScheduleRequest,
@@ -41,16 +42,20 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateGroupRequest,
   CreateNotificationChannelRequest,
+  CreateOAuthApplicationRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
   CreatePolicyRequest,
   CreateRoleRequest,
+  CreateScimTokenRequest,
   CreateSecretRequest,
   CreateSinkRequest,
   CreateTransformPresetRequest,
   CreateUserInvitationRequest,
   CreateUserRequest,
+  UpdateScimGroupMappingRequest,
   ImportTransformPresetsRequest,
   Pipeline,
   PipelineHealthStatus,
@@ -81,6 +86,7 @@ import type {
   RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
+  SetGroupRolesRequest,
   SourceSnapshot,
   ClearPipelineRequest,
   StartRunRequest,
@@ -92,6 +98,7 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateGroupRequest,
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
@@ -106,6 +113,8 @@ import type {
   UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
+  RotateOAuthApplicationSecretRequest,
+  UpdateOAuthApplicationRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -2606,6 +2615,73 @@ export function useRevokeUserSessions() {
   });
 }
 
+export function useScimTokens(enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'tokens'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/tokens', { signal }),
+  });
+}
+
+export function useCreateScimToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateScimTokenRequest) => apiCall('post', '/scim/tokens', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeScimToken() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (tokenId: string) =>
+      apiCall('delete', '/scim/tokens/{id}', { path: { id: tokenId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useScimGroups(enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'groups'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/groups', { signal }),
+  });
+}
+
+export function useUpdateScimGroupMapping() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, mapped_role }: { groupId: string } & UpdateScimGroupMappingRequest) =>
+      apiCall('put', '/scim/groups/{id}/mapping', {
+        path: { id: groupId },
+        body: { mapped_role },
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['scim', 'activity'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useScimActivity(limit = 25, enabled = true) {
+  return useQuery({
+    queryKey: ['scim', 'activity', limit],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/scim/activity', { query: { limit }, signal }),
+  });
+}
+
 export function useDeleteUser() {
   const queryClient = useQueryClient();
   return useMutation({
@@ -2702,6 +2778,99 @@ export function useDeleteRole() {
     mutationFn: (roleId: string) => apiCall('delete', '/roles/{id}', { path: { id: roleId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useGroups(enabled = true) {
+  return useQuery({
+    queryKey: ['groups'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/groups', { signal }),
+  });
+}
+
+export function useCreateGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateGroupRequest) => apiCall('post', '/groups', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: UpdateGroupRequest }) =>
+      apiCall('patch', '/groups/{id}', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useDeleteGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (groupId: string) => apiCall('delete', '/groups/{id}', { path: { id: groupId } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useAddGroupMember() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: AddGroupMemberRequest }) =>
+      apiCall('post', '/groups/{id}/members', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useRemoveGroupMember() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, userId }: { groupId: string; userId: string }) =>
+      apiCall('delete', '/groups/{id}/members/{user_id}', {
+        path: { id: groupId, user_id: userId },
+      }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
+    },
+  });
+}
+
+export function useSetGroupRoles() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ groupId, body }: { groupId: string; body: SetGroupRolesRequest }) =>
+      apiCall('put', '/groups/{id}/roles', { path: { id: groupId }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
+      void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       void invalidateGovernanceReadiness(queryClient);
     },
@@ -3009,6 +3178,65 @@ export function useRevokeApiToken() {
       apiCall('delete', '/auth/tokens/{id}', { path: { id: tokenId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace OAuth2 Applications (Users & Access)
+// ---------------------------------------------------------------------------------------------
+
+export function useOAuthApplications(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'applications'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/auth/applications', { signal }),
+  });
+}
+
+export function useCreateOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateOAuthApplicationRequest) =>
+      apiCall('post', '/auth/applications', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateOAuthApplicationRequest }) =>
+      apiCall('patch', '/auth/applications/{id}', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRotateOAuthApplicationSecret() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: RotateOAuthApplicationSecretRequest }) =>
+      apiCall('post', '/auth/applications/{id}/rotate-secret', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/auth/applications/{id}', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });

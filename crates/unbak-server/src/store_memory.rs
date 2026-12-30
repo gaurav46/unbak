@@ -13,9 +13,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -47,7 +45,8 @@ use crate::audit::{
 };
 use crate::auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
-    enforce_four_eyes, hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions,
+    enforce_four_eyes, hash_bearer_token, is_oauth_application_allowed_permission,
+    mint_pqc_bearer_token, oauth_secret_tag, resolve_effective_permissions_with_groups,
     secret_string, token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
 use crate::cron::{CronSchedule, parse_timezone};
@@ -57,7 +56,7 @@ use crate::events::{
     NotificationSubscriptionMask, RealtimeEventRouteContext,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, ApiTokenStatus, ApiTokenSummary,
+    AbortRunRequest, ActiveSessionSummary, AddGroupMemberRequest, ApiTokenStatus, ApiTokenSummary,
     ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
     AuditListResponse, AuditStatus, AuditVerifyResponse, AuthSource, BulkPipelineScheduleError,
@@ -69,34 +68,37 @@ use crate::models::{
     CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
-    DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
-    DEFAULT_FAILURE_WARNING_COUNT, DEFAULT_FAILURE_WARNING_WINDOW_HOURS,
-    DEFAULT_INVITATION_EXPIRY_HOURS, DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
-    DEFAULT_RETRY_BACKOFF_MULTIPLIER, DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS,
-    DEFAULT_RETRY_MAX_DELAY_SECS, DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    CreateGroupRequest, CreateNotificationChannelRequest, CreateOAuthApplicationRequest,
+    CreateOAuthApplicationResponse, CreatePipelineRequest, CreatePipelineTagRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
+    CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    CreateUserInvitationRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, DEFAULT_INVITATION_EXPIRY_HOURS,
+    DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+    DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
     EntityType, ExportedTransformPreset, ExternalSecretLeaseRef, FailDiscoveryJobRequest,
     FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
-    HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest,
-    ImportTransformPresetItemResult, ImportTransformPresetStatus, ImportTransformPresetsRequest,
-    ImportTransformPresetsResponse, InvitationDeliveryStatus, InvitationStatus,
-    JsonColumnSchemaDto, LeaseDiscoveryJobRequest, LeasePartitionRequest, LeaseProbeJobRequest,
-    LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, LineageEdge, LoginResponse,
-    LogoutOtherSessionsResponse, LogoutResponse, MAX_INVITATION_EXPIRY_HOURS,
-    MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES, MAX_PIPELINE_TAG_NAME_LEN,
-    MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
+    GroupMemberSummary, GroupMembershipSource, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    ImportPipelineRequest, ImportTransformPresetItemResult, ImportTransformPresetStatus,
+    ImportTransformPresetsRequest, ImportTransformPresetsResponse, InvitationDeliveryStatus,
+    InvitationStatus, JsonColumnSchemaDto, LeaseDiscoveryJobRequest, LeasePartitionRequest,
+    LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_INVITATION_EXPIRY_HOURS, MAX_PARTITION_ATTEMPT_HISTORY, MAX_PIPELINE_SCHEDULES,
+    MAX_PIPELINE_TAG_NAME_LEN, MAX_POST_JOB_SCRIPT_SQL_BYTES, MAX_POST_JOB_SCRIPT_TIMEOUT_SECS,
     MAX_POST_JOB_SCRIPTS_PER_PIPELINE, MAX_PRE_RUN_FRESHNESS_LIMIT_SECS,
     MAX_RETRY_BACKOFF_MULTIPLIER, MAX_RETRY_INITIAL_DELAY_SECS, MAX_RETRY_MAX_ATTEMPTS,
     MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
     MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
     MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    OidcUserUpsert, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
+    OAuthApplicationStatus, OAuthApplicationSummary, OAuthTokenResponse, OidcUserUpsert,
+    PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
     PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
     Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef,
     PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome,
@@ -113,27 +115,33 @@ use crate::models::{
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
     PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ProvisioningSource, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
     RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
     ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
-    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
-    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
-    TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
-    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
-    UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation, UserProfile,
+    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse,
+    RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
+    RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
+    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
+    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
+    ScimActivityEntry, ScimGroupMemberRef, ScimGroupMutationResult, ScimGroupPatchInput,
+    ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput, ScimTokenAuth,
+    ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput,
+    ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
+    SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, SyncPolicyWithParentRequest,
+    SyncPolicyWithParentResponse, TableMode, TableSyncStatus, TableUsageRollup, TableWatermark,
+    TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateGroupRequest,
+    UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageExportRow,
+    UsageSummaryResponse, UserGroupRecord, UserGroupSummary, UserInvitation, UserProfile,
     ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
@@ -159,10 +167,10 @@ use crate::store::{
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
     DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
     DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
-    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_DISPLAY_NAME_LEN, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_ACTIVE_OAUTH_APPLICATIONS,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_DISPLAY_NAME_LEN,
+    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
@@ -195,10 +203,12 @@ use crate::store::{
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition_with_lookup, validate_role_slug,
-    validate_rule_pack_preset_references, validate_signup_allowed_domains, validate_smtp_host,
-    validate_smtp_port, validate_smtp_username, validate_username,
+    validate_notification_webhook_url, validate_oauth_application_description,
+    validate_oauth_application_name, validate_oauth_application_scopes,
+    validate_oauth_application_ttl_minutes, validate_oauth_rotation_overlap_minutes,
+    validate_object_store_url, validate_password_strength, validate_policy_definition_with_lookup,
+    validate_role_slug, validate_rule_pack_preset_references, validate_signup_allowed_domains,
+    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
@@ -2488,6 +2498,127 @@ struct StoredUser {
     password_hash: ZeroizingSecret,
     oidc_subject: Option<(String, String)>,
     is_service_account: bool,
+    provisioning_source: ProvisioningSource,
+    scim_external_id: Option<String>,
+    scim_managed_roles: BTreeSet<String>,
+}
+
+const SCIM_TOKEN_PREFIX: &str = "scim_live_";
+
+struct StoredScimToken {
+    id: Uuid,
+    name: String,
+    token_prefix: String,
+    token_hash: [u8; 32],
+    created_at: Timestamp,
+    expires_at: Option<Timestamp>,
+    last_used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+}
+
+impl StoredScimToken {
+    fn summary(&self, now: Timestamp) -> ScimTokenSummary {
+        let is_expired = self.expires_at.is_some_and(|exp| exp <= now);
+        ScimTokenSummary {
+            id: self.id,
+            name: self.name.clone(),
+            token_prefix: self.token_prefix.clone(),
+            created_at: self.created_at,
+            expires_at: self.expires_at,
+            last_used_at: self.last_used_at,
+            revoked_at: self.revoked_at,
+            active: self.revoked_at.is_none() && !is_expired,
+        }
+    }
+}
+
+struct StoredScimGroup {
+    id: Uuid,
+    display_name: String,
+    external_id: Option<String>,
+    mapped_role: Option<String>,
+    member_ids: BTreeSet<Uuid>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
+fn generate_scim_bearer_token() -> Result<(ZeroizingSecret, String, [u8; 32])> {
+    let mut secret_bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *secret_bytes)
+        .map_err(|e| ServerError::Internal(format!("OS CSPRNG failed for SCIM token: {e}")))?;
+    let encoded = Zeroizing::new(URL_SAFE_NO_PAD.encode(*secret_bytes));
+    let raw = format!("{SCIM_TOKEN_PREFIX}{}", encoded.as_str());
+    let prefix_chars: String = encoded.as_str().chars().take(4).collect();
+    let display_prefix = format!("{SCIM_TOKEN_PREFIX}{prefix_chars}...");
+    let secret = secret_string(raw);
+    let hash = hash_bearer_token(&secret);
+    Ok((secret, display_prefix, hash))
+}
+
+fn validate_scim_username(username: &str) -> Result<String> {
+    let trimmed = username.trim();
+    if trimmed.is_empty() || trimmed.len() > 254 {
+        return Err(ServerError::Validation(
+            "SCIM userName must be between 1 and 254 characters".to_owned(),
+        ));
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ServerError::Validation(
+            "SCIM userName cannot contain whitespace or control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn scim_activity_from_audit_entry(entry: &AuditEntry) -> ScimActivityEntry {
+    let meta = &entry.metadata;
+    let target = meta
+        .get("target")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| meta.get("username").and_then(serde_json::Value::as_str))
+        .or_else(|| meta.get("group_name").and_then(serde_json::Value::as_str))
+        .or_else(|| meta.get("token_name").and_then(serde_json::Value::as_str))
+        .unwrap_or(&entry.resource_id)
+        .to_owned();
+    let outcome = meta
+        .get("outcome")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("Completed")
+        .to_owned();
+    let event_label = match entry.action.as_str() {
+        "scim.user.created" => "User provisioned",
+        "scim.user.updated" => "User updated",
+        "scim.user.deactivated" => "User deactivated",
+        "scim.user.deleted" => "User deactivated",
+        "scim.group.created" => "Group created",
+        "scim.group.updated" => "Group updated",
+        "scim.group.member_added" => "Group member added",
+        "scim.group.member_removed" => "Group member removed",
+        "scim.group.deleted" => "Group deleted",
+        "scim.group.mapping_updated" => "Group role mapping updated",
+        "scim.token.created" => "SCIM token generated",
+        "scim.token.revoked" => "SCIM token revoked",
+        _ => "SCIM event",
+    }
+    .to_owned();
+    let actor = meta
+        .get("token_name")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            meta.get("actor_username")
+                .and_then(serde_json::Value::as_str)
+        })
+        .unwrap_or(&entry.actor_role)
+        .to_owned();
+    ScimActivityEntry {
+        seq: entry.seq,
+        timestamp: entry.occurred_at,
+        action: entry.action.clone(),
+        event_label,
+        target,
+        outcome,
+        actor,
+    }
 }
 
 const INVITE_TOKEN_PREFIX: &str = "unbak_inv_";
@@ -2619,6 +2750,24 @@ struct StoredRole {
     updated_at: Timestamp,
 }
 
+#[derive(Clone)]
+struct StoredGroupMember {
+    source: GroupMembershipSource,
+    added_at: Timestamp,
+}
+
+struct StoredGroup {
+    id: Uuid,
+    slug: String,
+    display_name: String,
+    description: String,
+    external_claim: Option<String>,
+    roles: Vec<String>,
+    members: BTreeMap<Uuid, StoredGroupMember>,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+}
+
 #[derive(Clone, Copy)]
 struct TokenHashKey([u8; 32]);
 
@@ -2637,7 +2786,8 @@ impl Hash for TokenHashKey {
 }
 
 struct StoredToken {
-    /// Unique identifier for interactive login sessions (`None` for personal API tokens).
+    /// Unique identifier for interactive login sessions (`None` for personal API tokens and OAuth2
+    /// application tokens).
     session_id: Option<Uuid>,
     user_id: Uuid,
     created_at: Timestamp,
@@ -2648,6 +2798,8 @@ struct StoredToken {
     /// Sanitized client IP address for interactive sessions, if available.
     client_ip: Option<String>,
     personal_token_id: Option<Uuid>,
+    /// Workspace OAuth2 application ID when this token was minted via `client_credentials`.
+    oauth_application_id: Option<Uuid>,
     /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
     scopes: Option<Vec<Permission>>,
 }
@@ -2668,6 +2820,7 @@ impl StoredToken {
             device: summarize_user_agent(metadata.user_agent.as_deref()),
             client_ip: sanitize_client_ip(metadata.client_ip.as_deref()),
             personal_token_id: None,
+            oauth_application_id: None,
             scopes: None,
         }
     }
@@ -2688,9 +2841,255 @@ impl StoredToken {
             device: String::new(),
             client_ip: None,
             personal_token_id: Some(personal_token_id),
+            oauth_application_id: None,
             scopes,
         }
     }
+
+    fn new_oauth_application(
+        application_id: Uuid,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        scopes: Vec<Permission>,
+    ) -> Self {
+        Self {
+            session_id: None,
+            user_id: application_id,
+            created_at,
+            last_seen_at: created_at,
+            expires_at,
+            device: String::new(),
+            client_ip: None,
+            personal_token_id: None,
+            oauth_application_id: Some(application_id),
+            scopes: Some(scopes),
+        }
+    }
+}
+
+struct StoredOAuthApplication {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    client_id: String,
+    client_secret_hash: ZeroizingSecret,
+    client_secret_tag: [u8; 32],
+    previous_secret_hash: Option<ZeroizingSecret>,
+    previous_secret_tag: Option<[u8; 32]>,
+    previous_secret_expires_at: Option<Timestamp>,
+    scopes: Vec<Permission>,
+    token_ttl_minutes: u16,
+    created_by: Uuid,
+    created_by_username: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    last_used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+    revoked_by: Option<Uuid>,
+}
+
+impl StoredOAuthApplication {
+    fn status(&self) -> OAuthApplicationStatus {
+        if self.revoked_at.is_some() {
+            OAuthApplicationStatus::Revoked
+        } else {
+            OAuthApplicationStatus::Active
+        }
+    }
+
+    fn active_previous_secret_expires_at(&self, now: Timestamp) -> Option<Timestamp> {
+        self.previous_secret_expires_at
+            .filter(|exp| self.previous_secret_hash.is_some() && *exp > now)
+    }
+
+    fn summary(&self, now: Timestamp) -> OAuthApplicationSummary {
+        OAuthApplicationSummary {
+            id: self.id,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            client_id: self.client_id.clone(),
+            scopes: self.scopes.clone(),
+            token_ttl_minutes: self.token_ttl_minutes,
+            status: self.status(),
+            created_by: self.created_by,
+            created_by_username: self.created_by_username.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_used_at: self.last_used_at,
+            previous_secret_expires_at: self.active_previous_secret_expires_at(now),
+            revoked_at: self.revoked_at,
+            revoked_by: self.revoked_by,
+        }
+    }
+
+    fn principal_profile(&self, token_scopes: Option<&[Permission]>) -> UserProfile {
+        let mut permissions: Vec<Permission> = self
+            .scopes
+            .iter()
+            .copied()
+            .filter(|p| is_oauth_application_allowed_permission(*p))
+            .collect();
+        if let Some(pinned) = token_scopes {
+            permissions.retain(|p| pinned.contains(p));
+        }
+        UserProfile {
+            id: self.id,
+            username: format!("app:{}", self.client_id),
+            display_name: self.name.clone(),
+            roles: vec!["oauth_application".to_owned()],
+            permissions,
+            active: self.revoked_at.is_none(),
+            created_at: self.created_at,
+            ..UserProfile::default()
+        }
+    }
+}
+
+const OAUTH_FAILURE_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const OAUTH_FAILURE_AUDIT_MAX_PER_KEY: u32 = 3;
+const OAUTH_FAILURE_AUDIT_MAX_GLOBAL: u32 = 20;
+const MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS: usize = 1024;
+
+#[derive(Debug)]
+struct OAuthFailureAuditState {
+    global_window_start: Instant,
+    global_emitted: u32,
+    global_suppressed: u64,
+    per_key: HashMap<(String, &'static str), (Instant, u32, u64)>,
+}
+
+impl Default for OAuthFailureAuditState {
+    fn default() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_emitted: 0,
+            global_suppressed: 0,
+            per_key: HashMap::new(),
+        }
+    }
+}
+
+fn claim_oauth_failure_audit_slot(
+    limiter: &Arc<StdMutex<OAuthFailureAuditState>>,
+    key: (String, &'static str),
+) -> Option<u64> {
+    let now = Instant::now();
+    let Ok(mut guard) = limiter.lock() else {
+        return None;
+    };
+    if now.duration_since(guard.global_window_start) >= OAUTH_FAILURE_AUDIT_WINDOW {
+        guard.global_window_start = now;
+        guard.global_emitted = 0;
+    }
+    if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+        && !guard.per_key.contains_key(&key)
+    {
+        let mut folded_suppressed = 0u64;
+        guard.per_key.retain(|_, (started, _, suppressed)| {
+            if now.duration_since(*started) < OAUTH_FAILURE_AUDIT_WINDOW {
+                true
+            } else {
+                folded_suppressed = folded_suppressed.saturating_add(*suppressed);
+                false
+            }
+        });
+        guard.global_suppressed = guard.global_suppressed.saturating_add(folded_suppressed);
+        if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+            && let Some(oldest) = guard
+                .per_key
+                .iter()
+                .min_by_key(|(_, (started, _, _))| *started)
+                .map(|(k, _)| k.clone())
+            && let Some((_, _, suppressed)) = guard.per_key.remove(&oldest)
+        {
+            guard.global_suppressed = guard.global_suppressed.saturating_add(suppressed);
+        }
+    }
+    let global_available = guard.global_emitted < OAUTH_FAILURE_AUDIT_MAX_GLOBAL;
+    let (emitted, suppressed_prior, suppressed_by_global) = {
+        let entry = guard.per_key.entry(key).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= OAUTH_FAILURE_AUDIT_WINDOW {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        if entry.1 < OAUTH_FAILURE_AUDIT_MAX_PER_KEY && global_available {
+            entry.1 = entry.1.saturating_add(1);
+            let prior = std::mem::take(&mut entry.2);
+            (true, prior, false)
+        } else if entry.1 >= OAUTH_FAILURE_AUDIT_MAX_PER_KEY {
+            entry.2 = entry.2.saturating_add(1);
+            (false, 0, false)
+        } else {
+            (false, 0, true)
+        }
+    };
+    if emitted {
+        guard.global_emitted = guard.global_emitted.saturating_add(1);
+        let global_prior = std::mem::take(&mut guard.global_suppressed);
+        Some(suppressed_prior.saturating_add(global_prior))
+    } else {
+        if suppressed_by_global {
+            guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+        }
+        None
+    }
+}
+
+fn generate_oauth_client_id() -> Result<String> {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(|e| {
+        ServerError::Crypto(format!("OS CSPRNG failed generating OAuth client_id: {e}"))
+    })?;
+    Ok(format!("unbak_app_{}", hex::encode(bytes)))
+}
+
+fn generate_oauth_client_secret() -> Result<ZeroizingSecret> {
+    let mut bytes = Zeroizing::new([0u8; 24]);
+    getrandom::fill(&mut *bytes).map_err(|e| {
+        ServerError::Crypto(format!(
+            "OS CSPRNG failed generating OAuth client_secret: {e}"
+        ))
+    })?;
+    Ok(secret_string(format!(
+        "unbak_sec_{}",
+        URL_SAFE_NO_PAD.encode(*bytes)
+    )))
+}
+
+fn parse_requested_oauth_scopes(
+    requested: Option<&str>,
+    app_scopes: &[Permission],
+) -> Result<Vec<Permission>> {
+    let allowed: BTreeSet<Permission> = app_scopes
+        .iter()
+        .copied()
+        .filter(|p| is_oauth_application_allowed_permission(*p))
+        .collect();
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(allowed.into_iter().collect());
+    };
+    let mut granted = BTreeSet::new();
+    for token in raw.split_whitespace() {
+        let perm = Permission::ALL
+            .iter()
+            .copied()
+            .find(|p| p.as_str() == token)
+            .ok_or_else(|| {
+                ServerError::Validation(format!("invalid_scope: unknown scope `{token}`"))
+            })?;
+        if !allowed.contains(&perm) {
+            return Err(ServerError::Validation(format!(
+                "invalid_scope: scope `{token}` is not permitted for this application"
+            )));
+        }
+        granted.insert(perm);
+    }
+    if granted.is_empty() {
+        return Err(ServerError::Validation(
+            "invalid_scope: at least one scope is required".to_owned(),
+        ));
+    }
+    Ok(granted.into_iter().collect())
 }
 
 struct StoredPersonalToken {
@@ -4174,6 +4573,10 @@ fn classify_pipeline_health_in_state(
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
+    groups: BTreeMap<Uuid, StoredGroup>,
+    group_ids_by_slug: HashMap<String, Uuid>,
+    group_ids_by_external_claim: HashMap<String, Uuid>,
+    group_ids_by_user: HashMap<Uuid, BTreeSet<Uuid>>,
     users: BTreeMap<Uuid, StoredUser>,
     users_by_role: HashMap<String, HashSet<Uuid>>,
     users_by_oidc_subject: HashMap<(String, String), Uuid>,
@@ -4184,6 +4587,11 @@ struct StoreInner {
     token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
     personal_tokens: HashMap<Uuid, StoredPersonalToken>,
     user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
+    oauth_applications: HashMap<Uuid, StoredOAuthApplication>,
+    oauth_applications_by_client_id: HashMap<String, Uuid>,
+    scim_tokens: BTreeMap<Uuid, StoredScimToken>,
+    scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
+    scim_groups: BTreeMap<Uuid, StoredScimGroup>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -4663,6 +5071,10 @@ impl StoreInner {
         Self {
             roles,
             role_ids_by_name,
+            groups: BTreeMap::new(),
+            group_ids_by_slug: HashMap::new(),
+            group_ids_by_external_claim: HashMap::new(),
+            group_ids_by_user: HashMap::new(),
             users: BTreeMap::new(),
             users_by_role: HashMap::new(),
             users_by_oidc_subject: HashMap::new(),
@@ -4673,6 +5085,11 @@ impl StoreInner {
             token_expiries: BTreeSet::new(),
             personal_tokens: HashMap::new(),
             user_personal_tokens: HashMap::new(),
+            oauth_applications: HashMap::new(),
+            oauth_applications_by_client_id: HashMap::new(),
+            scim_tokens: BTreeMap::new(),
+            scim_token_ids_by_hash: HashMap::new(),
+            scim_groups: BTreeMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -4978,15 +5395,23 @@ impl StoreInner {
                 "invalid or expired bearer token".to_owned(),
             ));
         }
-        let perms =
-            self.effective_permissions_for(&stored.roles, &stored.permission_overrides, None);
+        let perms = self.effective_permissions_for_user(
+            Some(stored.id),
+            &stored.roles,
+            &stored.permission_overrides,
+            None,
+            None,
+        );
         if !perms.contains(&required_permission) {
             return Err(ServerError::Forbidden(format!(
                 "missing required permission `{}`",
                 required_permission.as_str()
             )));
         }
-        Ok((stored.roles.clone(), perms))
+        Ok((
+            self.effective_role_names_for_user(stored.id, &stored.roles),
+            perms,
+        ))
     }
 
     fn user_with_effective_permissions(
@@ -4997,7 +5422,13 @@ impl StoreInner {
             resource: "user",
             id: user_id.to_string(),
         })?;
-        let perms = self.effective_permissions_for(&user.roles, &user.permission_overrides, None);
+        let perms = self.effective_permissions_for_user(
+            Some(user.id),
+            &user.roles,
+            &user.permission_overrides,
+            None,
+            None,
+        );
         Ok((user, perms))
     }
 
@@ -5066,6 +5497,13 @@ impl StoreInner {
         if let Some(ref key) = removed.oidc_subject {
             self.users_by_oidc_subject.remove(key);
         }
+        if let Some(group_ids) = self.group_ids_by_user.remove(&user_id) {
+            for gid in group_ids {
+                if let Some(group) = self.groups.get_mut(&gid) {
+                    group.members.remove(&user_id);
+                }
+            }
+        }
         Some(removed)
     }
 
@@ -5092,10 +5530,21 @@ impl StoreInner {
         Some(removed)
     }
 
-    fn effective_permissions_for(
+    fn effective_role_names_for_user(&self, user_id: Uuid, direct_roles: &[String]) -> Vec<String> {
+        let mut names: BTreeSet<String> = direct_roles.iter().cloned().collect();
+        if let Some(group_ids) = self.group_ids_by_user.get(&user_id) {
+            for gid in group_ids {
+                if let Some(group) = self.groups.get(gid) {
+                    names.extend(group.roles.iter().cloned());
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn collect_role_permissions(
         &self,
         role_names: &[String],
-        overrides: &[PermissionOverride],
         override_role_perms: Option<(Uuid, &[Permission])>,
     ) -> Vec<Permission> {
         let mut role_perms = Vec::new();
@@ -5114,7 +5563,369 @@ impl StoreInner {
                 }
             }
         }
-        resolve_effective_permissions(role_perms, overrides)
+        role_perms
+    }
+
+    fn permissions_for_roles(&self, role_names: &[String]) -> Vec<Permission> {
+        dedup_permissions(&self.collect_role_permissions(role_names, None))
+    }
+
+    fn effective_permissions_for(
+        &self,
+        role_names: &[String],
+        overrides: &[PermissionOverride],
+        override_role_perms: Option<(Uuid, &[Permission])>,
+    ) -> Vec<Permission> {
+        self.effective_permissions_for_user(None, role_names, overrides, override_role_perms, None)
+    }
+
+    fn effective_permissions_for_user(
+        &self,
+        user_id: Option<Uuid>,
+        direct_roles: &[String],
+        overrides: &[PermissionOverride],
+        override_role_perms: Option<(Uuid, &[Permission])>,
+        override_group_roles: Option<(Uuid, &[String])>,
+    ) -> Vec<Permission> {
+        let direct_perms = self.collect_role_permissions(direct_roles, override_role_perms);
+        let mut group_perms = Vec::new();
+        if let Some(uid) = user_id
+            && let Some(group_ids) = self.group_ids_by_user.get(&uid)
+        {
+            for gid in group_ids {
+                if let Some(group) = self.groups.get(gid) {
+                    let roles = match override_group_roles {
+                        Some((target_gid, replacement)) if target_gid == *gid => replacement,
+                        _ => group.roles.as_slice(),
+                    };
+                    group_perms.extend(self.collect_role_permissions(roles, override_role_perms));
+                }
+            }
+        }
+        resolve_effective_permissions_with_groups(direct_perms, group_perms, overrides)
+    }
+
+    fn user_group_summaries(&self, user_id: Uuid) -> Vec<UserGroupSummary> {
+        let mut summaries = Vec::new();
+        if let Some(group_ids) = self.group_ids_by_user.get(&user_id) {
+            for gid in group_ids {
+                if let Some(group) = self.groups.get(gid)
+                    && let Some(member) = group.members.get(&user_id)
+                {
+                    summaries.push(UserGroupSummary {
+                        id: group.id,
+                        slug: group.slug.clone(),
+                        display_name: group.display_name.clone(),
+                        external_claim: group.external_claim.clone(),
+                        roles: group.roles.clone(),
+                        source: member.source,
+                    });
+                }
+            }
+        }
+        summaries.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        summaries
+    }
+
+    fn group_record(&self, group: &StoredGroup) -> UserGroupRecord {
+        let mut members: Vec<GroupMemberSummary> = group
+            .members
+            .iter()
+            .filter_map(|(uid, entry)| {
+                self.users.get(uid).map(|u| GroupMemberSummary {
+                    user_id: u.id,
+                    username: u.username.clone(),
+                    display_name: u.display_name.clone(),
+                    active: u.active,
+                    source: entry.source,
+                    added_at: entry.added_at,
+                })
+            })
+            .collect();
+        members.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.username.cmp(&b.username))
+        });
+        let member_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+        UserGroupRecord {
+            id: group.id,
+            slug: group.slug.clone(),
+            display_name: group.display_name.clone(),
+            description: group.description.clone(),
+            external_claim: group.external_claim.clone(),
+            roles: group.roles.clone(),
+            effective_permissions: self.permissions_for_roles(&group.roles),
+            members,
+            member_count,
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+
+    fn has_sod_restricted_group_role(&self, role_names: &[String]) -> bool {
+        if role_names.iter().any(|r| r == Role::Approver.as_str()) {
+            return true;
+        }
+        let perms = self.permissions_for_roles(role_names);
+        perms.contains(&Permission::SamplesUnmask) || perms.contains(&Permission::PoliciesApprove)
+    }
+
+    fn validate_group_roles_exist(&self, role_names: &[String]) -> Result<Vec<String>> {
+        let mut deduped = Vec::new();
+        let mut seen = BTreeSet::new();
+        for name in role_names {
+            if !self.role_ids_by_name.contains_key(name) {
+                return Err(ServerError::Validation(format!("unknown role `{name}`")));
+            }
+            if seen.insert(name.clone()) {
+                deduped.push(name.clone());
+            }
+        }
+        Ok(deduped)
+    }
+
+    fn collect_user_ids_for_role(&self, role_name: &str) -> Vec<Uuid> {
+        let mut ids: BTreeSet<Uuid> = self
+            .users_by_role
+            .get(role_name)
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default();
+        for group in self.groups.values() {
+            if group.roles.iter().any(|r| r == role_name) {
+                ids.extend(group.members.keys().copied());
+            }
+        }
+        ids.into_iter().collect()
+    }
+
+    fn insert_group(&mut self, group: StoredGroup) {
+        self.group_ids_by_slug.insert(group.slug.clone(), group.id);
+        if let Some(ref claim) = group.external_claim {
+            self.group_ids_by_external_claim
+                .insert(claim.clone(), group.id);
+        }
+        for &uid in group.members.keys() {
+            self.group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group.id);
+        }
+        self.groups.insert(group.id, group);
+    }
+
+    fn remove_group(&mut self, group_id: Uuid) -> Option<StoredGroup> {
+        let removed = self.groups.remove(&group_id)?;
+        self.group_ids_by_slug.remove(&removed.slug);
+        if let Some(ref claim) = removed.external_claim {
+            self.group_ids_by_external_claim.remove(claim);
+        }
+        for &uid in removed.members.keys() {
+            if let Some(set) = self.group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+        Some(removed)
+    }
+
+    fn reconcile_oidc_group_memberships(&mut self, user_id: Uuid, matched_group_ids: &[Uuid]) {
+        let matched_set: BTreeSet<Uuid> = matched_group_ids.iter().copied().collect();
+        let now = Timestamp::now();
+
+        // Remove stale OIDC-sourced memberships for groups no longer present in IdP claims.
+        let existing_group_ids: Vec<Uuid> = self
+            .group_ids_by_user
+            .get(&user_id)
+            .map(|s| s.iter().copied().collect())
+            .unwrap_or_default();
+        for gid in existing_group_ids {
+            if matched_set.contains(&gid) {
+                continue;
+            }
+            let is_oidc_member = self
+                .groups
+                .get(&gid)
+                .and_then(|g| g.members.get(&user_id))
+                .is_some_and(|m| m.source == GroupMembershipSource::Oidc);
+            if is_oidc_member {
+                if let Some(group) = self.groups.get_mut(&gid) {
+                    group.members.remove(&user_id);
+                    group.updated_at = now;
+                }
+                if let Some(set) = self.group_ids_by_user.get_mut(&user_id) {
+                    set.remove(&gid);
+                    if set.is_empty() {
+                        self.group_ids_by_user.remove(&user_id);
+                    }
+                }
+            }
+        }
+
+        // Add OIDC-sourced memberships for matched groups where user is not already a member.
+        for gid in matched_set {
+            if let Some(group) = self.groups.get_mut(&gid)
+                && !group.members.contains_key(&user_id)
+            {
+                group.members.insert(
+                    user_id,
+                    StoredGroupMember {
+                        source: GroupMembershipSource::Oidc,
+                        added_at: now,
+                    },
+                );
+                group.updated_at = now;
+                self.group_ids_by_user
+                    .entry(user_id)
+                    .or_default()
+                    .insert(gid);
+            }
+        }
+    }
+
+    fn validate_group_role_update(
+        &self,
+        actor: &AuthUser,
+        actor_perms: &[Permission],
+        group: &StoredGroup,
+        next_roles: &[String],
+    ) -> Result<bool> {
+        let next_group_perms = self.permissions_for_roles(next_roles);
+        let prev_group_perms = self.permissions_for_roles(&group.roles);
+        let actor_is_member = group.members.contains_key(&actor.id());
+
+        if actor_is_member {
+            if self.has_sod_restricted_group_role(next_roles)
+                && !self.has_sod_restricted_group_role(&group.roles)
+            {
+                return Err(ServerError::Forbidden(
+                    "separation-of-duties violation: cannot assign approver, samples:unmask, or policies:approve to a group you belong to".to_owned(),
+                ));
+            }
+            let added: Vec<&'static str> = next_group_perms
+                .iter()
+                .filter(|p| !prev_group_perms.contains(p) && !actor_perms.contains(p))
+                .map(|p| p.as_str())
+                .collect();
+            if !added.is_empty() {
+                return Err(ServerError::Forbidden(format!(
+                    "self-escalation blocked: cannot add permission(s) [{}] to a group you belong to",
+                    added.join(", ")
+                )));
+            }
+        }
+
+        let delegable = delegable_permissions_for(actor_perms);
+        require_permission_subset(
+            &delegable,
+            &next_group_perms,
+            "privilege escalation blocked: cannot assign roles with permissions you do not hold",
+        )?;
+
+        let current_admins = self.count_active_full_admins(None, None, None);
+        if current_admins > 0
+            && self.count_active_full_admins_with_group_override(
+                None,
+                None,
+                None,
+                Some((group.id, next_roles)),
+            ) == 0
+        {
+            return Err(ServerError::Conflict(
+                "last-admin protection: editing this group's roles would leave zero active administrators"
+                    .to_owned(),
+            ));
+        }
+
+        let removed_any_role = group.roles.iter().any(|r| !next_roles.contains(r));
+        Ok(removed_any_role)
+    }
+
+    fn validate_group_external_claim_change(
+        &self,
+        actor: &AuthUser,
+        actor_perms: &[Permission],
+        group: &StoredGroup,
+        effective_roles: &[String],
+    ) -> Result<()> {
+        if effective_roles.is_empty() {
+            return Ok(());
+        }
+        if !actor_perms.contains(&Permission::RolesManage) {
+            return Err(ServerError::Forbidden(
+                "missing required permission `roles:manage` to change external_claim on a group with assigned roles"
+                    .to_owned(),
+            ));
+        }
+        if group.members.contains_key(&actor.id())
+            && self.has_sod_restricted_group_role(effective_roles)
+        {
+            return Err(ServerError::Forbidden(
+                "separation-of-duties violation: cannot change external_claim on a group you belong to that grants approver, samples:unmask, or policies:approve"
+                    .to_owned(),
+            ));
+        }
+        let group_perms = self.permissions_for_roles(effective_roles);
+        let delegable = delegable_permissions_for(actor_perms);
+        require_permission_subset(
+            &delegable,
+            &group_perms,
+            "privilege escalation blocked: cannot change external_claim on a group with permissions you do not hold",
+        )
+    }
+
+    fn clear_group_oidc_memberships(&mut self, group_id: Uuid) -> Result<Vec<Uuid>> {
+        let oidc_members: Vec<(Uuid, StoredGroupMember)> = self
+            .groups
+            .get(&group_id)
+            .map(|group| {
+                group
+                    .members
+                    .iter()
+                    .filter(|(_, m)| m.source == GroupMembershipSource::Oidc)
+                    .map(|(&uid, m)| (uid, m.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if oidc_members.is_empty() {
+            return Ok(Vec::new());
+        }
+        let current_admins = self.count_active_full_admins(None, None, None);
+        for &(uid, _) in &oidc_members {
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                group.members.remove(&uid);
+            }
+            if let Some(set) = self.group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+        if current_admins > 0 && self.count_active_full_admins(None, None, None) == 0 {
+            for (uid, member) in oidc_members {
+                if let Some(group) = self.groups.get_mut(&group_id) {
+                    group.members.insert(uid, member);
+                }
+                self.group_ids_by_user
+                    .entry(uid)
+                    .or_default()
+                    .insert(group_id);
+            }
+            return Err(ServerError::Conflict(
+                "last-admin protection: changing external_claim would remove OIDC-synced administrators and leave zero active administrators"
+                    .to_owned(),
+            ));
+        }
+        Ok(oidc_members.into_iter().map(|(uid, _)| uid).collect())
     }
 
     fn user_profile(&self, user: &StoredUser) -> UserProfile {
@@ -5147,9 +5958,12 @@ impl StoreInner {
             display_name: user.display_name.clone(),
             email: user.email.clone(),
             roles: user.roles.clone(),
-            permissions: self.effective_permissions_for(
+            groups: self.user_group_summaries(user.id),
+            permissions: self.effective_permissions_for_user(
+                Some(user.id),
                 &user.roles,
                 &user.permission_overrides,
+                None,
                 None,
             ),
             permission_overrides: user.permission_overrides.clone(),
@@ -5157,8 +5971,164 @@ impl StoreInner {
             active_sessions,
             auth_source,
             sso_issuer,
+            provisioning_source: user.provisioning_source,
+            scim_external_id: user.scim_external_id.clone(),
             created_at: user.created_at,
         }
+    }
+
+    fn scim_user_record(&self, user: &StoredUser) -> ScimUserRecord {
+        let groups: Vec<ScimGroupRef> = self
+            .scim_groups
+            .values()
+            .filter(|g| g.member_ids.contains(&user.id))
+            .map(|g| ScimGroupRef {
+                id: g.id,
+                display_name: g.display_name.clone(),
+            })
+            .collect();
+        ScimUserRecord {
+            profile: self.user_profile(user),
+            groups,
+        }
+    }
+
+    fn scim_group_record(&self, group: &StoredScimGroup) -> ScimGroupRecord {
+        let members: Vec<ScimGroupMemberRef> = group
+            .member_ids
+            .iter()
+            .filter_map(|uid| {
+                self.users.get(uid).map(|u| ScimGroupMemberRef {
+                    user_id: u.id,
+                    username: u.username.clone(),
+                    display_name: u.display_name.clone(),
+                })
+            })
+            .collect();
+        ScimGroupRecord {
+            id: group.id,
+            display_name: group.display_name.clone(),
+            external_id: group.external_id.clone(),
+            mapped_role: group.mapped_role.clone(),
+            members,
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+
+    fn scim_group_summary(&self, group: &StoredScimGroup) -> ScimGroupSummary {
+        let member_count = u32::try_from(
+            group
+                .member_ids
+                .iter()
+                .filter(|uid| self.users.contains_key(uid))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        ScimGroupSummary {
+            id: group.id,
+            display_name: group.display_name.clone(),
+            external_id: group.external_id.clone(),
+            member_count,
+            mapped_role: group.mapped_role.clone(),
+            created_at: group.created_at,
+            updated_at: group.updated_at,
+        }
+    }
+
+    fn compute_scim_roles_for_user(&self, user: &StoredUser) -> (Vec<String>, BTreeSet<String>) {
+        // Preserve every role that was NOT granted by SCIM group sync (e.g. local admin/operator
+        // assignments or manually assigned roles on SCIM users).
+        let non_scim_roles: BTreeSet<String> = user
+            .roles
+            .iter()
+            .filter(|r| !user.scim_managed_roles.contains(*r))
+            .cloned()
+            .collect();
+
+        let mut desired_scim_roles: BTreeSet<String> = BTreeSet::new();
+        for group in self.scim_groups.values() {
+            if group.member_ids.contains(&user.id)
+                && let Some(ref role_slug) = group.mapped_role
+                && self.role_ids_by_name.contains_key(role_slug)
+            {
+                desired_scim_roles.insert(role_slug.clone());
+            }
+        }
+
+        let mut combined = non_scim_roles.clone();
+        combined.extend(desired_scim_roles.iter().cloned());
+
+        let mut next_scim_managed: BTreeSet<String> = desired_scim_roles
+            .into_iter()
+            .filter(|r| !non_scim_roles.contains(r))
+            .collect();
+
+        if combined.is_empty() {
+            let fallback = Role::Viewer.as_str().to_owned();
+            combined.insert(fallback.clone());
+            next_scim_managed.insert(fallback);
+        }
+
+        (combined.into_iter().collect(), next_scim_managed)
+    }
+
+    fn sync_scim_roles_for_users(&mut self, user_ids: &[Uuid]) -> Result<Vec<Uuid>> {
+        let mut unique_ids: BTreeSet<Uuid> = BTreeSet::new();
+        for &uid in user_ids {
+            unique_ids.insert(uid);
+        }
+
+        // First pass: validate service-account and last-admin invariants before mutating any user.
+        let mut planned: Vec<(Uuid, Vec<String>, BTreeSet<String>)> = Vec::new();
+        for &uid in &unique_ids {
+            let Some(user) = self.users.get(&uid) else {
+                continue;
+            };
+            if user.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify local service accounts".to_owned(),
+                ));
+            }
+            let (next_roles, next_scim_managed) = self.compute_scim_roles_for_user(user);
+            if next_roles != user.roles || next_scim_managed != user.scim_managed_roles {
+                let current_admins = self.count_active_full_admins(None, None, None);
+                if current_admins > 0 {
+                    let overrides = user.permission_overrides.clone();
+                    let remaining = self.count_active_full_admins(
+                        None,
+                        Some((uid, user.active, &next_roles, &overrides)),
+                        None,
+                    );
+                    if remaining == 0 {
+                        return Err(ServerError::Conflict(
+                            "last-admin protection: cannot remove the last active administrator via SCIM group sync"
+                                .to_owned(),
+                        ));
+                    }
+                }
+                planned.push((uid, next_roles, next_scim_managed));
+            }
+        }
+
+        let mut changed = Vec::new();
+        for (uid, next_roles, next_scim_managed) in planned {
+            let (old_roles, roles_changed) = {
+                let user = self.users.get_mut(&uid).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM role sync".to_owned())
+                })?;
+                let prev = user.roles.clone();
+                let did_change = prev != next_roles;
+                user.roles = next_roles;
+                user.scim_managed_roles = next_scim_managed;
+                (prev, did_change)
+            };
+            if roles_changed {
+                self.reindex_user_roles(uid, &old_roles);
+                changed.push(uid);
+            }
+        }
+        Ok(changed)
     }
 
     fn resolve_actor(&self, user_id: Uuid) -> (Option<String>, Option<String>) {
@@ -5333,6 +6303,13 @@ impl StoreInner {
     fn role_record(&self, role: &StoredRole) -> RoleRecord {
         let user_count = u32::try_from(self.users_by_role.get(&role.name).map_or(0, HashSet::len))
             .unwrap_or(u32::MAX);
+        let group_count = u32::try_from(
+            self.groups
+                .values()
+                .filter(|g| g.roles.iter().any(|r| r == &role.name))
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
 
         RoleRecord {
             id: role.id,
@@ -5342,6 +6319,7 @@ impl StoreInner {
             built_in: role.built_in,
             permissions: role.permissions.clone(),
             user_count,
+            group_count,
             created_at: role.created_at,
             updated_at: role.updated_at,
         }
@@ -5372,6 +6350,21 @@ impl StoreInner {
         override_user: Option<(Uuid, bool, &[String], &[PermissionOverride])>,
         override_role: Option<(Uuid, &[Permission])>,
     ) -> usize {
+        self.count_active_full_admins_with_group_override(
+            exclude_user,
+            override_user,
+            override_role,
+            None,
+        )
+    }
+
+    fn count_active_full_admins_with_group_override(
+        &self,
+        exclude_user: Option<Uuid>,
+        override_user: Option<(Uuid, bool, &[String], &[PermissionOverride])>,
+        override_role: Option<(Uuid, &[Permission])>,
+        override_group_roles: Option<(Uuid, &[String])>,
+    ) -> usize {
         self.users
             .values()
             .filter(|u| Some(u.id) != exclude_user)
@@ -5387,7 +6380,13 @@ impl StoreInner {
                 if !active {
                     return false;
                 }
-                let perms = self.effective_permissions_for(roles, overrides, override_role);
+                let perms = self.effective_permissions_for_user(
+                    Some(u.id),
+                    roles,
+                    overrides,
+                    override_role,
+                    override_group_roles,
+                );
                 has_full_admin_permissions(&perms)
             })
             .count()
@@ -5715,6 +6714,21 @@ impl StoreInner {
         revoked
             .revoked_sessions
             .saturating_add(revoked.revoked_api_tokens)
+    }
+
+    fn revoke_oauth_application_tokens_locked(&mut self, app_id: Uuid, now: Timestamp) -> u32 {
+        let mut revoked: u32 = 0;
+        if let Some(hashes) = self.user_tokens.remove(&app_id) {
+            for key in hashes {
+                if let Some(tok) = self.tokens_by_hash.remove(&key) {
+                    self.token_expiries.remove(&(tok.expires_at, key.0));
+                    if tok.expires_at > now {
+                        revoked = revoked.saturating_add(1);
+                    }
+                }
+            }
+        }
+        revoked
     }
 
     fn index_blocking_active_run(
@@ -10662,6 +11676,7 @@ pub struct InMemoryStore {
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
     argon2_limiter: Argon2Limiter,
+    oauth_failure_audit_limiter: Arc<StdMutex<OAuthFailureAuditState>>,
     #[cfg(any(test, feature = "test-support"))]
     pqc_verify_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
@@ -10929,6 +11944,7 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
             argon2_limiter,
+            oauth_failure_audit_limiter: Arc::new(StdMutex::new(OAuthFailureAuditState::default())),
             #[cfg(any(test, feature = "test-support"))]
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -11259,6 +12275,82 @@ impl InMemoryStore {
     ) {
         if let Ok(mut slot) = self.usage_query_blocking_gate.lock() {
             *slot = gate;
+        }
+    }
+
+    async fn record_oauth_exchange_failure(
+        &self,
+        app_id: Option<Uuid>,
+        client_id: &str,
+        reason: &'static str,
+    ) {
+        let resource_id = app_id.map_or_else(
+            || {
+                if client_id.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    client_id.chars().take(80).collect()
+                }
+            },
+            |id| id.to_string(),
+        );
+        let bucket_key = (
+            app_id.map_or_else(|| "unknown_client".to_owned(), |id| id.to_string()),
+            reason,
+        );
+        let Some(suppressed_prior) =
+            claim_oauth_failure_audit_slot(&self.oauth_failure_audit_limiter, bucket_key)
+        else {
+            tracing::warn!(
+                reason,
+                known_app = app_id.is_some(),
+                "suppressed repeated OAuth2 token exchange failure audit entry"
+            );
+            return;
+        };
+        let _ = self
+            .append_audit(AuditEvent {
+                actor_id: None,
+                actor_role: "anonymous".to_owned(),
+                action: "auth.oauth.token_failed".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id,
+                metadata: json!({
+                    "application_id": app_id,
+                    "client_id": client_id.chars().take(80).collect::<String>(),
+                    "reason": reason,
+                    "suppressed_prior": suppressed_prior,
+                }),
+                status: AuditStatus::Failed,
+                error_message: Some(reason.to_owned()),
+            })
+            .await;
+    }
+
+    async fn verify_oauth_secret_with_overlap(
+        &self,
+        app_id: Uuid,
+        client_secret: ZeroizingSecret,
+        primary_hash: ZeroizingSecret,
+        prev: Option<(ZeroizingSecret, [u8; 32])>,
+    ) -> Result<bool> {
+        let candidate_tag = oauth_secret_tag(app_id, &client_secret);
+        let selected_hash = match prev {
+            Some((fallback_hash, fallback_tag))
+                if token_hashes_equal(&candidate_tag, &fallback_tag) =>
+            {
+                fallback_hash
+            }
+            _ => primary_hash,
+        };
+        match self
+            .argon2_limiter
+            .try_verify_password_async(client_secret, selected_hash)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(ServerError::TooManyRequests(msg)) => Err(ServerError::TooManyRequests(msg)),
+            Err(_) => Ok(false),
         }
     }
 
@@ -17543,6 +18635,9 @@ impl MetadataStore for InMemoryStore {
             password_hash: secret_string(user.password_hash),
             oidc_subject: None,
             is_service_account: false,
+            provisioning_source: ProvisioningSource::Local,
+            scim_external_id: None,
+            scim_managed_roles: BTreeSet::new(),
         };
         let profile = guard.user_profile(&stored);
         guard.insert_user(stored);
@@ -17551,10 +18646,39 @@ impl MetadataStore for InMemoryStore {
 
     async fn upsert_oidc_user(&self, input: OidcUserUpsert) -> Result<UserProfile> {
         let mut guard = self.write()?;
-        let validated_roles = guard.validate_roles_exist(&input.roles)?;
-        let key = (input.issuer.clone(), input.subject.clone());
+        let validated_roles = guard.validate_group_roles_exist(&input.roles)?;
+        let idp_claim_set: BTreeSet<&str> = input
+            .idp_groups
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let matched_group_ids: Vec<Uuid> = idp_claim_set
+            .iter()
+            .filter_map(|claim| guard.group_ids_by_external_claim.get(*claim).copied())
+            .collect();
 
-        if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+        let key = (input.issuer.clone(), input.subject.clone());
+        if validated_roles.is_empty() && matched_group_ids.is_empty() {
+            if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+                if let Some(old_roles) = guard.users.get_mut(&existing_id).map(|existing| {
+                    let prev = existing.roles.clone();
+                    existing.roles.clear();
+                    prev
+                }) {
+                    guard.reindex_user_roles(existing_id, &old_roles);
+                }
+                guard.reconcile_oidc_group_memberships(existing_id, &[]);
+                guard.revoke_all_user_tokens_count_locked(existing_id);
+            }
+            return Err(ServerError::Unauthorized(
+                "no IdP groups matched any configured unbak RBAC role or user group".to_owned(),
+            ));
+        }
+
+        let user_id = if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
+            let prev_perms = guard.user_with_effective_permissions(existing_id)?.1;
             let old_roles = {
                 let existing = guard.users.get_mut(&existing_id).ok_or_else(|| {
                     ServerError::Internal("OIDC user index out of sync with user table".to_owned())
@@ -17575,38 +18699,49 @@ impl MetadataStore for InMemoryStore {
                 prev
             };
             guard.reindex_user_roles(existing_id, &old_roles);
-            let updated = guard.users.get(&existing_id).ok_or_else(|| {
-                ServerError::Internal("OIDC user vanished during role sync".to_owned())
-            })?;
-            return Ok(guard.user_profile(updated));
-        }
-
-        let username = derive_unique_oidc_username(
-            &guard,
-            input.preferred_username.as_deref(),
-            input.email.as_deref(),
-            &input.issuer,
-            &input.subject,
-        );
-        // Generate an unmatchable non-PHC sentinel so local Argon2id password login can never succeed
-        // for an OIDC-provisioned account.
-        let unmatchable_hash = format!("oidc-only:{}", Uuid::new_v4());
-        let stored = StoredUser {
-            id: Uuid::new_v4(),
-            username,
-            display_name: input.display_name.trim().to_owned(),
-            email: input.email.map(|e| e.trim().to_owned()),
-            roles: validated_roles,
-            permission_overrides: Vec::new(),
-            active: true,
-            created_at: Timestamp::now(),
-            password_hash: secret_string(unmatchable_hash),
-            oidc_subject: Some(key),
-            is_service_account: false,
+            guard.reconcile_oidc_group_memberships(existing_id, &matched_group_ids);
+            let next_perms = guard.user_with_effective_permissions(existing_id)?.1;
+            if prev_perms.iter().any(|p| !next_perms.contains(p)) {
+                guard.revoke_all_user_tokens_count_locked(existing_id);
+            }
+            existing_id
+        } else {
+            let username = derive_unique_oidc_username(
+                &guard,
+                input.preferred_username.as_deref(),
+                input.email.as_deref(),
+                &input.issuer,
+                &input.subject,
+            );
+            // Generate an unmatchable non-PHC sentinel so local Argon2id password login can never succeed
+            // for an OIDC-provisioned account.
+            let unmatchable_hash = format!("oidc-only:{}", Uuid::new_v4());
+            let new_id = Uuid::new_v4();
+            let stored = StoredUser {
+                id: new_id,
+                username,
+                display_name: input.display_name.trim().to_owned(),
+                email: input.email.map(|e| e.trim().to_owned()),
+                roles: validated_roles,
+                permission_overrides: Vec::new(),
+                active: true,
+                created_at: Timestamp::now(),
+                password_hash: secret_string(unmatchable_hash),
+                oidc_subject: Some(key),
+                is_service_account: false,
+                provisioning_source: ProvisioningSource::Oidc,
+                scim_external_id: None,
+                scim_managed_roles: BTreeSet::new(),
+            };
+            guard.insert_user(stored);
+            guard.reconcile_oidc_group_memberships(new_id, &matched_group_ids);
+            new_id
         };
-        let profile = guard.user_profile(&stored);
-        guard.insert_user(stored);
-        Ok(profile)
+
+        let updated = guard.users.get(&user_id).ok_or_else(|| {
+            ServerError::Internal("OIDC user vanished during group/role sync".to_owned())
+        })?;
+        Ok(guard.user_profile(updated))
     }
 
     async fn mark_service_account(&self, user_id: Uuid) -> Result<()> {
@@ -17679,7 +18814,7 @@ impl MetadataStore for InMemoryStore {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
-        let (authenticated, should_touch_personal, should_touch_session) = {
+        let (authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
             let guard = self.read()?;
             let tok = guard
                 .tokens_by_hash
@@ -17688,35 +18823,73 @@ impl MetadataStore for InMemoryStore {
                 .ok_or_else(|| {
                     ServerError::Unauthorized("invalid or expired bearer token".to_owned())
                 })?;
-            let mut profile = guard
-                .users
-                .get(&tok.user_id)
-                .map(|u| guard.user_profile(u))
-                .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
-            if let Some(scopes) = &tok.scopes {
-                profile.permissions.retain(|p| scopes.contains(p));
-            }
-            let should_touch_personal = tok.personal_token_id.and_then(|pid| {
-                let rec = guard.personal_tokens.get(&pid)?;
-                let needs_update = rec.last_used_at.is_none_or(|prev| {
+            if let Some(app_id) = tok.oauth_application_id {
+                let app = guard
+                    .oauth_applications
+                    .get(&app_id)
+                    .filter(|a| a.revoked_at.is_none())
+                    .ok_or_else(|| {
+                        ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+                    })?;
+                let profile = app.principal_profile(tok.scopes.as_deref());
+                let needs_touch = app.last_used_at.is_none_or(|prev| {
                     now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
                 });
-                needs_update.then_some(pid)
-            });
-            let should_touch_session = tok.personal_token_id.is_none()
-                && (now.as_second() - tok.last_seen_at.as_second()
-                    >= SESSION_LAST_SEEN_THROTTLE_SECS);
-            let authenticated = AuthenticatedToken {
-                profile,
-                personal_token_id: tok.personal_token_id,
-                explicit_scopes: tok.scopes.clone(),
-                expires_at: tok.expires_at,
-            };
-            (authenticated, should_touch_personal, should_touch_session)
+                let authenticated = AuthenticatedToken {
+                    profile,
+                    personal_token_id: None,
+                    oauth_application_id: Some(app_id),
+                    explicit_scopes: tok.scopes.clone(),
+                    expires_at: tok.expires_at,
+                };
+                (authenticated, None, needs_touch.then_some(app_id), false)
+            } else {
+                let mut profile = guard
+                    .users
+                    .get(&tok.user_id)
+                    .map(|u| guard.user_profile(u))
+                    .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
+                if let Some(scopes) = &tok.scopes {
+                    profile.permissions.retain(|p| scopes.contains(p));
+                }
+                let should_touch_personal = tok.personal_token_id.and_then(|pid| {
+                    let rec = guard.personal_tokens.get(&pid)?;
+                    let needs_update = rec.last_used_at.is_none_or(|prev| {
+                        now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                    });
+                    needs_update.then_some(pid)
+                });
+                let should_touch_session = tok.personal_token_id.is_none()
+                    && (now.as_second() - tok.last_seen_at.as_second()
+                        >= SESSION_LAST_SEEN_THROTTLE_SECS);
+                let authenticated = AuthenticatedToken {
+                    profile,
+                    personal_token_id: tok.personal_token_id,
+                    oauth_application_id: None,
+                    explicit_scopes: tok.scopes.clone(),
+                    expires_at: tok.expires_at,
+                };
+                (
+                    authenticated,
+                    should_touch_personal,
+                    None,
+                    should_touch_session,
+                )
+            }
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
-        if let Some(pid) = should_touch_personal
+        if let Some(app_id) = should_touch_app
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(app) = wguard.oauth_applications.get_mut(&app_id)
+        {
+            let still_stale = app.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
+            if still_stale {
+                app.last_used_at = Some(now);
+            }
+        } else if let Some(pid) = should_touch_personal
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
@@ -17733,6 +18906,7 @@ impl MetadataStore for InMemoryStore {
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
             && tok.personal_token_id.is_none()
+            && tok.oauth_application_id.is_none()
             && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
         {
             tok.last_seen_at = now;
@@ -17777,7 +18951,13 @@ impl MetadataStore for InMemoryStore {
         let has_approver = guard.users.values().any(|user| {
             user.active
                 && guard
-                    .effective_permissions_for(&user.roles, &user.permission_overrides, None)
+                    .effective_permissions_for_user(
+                        Some(user.id),
+                        &user.roles,
+                        &user.permission_overrides,
+                        None,
+                        None,
+                    )
                     .contains(&Permission::PoliciesApprove)
         });
         Ok(GovernanceReadiness {
@@ -31702,6 +32882,550 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
+    async fn list_oauth_applications(&self) -> Result<Vec<OAuthApplicationSummary>> {
+        let guard = self.read()?;
+        let now = Timestamp::now();
+        let mut items: Vec<OAuthApplicationSummary> = guard
+            .oauth_applications
+            .values()
+            .map(|app| app.summary(now))
+            .collect();
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(items)
+    }
+
+    async fn create_oauth_application(
+        &self,
+        actor: &AuthUser,
+        req: CreateOAuthApplicationRequest,
+    ) -> Result<CreateOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let name = validate_oauth_application_name(&req.name)?;
+        let description = validate_oauth_application_description(req.description.as_deref())?;
+        let token_ttl_minutes = validate_oauth_application_ttl_minutes(req.token_ttl_minutes)?;
+        let _ = validate_oauth_application_scopes(&req.scopes, &actor.profile.permissions)?;
+
+        let client_id = generate_oauth_client_id()?;
+        let client_secret = generate_oauth_client_secret()?;
+        let secret_hash = self
+            .argon2_limiter
+            .hash_password_async(secret_string(client_secret.expose_secret().as_str()))
+            .await?;
+        let app_id = Uuid::new_v4();
+        let secret_tag = oauth_secret_tag(app_id, &client_secret);
+        let created_by = actor.id();
+        let created_by_username = actor.profile.username.clone();
+        let requested_scopes = req.scopes;
+
+        let summary = self
+            .audited_write(|guard| {
+                let (_, live_actor_perms) =
+                    guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let scopes =
+                    validate_oauth_application_scopes(&requested_scopes, &live_actor_perms)?;
+                let now = Timestamp::now();
+                let active_count = guard
+                    .oauth_applications
+                    .values()
+                    .filter(|a| a.revoked_at.is_none())
+                    .count();
+                if active_count >= MAX_ACTIVE_OAUTH_APPLICATIONS {
+                    return Err(ServerError::Validation(format!(
+                        "maximum of {MAX_ACTIVE_OAUTH_APPLICATIONS} active OAuth2 applications reached"
+                    )));
+                }
+                let name_lower = name.to_ascii_lowercase();
+                if guard.oauth_applications.values().any(|a| {
+                    a.revoked_at.is_none() && a.name.to_ascii_lowercase() == name_lower
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "an active OAuth2 application named `{name}` already exists"
+                    )));
+                }
+                let stored = StoredOAuthApplication {
+                    id: app_id,
+                    name: name.clone(),
+                    description: description.clone(),
+                    client_id: client_id.clone(),
+                    client_secret_hash: secret_string(secret_hash.clone()),
+                    client_secret_tag: secret_tag,
+                    previous_secret_hash: None,
+                    previous_secret_tag: None,
+                    previous_secret_expires_at: None,
+                    scopes,
+                    token_ttl_minutes,
+                    created_by,
+                    created_by_username: created_by_username.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    last_used_at: None,
+                    revoked_at: None,
+                    revoked_by: None,
+                };
+                let summary = stored.summary(now);
+                guard
+                    .oauth_applications_by_client_id
+                    .insert(client_id.clone(), app_id);
+                guard.oauth_applications.insert(app_id, stored);
+                let audit_event = AuditEvent {
+                    actor_id: Some(created_by),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.application.create".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: summary.id.to_string(),
+                    metadata: json!({
+                        "application_id": summary.id,
+                        "name": summary.name,
+                        "client_id": summary.client_id,
+                        "scopes": summary.scopes,
+                        "token_ttl_minutes": summary.token_ttl_minutes,
+                    }),
+                    ..Default::default()
+                };
+                Ok((summary, audit_event))
+            })
+            .await?;
+
+        Ok(CreateOAuthApplicationResponse {
+            application: summary,
+            client_id,
+            client_secret: client_secret.expose_secret().as_str().to_owned(),
+        })
+    }
+
+    async fn update_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: UpdateOAuthApplicationRequest,
+    ) -> Result<OAuthApplicationSummary> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let next_name = req
+            .name
+            .as_deref()
+            .map(validate_oauth_application_name)
+            .transpose()?;
+        let next_description = match req.description.as_deref() {
+            Some(raw) => Some(validate_oauth_application_description(Some(raw))?),
+            None => None,
+        };
+        let requested_scopes = req.scopes;
+        let next_ttl = req
+            .token_ttl_minutes
+            .map(|ttl| validate_oauth_application_ttl_minutes(Some(ttl)))
+            .transpose()?;
+
+        self.audited_write(|guard| {
+            let (_, live_actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let next_scopes = requested_scopes
+                .as_deref()
+                .map(|s| validate_oauth_application_scopes(s, &live_actor_perms))
+                .transpose()?;
+            let now = Timestamp::now();
+            let existing_revoked = guard
+                .oauth_applications
+                .get(&app_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "oauth_application",
+                    id: app_id.to_string(),
+                })?
+                .revoked_at
+                .is_some();
+            if existing_revoked {
+                return Err(ServerError::Conflict(
+                    "cannot update a revoked OAuth2 application".to_owned(),
+                ));
+            }
+            if let Some(ref candidate) = next_name {
+                let candidate_lower = candidate.to_ascii_lowercase();
+                if guard.oauth_applications.values().any(|a| {
+                    a.id != app_id
+                        && a.revoked_at.is_none()
+                        && a.name.to_ascii_lowercase() == candidate_lower
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "an active OAuth2 application named `{candidate}` already exists"
+                    )));
+                }
+            }
+            let app =
+                guard
+                    .oauth_applications
+                    .get_mut(&app_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    })?;
+            if let Some(name) = next_name.clone() {
+                app.name = name;
+            }
+            if let Some(desc) = next_description.clone() {
+                app.description = desc;
+            }
+            let mut scopes_reduced = false;
+            if let Some(scopes) = next_scopes {
+                scopes_reduced = app.scopes.iter().any(|existing| !scopes.contains(existing));
+                app.scopes = scopes;
+            }
+            if let Some(ttl) = next_ttl {
+                app.token_ttl_minutes = ttl;
+            }
+            app.updated_at = now;
+            let summary = app.summary(now);
+            if scopes_reduced {
+                guard.revoke_oauth_application_tokens_locked(app_id, now);
+            }
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.application.update".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: summary.id.to_string(),
+                metadata: json!({
+                    "application_id": summary.id,
+                    "name": summary.name,
+                    "client_id": summary.client_id,
+                    "scopes": summary.scopes,
+                    "token_ttl_minutes": summary.token_ttl_minutes,
+                }),
+                ..Default::default()
+            };
+            Ok((summary, audit_event))
+        })
+        .await
+    }
+
+    async fn rotate_oauth_application_secret(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: RotateOAuthApplicationSecretRequest,
+    ) -> Result<RotateOAuthApplicationSecretResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let overlap_minutes = validate_oauth_rotation_overlap_minutes(req.overlap_minutes)?;
+
+        // Fail fast before running Argon2id if the application is missing or already revoked.
+        {
+            let guard = self.read()?;
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let app =
+                guard
+                    .oauth_applications
+                    .get(&app_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    })?;
+            if app.revoked_at.is_some() {
+                return Err(ServerError::Conflict(
+                    "cannot rotate secret for a revoked OAuth2 application".to_owned(),
+                ));
+            }
+        }
+
+        let new_secret = generate_oauth_client_secret()?;
+        let new_tag = oauth_secret_tag(app_id, &new_secret);
+        let new_hash = self
+            .argon2_limiter
+            .hash_password_async(secret_string(new_secret.expose_secret().as_str()))
+            .await?;
+
+        let (summary, previous_secret_expires_at) = self
+            .audited_write(|guard| {
+                let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let now = Timestamp::now();
+                let app = guard.oauth_applications.get_mut(&app_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    }
+                })?;
+                if app.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "cannot rotate secret for a revoked OAuth2 application".to_owned(),
+                    ));
+                }
+                let old_hash =
+                    std::mem::replace(&mut app.client_secret_hash, secret_string(new_hash.clone()));
+                let old_tag = std::mem::replace(&mut app.client_secret_tag, new_tag);
+                let prev_exp = if overlap_minutes > 0 {
+                    let exp = now + SignedDuration::from_mins(i64::from(overlap_minutes));
+                    app.previous_secret_hash = Some(old_hash);
+                    app.previous_secret_tag = Some(old_tag);
+                    app.previous_secret_expires_at = Some(exp);
+                    Some(exp)
+                } else {
+                    app.previous_secret_hash = None;
+                    app.previous_secret_tag = None;
+                    app.previous_secret_expires_at = None;
+                    None
+                };
+                app.updated_at = now;
+                let summary = app.summary(now);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.application.rotate_secret".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: summary.id.to_string(),
+                    metadata: json!({
+                        "application_id": summary.id,
+                        "name": summary.name,
+                        "client_id": summary.client_id,
+                        "overlap_minutes": overlap_minutes,
+                        "previous_secret_expires_at": prev_exp,
+                    }),
+                    ..Default::default()
+                };
+                Ok(((summary, prev_exp), audit_event))
+            })
+            .await?;
+
+        let client_id = summary.client_id.clone();
+        Ok(RotateOAuthApplicationSecretResponse {
+            application: summary,
+            client_id,
+            client_secret: new_secret.expose_secret().as_str().to_owned(),
+            previous_secret_expires_at,
+        })
+    }
+
+    async fn revoke_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+    ) -> Result<RevokeOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        self.audited_write_optional(|guard| {
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let now = Timestamp::now();
+            let (name, client_id, existing_revoked) =
+                {
+                    let app = guard.oauth_applications.get(&app_id).ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "oauth_application",
+                            id: app_id.to_string(),
+                        }
+                    })?;
+                    (app.name.clone(), app.client_id.clone(), app.revoked_at)
+                };
+            if let Some(revoked_at) = existing_revoked {
+                return Ok((
+                    RevokeOAuthApplicationResponse {
+                        id: app_id,
+                        name,
+                        client_id,
+                        revoked_at,
+                        status: OAuthApplicationStatus::Revoked,
+                        revoked_tokens: 0,
+                    },
+                    None,
+                ));
+            }
+            let revoked_tokens = guard.revoke_oauth_application_tokens_locked(app_id, now);
+            if let Some(app) = guard.oauth_applications.get_mut(&app_id) {
+                app.revoked_at = Some(now);
+                app.revoked_by = Some(actor.id());
+                app.updated_at = now;
+                app.previous_secret_hash = None;
+                app.previous_secret_tag = None;
+                app.previous_secret_expires_at = None;
+            }
+            let response = RevokeOAuthApplicationResponse {
+                id: app_id,
+                name: name.clone(),
+                client_id: client_id.clone(),
+                revoked_at: now,
+                status: OAuthApplicationStatus::Revoked,
+                revoked_tokens,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.application.revoke".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: app_id.to_string(),
+                metadata: json!({
+                    "application_id": app_id,
+                    "name": name,
+                    "client_id": client_id,
+                    "revoked_tokens": revoked_tokens,
+                }),
+                ..Default::default()
+            };
+            Ok((response, Some(audit_event)))
+        })
+        .await
+    }
+
+    async fn exchange_oauth_client_credentials(
+        &self,
+        client_id: &str,
+        client_secret: ZeroizingSecret,
+        requested_scope: Option<&str>,
+    ) -> Result<OAuthTokenResponse> {
+        let trimmed_id = client_id.trim();
+        let now = Timestamp::now();
+        let lookup = {
+            let guard = self.read()?;
+            guard
+                .oauth_applications_by_client_id
+                .get(trimmed_id)
+                .and_then(|id| guard.oauth_applications.get(id))
+                .map(|app| {
+                    let prev = app
+                        .previous_secret_expires_at
+                        .filter(|exp| *exp > now)
+                        .and_then(|_| {
+                            app.previous_secret_hash
+                                .as_ref()
+                                .zip(app.previous_secret_tag)
+                                .map(|(h, tag)| (secret_string(h.expose_secret().as_str()), tag))
+                        });
+                    (
+                        app.id,
+                        app.name.clone(),
+                        app.revoked_at.is_some(),
+                        secret_string(app.client_secret_hash.expose_secret().as_str()),
+                        prev,
+                        app.scopes.clone(),
+                        app.token_ttl_minutes,
+                    )
+                })
+        };
+
+        let Some((app_id, app_name, is_revoked, primary_hash, prev, app_scopes, ttl_minutes)) =
+            lookup
+        else {
+            let dummy = dummy_password_hash_async().await?;
+            if let Err(ServerError::TooManyRequests(msg)) = self
+                .argon2_limiter
+                .try_verify_password_async(client_secret, dummy)
+                .await
+            {
+                return Err(ServerError::TooManyRequests(msg));
+            }
+            self.record_oauth_exchange_failure(None, trimmed_id, "unknown_client")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        };
+
+        if is_revoked {
+            let dummy = dummy_password_hash_async().await?;
+            if let Err(ServerError::TooManyRequests(msg)) = self
+                .argon2_limiter
+                .try_verify_password_async(client_secret, dummy)
+                .await
+            {
+                return Err(ServerError::TooManyRequests(msg));
+            }
+            self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "application_revoked")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        }
+
+        if !self
+            .verify_oauth_secret_with_overlap(app_id, client_secret, primary_hash, prev)
+            .await?
+        {
+            self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "invalid_secret")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        }
+
+        let granted_scopes = match parse_requested_oauth_scopes(requested_scope, &app_scopes) {
+            Ok(scopes) => scopes,
+            Err(err) => {
+                self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "invalid_scope")
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let token_signing = {
+            let pqc = self.pqc_read()?;
+            Arc::clone(&pqc.token_signing)
+        };
+        let issued_at = Timestamp::now();
+        let ttl_secs = i64::from(ttl_minutes) * 60;
+        let expires_at = issued_at + SignedDuration::from_secs(ttl_secs);
+
+        let (token, _sig) = tokio::task::spawn_blocking(move || {
+            mint_pqc_bearer_token(&token_signing, app_id, expires_at)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("PQC token signing task failed: {e}")))??;
+
+        let token_hash = hash_bearer_token(&token);
+        let scope_str = granted_scopes
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            let app = guard
+                .oauth_applications
+                .get_mut(&app_id)
+                .filter(|a| a.revoked_at.is_none())
+                .ok_or_else(|| {
+                    ServerError::Unauthorized("invalid client credentials".to_owned())
+                })?;
+            app.last_used_at = Some(now);
+            guard.prune_expired_tokens_locked(now);
+            guard.insert_token_locked(
+                token_hash,
+                StoredToken::new_oauth_application(
+                    app_id,
+                    issued_at,
+                    expires_at,
+                    granted_scopes.clone(),
+                ),
+            );
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "oauth_application".to_owned(),
+                action: "auth.oauth.token_issued".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: app_id.to_string(),
+                metadata: json!({
+                    "application_id": app_id,
+                    "name": app_name,
+                    "client_id": trimmed_id,
+                    "scopes": granted_scopes,
+                    "expires_in": ttl_secs,
+                    "token_signature_algorithm": PQC_SIG_ALGORITHM,
+                }),
+                ..Default::default()
+            };
+            Ok(((), audit_event))
+        })
+        .await?;
+
+        Ok(OAuthTokenResponse {
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_in: u64::from(ttl_minutes) * 60,
+            scope: scope_str,
+        })
+    }
+
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
         #[cfg(any(test, feature = "test-support"))]
         self.pqc_verify_count.fetch_add(1, Ordering::Relaxed);
@@ -31937,6 +33661,9 @@ impl MetadataStore for InMemoryStore {
                 password_hash: secret_string(password_hash),
                 oidc_subject: None,
                 is_service_account: false,
+                provisioning_source: ProvisioningSource::Local,
+                scim_external_id: None,
+                scim_managed_roles: BTreeSet::new(),
             };
             let profile = guard.user_profile(&stored);
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -32321,6 +34048,9 @@ impl MetadataStore for InMemoryStore {
                     password_hash: secret_string(password_hash),
                     oidc_subject: None,
                     is_service_account: false,
+                    provisioning_source: ProvisioningSource::Local,
+                    scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
@@ -32569,13 +34299,23 @@ impl MetadataStore for InMemoryStore {
                 };
 
                 let next_active = req.active.unwrap_or(prev_active);
+                let has_groups = !guard
+                    .group_ids_by_user
+                    .get(&user_id)
+                    .is_none_or(BTreeSet::is_empty);
                 let next_roles = match req.roles {
+                    Some(ref r) if r.is_empty() && has_groups => Vec::new(),
                     Some(ref r) => guard.validate_roles_exist(r)?,
                     None => prev_roles,
                 };
                 let next_overrides = req.permission_overrides.unwrap_or(prev_overrides);
-                let next_perms =
-                    guard.effective_permissions_for(&next_roles, &next_overrides, None);
+                let next_perms = guard.effective_permissions_for_user(
+                    Some(user_id),
+                    &next_roles,
+                    &next_overrides,
+                    None,
+                    None,
+                );
 
                 // Privilege-escalation guardrails (evaluated atomically under the store write lock).
                 if user_id == actor.id() {
@@ -32682,7 +34422,9 @@ impl MetadataStore for InMemoryStore {
                     }
                     u.active = next_active;
                     let replaced_roles = if req.roles.is_some() {
-                        Some(std::mem::replace(&mut u.roles, next_roles))
+                        let prev = std::mem::replace(&mut u.roles, next_roles);
+                        u.scim_managed_roles.retain(|r| u.roles.contains(r));
+                        Some(prev)
                     } else {
                         None
                     };
@@ -32990,6 +34732,9 @@ impl MetadataStore for InMemoryStore {
 
             let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
+            for group in guard.scim_groups.values_mut() {
+                group.member_ids.remove(&user_id);
+            }
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -33015,6 +34760,1223 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
+    async fn create_scim_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateScimTokenRequest,
+    ) -> Result<CreateScimTokenResponse> {
+        let name = req.name.trim().to_owned();
+        if name.is_empty() || name.len() > 120 {
+            return Err(ServerError::Validation(
+                "SCIM token name must be between 1 and 120 characters".to_owned(),
+            ));
+        }
+        if let Some(days) = req.expires_in_days
+            && !(1..=3650).contains(&days)
+        {
+            return Err(ServerError::Validation(
+                "SCIM token expires_in_days must be between 1 and 3650".to_owned(),
+            ));
+        }
+        let (raw_secret, token_prefix, token_hash) = generate_scim_bearer_token()?;
+        let bearer_token = raw_secret.expose_secret().as_str().to_owned();
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "creating SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            for group in guard.scim_groups.values() {
+                if let Some(ref role_slug) = group.mapped_role
+                    && let Some(role_id) = guard.role_ids_by_name.get(role_slug).copied()
+                    && let Some(role) = guard.roles.get(&role_id)
+                {
+                    require_permission_subset(
+                        &delegable_perms,
+                        &role.permissions,
+                        &format!(
+                            "privilege escalation blocked: cannot mint SCIM token while group '{}' is mapped to role '{}' with permissions you do not hold",
+                            group.display_name, role_slug
+                        ),
+                    )?;
+                }
+            }
+            let now = Timestamp::now();
+            let expires_at = req
+                .expires_in_days
+                .map(|days| now + jiff::SignedDuration::from_hours(i64::from(days) * 24));
+            let id = Uuid::new_v4();
+            let stored = StoredScimToken {
+                id,
+                name: name.clone(),
+                token_prefix: token_prefix.clone(),
+                token_hash,
+                created_at: now,
+                expires_at,
+                last_used_at: None,
+                revoked_at: None,
+            };
+            let summary = stored.summary(now);
+            guard
+                .scim_token_ids_by_hash
+                .insert(TokenHashKey(token_hash), id);
+            guard.scim_tokens.insert(id, stored);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.token.created".to_owned(),
+                resource_kind: "scim_token".to_owned(),
+                resource_id: id.to_string(),
+                metadata: json!({
+                    "token_id": id.to_string(),
+                    "token_name": name,
+                    "token_prefix": token_prefix,
+                    "expires_at": expires_at.map(|ts| ts.to_string()),
+                    "actor_username": actor.profile.username,
+                    "target": name,
+                    "outcome": "Bearer token generated",
+                }),
+                ..Default::default()
+            };
+            Ok((
+                CreateScimTokenResponse {
+                    token: summary,
+                    bearer_token,
+                    token_type: "Bearer".to_owned(),
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn list_scim_tokens(&self) -> Result<Vec<ScimTokenSummary>> {
+        let guard = self.read()?;
+        let now = Timestamp::now();
+        let mut tokens: Vec<ScimTokenSummary> = guard
+            .scim_tokens
+            .values()
+            .map(|tok| tok.summary(now))
+            .collect();
+        tokens.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+        });
+        Ok(tokens)
+    }
+
+    async fn revoke_scim_token(
+        &self,
+        actor: &AuthUser,
+        token_id: Uuid,
+    ) -> Result<ScimTokenSummary> {
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            if !has_full_admin_permissions(&actor_perms) {
+                return Err(ServerError::Forbidden(
+                    "revoking SCIM bearer tokens requires full admin permissions (users:manage and roles:manage)".to_owned(),
+                ));
+            }
+            let now = Timestamp::now();
+            let (summary, token_name, token_prefix) =
+                {
+                    let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "scim_token",
+                            id: token_id.to_string(),
+                        }
+                    })?;
+                    if tok.revoked_at.is_none() {
+                        tok.revoked_at = Some(now);
+                    }
+                    (tok.summary(now), tok.name.clone(), tok.token_prefix.clone())
+                };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.token.revoked".to_owned(),
+                resource_kind: "scim_token".to_owned(),
+                resource_id: token_id.to_string(),
+                metadata: json!({
+                    "token_id": token_id.to_string(),
+                    "token_name": token_name,
+                    "token_prefix": token_prefix,
+                    "actor_username": actor.profile.username,
+                    "target": token_name,
+                    "outcome": "Bearer token revoked",
+                }),
+                ..Default::default()
+            };
+            Ok((summary, audit_event))
+        })
+        .await
+    }
+
+    async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth> {
+        let mut guard = self.write()?;
+        let now = Timestamp::now();
+        let token_id = *guard
+            .scim_token_ids_by_hash
+            .get(&TokenHashKey(*token_hash))
+            .ok_or_else(|| {
+                ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+            })?;
+        let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
+            ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+        })?;
+        if tok.revoked_at.is_some()
+            || tok.expires_at.is_some_and(|exp| exp <= now)
+            || !token_hashes_equal(&tok.token_hash, token_hash)
+        {
+            return Err(ServerError::Unauthorized(
+                "invalid, expired, or revoked SCIM bearer token".to_owned(),
+            ));
+        }
+        tok.last_used_at = Some(now);
+        Ok(ScimTokenAuth {
+            token_id: tok.id,
+            token_name: tok.name.clone(),
+            token_prefix: tok.token_prefix.clone(),
+        })
+    }
+
+    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>> {
+        let guard = self.read()?;
+        let mut users: Vec<ScimUserRecord> = guard
+            .users
+            .values()
+            .filter(|u| !u.is_service_account)
+            .map(|u| guard.scim_user_record(u))
+            .collect();
+        users.sort_by_key(|a| a.profile.created_at);
+        Ok(users)
+    }
+
+    async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord> {
+        let guard = self.read()?;
+        let user = guard
+            .users
+            .get(&user_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+        if user.is_service_account {
+            return Err(ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            });
+        }
+        Ok(guard.scim_user_record(user))
+    }
+
+    async fn scim_create_user(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimUserCreateInput,
+    ) -> Result<ScimUserRecord> {
+        let username = validate_scim_username(&input.username)?;
+        let display_name = {
+            let trimmed = input.display_name.trim();
+            if trimmed.is_empty() {
+                username.clone()
+            } else if trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "displayName cannot exceed {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            } else {
+                trimmed.to_owned()
+            }
+        };
+        let email = input
+            .email
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if guard
+                .users
+                .values()
+                .any(|u| u.username.eq_ignore_ascii_case(&username))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with userName '{username}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .users
+                    .values()
+                    .any(|u| u.scim_external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with externalId '{ext}' already exists"
+                )));
+            }
+
+            let user_id = Uuid::new_v4();
+            let unmatchable_hash = format!("scim-only:{}", Uuid::new_v4());
+            let stored = StoredUser {
+                id: user_id,
+                username: username.clone(),
+                display_name,
+                email,
+                roles: vec![Role::Viewer.as_str().to_owned()],
+                permission_overrides: Vec::new(),
+                active: input.active,
+                created_at: Timestamp::now(),
+                password_hash: secret_string(unmatchable_hash),
+                oidc_subject: None,
+                is_service_account: false,
+                provisioning_source: ProvisioningSource::Scim,
+                scim_external_id: external_id,
+                scim_managed_roles: BTreeSet::from([Role::Viewer.as_str().to_owned()]),
+            };
+            let record = guard.scim_user_record(&stored);
+            guard.insert_user(stored);
+
+            let outcome = if input.active {
+                "Active account created"
+            } else {
+                "Inactive account created"
+            };
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.user.created".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": username,
+                    "target": username,
+                    "active": input.active,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn scim_update_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+        patch: ScimUserPatchInput,
+        _is_replace: bool,
+    ) -> Result<ScimUserMutationResult> {
+        let next_username = match patch.username {
+            Some(ref u) => Some(validate_scim_username(u)?),
+            None => None,
+        };
+        if let Some(ref dn) = patch.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            }
+        }
+
+        self.audited_write(|guard| {
+            let existing = guard.users.get(&user_id).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if existing.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot modify non-SCIM accounts".to_owned(),
+                ));
+            }
+            if let Some(ref new_un) = next_username
+                && guard
+                    .users
+                    .values()
+                    .any(|u| u.id != user_id && u.username.eq_ignore_ascii_case(new_un))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with userName '{new_un}' already exists"
+                )));
+            }
+            if let Some(Some(ref new_ext)) = patch.external_id
+                && guard.users.values().any(|u| {
+                    u.id != user_id && u.scim_external_id.as_deref() == Some(new_ext.as_str())
+                })
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM user with externalId '{new_ext}' already exists"
+                )));
+            }
+
+            let was_active = existing.active;
+            let next_active = patch.active.unwrap_or(was_active);
+            if was_active && !next_active {
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins(Some(user_id), None, None) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: cannot deactivate the last active administrator via SCIM"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            let target_username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM update".to_owned())
+                })?;
+                if let Some(un) = next_username {
+                    user.username = un;
+                }
+                if let Some(dn) = patch.display_name {
+                    user.display_name = dn.trim().to_owned();
+                }
+                if let Some(email_opt) = patch.email {
+                    user.email = email_opt
+                        .map(|e| e.trim().to_owned())
+                        .filter(|e| !e.is_empty());
+                }
+                if let Some(ext_opt) = patch.external_id {
+                    user.scim_external_id = ext_opt
+                        .map(|e| e.trim().to_owned())
+                        .filter(|e| !e.is_empty());
+                }
+                user.active = next_active;
+                user.username.clone()
+            };
+
+            let mut revoked_sessions = 0u32;
+            let mut revoked_api_tokens = 0u32;
+            if !next_active {
+                let revoked = guard.revoke_user_tokens_locked(user_id, true);
+                revoked_sessions = revoked.revoked_sessions;
+                revoked_api_tokens = revoked.revoked_api_tokens;
+            }
+
+            let record = {
+                let user = guard.users.get(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished after SCIM update".to_owned())
+                })?;
+                guard.scim_user_record(user)
+            };
+
+            let (action, outcome) = if !next_active && was_active {
+                let total_revoked = revoked_sessions.saturating_add(revoked_api_tokens);
+                let detail = if total_revoked == 0 {
+                    "Account disabled, 0 active sessions revoked".to_owned()
+                } else if revoked_api_tokens == 0 {
+                    format!(
+                        "Account disabled, {revoked_sessions} active session{} revoked",
+                        if revoked_sessions == 1 { "" } else { "s" }
+                    )
+                } else {
+                    format!(
+                        "Account disabled, {revoked_sessions} session(s) and {revoked_api_tokens} API token(s) revoked"
+                    )
+                };
+                ("scim.user.deactivated", detail)
+            } else {
+                ("scim.user.updated", "Profile attributes synchronized".to_owned())
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: action.to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": target_username,
+                    "target": target_username,
+                    "active": next_active,
+                    "revoked_sessions": revoked_sessions,
+                    "revoked_api_tokens": revoked_api_tokens,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimUserMutationResult {
+                    user: record,
+                    revoked_sessions,
+                    revoked_api_tokens,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_deactivate_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+    ) -> Result<ScimUserMutationResult> {
+        self.audited_write(|guard| {
+            let existing = guard.users.get(&user_id).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: user_id.to_string(),
+            })?;
+            if existing.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot deactivate local service accounts".to_owned(),
+                ));
+            }
+            if existing.provisioning_source != ProvisioningSource::Scim {
+                return Err(ServerError::Forbidden(
+                    "SCIM provisioning cannot deactivate non-SCIM accounts".to_owned(),
+                ));
+            }
+            if existing.active {
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins(Some(user_id), None, None) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: cannot deactivate the last active administrator via SCIM"
+                            .to_owned(),
+                    ));
+                }
+            }
+
+            let target_username = {
+                let user = guard.users.get_mut(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished during SCIM deactivation".to_owned())
+                })?;
+                user.active = false;
+                user.username.clone()
+            };
+
+            let revoked = guard.revoke_user_tokens_locked(user_id, true);
+            let record = {
+                let user = guard.users.get(&user_id).ok_or_else(|| {
+                    ServerError::Internal("user vanished after SCIM deactivation".to_owned())
+                })?;
+                guard.scim_user_record(user)
+            };
+
+            let outcome = if revoked.revoked_api_tokens == 0 {
+                format!(
+                    "Account disabled, {} active session{} revoked",
+                    revoked.revoked_sessions,
+                    if revoked.revoked_sessions == 1 { "" } else { "s" }
+                )
+            } else {
+                format!(
+                    "Account disabled, {} session(s) and {} API token(s) revoked",
+                    revoked.revoked_sessions, revoked.revoked_api_tokens
+                )
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.user.deleted".to_owned(),
+                resource_kind: "user".to_owned(),
+                resource_id: user_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "username": target_username,
+                    "target": target_username,
+                    "active": false,
+                    "revoked_sessions": revoked.revoked_sessions,
+                    "revoked_api_tokens": revoked.revoked_api_tokens,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimUserMutationResult {
+                    user: record,
+                    revoked_sessions: revoked.revoked_sessions,
+                    revoked_api_tokens: revoked.revoked_api_tokens,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>> {
+        let guard = self.read()?;
+        let mut groups: Vec<ScimGroupRecord> = guard
+            .scim_groups
+            .values()
+            .map(|g| guard.scim_group_record(g))
+            .collect();
+        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        Ok(groups)
+    }
+
+    async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>> {
+        let guard = self.read()?;
+        let mut groups: Vec<ScimGroupSummary> = guard
+            .scim_groups
+            .values()
+            .map(|g| guard.scim_group_summary(g))
+            .collect();
+        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
+        Ok(groups)
+    }
+
+    async fn scim_get_group(&self, group_id: Uuid) -> Result<ScimGroupRecord> {
+        let guard = self.read()?;
+        let group = guard
+            .scim_groups
+            .get(&group_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "scim_group",
+                id: group_id.to_string(),
+            })?;
+        Ok(guard.scim_group_record(group))
+    }
+
+    async fn scim_create_group(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult> {
+        let display_name = input.display_name.trim().to_owned();
+        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+            )));
+        }
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if guard
+                .scim_groups
+                .values()
+                .any(|g| g.display_name.eq_ignore_ascii_case(&display_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{display_name}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut member_ids = BTreeSet::new();
+            for uid in &input.member_ids {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+                member_ids.insert(*uid);
+            }
+
+            let now = Timestamp::now();
+            let group_id = Uuid::new_v4();
+            let stored = StoredScimGroup {
+                id: group_id,
+                display_name: display_name.clone(),
+                external_id,
+                mapped_role: None,
+                member_ids: member_ids.clone(),
+                created_at: now,
+                updated_at: now,
+            };
+            guard.scim_groups.insert(group_id, stored);
+
+            let affected: Vec<Uuid> = member_ids.iter().copied().collect();
+            let changed = guard.sync_scim_roles_for_users(&affected)?;
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after create".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.created".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": display_name,
+                    "target": display_name,
+                    "member_count": member_ids.len(),
+                    "outcome": format!("Group created with {} member(s)", member_ids.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_replace_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult> {
+        let display_name = input.display_name.trim().to_owned();
+        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+            )));
+        }
+        let external_id = input
+            .external_id
+            .map(|e| e.trim().to_owned())
+            .filter(|e| !e.is_empty());
+
+        self.audited_write(|guard| {
+            if !guard.scim_groups.contains_key(&group_id) {
+                return Err(ServerError::NotFound {
+                    resource: "scim_group",
+                    id: group_id.to_string(),
+                });
+            }
+            if guard
+                .scim_groups
+                .values()
+                .any(|g| g.id != group_id && g.display_name.eq_ignore_ascii_case(&display_name))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{display_name}' already exists"
+                )));
+            }
+            if let Some(ref ext) = external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut next_members = BTreeSet::new();
+            for uid in &input.member_ids {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+                next_members.insert(*uid);
+            }
+
+            let prev_members = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.member_ids.clone())
+                .unwrap_or_default();
+            let prev_display_name = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.display_name.clone())
+                .unwrap_or_default();
+            let prev_external_id = guard
+                .scim_groups
+                .get(&group_id)
+                .and_then(|g| g.external_id.clone());
+            let prev_updated_at = guard
+                .scim_groups
+                .get(&group_id)
+                .map(|g| g.updated_at)
+                .unwrap_or_else(Timestamp::now);
+
+            {
+                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during replace".to_owned())
+                })?;
+                group.display_name = display_name.clone();
+                group.external_id = external_id;
+                group.member_ids = next_members.clone();
+                group.updated_at = Timestamp::now();
+            }
+
+            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
+                        group.display_name = prev_display_name;
+                        group.external_id = prev_external_id;
+                        group.member_ids = prev_members;
+                        group.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after replace".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.updated".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": display_name,
+                    "target": display_name,
+                    "member_count": next_members.len(),
+                    "outcome": format!("Group synchronized ({} member(s))", next_members.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_patch_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        patch: ScimGroupPatchInput,
+    ) -> Result<ScimGroupMutationResult> {
+        if let Some(ref dn) = patch.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            }
+        }
+
+        self.audited_write(|guard| {
+            let existing =
+                guard
+                    .scim_groups
+                    .get(&group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
+            let prev_members = existing.member_ids.clone();
+            let prev_display_name = existing.display_name.clone();
+            let prev_external_id = existing.external_id.clone();
+            let prev_updated_at = existing.updated_at;
+            let mapped_role = existing.mapped_role.clone();
+
+            let next_display_name = patch
+                .display_name
+                .as_deref()
+                .map(|s| s.trim().to_owned())
+                .unwrap_or_else(|| prev_display_name.clone());
+            if guard.scim_groups.values().any(|g| {
+                g.id != group_id && g.display_name.eq_ignore_ascii_case(&next_display_name)
+            }) {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group '{next_display_name}' already exists"
+                )));
+            }
+
+            let next_external_id = match patch.external_id {
+                Some(opt) => opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
+                None => prev_external_id.clone(),
+            };
+            if let Some(ref ext) = next_external_id
+                && guard
+                    .scim_groups
+                    .values()
+                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
+            {
+                return Err(ServerError::Conflict(format!(
+                    "SCIM group with externalId '{ext}' already exists"
+                )));
+            }
+
+            let mut next_members = match patch.replace_members {
+                Some(ids) => ids.into_iter().collect::<BTreeSet<Uuid>>(),
+                None => prev_members.clone(),
+            };
+            for uid in &patch.add_members {
+                next_members.insert(*uid);
+            }
+            for uid in &patch.remove_members {
+                next_members.remove(uid);
+            }
+
+            for uid in &next_members {
+                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
+                    resource: "user",
+                    id: uid.to_string(),
+                })?;
+                if user.is_service_account {
+                    return Err(ServerError::Forbidden(
+                        "SCIM group membership cannot include local service accounts".to_owned(),
+                    ));
+                }
+            }
+
+            {
+                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during patch".to_owned())
+                })?;
+                group.display_name = next_display_name.clone();
+                group.external_id = next_external_id;
+                group.member_ids = next_members.clone();
+                group.updated_at = Timestamp::now();
+            }
+
+            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
+                        group.display_name = prev_display_name;
+                        group.external_id = prev_external_id;
+                        group.member_ids = prev_members;
+                        group.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let added: Vec<Uuid> = next_members.difference(&prev_members).copied().collect();
+            let removed: Vec<Uuid> = prev_members.difference(&next_members).copied().collect();
+            let (action, target, outcome) = if !added.is_empty() && removed.is_empty() {
+                let first_name = guard
+                    .users
+                    .get(&added[0])
+                    .map(|u| u.username.clone())
+                    .unwrap_or_else(|| added[0].to_string());
+                let target = if added.len() == 1 {
+                    format!("{first_name} -> {next_display_name}")
+                } else {
+                    format!("{} users -> {next_display_name}", added.len())
+                };
+                let outcome = match mapped_role.as_deref() {
+                    Some(role) => format!("{role} role granted"),
+                    None => format!("Added to {next_display_name}"),
+                };
+                ("scim.group.member_added", target, outcome)
+            } else if !removed.is_empty() && added.is_empty() {
+                let first_name = guard
+                    .users
+                    .get(&removed[0])
+                    .map(|u| u.username.clone())
+                    .unwrap_or_else(|| removed[0].to_string());
+                let target = if removed.len() == 1 {
+                    format!("{first_name} -> {next_display_name}")
+                } else {
+                    format!("{} users -> {next_display_name}", removed.len())
+                };
+                let outcome = match mapped_role.as_deref() {
+                    Some(role) => format!("{role} role revoked"),
+                    None => format!("Removed from {next_display_name}"),
+                };
+                ("scim.group.member_removed", target, outcome)
+            } else {
+                (
+                    "scim.group.updated",
+                    next_display_name.clone(),
+                    format!("Group updated ({} member(s))", next_members.len()),
+                )
+            };
+
+            let record = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after patch".to_owned())
+                })?;
+                guard.scim_group_record(g)
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: action.to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": next_display_name,
+                    "target": target,
+                    "added_count": added.len(),
+                    "removed_count": removed.len(),
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn scim_delete_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+    ) -> Result<ScimGroupMutationResult> {
+        self.audited_write(|guard| {
+            let removed_group = guard.scim_groups.remove(&group_id).ok_or_else(|| {
+                ServerError::NotFound {
+                    resource: "scim_group",
+                    id: group_id.to_string(),
+                }
+            })?;
+            let record = guard.scim_group_record(&removed_group);
+            let former_members: Vec<Uuid> = removed_group.member_ids.iter().copied().collect();
+            let changed = match guard.sync_scim_roles_for_users(&former_members) {
+                Ok(c) => c,
+                Err(err) => {
+                    guard.scim_groups.insert(group_id, removed_group);
+                    return Err(err);
+                }
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "scim".to_owned(),
+                action: "scim.group.deleted".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "token_id": caller.token_id.to_string(),
+                    "token_name": caller.token_name,
+                    "token_prefix": caller.token_prefix,
+                    "group_name": record.display_name,
+                    "target": record.display_name,
+                    "outcome": format!("Group deleted ({} member(s) resynced)", former_members.len()),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                ScimGroupMutationResult {
+                    group: record,
+                    affected_user_ids: changed,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn update_scim_group_mapping(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateScimGroupMappingRequest,
+    ) -> Result<(ScimGroupSummary, Vec<Uuid>)> {
+        let normalized_role = req
+            .mapped_role
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+
+        self.audited_write(|guard| {
+            let (_actor_roles, actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let delegable_perms = delegable_permissions_for(&actor_perms);
+            let target_role_perms = match normalized_role.as_deref() {
+                Some(role_slug) => {
+                    let role_id = guard
+                        .role_ids_by_name
+                        .get(role_slug)
+                        .copied()
+                        .ok_or_else(|| {
+                            ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                        })?;
+                    let role = guard.roles.get(&role_id).ok_or_else(|| {
+                        ServerError::Validation(format!("unknown RBAC role '{role_slug}'"))
+                    })?;
+                    Some(role.permissions.clone())
+                }
+                None => None,
+            };
+            let (prev_role, prev_updated_at, member_ids, display_name) = {
+                let g = guard
+                    .scim_groups
+                    .get(&group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
+                (
+                    g.mapped_role.clone(),
+                    g.updated_at,
+                    g.member_ids.iter().copied().collect::<Vec<_>>(),
+                    g.display_name.clone(),
+                )
+            };
+
+            let actor_is_member = member_ids.contains(&actor.id());
+            if let Some(ref role_perms) = target_role_perms {
+                require_permission_subset(
+                    &delegable_perms,
+                    role_perms,
+                    "privilege escalation blocked: cannot map SCIM group to a role with permissions you do not hold",
+                )?;
+                if actor_is_member {
+                    require_permission_subset(
+                        &actor_perms,
+                        role_perms,
+                        "self-escalation blocked: cannot map a SCIM group you belong to to a role with permissions you do not hold",
+                    )?;
+                }
+            }
+            if prev_role != normalized_role
+                && let Some(ref prev_slug) = prev_role
+                && let Some(prev_role_id) = guard.role_ids_by_name.get(prev_slug).copied()
+                && let Some(prev_role_rec) = guard.roles.get(&prev_role_id)
+            {
+                require_permission_subset(
+                    &delegable_perms,
+                    &prev_role_rec.permissions,
+                    "target-dominance violation: cannot modify SCIM group mapped to a role with permissions you do not hold",
+                )?;
+            }
+
+            {
+                let g = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished during mapping update".to_owned())
+                })?;
+                g.mapped_role = normalized_role.clone();
+                g.updated_at = Timestamp::now();
+            }
+
+            let changed = match guard.sync_scim_roles_for_users(&member_ids) {
+                Ok(c) => c,
+                Err(err) => {
+                    if let Some(g) = guard.scim_groups.get_mut(&group_id) {
+                        g.mapped_role = prev_role;
+                        g.updated_at = prev_updated_at;
+                    }
+                    return Err(err);
+                }
+            };
+
+            let summary = {
+                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
+                    ServerError::Internal("SCIM group vanished after mapping update".to_owned())
+                })?;
+                guard.scim_group_summary(g)
+            };
+
+            let outcome = match normalized_role.as_deref() {
+                Some(role) => format!("Mapped to {role} ({} member(s) synced)", member_ids.len()),
+                None => format!(
+                    "Role mapping cleared ({} member(s) synced)",
+                    member_ids.len()
+                ),
+            };
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "scim.group.mapping_updated".to_owned(),
+                resource_kind: "scim_group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "group_name": display_name,
+                    "mapped_role": normalized_role,
+                    "actor_username": actor.profile.username,
+                    "target": display_name,
+                    "outcome": outcome,
+                }),
+                ..Default::default()
+            };
+
+            Ok(((summary, changed), audit_event))
+        })
+        .await
+    }
+
+    async fn list_scim_activity(&self, limit: usize) -> Result<Vec<ScimActivityEntry>> {
+        let clamped = limit.clamp(1, 200);
+        let page = self
+            .list_audit(AuditListParams {
+                action: Some("scim.".to_owned()),
+                order: AuditSortOrder::Desc,
+                limit: Some(clamped),
+                ..Default::default()
+            })
+            .await?;
+        Ok(page
+            .entries
+            .iter()
+            .map(scim_activity_from_audit_entry)
+            .collect())
+    }
+
     async fn list_roles(&self) -> Result<Vec<RoleRecord>> {
         let guard = self.read()?;
         let mut roles: Vec<RoleRecord> =
@@ -33029,11 +35991,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_user_ids_for_role(&self, role_name: &str) -> Result<Vec<Uuid>> {
         let guard = self.read()?;
-        Ok(guard
-            .users_by_role
-            .get(role_name)
-            .map(|ids| ids.iter().copied().collect())
-            .unwrap_or_default())
+        Ok(guard.collect_user_ids_for_role(role_name))
     }
 
     async fn create_role(&self, actor: &AuthUser, req: CreateRoleRequest) -> Result<RoleRecord> {
@@ -33191,11 +36149,7 @@ impl MetadataStore for InMemoryStore {
                     }
 
                     if shrunk {
-                        let affected_users: Vec<Uuid> = guard
-                            .users_by_role
-                            .get(&role_name)
-                            .map(|ids| ids.iter().copied().collect())
-                            .unwrap_or_default();
+                        let affected_users = guard.collect_user_ids_for_role(&role_name);
                         for uid in affected_users {
                             revoked_sessions_total = revoked_sessions_total
                                 .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
@@ -33271,6 +36225,19 @@ impl MetadataStore for InMemoryStore {
                         "role `{role_name}` is still assigned to {assigned_count} user(s); reassign them before deleting"
                     )));
                 }
+                let blocking_groups: Vec<String> = guard
+                    .groups
+                    .values()
+                    .filter(|g| g.roles.iter().any(|r| r == &role_name))
+                    .map(|g| g.slug.clone())
+                    .collect();
+                if !blocking_groups.is_empty() {
+                    return Err(ServerError::Conflict(format!(
+                        "role `{role_name}` is still bound to {} user group(s) [{}]; remove it from those groups before deleting",
+                        blocking_groups.len(),
+                        blocking_groups.join(", ")
+                    )));
+                }
 
                 guard.remove_role(role_id);
                 let audit_event = AuditEvent {
@@ -33292,6 +36259,625 @@ impl MetadataStore for InMemoryStore {
                     audit_event,
                 ))
 }).await
+    }
+
+    async fn list_groups(&self) -> Result<Vec<UserGroupRecord>> {
+        let guard = self.read()?;
+        let mut groups: Vec<UserGroupRecord> = guard
+            .groups
+            .values()
+            .map(|g| guard.group_record(g))
+            .collect();
+        groups.sort_by(|a, b| {
+            a.display_name
+                .to_lowercase()
+                .cmp(&b.display_name.to_lowercase())
+                .then_with(|| a.slug.cmp(&b.slug))
+        });
+        Ok(groups)
+    }
+
+    async fn get_group(&self, group_id: Uuid) -> Result<UserGroupRecord> {
+        let guard = self.read()?;
+        guard
+            .groups
+            .get(&group_id)
+            .map(|g| guard.group_record(g))
+            .ok_or(ServerError::NotFound {
+                resource: "group",
+                id: group_id.to_string(),
+            })
+    }
+
+    async fn create_group(
+        &self,
+        actor: &AuthUser,
+        req: CreateGroupRequest,
+    ) -> Result<UserGroupRecord> {
+        let slug = req.slug.trim();
+        validate_group_slug(slug)?;
+        let display_name = req.display_name.trim();
+        if display_name.is_empty() || display_name.chars().count() > MAX_DISPLAY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "group display_name must be 1..={MAX_DISPLAY_NAME_LEN} characters"
+            )));
+        }
+        let external_claim = normalize_external_claim(req.external_claim.as_deref())?;
+
+        self.audited_write(|guard| {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let roles = guard.validate_group_roles_exist(&req.roles)?;
+            let group_perms = guard.permissions_for_roles(&roles);
+            if !roles.is_empty() {
+                if !actor_perms.contains(&Permission::RolesManage) {
+                    return Err(ServerError::Forbidden(
+                        "missing required permission `roles:manage` to assign roles to a group"
+                            .to_owned(),
+                    ));
+                }
+                let delegable = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable,
+                    &group_perms,
+                    "privilege escalation blocked: cannot create a group with permissions you do not hold",
+                )?;
+            }
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
+            if guard.group_ids_by_slug.contains_key(slug) {
+                return Err(ServerError::Conflict(format!(
+                    "group `{slug}` already exists"
+                )));
+            }
+            if let Some(ref claim) = external_claim
+                && guard.group_ids_by_external_claim.contains_key(claim)
+            {
+                return Err(ServerError::Conflict(format!(
+                    "external OIDC claim `{claim}` is already bound to another group"
+                )));
+            }
+
+            let now = Timestamp::now();
+            let stored = StoredGroup {
+                id: Uuid::new_v4(),
+                slug: slug.to_owned(),
+                display_name: display_name.to_owned(),
+                description: req.description.trim().to_owned(),
+                external_claim,
+                roles,
+                members: BTreeMap::new(),
+                created_at: now,
+                updated_at: now,
+            };
+            let record = guard.group_record(&stored);
+            guard.insert_group(stored);
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.create".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: record.id.to_string(),
+                metadata: json!({
+                    "slug": record.slug,
+                    "display_name": record.display_name,
+                    "external_claim": record.external_claim,
+                    "roles": record.roles,
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn update_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateGroupRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)> {
+        let updates_metadata =
+            req.display_name.is_some() || req.description.is_some() || req.external_claim.is_some();
+        let updates_roles = req.roles.is_some();
+        if let Some(ref dn) = req.display_name {
+            let trimmed = dn.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_DISPLAY_NAME_LEN {
+                return Err(ServerError::Validation(format!(
+                    "group display_name must be 1..={MAX_DISPLAY_NAME_LEN} characters"
+                )));
+            }
+        }
+        let next_claim_opt = match req.external_claim.as_deref() {
+            Some(raw) => Some(normalize_external_claim(Some(raw))?),
+            None => None,
+        };
+
+        self.audited_write(|guard| {
+            let required = if updates_metadata || !updates_roles {
+                Permission::UsersManage
+            } else {
+                Permission::RolesManage
+            };
+            let (_, actor_perms) = guard.actor_effective_state(actor, required)?;
+            if updates_roles && !actor_perms.contains(&Permission::RolesManage) {
+                return Err(ServerError::Forbidden(
+                    "missing required permission `roles:manage`".to_owned(),
+                ));
+            }
+            let validated_roles = match req.roles {
+                Some(ref r) => Some(guard.validate_group_roles_exist(r)?),
+                None => None,
+            };
+
+            let (member_ids, removed_any_role, old_claim, claim_changed, high_risk) = {
+                let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+                if let Some(Some(ref claim)) = next_claim_opt
+                    && guard
+                        .group_ids_by_external_claim
+                        .get(claim)
+                        .is_some_and(|&other| other != group_id)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "external OIDC claim `{claim}` is already bound to another group"
+                    )));
+                }
+                let claim_changed = next_claim_opt
+                    .as_ref()
+                    .is_some_and(|next| *next != group.external_claim);
+                let effective_roles = validated_roles.as_deref().unwrap_or(&group.roles);
+                if claim_changed {
+                    guard.validate_group_external_claim_change(
+                        actor,
+                        &actor_perms,
+                        group,
+                        effective_roles,
+                    )?;
+                }
+                let removed = if let Some(ref next_roles) = validated_roles {
+                    guard.validate_group_role_update(actor, &actor_perms, group, next_roles)?
+                } else {
+                    false
+                };
+                let prev_perms = guard.permissions_for_roles(&group.roles);
+                let next_perms = guard.permissions_for_roles(effective_roles);
+                let high_risk = (validated_roles.is_some() || claim_changed)
+                    && prev_perms
+                        .iter()
+                        .chain(next_perms.iter())
+                        .any(|p| p.is_high_risk());
+                let members: Vec<Uuid> = group.members.keys().copied().collect();
+                (
+                    members,
+                    removed,
+                    group.external_claim.clone(),
+                    claim_changed,
+                    high_risk,
+                )
+            };
+
+            let cleared_oidc_members = if claim_changed {
+                guard.clear_group_oidc_memberships(group_id)?
+            } else {
+                Vec::new()
+            };
+
+            if let Some(next_claim) = next_claim_opt {
+                if let Some(ref prev) = old_claim {
+                    guard.group_ids_by_external_claim.remove(prev);
+                }
+                if let Some(ref claim) = next_claim {
+                    guard
+                        .group_ids_by_external_claim
+                        .insert(claim.clone(), group_id);
+                }
+                if let Some(group) = guard.groups.get_mut(&group_id) {
+                    group.external_claim = next_claim;
+                }
+            }
+            if let Some(group) = guard.groups.get_mut(&group_id) {
+                if let Some(dn) = req.display_name {
+                    group.display_name = dn.trim().to_owned();
+                }
+                if let Some(desc) = req.description {
+                    group.description = desc.trim().to_owned();
+                }
+                if let Some(next_roles) = validated_roles {
+                    group.roles = next_roles;
+                }
+                group.updated_at = Timestamp::now();
+            }
+
+            let mut users_to_revoke: BTreeSet<Uuid> =
+                cleared_oidc_members.iter().copied().collect();
+            if removed_any_role {
+                users_to_revoke.extend(member_ids.iter().copied());
+            }
+            let mut revoked_sessions: u32 = 0;
+            for uid in &users_to_revoke {
+                revoked_sessions = revoked_sessions
+                    .saturating_add(guard.revoke_all_user_tokens_count_locked(*uid));
+            }
+
+            let record = guard
+                .groups
+                .get(&group_id)
+                .map(|g| guard.group_record(g))
+                .ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.update".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "slug": record.slug,
+                    "display_name": record.display_name,
+                    "external_claim": record.external_claim,
+                    "roles": record.roles,
+                    "cleared_oidc_members": cleared_oidc_members.len(),
+                    "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok(((record, member_ids), audit_event))
+        })
+        .await
+    }
+
+    async fn delete_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+    ) -> Result<(DeleteGroupResponse, Vec<Uuid>)> {
+        self.audited_write(|guard| {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (slug, member_ids, high_risk) = {
+                let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+                let group_perms = guard.permissions_for_roles(&group.roles);
+                let delegable = delegable_permissions_for(&actor_perms);
+                require_permission_subset(
+                    &delegable,
+                    &group_perms,
+                    "target dominance violation: cannot delete a group with permissions you do not hold",
+                )?;
+                let current_admins = guard.count_active_full_admins(None, None, None);
+                if current_admins > 0
+                    && guard.count_active_full_admins_with_group_override(
+                        None,
+                        None,
+                        None,
+                        Some((group_id, &[])),
+                    ) == 0
+                {
+                    return Err(ServerError::Conflict(
+                        "last-admin protection: deleting this group would leave zero active administrators"
+                            .to_owned(),
+                    ));
+                }
+                let high_risk = group_perms.iter().any(|p| p.is_high_risk());
+                (
+                    group.slug.clone(),
+                    group.members.keys().copied().collect::<Vec<_>>(),
+                    high_risk,
+                )
+            };
+
+            guard.remove_group(group_id);
+            let mut revoked_sessions: u32 = 0;
+            for &uid in &member_ids {
+                revoked_sessions = revoked_sessions
+                    .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
+            }
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.delete".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "slug": slug,
+                    "affected_members": member_ids.len(),
+                    "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok((
+                (
+                    DeleteGroupResponse {
+                        group_id,
+                        deleted: true,
+                        revoked_sessions,
+                    },
+                    member_ids,
+                ),
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn add_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: AddGroupMemberRequest,
+    ) -> Result<UserGroupRecord> {
+        self.audited_write(|guard| {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let target_username = guard
+                .users
+                .get(&req.user_id)
+                .map(|u| u.username.clone())
+                .ok_or(ServerError::NotFound {
+                    resource: "user",
+                    id: req.user_id.to_string(),
+                })?;
+
+            let (group_slug, group_roles, group_perms, already_member) = {
+                let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+                (
+                    group.slug.clone(),
+                    group.roles.clone(),
+                    guard.permissions_for_roles(&group.roles),
+                    group.members.contains_key(&req.user_id),
+                )
+            };
+
+            if req.user_id == actor.id() {
+                if guard.has_sod_restricted_group_role(&group_roles) {
+                    return Err(ServerError::Forbidden(
+                        "separation-of-duties violation: administrators cannot add themselves to a group that grants approver, samples:unmask, or policies:approve"
+                            .to_owned(),
+                    ));
+                }
+                let escalated: Vec<&'static str> = group_perms
+                    .iter()
+                    .filter(|p| !actor_perms.contains(p))
+                    .map(|p| p.as_str())
+                    .collect();
+                if !escalated.is_empty() {
+                    return Err(ServerError::Forbidden(format!(
+                        "self-escalation blocked: cannot add yourself to a group granting permission(s) [{}]",
+                        escalated.join(", ")
+                    )));
+                }
+            } else {
+                StoreInner::authorize_user_target_dominance(
+                    actor,
+                    &actor_perms,
+                    req.user_id,
+                    &group_perms,
+                    "privilege escalation blocked: cannot add a user to a group with permissions you do not hold",
+                )?;
+            }
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
+
+            if !already_member {
+                let now = Timestamp::now();
+                if let Some(group) = guard.groups.get_mut(&group_id) {
+                    group.members.insert(
+                        req.user_id,
+                        StoredGroupMember {
+                            source: GroupMembershipSource::Local,
+                            added_at: now,
+                        },
+                    );
+                    group.updated_at = now;
+                }
+                guard
+                    .group_ids_by_user
+                    .entry(req.user_id)
+                    .or_default()
+                    .insert(group_id);
+            }
+
+            let record = guard
+                .groups
+                .get(&group_id)
+                .map(|g| guard.group_record(g))
+                .ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.member.add".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "slug": group_slug,
+                    "user_id": req.user_id,
+                    "username": target_username,
+                    "source": "local",
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn remove_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<UserGroupRecord> {
+        self.audited_write(|guard| {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let (group_slug, group_perms) = {
+                let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+                if !group.members.contains_key(&user_id) {
+                    return Err(ServerError::NotFound {
+                        resource: "group_member",
+                        id: user_id.to_string(),
+                    });
+                }
+                (group.slug.clone(), guard.permissions_for_roles(&group.roles))
+            };
+
+            let target_perms = guard
+                .user_with_effective_permissions(user_id)
+                .map(|(_, p)| p)
+                .unwrap_or_default();
+            let mut required_perms = group_perms.clone();
+            required_perms.extend(target_perms);
+            StoreInner::authorize_user_target_dominance(
+                actor,
+                &actor_perms,
+                user_id,
+                &required_perms,
+                "target dominance violation: cannot remove a member from a group with permissions you do not hold",
+            )?;
+            let high_risk = group_perms.iter().any(|p| p.is_high_risk());
+
+            let current_admins = guard.count_active_full_admins(None, None, None);
+            let removed_member = guard
+                .groups
+                .get_mut(&group_id)
+                .and_then(|group| {
+                    let removed = group.members.remove(&user_id);
+                    if removed.is_some() {
+                        group.updated_at = Timestamp::now();
+                    }
+                    removed
+                });
+            if let Some(set) = guard.group_ids_by_user.get_mut(&user_id) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    guard.group_ids_by_user.remove(&user_id);
+                }
+            }
+            if current_admins > 0 && guard.count_active_full_admins(None, None, None) == 0 {
+                // Restore original membership before returning conflict.
+                if let (Some(group), Some(member)) =
+                    (guard.groups.get_mut(&group_id), removed_member)
+                {
+                    group.members.insert(user_id, member);
+                }
+                guard
+                    .group_ids_by_user
+                    .entry(user_id)
+                    .or_default()
+                    .insert(group_id);
+                return Err(ServerError::Conflict(
+                    "last-admin protection: removing this member would leave zero active administrators"
+                        .to_owned(),
+                ));
+            }
+
+            let revoked_sessions = guard.revoke_all_user_tokens_count_locked(user_id);
+            let record = guard
+                .groups
+                .get(&group_id)
+                .map(|g| guard.group_record(g))
+                .ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.member.remove".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "slug": group_slug,
+                    "user_id": user_id,
+                    "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok((record, audit_event))
+        })
+        .await
+    }
+
+    async fn set_group_roles(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: SetGroupRolesRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)> {
+        self.audited_write(|guard| {
+            let (_, actor_perms) = guard.actor_effective_state(actor, Permission::RolesManage)?;
+            let next_roles = guard.validate_group_roles_exist(&req.roles)?;
+            let (member_ids, removed_any_role, high_risk) = {
+                let group = guard.groups.get(&group_id).ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+                let removed =
+                    guard.validate_group_role_update(actor, &actor_perms, group, &next_roles)?;
+                let prev_perms = guard.permissions_for_roles(&group.roles);
+                let next_perms = guard.permissions_for_roles(&next_roles);
+                let high_risk = prev_perms
+                    .iter()
+                    .chain(next_perms.iter())
+                    .any(|p| p.is_high_risk());
+                (
+                    group.members.keys().copied().collect::<Vec<_>>(),
+                    removed,
+                    high_risk,
+                )
+            };
+
+            if let Some(group) = guard.groups.get_mut(&group_id) {
+                group.roles = next_roles;
+                group.updated_at = Timestamp::now();
+            }
+            let mut revoked_sessions: u32 = 0;
+            if removed_any_role {
+                for &uid in &member_ids {
+                    revoked_sessions = revoked_sessions
+                        .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
+                }
+            }
+            let record = guard
+                .groups
+                .get(&group_id)
+                .map(|g| guard.group_record(g))
+                .ok_or(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                })?;
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "group.roles.update".to_owned(),
+                resource_kind: "group".to_owned(),
+                resource_id: group_id.to_string(),
+                metadata: json!({
+                    "slug": record.slug,
+                    "roles": record.roles,
+                    "revoked_sessions": revoked_sessions,
+                    "high_risk": high_risk,
+                }),
+                ..Default::default()
+            };
+            Ok(((record, member_ids), audit_event))
+        })
+        .await
     }
 
     async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>> {
@@ -33959,6 +37545,9 @@ impl MetadataStore for InMemoryStore {
                     password_hash: secret_string(password_hash),
                     oidc_subject: None,
                     is_service_account: false,
+                    provisioning_source: ProvisioningSource::Local,
+                    scim_external_id: None,
+                    scim_managed_roles: BTreeSet::new(),
                 };
                 let profile = guard.user_profile(&stored);
                 guard.insert_user(stored);
@@ -34267,6 +37856,36 @@ fn require_permission_subset(
 fn dedup_permissions(perms: &[Permission]) -> Vec<Permission> {
     let set: BTreeSet<Permission> = perms.iter().copied().collect();
     set.into_iter().collect()
+}
+
+fn validate_group_slug(slug: &str) -> Result<()> {
+    let bytes = slug.as_bytes();
+    if bytes.len() < 2
+        || bytes.len() > 64
+        || !bytes[0].is_ascii_lowercase()
+        || !bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_' || *b == b'-')
+    {
+        return Err(ServerError::Validation(
+            "group slug must match ^[a-z][a-z0-9_-]{1,63}$".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn normalize_external_claim(raw: Option<&str>) -> Result<Option<String>> {
+    match raw.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(value) => {
+            if value.len() > 256 || value.chars().any(char::is_control) {
+                return Err(ServerError::Validation(
+                    "external_claim must be 1..=256 printable characters".to_owned(),
+                ));
+            }
+            Ok(Some(value.to_owned()))
+        }
+    }
 }
 
 fn validate_unique_overrides(overrides: &[PermissionOverride]) -> Result<()> {
@@ -66327,6 +69946,7 @@ mod tests {
                 display_name: "OIDC User".to_owned(),
                 email: Some("oidc.user@example.test".to_owned()),
                 roles: vec!["viewer".to_owned()],
+                idp_groups: vec![],
             })
             .await
             .expect("upsert oidc user");
@@ -68510,6 +72130,9 @@ mod tests {
                         created_at: base_ts,
                         oidc_subject: None,
                         is_service_account: false,
+                        provisioning_source: ProvisioningSource::Local,
+                        scim_external_id: None,
+                        scim_managed_roles: BTreeSet::new(),
                     },
                 );
             }
