@@ -1,13 +1,8 @@
-import { useEffect, useRef, useState, type RefObject, type SubmitEvent } from 'react';
-import { CircleExclamationPoint, Cloud, KeyRound, Lock, RefreshCw, X } from 'lucide-react';
+import { useRef, useState, type RefObject, type SubmitEvent } from 'react';
+import { CircleExclamationPoint, Cloud, KeyRound, Lock, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useCreateKey, useKeyMetadata, useValidateExternalSecretRef } from '../api/hooks';
-import type {
-  PqcEncryptedEnvelope,
-  SecretRef,
-  SecretStorageBackend,
-  ValidateExternalSecretRefResponse,
-} from '../api/types';
+import { useCreateKey, useKeyMetadata } from '../api/hooks';
+import type { PqcEncryptedEnvelope, SecretRef, SecretStorageBackend } from '../api/types';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
@@ -15,7 +10,6 @@ import {
   CREATABLE_SECRET_PURPOSES,
   EXTERNAL_SECRET_BACKENDS,
   formatSecretBackendLabel,
-  getSecretBackendMetadata,
   type SecretPurposeValue,
 } from '../lib/secretMetadata';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -30,6 +24,7 @@ import {
   focusFieldById,
   Heading,
 } from './FormControls';
+import { ExternalSecretRefField } from './ExternalSecretRefField';
 import { KekMetadataStatus } from './KekMetadataStatus';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog, useModalFocusContext } from './ModalDialog';
@@ -188,7 +183,6 @@ export function CreateSecretDialog({
     : (availablePurposes[0]?.value ?? defaultPurpose);
 
   const createKey = useCreateKey();
-  const validateExternalRef = useValidateExternalSecretRef();
   const keyMetadata = useKeyMetadata(open);
   const activeKekId = keyMetadata.data?.active_kek_id ?? '';
   const externalBackends = keyMetadata.data?.external_backends ?? [];
@@ -200,11 +194,6 @@ export function CreateSecretDialog({
     useState<SecretStorageBackend>('aws_secrets_manager');
   const [externalBackendTouched, setExternalBackendTouched] = useState(false);
   const [externalRef, setExternalRef] = useState('');
-  const [validating, setValidating] = useState(false);
-  const [validationResult, setValidationResult] =
-    useState<ValidateExternalSecretRefResponse | null>(null);
-  const [validationError, setValidationError] = useState<string | null>(null);
-  const [validationBackend, setValidationBackend] = useState<SecretStorageBackend | null>(null);
   const [prevSyncKey, setPrevSyncKey] = useState<string>(
     `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`,
   );
@@ -231,15 +220,7 @@ export function CreateSecretDialog({
   }>({});
   const [serverError, setServerError] = useState<string | null>(null);
   const submittingRef = useRef(false);
-  const validationSeqRef = useRef(0);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
-
-  useEffect(() => {
-    validationSeqRef.current += 1;
-    return () => {
-      validationSeqRef.current += 1;
-    };
-  }, [open]);
 
   const syncKey = `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`;
   if (syncKey !== prevSyncKey) {
@@ -251,9 +232,6 @@ export function CreateSecretDialog({
       setExternalBackend('aws_secrets_manager');
       setExternalBackendTouched(false);
       setExternalRef('');
-      setValidating(false);
-      setValidationResult(null);
-      setValidationError(null);
       setKekId('');
       setKekIdTouched(false);
       setSecretValue('');
@@ -265,9 +243,6 @@ export function CreateSecretDialog({
     } else {
       setName('');
       setExternalRef('');
-      setValidating(false);
-      setValidationResult(null);
-      setValidationError(null);
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
@@ -284,66 +259,19 @@ export function CreateSecretDialog({
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
   const isExternalMode = !isServerGenerated && storageMode === 'external';
-  const externalBackendMeta = getSecretBackendMetadata(selectedExternalBackend);
   const isConnectionCredential = purpose === 'connection_credential';
   const isBackupCert = purpose === 'backup_cert';
   const isTlsClientCert = purpose === 'tls_client_cert';
   const isSshTunnelCredential = purpose === 'ssh_tunnel_credential';
 
-  const invalidateExternalValidation = () => {
-    validationSeqRef.current += 1;
-    setValidating(false);
-    setValidationResult(null);
-    setValidationError(null);
-    setValidationBackend(null);
-  };
-
   const handleClose = () => {
     setName('');
     setExternalRef('');
-    invalidateExternalValidation();
     setSecretValue('');
     setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
     setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
     setTlsClientCert(createEmptyTlsClientCert());
     onClose();
-  };
-
-  const handleTestExternalRef = async () => {
-    if (validating) return;
-    const trimmedRef = externalRef.trim();
-    if (!trimmedRef) {
-      setFieldErrors((prev) => ({
-        ...prev,
-        externalRef: 'Enter an external secret reference to test.',
-      }));
-      focusFieldById('secret-external-ref');
-      return;
-    }
-    const seq = ++validationSeqRef.current;
-    const requestedBackend = selectedExternalBackend;
-    setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
-    setValidationError(null);
-    setValidationResult(null);
-    setValidationBackend(requestedBackend);
-    setValidating(true);
-    try {
-      const res = await validateExternalRef.mutateAsync({
-        storage_backend: requestedBackend,
-        external_ref: trimmedRef,
-      });
-      if (validationSeqRef.current !== seq) return;
-      setValidationResult(res);
-      setValidationBackend(requestedBackend);
-    } catch (err) {
-      if (validationSeqRef.current !== seq) return;
-      setValidationError(errorMessage(err));
-      setValidationBackend(requestedBackend);
-    } finally {
-      if (validationSeqRef.current === seq) {
-        setValidating(false);
-      }
-    }
   };
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
@@ -461,7 +389,6 @@ export function CreateSecretDialog({
       });
       setName('');
       setExternalRef('');
-      invalidateExternalValidation();
       setSecretValue('');
       setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
       setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
@@ -508,7 +435,7 @@ export function CreateSecretDialog({
         noValidate: true,
         onSubmit: (e) => void handleSubmit(e),
         'aria-label': isExternalMode
-          ? 'Create external secret store reference'
+          ? 'Create external secret'
           : 'Create envelope-encrypted key or secret',
       }}
       bodyClassName="space-y-3.5 px-5 py-4"
@@ -583,7 +510,6 @@ export function CreateSecretDialog({
               setStorageMode('internal');
             }
             setSecretValue('');
-            invalidateExternalValidation();
             setConnectionCredential(
               createEmptyConnectionCredential(defaultConnectionCredentialFormat),
             );
@@ -617,8 +543,7 @@ export function CreateSecretDialog({
               onClick={() => {
                 if (storageMode !== 'external') {
                   setStorageMode('external');
-                  invalidateExternalValidation();
-                }
+                              }
                 setFieldErrors((prev) => ({
                   ...prev,
                   secretValue: undefined,
@@ -644,8 +569,7 @@ export function CreateSecretDialog({
               onClick={() => {
                 if (storageMode !== 'internal') {
                   setStorageMode('internal');
-                  invalidateExternalValidation();
-                }
+                              }
                 setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
                 setServerError(null);
               }}
@@ -678,7 +602,6 @@ export function CreateSecretDialog({
                   onChange={(e) => {
                     setExternalBackendTouched(true);
                     setExternalBackend(e.target.value as SecretStorageBackend);
-                    invalidateExternalValidation();
                     setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
                   }}
                   className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
@@ -706,66 +629,25 @@ export function CreateSecretDialog({
             />
           </div>
 
-          <FormField
+          <ExternalSecretRefField
+            key={selectedExternalBackend}
             id="secret-external-ref"
-            label="External Secret Reference"
-            hint={externalBackendMeta.refHelper}
+            backend={selectedExternalBackend}
+            value={externalRef}
+            onChange={(nextValue) => {
+              setExternalRef(nextValue);
+              if (fieldErrors.externalRef) {
+                setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+              }
+            }}
             error={fieldErrors.externalRef}
-          >
-            {(controlProps) => (
-              <div className="mt-1 flex items-center gap-2">
-                <TextInput
-                  {...controlProps}
-                  type="text"
-                  required
-                  spellCheck={false}
-                  disabled={isSubmitting}
-                  value={externalRef}
-                  onChange={(e) => {
-                    setExternalRef(e.target.value);
-                    invalidateExternalValidation();
-                    if (fieldErrors.externalRef) {
-                      setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
-                    }
-                  }}
-                  placeholder={externalBackendMeta.refPlaceholder}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
-                />
-                <OutlinedButton
-                  type="button"
-                  size="sm"
-                  disabled={isSubmitting}
-                  pending={validating}
-                  onClick={() => void handleTestExternalRef()}
-                  className="shrink-0 whitespace-nowrap"
-                >
-                  {validating ? 'Testing…' : 'Test Reference'}
-                </OutlinedButton>
-              </div>
-            )}
-          </FormField>
-
-          <LiveStatusRegion
-            message={
-              validationResult && validationBackend === selectedExternalBackend
-                ? [validationResult.message, validationResult.hint].filter(Boolean).join(' ')
-                : null
-            }
-            tone={
-              validationResult &&
-              validationBackend === selectedExternalBackend &&
-              validationResult.valid
-                ? 'success'
-                : 'warning'
-            }
-            variant="compact"
-            bannerTestId="external-ref-validation-banner"
-            className="w-full"
+            onClearError={() => {
+              if (fieldErrors.externalRef) {
+                setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+              }
+            }}
+            disabled={isSubmitting}
           />
-
-          {validationError && validationBackend === selectedExternalBackend && (
-            <FormErrorSummary error={validationError} />
-          )}
         </div>
       ) : (
         <div>
