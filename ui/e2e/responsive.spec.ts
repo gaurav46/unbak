@@ -1,4 +1,11 @@
 import { expect, test, type Page } from '@playwright/test';
+import {
+  auditStageHandoffBarTargets,
+  expectMinTargetBox,
+  expectZeroTargetSizeViolations,
+  setAuditTheme,
+  TARGET_SIZE_VIEWPORTS,
+} from './helpers/targetSizeAudit';
 
 const PASSWORD = 'demo-password';
 
@@ -758,4 +765,149 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       ).toBeGreaterThanOrEqual(prev.y + prev.height - 1);
     }
   });
+
+  test('320x568 reflow on /system?tab=settings: sr-only labels stay contained without document overflow', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    await navigateToPrimaryScreen(page, /system status/i, true);
+    await expect(page.getByRole('heading', { name: 'System Status', level: 1 })).toBeVisible();
+
+    const settingsTab = page.getByTestId('system-tab-settings');
+    await expect(settingsTab).toBeVisible();
+    await settingsTab.click();
+    await expect(page).toHaveURL(/\/system\?tab=settings/);
+
+    const tableRegion = page.getByRole('region', { name: 'Runtime environment settings table' });
+    await expect(tableRegion).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    await assertNoHorizontalOverflow(page, '320x568 /system?tab=settings');
+
+    const scrollMetrics = await page.evaluate(() => {
+      window.scrollTo(400, 0);
+      return {
+        scrollWidth: document.documentElement.scrollWidth,
+        scrollX: window.scrollX,
+      };
+    });
+    expect(scrollMetrics.scrollWidth).toBeLessThanOrEqual(320);
+    expect(scrollMetrics.scrollX).toBe(0);
+
+    const regionMetrics = await tableRegion.evaluate((el) => ({
+      scrollWidth: el.scrollWidth,
+      clientWidth: el.clientWidth,
+    }));
+    expect(
+      regionMetrics.scrollWidth,
+      `Expected table region to scroll internally (${regionMetrics.scrollWidth}px vs ${regionMetrics.clientWidth}px)`,
+    ).toBeGreaterThan(regionMetrics.clientWidth);
+
+    const restartLabels = tableRegion.locator('.sr-only', { hasText: 'Restart required' });
+    expect(await restartLabels.count()).toBeGreaterThan(0);
+    await expect(restartLabels.first()).toHaveText('Restart required');
+  });
+
+  for (const [viewportKey, viewport] of [
+    ['320x568', TARGET_SIZE_VIEWPORTS.mobile],
+    ['1280x800', TARGET_SIZE_VIEWPORTS.desktop],
+  ] as const) {
+    test(`${viewportKey} SC 2.5.8 target-size & reflow audit across governance routes, Add Sink modal, and pipeline cards in Light and Dark themes`, async ({
+      page,
+    }) => {
+      test.slow();
+      const isMobile = viewport.width < 1024;
+      await page.setViewportSize(viewport);
+      await page.goto('/');
+
+      await page.getByLabel('Username').fill('casey.admin');
+      await page.getByLabel('Password').fill(PASSWORD);
+      await page.getByRole('button', { name: /^sign in$/i }).click();
+      await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+        'casey.admin',
+      );
+
+      const routes = [
+        {
+          route: '/connections',
+          navLabel: /connections & snapshots/i,
+          heading: 'Connections & Snapshots',
+        },
+        {
+          route: '/classifications',
+          navLabel: /classification queue/i,
+          heading: 'Classification Queue',
+        },
+        { route: '/policies', navLabel: /policy editor/i, heading: 'Policy Editor' },
+        { route: '/approvals', navLabel: /approvals/i, heading: 'Approvals (Four-Eyes)' },
+        { route: '/pipelines', navLabel: /pipelines & runs/i, heading: 'Pipelines & Runs' },
+      ] as const;
+
+      for (const theme of ['Light', 'Dark'] as const) {
+        await setAuditTheme(page, theme);
+
+        for (const spec of routes) {
+          await navigateToPrimaryScreen(page, spec.navLabel, isMobile);
+          await expect(page.getByRole('heading', { name: spec.heading, level: 1 })).toBeVisible();
+          await page.waitForLoadState('networkidle');
+
+          const ctx = `${viewportKey} ${spec.route} (${theme})`;
+          await assertNoHorizontalOverflow(page, ctx);
+          await auditStageHandoffBarTargets(page, ctx, { expectWrappedRows: isMobile });
+          await expectZeroTargetSizeViolations(page, ctx);
+
+          if (spec.route === '/connections') {
+            const firstUsageBadge = page
+              .getByRole('button', { name: /^View \d+ pipelines? using /i })
+              .first();
+            await expectMinTargetBox(firstUsageBadge, `${ctx} pipeline usage badge`);
+
+            const sinksSection = page.getByRole('region', { name: /target sinks/i });
+            await sinksSection.getByRole('button', { name: /add sink/i }).click();
+            const sinkForm = sinksSection.getByRole('form', {
+              name: /register target sink/i,
+            });
+            await expect(sinkForm).toBeVisible();
+
+            await sinkForm.getByLabel(/ssh tunnel method/i).selectOption('ssh_key');
+            await expectMinTargetBox(
+              sinkForm.getByRole('button', { name: /copy ssh-keyscan command/i }),
+              `${ctx} ssh-keyscan Copy button`,
+            );
+            const firstGuideCopy = sinksSection
+              .getByRole('complementary', { name: /setup guide/i })
+              .getByRole('button', { name: /^copy /i })
+              .first();
+            await expectMinTargetBox(firstGuideCopy, `${ctx} setup guide Copy button`);
+            await assertNoHorizontalOverflow(page, `${ctx} Add Sink form`);
+            await expectZeroTargetSizeViolations(page, `${ctx} Add Sink form`);
+
+            await sinkForm.getByRole('button', { name: /^cancel$/i }).click();
+            const discardDialog = page.getByRole('dialog', { name: /unsaved sink changes/i });
+            await expect(discardDialog).toBeVisible();
+            await discardDialog.getByRole('button', { name: /discard changes/i }).click();
+            await expect(sinkForm).toHaveCount(0);
+          }
+
+          if (spec.route === '/pipelines') {
+            const firstCheckbox = page
+              .getByRole('checkbox', { name: /^Select pipeline /i })
+              .first();
+            await expect(firstCheckbox).toBeVisible();
+            const checkboxWrapper = firstCheckbox.locator('xpath=ancestor::label[1]');
+            await expectMinTargetBox(checkboxWrapper, `${ctx} pipeline checkbox wrapper`);
+          }
+        }
+      }
+    });
+  }
 });

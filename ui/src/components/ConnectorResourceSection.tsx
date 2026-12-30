@@ -22,6 +22,7 @@ import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
 import {
   ActionButton,
   ClearableTextInput,
+  CompactPillButton,
   FormErrorSummary,
   Heading,
   OutlinedButton,
@@ -299,14 +300,15 @@ function ConnectorResourceRow<
                   pipelineUsageCount !== undefined &&
                   (pipelineUsageCount > 0 ? (
                     onOpenPipelines ? (
-                      <button
-                        type="button"
+                      <CompactPillButton
+                        tone="soft-primary"
+                        shape="rounded"
                         onClick={() => onOpenPipelines(item)}
                         aria-label={`View ${pipelineUsageCount} ${pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'} using ${item.name}`}
-                        className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700 transition-colors hover:bg-indigo-100 focus-ring-visible cursor-pointer"
+                        className="text-[11px] leading-4"
                       >
                         {pipelineUsageCount} {pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'}
-                      </button>
+                      </CompactPillButton>
                     ) : (
                       <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
                         {pipelineUsageCount} {pipelineUsageCount === 1 ? 'pipeline' : 'pipelines'}

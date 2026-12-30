@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type RefObject,
+  type SubmitEvent,
+} from 'react';
 import { Pencil, Plus, RefreshCw, Search, Trash, UserPlus, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
@@ -18,10 +26,13 @@ import { EmptyState } from '../../components/EmptyState';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
+  focusFieldById,
   FormField,
   Heading,
   OutlinedButton,
   Select,
+  SoftDisabledButton,
   TextInput,
 } from '../../components/FormControls';
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
@@ -32,6 +43,7 @@ import {
   type RegisterDirtyGuard,
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
+import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 import { InlineErrorAlert, type FeedbackMessage } from './shared';
 
 const GROUP_SLUG_RE = /^[a-z][a-z0-9_-]{1,63}$/;
@@ -96,6 +108,7 @@ export function GroupsTab({
   };
 
   const [showCreate, setShowCreate] = useState(false);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
@@ -237,6 +250,14 @@ export function GroupsTab({
                 />
               </div>
 
+              <p role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+                {search.trim()
+                  ? filteredGroups.length === 0
+                    ? `No groups match "${search.trim()}".`
+                    : `Showing ${filteredGroups.length} ${filteredGroups.length === 1 ? 'group' : 'groups'} matching "${search.trim()}".`
+                  : ''}
+              </p>
+
               <div role="group" className="space-y-2.5" aria-label="User group list">
                 {filteredGroups.length === 0 ? (
                   <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-500">
@@ -303,7 +324,8 @@ export function GroupsTab({
                   saving={updateGroup.isPending || setGroupRoles.isPending}
                   deleting={deleteGroup.isPending}
                   addingMember={addGroupMember.isPending}
-                  removingMember={removeGroupMember.isPending}
+                  removingMemberId={removingMemberId}
+                  groupsHeadingRef={groupsHeadingRef}
                   onDirtyChange={setIsEditorDirty}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
                   onSave={async (metaPatch, nextRoles) => {
@@ -346,6 +368,7 @@ export function GroupsTab({
                     }
                   }}
                   onRemoveMember={async (userId, displayName) => {
+                    setRemovingMemberId(userId);
                     try {
                       await removeGroupMember.mutateAsync({
                         groupId: selectedGroup.id,
@@ -357,6 +380,9 @@ export function GroupsTab({
                       });
                     } catch (err) {
                       setFeedback({ kind: 'err', text: errorMessage(err) });
+                      throw err;
+                    } finally {
+                      setRemovingMemberId((prev) => (prev === userId ? null : prev));
                     }
                   }}
                   onDelete={async () => {
@@ -370,6 +396,7 @@ export function GroupsTab({
                       });
                     } catch (err) {
                       setFeedback({ kind: 'err', text: errorMessage(err) });
+                      throw err;
                     }
                   }}
                 />
@@ -409,22 +436,32 @@ function CreateGroupForm({
   const [description, setDescription] = useState('');
   const [externalClaim, setExternalClaim] = useState('');
   const [selectedRoles, setSelectedRoles] = useState<string[]>([]);
-  const [error, setError] = useState<string | null>(null);
+  const [fieldErrors, setFieldErrors] = useState<{ displayName?: string; slug?: string }>({});
+  const [submitError, setSubmitError] = useState<string | null>(null);
 
   const handleSubmit = async (e: SubmitEvent) => {
     e.preventDefault();
     const normalizedSlug = slug.trim().toLowerCase();
-    if (!GROUP_SLUG_RE.test(normalizedSlug)) {
-      setError(
-        'Group slug must start with a lowercase letter and contain 2–64 lowercase letters, digits, `_`, or `-`.',
-      );
-      return;
-    }
+    const nextFieldErrors: { displayName?: string; slug?: string } = {};
     if (!displayName.trim()) {
-      setError('Display name is required.');
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
+    if (!GROUP_SLUG_RE.test(normalizedSlug)) {
+      nextFieldErrors.slug =
+        'Group slug must start with a lowercase letter and contain 2–64 lowercase letters, digits, `_`, or `-`.';
+    }
+    if (nextFieldErrors.displayName || nextFieldErrors.slug) {
+      setFieldErrors(nextFieldErrors);
+      setSubmitError(null);
+      if (nextFieldErrors.displayName) {
+        focusFieldById('new-group-display-name');
+      } else if (nextFieldErrors.slug) {
+        focusFieldById('new-group-slug');
+      }
       return;
     }
-    setError(null);
+    setFieldErrors({});
+    setSubmitError(null);
     try {
       await onSubmit({
         slug: normalizedSlug,
@@ -434,12 +471,13 @@ function CreateGroupForm({
         roles: canManageRoles ? selectedRoles : [],
       });
     } catch (err) {
-      setError(errorMessage(err));
+      setSubmitError(errorMessage(err));
     }
   };
 
   return (
     <form
+      noValidate
       onSubmit={(e) => void handleSubmit(e)}
       className="space-y-4 rounded-xl border border-slate-200 bg-white p-5"
     >
@@ -449,14 +487,19 @@ function CreateGroupForm({
           Cancel
         </OutlinedButton>
       </div>
-      <InlineErrorAlert error={error} />
+      <InlineErrorAlert error={submitError} />
       <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-        <FormField label="Display name" id="new-group-display-name">
+        <FormField label="Display name" id="new-group-display-name" error={fieldErrors.displayName}>
           {(controlProps) => (
             <TextInput
               {...controlProps}
               value={displayName}
-              onChange={(e) => setDisplayName(e.target.value)}
+              onChange={(e) => {
+                setDisplayName(e.target.value);
+                setFieldErrors((prev) =>
+                  prev.displayName ? { ...prev, displayName: undefined } : prev,
+                );
+              }}
               placeholder="e.g. Data Stewards EMEA"
               required
             />
@@ -466,12 +509,16 @@ function CreateGroupForm({
           label="Group slug"
           id="new-group-slug"
           hint="Unique lowercase identifier (letters, digits, _ or -)."
+          error={fieldErrors.slug}
         >
           {(controlProps) => (
             <TextInput
               {...controlProps}
               value={slug}
-              onChange={(e) => setSlug(e.target.value)}
+              onChange={(e) => {
+                setSlug(e.target.value);
+                setFieldErrors((prev) => (prev.slug ? { ...prev, slug: undefined } : prev));
+              }}
               placeholder="e.g. data_stewards_emea"
               required
             />
@@ -504,8 +551,11 @@ function CreateGroupForm({
       </div>
 
       {canManageRoles && roles.length > 0 && (
-        <div className="space-y-2">
-          <p className="text-xs font-medium text-slate-700">Initial RBAC roles (optional)</p>
+        <CheckboxGroup
+          legend="Initial RBAC roles (optional)"
+          legendClassName="text-xs font-medium text-slate-700"
+          className="space-y-2"
+        >
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {roles.map((role) => {
               const checked = selectedRoles.includes(role.name);
@@ -537,7 +587,7 @@ function CreateGroupForm({
               );
             })}
           </div>
-        </div>
+        </CheckboxGroup>
       )}
 
       <div className="flex items-center justify-end gap-2">
@@ -565,7 +615,8 @@ interface GroupDetailEditorProps {
   saving: boolean;
   deleting: boolean;
   addingMember: boolean;
-  removingMember: boolean;
+  removingMemberId: string | null;
+  groupsHeadingRef: RefObject<HTMLHeadingElement | null>;
   onDirtyChange: (dirty: boolean) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onSave: (
@@ -591,7 +642,8 @@ function GroupDetailEditor({
   saving,
   deleting,
   addingMember,
-  removingMember,
+  removingMemberId,
+  groupsHeadingRef,
   onDirtyChange,
   onRegisterDirtyGuard,
   onSave,
@@ -606,6 +658,22 @@ function GroupDetailEditor({
   const [editingMeta, setEditingMeta] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState('');
+  const addMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const {
+    armRemovalFocus: armMemberRemovalFocus,
+    cancelRemovalFocus: cancelMemberRemovalFocus,
+    getItemRef: getMemberRemoveRef,
+  } = useListRemovalFocus({
+    itemCount: group.members.length,
+    fallbackRef: addMemberTriggerRef,
+  });
+
+  const handleAddMemberOpenChange = useCallback((next: boolean) => {
+    setShowAddMember(next);
+    if (!next) {
+      setSelectedUserId('');
+    }
+  }, []);
 
   const metaDirty =
     displayName.trim() !== group.display_name ||
@@ -712,84 +780,96 @@ function GroupDetailEditor({
 
   return (
     <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5">
-      {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 space-y-1">
-          <Heading level="card" className="text-lg">
-            {displayName.trim() || group.display_name}
-          </Heading>
-          <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
-            <span>Group slug:</span>
-            <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
-              {group.slug}
-            </code>
-          </div>
-          {description.trim() && !editingMeta && (
-            <p className="pt-0.5 text-xs text-slate-600">{description.trim()}</p>
-          )}
-        </div>
-        {canManageUsers && (
-          <OutlinedButton
-            size="sm"
-            onClick={() => setEditingMeta((v) => !v)}
-            className="inline-flex items-center gap-1.5"
-          >
-            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-            {editingMeta ? 'Hide details' : 'Edit details'}
-          </OutlinedButton>
-        )}
-      </div>
-
-      {/* OIDC Sync Callout */}
-      {externalClaim.trim() && (
-        <div className="flex items-center gap-2.5 rounded-lg border border-primary/25 bg-primary-container/25 px-3.5 py-2.5 text-xs text-slate-800">
-          <RefreshCw className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
-          <span className="wrap-break-word">
-            Synced from OIDC claim:{' '}
-            <code className="font-mono font-semibold text-slate-900">{externalClaim.trim()}</code>
-          </span>
-        </div>
-      )}
-
-      {/* Optional inline metadata & OIDC claim editor */}
-      {editingMeta && canManageUsers && (
-        <div className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2">
-          <FormField label="Display name" id="edit-group-display-name">
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                value={displayName}
-                onChange={(e) => setDisplayName(e.target.value)}
-              />
-            )}
-          </FormField>
-          <FormField
-            label="External OIDC claim"
-            id="edit-group-external-claim"
-            hint="Leave blank to disable automatic OIDC claim sync."
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                value={externalClaim}
-                onChange={(e) => setExternalClaim(e.target.value)}
-                placeholder="e.g. okta-data-stewards-emea"
-              />
-            )}
-          </FormField>
-          <div className="sm:col-span-2">
-            <FormField label="Description" id="edit-group-description">
-              {(controlProps) => (
-                <TextInput
-                  {...controlProps}
-                  value={description}
-                  onChange={(e) => setDescription(e.target.value)}
-                />
+      {/* Header & optional inline metadata editor */}
+      <InlineDisclosure open={editingMeta} onOpenChange={setEditingMeta}>
+        {({ open, triggerProps, panelProps, toggle }) => (
+          <>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="min-w-0 space-y-1">
+                <Heading level="card" className="text-lg">
+                  {displayName.trim() || group.display_name}
+                </Heading>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
+                  <span>Group slug:</span>
+                  <code className="rounded bg-slate-100 px-2 py-0.5 font-mono text-xs text-slate-700">
+                    {group.slug}
+                  </code>
+                </div>
+                {description.trim() && !open && (
+                  <p className="pt-0.5 text-xs text-slate-600">{description.trim()}</p>
+                )}
+              </div>
+              {canManageUsers && (
+                <OutlinedButton
+                  {...triggerProps}
+                  size="sm"
+                  onClick={toggle}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                  {open ? 'Hide details' : 'Edit details'}
+                </OutlinedButton>
               )}
-            </FormField>
-          </div>
-        </div>
-      )}
+            </div>
+
+            {/* OIDC Sync Callout */}
+            {externalClaim.trim() && (
+              <div className="flex items-center gap-2.5 rounded-lg border border-primary/25 bg-primary-container/25 px-3.5 py-2.5 text-xs text-slate-800">
+                <RefreshCw className="h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+                <span className="wrap-break-word">
+                  Synced from OIDC claim:{' '}
+                  <code className="font-mono font-semibold text-slate-900">
+                    {externalClaim.trim()}
+                  </code>
+                </span>
+              </div>
+            )}
+
+            {/* Optional inline metadata & OIDC claim editor */}
+            {open && canManageUsers && (
+              <div
+                {...panelProps}
+                className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2"
+              >
+                <FormField label="Display name" id="edit-group-display-name">
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      value={displayName}
+                      onChange={(e) => setDisplayName(e.target.value)}
+                    />
+                  )}
+                </FormField>
+                <FormField
+                  label="External OIDC claim"
+                  id="edit-group-external-claim"
+                  hint="Leave blank to disable automatic OIDC claim sync."
+                >
+                  {(controlProps) => (
+                    <TextInput
+                      {...controlProps}
+                      value={externalClaim}
+                      onChange={(e) => setExternalClaim(e.target.value)}
+                      placeholder="e.g. okta-data-stewards-emea"
+                    />
+                  )}
+                </FormField>
+                <div className="sm:col-span-2">
+                  <FormField label="Description" id="edit-group-description">
+                    {(controlProps) => (
+                      <TextInput
+                        {...controlProps}
+                        value={description}
+                        onChange={(e) => setDescription(e.target.value)}
+                      />
+                    )}
+                  </FormField>
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </InlineDisclosure>
 
       {/* Assigned RBAC Roles */}
       <section className="space-y-2.5" aria-label="Assigned RBAC Roles">
@@ -801,49 +881,51 @@ function GroupDetailEditor({
             </span>
           )}
         </div>
-        <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-          {roles.map((role) => {
-            const checked = draftRoles.includes(role.name);
-            const sodBlocked =
-              callerIsMember && !group.roles.includes(role.name) && roleGrantsSodPrivilege(role);
-            const disabled = !canManageRoles || sodBlocked;
-            const checkboxId = `group-${group.id}-role-${role.id}`;
-            return (
-              <label
-                key={role.id}
-                htmlFor={checkboxId}
-                className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors ${
-                  disabled
-                    ? 'cursor-not-allowed border-slate-200 bg-slate-50/80 opacity-70'
-                    : checked
-                      ? 'cursor-pointer border-primary/50 bg-primary-container/15'
-                      : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300'
-                }`}
-              >
-                <Checkbox
-                  id={checkboxId}
-                  checked={checked}
-                  disabled={disabled}
-                  onChange={(e) => {
-                    setDraftRoles((prev) =>
-                      e.target.checked
-                        ? [...prev, role.name]
-                        : prev.filter((slug) => slug !== role.name),
-                    );
-                  }}
-                />
-                <span className="min-w-0 text-sm font-medium text-slate-900">
-                  {role.display_name}
-                  <span className="mt-0.5 block text-xs font-normal text-slate-500">
-                    {sodBlocked
-                      ? 'Disabled: separation-of-duties policy prevents self-granting approval or unmask roles'
-                      : role.description}
+        <CheckboxGroup legend="Assigned RBAC Roles" srOnlyLegend>
+          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            {roles.map((role) => {
+              const checked = draftRoles.includes(role.name);
+              const sodBlocked =
+                callerIsMember && !group.roles.includes(role.name) && roleGrantsSodPrivilege(role);
+              const disabled = !canManageRoles || sodBlocked;
+              const checkboxId = `group-${group.id}-role-${role.id}`;
+              return (
+                <label
+                  key={role.id}
+                  htmlFor={checkboxId}
+                  className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors ${
+                    disabled
+                      ? 'cursor-not-allowed border-slate-200 bg-slate-50/80 opacity-70'
+                      : checked
+                        ? 'cursor-pointer border-primary/50 bg-primary-container/15'
+                        : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300'
+                  }`}
+                >
+                  <Checkbox
+                    id={checkboxId}
+                    checked={checked}
+                    disabled={disabled}
+                    onChange={(e) => {
+                      setDraftRoles((prev) =>
+                        e.target.checked
+                          ? [...prev, role.name]
+                          : prev.filter((slug) => slug !== role.name),
+                      );
+                    }}
+                  />
+                  <span className="min-w-0 text-sm font-medium text-slate-900">
+                    {role.display_name}
+                    <span className="mt-0.5 block text-xs font-normal text-slate-500">
+                      {sodBlocked
+                        ? 'Disabled: separation-of-duties policy prevents self-granting approval or unmask roles'
+                        : role.description}
+                    </span>
                   </span>
-                </span>
-              </label>
-            );
-          })}
-        </div>
+                </label>
+              );
+            })}
+          </div>
+        </CheckboxGroup>
 
         {/* Resolved effective permissions summary */}
         <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3.5 py-2.5">
@@ -872,68 +954,86 @@ function GroupDetailEditor({
 
       {/* Members */}
       <section className="space-y-2.5" aria-label="Group members">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-sm font-semibold text-slate-900">Members ({group.member_count})</h4>
-          {canManageUsers && (
-            <OutlinedButton
-              size="sm"
-              onClick={() => {
-                setShowAddMember((v) => !v);
-                setSelectedUserId('');
-              }}
-              className="inline-flex items-center gap-1.5"
-            >
-              <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
-              Add member
-            </OutlinedButton>
-          )}
-        </div>
-
-        {showAddMember && canManageUsers && (
-          <div className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
-            <div className="min-w-48 grow">
-              <FormField label="Select active user" id="add-group-member-select">
-                {(controlProps) => (
-                  <Select
-                    {...controlProps}
-                    value={selectedUserId}
-                    onChange={(e) => setSelectedUserId(e.target.value)}
+        <InlineDisclosure open={showAddMember} onOpenChange={handleAddMemberOpenChange}>
+          {({ open, triggerProps, panelProps, toggle, close }) => (
+            <>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-sm font-semibold text-slate-900">
+                  Members ({group.member_count})
+                </h4>
+                {canManageUsers && (
+                  <OutlinedButton
+                    {...triggerProps}
+                    ref={(node) => {
+                      triggerProps.ref.current = node;
+                      addMemberTriggerRef.current = node;
+                    }}
+                    size="sm"
+                    onClick={() => {
+                      toggle();
+                      setSelectedUserId('');
+                    }}
+                    className="inline-flex items-center gap-1.5"
                   >
-                    <option value="">Choose a user…</option>
-                    {addableUsers.map((u) => {
-                      const selfSodBlocked = u.id === currentUserId && groupGrantsSod;
-                      return (
-                        <option key={u.id} value={u.id} disabled={selfSodBlocked}>
-                          {u.display_name} (@{u.username})
-                          {selfSodBlocked ? ' — SoD restricted' : ''}
-                        </option>
-                      );
-                    })}
-                  </Select>
+                    <UserPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add member
+                  </OutlinedButton>
                 )}
-              </FormField>
-            </div>
-            <ActionButton
-              tone="primary"
-              size="sm"
-              disabled={!selectedUserId}
-              pending={addingMember}
-              pendingAriaLabel="Adding member…"
-              onClick={() => {
-                if (!selectedUserId) return;
-                void onAddMember(selectedUserId).then(() => {
-                  setSelectedUserId('');
-                  setShowAddMember(false);
-                });
-              }}
-            >
-              Add
-            </ActionButton>
-            <OutlinedButton size="sm" onClick={() => setShowAddMember(false)}>
-              Cancel
-            </OutlinedButton>
-          </div>
-        )}
+              </div>
+
+              {open && canManageUsers && (
+                <div
+                  {...panelProps}
+                  className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3"
+                >
+                  <div className="min-w-48 grow">
+                    <FormField label="Select active user" id="add-group-member-select">
+                      {(controlProps) => (
+                        <Select
+                          {...controlProps}
+                          value={selectedUserId}
+                          onChange={(e) => setSelectedUserId(e.target.value)}
+                        >
+                          <option value="">Choose a user…</option>
+                          {addableUsers.map((u) => {
+                            const selfSodBlocked = u.id === currentUserId && groupGrantsSod;
+                            return (
+                              <option key={u.id} value={u.id} disabled={selfSodBlocked}>
+                                {u.display_name} (@{u.username})
+                                {selfSodBlocked ? ' — SoD restricted' : ''}
+                              </option>
+                            );
+                          })}
+                        </Select>
+                      )}
+                    </FormField>
+                  </div>
+                  <ActionButton
+                    tone="primary"
+                    size="sm"
+                    disabled={!selectedUserId}
+                    pending={addingMember}
+                    pendingAriaLabel="Adding member…"
+                    onClick={() => {
+                      if (!selectedUserId) return;
+                      void onAddMember(selectedUserId)
+                        .then(() => {
+                          setSelectedUserId('');
+                          close();
+                        })
+                        .catch(() => {});
+                    }}
+                  >
+                    Add
+                  </ActionButton>
+                  <OutlinedButton size="sm" onClick={close}>
+                    Cancel
+                  </OutlinedButton>
+                </div>
+              )}
+            </>
+          )}
+        </InlineDisclosure>
 
         {group.members.length === 0 ? (
           <div className="rounded-lg border border-dashed border-slate-200 px-4 py-5 text-center text-xs text-slate-500">
@@ -941,7 +1041,7 @@ function GroupDetailEditor({
           </div>
         ) : (
           <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-            {group.members.map((member) => (
+            {group.members.map((member, index) => (
               <li
                 key={member.user_id}
                 className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
@@ -961,14 +1061,28 @@ function GroupDetailEditor({
                   )}
                 </div>
                 {canManageUsers && (
-                  <button
+                  <SoftDisabledButton
+                    ref={getMemberRemoveRef(index)}
                     type="button"
-                    disabled={removingMember}
-                    onClick={() => void onRemoveMember(member.user_id, member.display_name)}
-                    className="focus-ring-visible rounded px-2 py-1 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-50"
+                    pending={removingMemberId === member.user_id}
+                    disabled={removingMemberId !== null && removingMemberId !== member.user_id}
+                    disabledReason={
+                      removingMemberId !== null && removingMemberId !== member.user_id
+                        ? 'Another member removal is in progress.'
+                        : undefined
+                    }
+                    aria-label={`Remove ${member.display_name}`}
+                    pendingAriaLabel={`Removing ${member.display_name}…`}
+                    onClick={() => {
+                      armMemberRemovalFocus(index);
+                      void onRemoveMember(member.user_id, member.display_name).catch(() => {
+                        cancelMemberRemovalFocus();
+                      });
+                    }}
+                    className="focus-ring-visible rounded px-2 py-1 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700"
                   >
                     Remove
-                  </button>
+                  </SoftDisabledButton>
                 )}
               </li>
             ))}
@@ -989,7 +1103,8 @@ function GroupDetailEditor({
                 confirmPendingAriaLabel="Deleting group…"
                 pending={deleting}
                 confirmSummary={`Delete "${group.display_name}"? Active sessions for all ${group.member_count} member(s) will be revoked immediately.`}
-                onConfirm={() => void onDelete()}
+                onConfirm={onDelete}
+                fallbackFocusRef={groupsHeadingRef}
               />
             )}
           </div>
