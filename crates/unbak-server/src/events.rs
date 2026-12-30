@@ -78,7 +78,7 @@ pub const DEFAULT_MAX_WS_PRE_AUTH_CONNECTIONS: usize = 64;
 pub const DEFAULT_MAX_WS_CONNECTIONS_PER_USER: usize = 16;
 
 /// Default periodic server-side token expiry/revocation re-validation interval for idle sockets.
-pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
+pub const DEFAULT_WS_AUTH_RECHECK_INTERVAL: Duration = Duration::from_mins(1);
 
 /// Broadcast channel capacity per control-plane instance.
 const EVENT_CHANNEL_CAPACITY: usize = 512;

@@ -131,6 +131,12 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   renews leases via `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on
   graceful shutdown without marking jobs failed, and posts only catalog metadata and masked sample
   previews back to `unbak-server`.
+- **Dedicated Prometheus `/metrics` listener (`--metrics-bind`, `UNBAK_METRICS_BIND`, `metrics.rs`):**
+  when configured via `--metrics-bind` (falling back to `UNBAK_METRICS_BIND` when omitted),
+  `unbak-worker` binds a separate OpenMetrics text exposition listener serving `GET /metrics` from
+  `WorkerMetrics` (partition lease/completion/failure counters, poll iteration counts, and
+  `ByteBudget` capacity/in-use gauges) and stops it cleanly on `CancellationToken` shutdown. When
+  unset, no metrics port is opened.
 - **Authenticated worker-side connection and sink probes (`probes.rs`):** `WorkerProbeRuntime`
   executes live data-plane connectivity, TLS, authentication, and non-destructive checks for
   `postgres` and `mssql-bak` source connections as well as `clickhouse` and `iceberg` target sinks.
@@ -148,7 +154,12 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   secrets fail-closed before KEK unwrapping (including non-credential or wrong-role purposes such as
   de-identification, signing, or mTLS/SSH keys in primary `secret_id`), then unwraps permitted
   envelopes locally via `--kek-file` (or the `UNBAK_KEK_FILE` environment fallback) into zeroizing
-  `SecretBytes` buffers and drops them immediately on completion. Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
+  `SecretBytes` buffers and drops them immediately on completion. At startup, `unbak-worker` also
+  initializes `ExternalSecretStoreRegistry::from_env()` and wires it into `WorkerProbeRuntime` via
+  `with_external_secret_stores`, allowing probes referencing external secret stores (AWS Secrets
+  Manager, Google Cloud Secret Manager, Azure Key Vault, or HashiCorp Vault) to enforce the same
+  allowed-purpose checks before resolving credentials directly into zeroizing `SecretBytes` buffers.
+  Each probe enforces a hard `WORKER_PROBE_TIMEOUT` (`15 s`) wall-clock
   cap and per-worker concurrency limit (`DEFAULT_MAX_CONCURRENT_PROBES = 4`), applies SSRF and
   DNS-rebinding defenses (blocking RFC 1918, CGNAT, and IPv6 ULA private networks by default unless
   `--allow-private-probe-networks` is explicitly passed, blocking loopback by default unless

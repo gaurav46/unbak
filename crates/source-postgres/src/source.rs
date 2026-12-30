@@ -81,7 +81,7 @@ pub const DEFAULT_STREAM_CHANNEL_CAPACITY: usize = 2;
 
 /// Default time-to-live (`300` seconds) for the in-memory PostgreSQL [`Catalog`] cache held by
 /// [`PostgresSource`].
-pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
+pub const DEFAULT_CATALOG_CACHE_TTL: Duration = Duration::from_mins(5);
 
 /// Boxed, `Send` stream of raw `PGCOPY` binary wire chunks returned by
 /// [`PostgresBackend::copy_to_stdout_stream`].

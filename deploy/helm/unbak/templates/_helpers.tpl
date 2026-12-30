@@ -376,6 +376,10 @@ directories cause kubelet mount failures at startup.
 Validate worker authentication mode and numeric CLI arguments at render time:
 - worker.auth.mode must be "credentials" or "tokenFile" (the credentials username is resolved by
   "unbak.worker.authUsername").
+- When oidc.enabled and oidc.requireSsoAuth are both true and worker.auth.mode is "credentials",
+  a dedicated worker service account (server.bootstrap.worker.existingSecretName) must be configured
+  and unbak.worker.authUsername must resolve to server.bootstrap.worker.user (not admin or approver);
+  otherwise workers must use worker.auth.mode="tokenFile".
 - worker.byteBudgetBytes must be within [1, 4294967295] (unbak_core::MAX_BUDGET_CAPACITY = u32::MAX)
   so ByteBudget::new does not fail on startup.
 - worker.concurrency.leasePollIntervalSeconds must be >= 0.001 so --poll-interval-ms >= 1.
@@ -384,6 +388,17 @@ Validate worker authentication mode and numeric CLI arguments at render time:
 {{- $mode := .Values.worker.auth.mode -}}
 {{- if and (ne $mode "credentials") (ne $mode "tokenFile") -}}
 {{- fail (printf "Invalid worker.auth.mode (%v): must be \"credentials\" or \"tokenFile\"" $mode) -}}
+{{- end -}}
+{{- if and .Values.oidc .Values.oidc.enabled .Values.oidc.requireSsoAuth (eq $mode "credentials") -}}
+{{- $workerBootstrapSecret := .Values.server.bootstrap.worker.existingSecretName -}}
+{{- $workerBootstrapUser := .Values.server.bootstrap.worker.user -}}
+{{- $authUsername := include "unbak.worker.authUsername" . -}}
+{{- if not $workerBootstrapSecret -}}
+{{- fail "Invalid worker authentication for oidc.requireSsoAuth=true: when worker.auth.mode is \"credentials\", unbak-server rejects non-service-account password logins with HTTP 403. Configure a dedicated worker service account via server.bootstrap.worker.existingSecretName (and store the same password in worker.auth.existingSecretName), or set worker.auth.mode=tokenFile." -}}
+{{- end -}}
+{{- if or (not $workerBootstrapUser) (ne $authUsername $workerBootstrapUser) (eq $authUsername "admin") (eq $authUsername .Values.server.bootstrap.admin.user) (eq $authUsername .Values.server.bootstrap.approver.user) -}}
+{{- fail (printf "Invalid worker authentication for oidc.requireSsoAuth=true: resolved worker username %q must match server.bootstrap.worker.user (%q) and must not be a non-service account (\"admin\", %q, or %q). Configure server.bootstrap.worker.existingSecretName with worker.auth.username matching server.bootstrap.worker.user, or set worker.auth.mode=tokenFile." $authUsername $workerBootstrapUser .Values.server.bootstrap.admin.user .Values.server.bootstrap.approver.user) -}}
+{{- end -}}
 {{- end -}}
 {{- $budget := int64 .Values.worker.byteBudgetBytes -}}
 {{- if or (lt $budget (int64 1)) (gt $budget (int64 4294967295)) -}}
