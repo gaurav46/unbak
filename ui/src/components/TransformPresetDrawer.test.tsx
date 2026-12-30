@@ -6497,7 +6497,7 @@ describe('TransformPresetDrawer', () => {
       expect(predicateInput).toHaveValue("account_type = 'staff'");
 
       await user.selectOptions(actionSelect, 'template');
-      expect(within(drawer).getByTestId('template-editor-section')).toBeInTheDocument();
+      expect(await within(drawer).findByTestId('template-editor-section')).toBeInTheDocument();
       expect(predicateInput).toHaveValue("account_type = 'staff'");
 
       // Must start empty rather than silently seeding REDACTED

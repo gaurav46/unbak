@@ -533,4 +533,116 @@ describe('TransformPresetDrawer lazy-loaded specialized editors', () => {
     // Release earlier deferred promise to avoid dangling promise handles.
     holdGate.resolve();
   });
+
+  it('resets a failed JsonDocumentViewModal loader when switching away from json_mask or unmounting', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let modalAttempts = 0;
+    let shouldFail = true;
+
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'json-document-view-modal') {
+        modalAttempts += 1;
+        if (shouldFail) {
+          return Promise.reject(
+            new TypeError('Failed to fetch dynamically imported module: JsonDocumentViewModal.js'),
+          );
+        }
+      }
+      return importer();
+    });
+
+    const firstRender = renderDrawer({
+      jsonColumnSchema: SAMPLE_JSON_SCHEMA,
+      initialColumnRule: {
+        column: 'intake_notes',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.member.email',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const drawer = screen.getByTestId('transform-preset-drawer');
+    const actionSelect = within(drawer).getByLabelText(/^action$/i);
+    await user.click(within(drawer).getByTestId('open-document-view-button'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to open Document View');
+    expect(modalAttempts).toBe(MAX_LAZY_RETRIES + 1);
+
+    // Switching action away from json_mask without clicking Close resets the failed loader.
+    shouldFail = false;
+    await user.selectOptions(actionSelect, 'redact');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Switching back to json_mask re-attempts loading and succeeds instead of replaying the cached error.
+    await user.selectOptions(actionSelect, 'json_mask');
+    expect(await screen.findByTestId('doc-view-tree')).toBeInTheDocument();
+    expect(modalAttempts).toBe(MAX_LAZY_RETRIES + 2);
+    firstRender.unmount();
+
+    // Also verify unmount cleans up a failed loader so a fresh drawer mount retries cleanly.
+    resetAllLazyLoaders();
+    modalAttempts = 0;
+    shouldFail = true;
+
+    const secondRender = renderDrawer({
+      jsonColumnSchema: SAMPLE_JSON_SCHEMA,
+      initialColumnRule: {
+        column: 'intake_notes',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.member.email',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const secondDrawer = screen.getByTestId('transform-preset-drawer');
+    await user.click(within(secondDrawer).getByTestId('open-document-view-button'));
+    expect(await screen.findByRole('alert')).toHaveTextContent('Unable to open Document View');
+    expect(modalAttempts).toBe(MAX_LAZY_RETRIES + 1);
+
+    secondRender.unmount();
+
+    shouldFail = false;
+    renderDrawer({
+      jsonColumnSchema: SAMPLE_JSON_SCHEMA,
+      initialColumnRule: {
+        column: 'intake_notes',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.member.email',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const thirdDrawer = screen.getByTestId('transform-preset-drawer');
+    await user.click(within(thirdDrawer).getByTestId('open-document-view-button'));
+    expect(await screen.findByTestId('doc-view-tree')).toBeInTheDocument();
+    expect(modalAttempts).toBe(MAX_LAZY_RETRIES + 2);
+  });
 });

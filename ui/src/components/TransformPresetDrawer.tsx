@@ -497,6 +497,16 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     [isOverrideMode, columnRule, draftOverride],
   );
 
+  const isJsonMaskAction = effectiveRule.action === 'json_mask';
+  useEffect(() => {
+    if (!isJsonMaskAction) {
+      JsonDocumentViewModal.resetIfFailed();
+    }
+    return () => {
+      JsonDocumentViewModal.resetIfFailed();
+    };
+  }, [isJsonMaskAction]);
+
   const applyRulePatch = (patch: Partial<PolicyColumnRule>) => {
     if (!editable) return;
     if (isOverrideMode) {
@@ -4309,7 +4319,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 title="Opening dialog"
                 loadingLabel="Loading Document View…"
                 returnFocusRef={openDocumentViewButtonRef}
-                onClose={() => setIsDocumentViewOpen(false)}
+                onClose={() => {
+                  JsonDocumentViewModal.resetIfFailed();
+                  setIsDocumentViewOpen(false);
+                }}
               />
             }
           >
