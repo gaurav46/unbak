@@ -5685,6 +5685,25 @@ impl StoreInner {
         Some(removed)
     }
 
+    fn update_scim_group_membership_index(
+        index: &mut HashMap<Uuid, BTreeSet<Uuid>>,
+        group_id: Uuid,
+        prev_members: &BTreeSet<Uuid>,
+        next_members: &BTreeSet<Uuid>,
+    ) {
+        for &uid in prev_members.difference(next_members) {
+            if let Some(set) = index.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    index.remove(&uid);
+                }
+            }
+        }
+        for &uid in next_members.difference(prev_members) {
+            index.entry(uid).or_default().insert(group_id);
+        }
+    }
+
     fn update_scim_group_fields(
         &mut self,
         group_id: Uuid,
@@ -5693,27 +5712,53 @@ impl StoreInner {
         member_ids: BTreeSet<Uuid>,
         updated_at: Timestamp,
     ) -> Result<()> {
-        let (old_dn, old_ext, old_members) = {
-            let group = self.scim_groups.get(&group_id).ok_or_else(|| {
-                ServerError::Internal("SCIM group vanished during update".to_owned())
-            })?;
-            (
-                group.display_name.clone(),
-                group.external_id.clone(),
-                group.member_ids.clone(),
-            )
-        };
-        self.unindex_scim_group(group_id, &old_dn, old_ext.as_deref(), &old_members);
-        self.index_scim_group_parts(group_id, &display_name, external_id.as_deref(), &member_ids);
-        {
-            let group = self.scim_groups.get_mut(&group_id).ok_or_else(|| {
-                ServerError::Internal("SCIM group vanished during update".to_owned())
-            })?;
-            group.display_name = display_name;
-            group.external_id = external_id;
-            group.member_ids = member_ids;
-            group.updated_at = updated_at;
+        let group = self
+            .scim_groups
+            .get_mut(&group_id)
+            .ok_or_else(|| ServerError::Internal("SCIM group vanished during update".to_owned()))?;
+        if !group.display_name.eq_ignore_ascii_case(&display_name) {
+            Self::remove_lower_uuid_index(
+                &mut self.scim_groups_by_display_name_lower,
+                &group.display_name,
+                group_id,
+            );
+            Self::insert_lower_uuid_index(
+                &mut self.scim_groups_by_display_name_lower,
+                &display_name,
+                group_id,
+            );
         }
+        let external_id_changed = match (group.external_id.as_deref(), external_id.as_deref()) {
+            (Some(old), Some(new)) => !old.eq_ignore_ascii_case(new),
+            (None, None) => false,
+            _ => true,
+        };
+        if external_id_changed {
+            if let Some(old_ext) = group.external_id.as_deref() {
+                Self::remove_lower_uuid_index(
+                    &mut self.scim_groups_by_external_id_lower,
+                    old_ext,
+                    group_id,
+                );
+            }
+            if let Some(new_ext) = external_id.as_deref() {
+                Self::insert_lower_uuid_index(
+                    &mut self.scim_groups_by_external_id_lower,
+                    new_ext,
+                    group_id,
+                );
+            }
+        }
+        Self::update_scim_group_membership_index(
+            &mut self.scim_group_ids_by_user,
+            group_id,
+            &group.member_ids,
+            &member_ids,
+        );
+        group.display_name = display_name;
+        group.external_id = external_id;
+        group.member_ids = member_ids;
+        group.updated_at = updated_at;
         Ok(())
     }
 
