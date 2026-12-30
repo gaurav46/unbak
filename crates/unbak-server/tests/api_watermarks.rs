@@ -211,6 +211,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                     preset_id: None,
                     entity_type: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "updated_at".to_owned(),
@@ -223,6 +224,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                     preset_id: None,
                     entity_type: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
             ],
             rows: vec![],
@@ -603,6 +605,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
         preset_id: None,
         entity_type: None,
         fk_override: false,
+        locked_for_children: false,
     };
 
     let def = PolicyDefinition {
@@ -1019,6 +1022,7 @@ async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
                     preset_id: None,
                     entity_type: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
                 PolicyColumnRule {
                     column: "updated_at".to_owned(),
@@ -1031,6 +1035,7 @@ async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
                     preset_id: None,
                     entity_type: None,
                     fk_override: false,
+                    locked_for_children: false,
                 },
             ],
             rows: vec![],

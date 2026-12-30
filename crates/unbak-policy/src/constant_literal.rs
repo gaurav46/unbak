@@ -325,6 +325,9 @@ pub fn parse_constant_literal(
             parse_timestamp(trimmed, true).map(ParsedConstant::TimestampNanosecond)
         }
         LogicalType::Uuid => parse_uuid_bytes(trimmed).map(ParsedConstant::Binary),
+        LogicalType::List(_) => {
+            Err("constant literal is not supported directly on list columns; use `array_map` with an element `constant` rule".to_owned())
+        }
     }
 }
 

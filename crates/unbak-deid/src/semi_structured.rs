@@ -648,6 +648,14 @@ impl CompiledLeafRule {
                         .to_owned(),
                 },
             )),
+            ColumnRule::ArrayMap { .. } => Err(DeidError::Policy(
+                unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason: "`array_map` cannot be nested inside semi-structured or regex masks"
+                        .to_owned(),
+                },
+            )),
         }
     }
 

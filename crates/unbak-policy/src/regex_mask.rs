@@ -475,6 +475,13 @@ pub const fn validate_regex_group_leaf_action(
             group_index,
             nested_action: "geo",
         }),
+        SemiStructuredLeafAction::ArrayMap => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "array_map",
+            })
+        }
         _ => Ok(()),
     }
 }

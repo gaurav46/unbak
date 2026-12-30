@@ -74,6 +74,8 @@ fn make_run(
         key_versions: BTreeMap::new(),
         rows_in: 100,
         rows_out: 100,
+        rows_rejected: 0,
+        rejection_reasons: BTreeMap::new(),
         bytes_written: 1_024,
         triggered_by,
         started_at,
@@ -90,6 +92,7 @@ fn make_run(
         destination_namespace_format: None,
         destination_table_prefix: None,
         include_destination_metadata_columns: false,
+        dead_letter_policy: None,
         destination_targets: Vec::new(),
         selected_tables: None,
         policy_tables_total: None,
@@ -99,6 +102,7 @@ fn make_run(
         diagnostic_logging: false,
         diagnostic_expires_at: None,
         diagnostic_reason: None,
+        worker_zone: None,
     }
 }
 
@@ -159,7 +163,9 @@ async fn run_benchmark() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
+                worker_zone: None,
             },
         )
         .await
@@ -204,12 +210,14 @@ async fn run_benchmark() {
                             preset_id: None,
                             comment: None,
                             fk_override: false,
+                            locked_for_children: false,
                         }],
                         rows: vec![],
                     }],
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
                 },
+                override_patch: None,
             },
         )
         .await
@@ -357,7 +365,9 @@ async fn run_benchmark() {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         tag_ids: None,
+                        worker_zone: None,
                     },
                 )
                 .await

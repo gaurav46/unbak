@@ -1,4 +1,5 @@
 import type {
+  ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   CustomCategoryValue,
@@ -23,6 +24,7 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  ARRAY_MAP_ELEMENT_ACTIONS,
   FAKE_KINDS,
   LEAF_COLUMN_ACTIONS,
   MAX_GEO_GRID_SIZE_KM,
@@ -70,6 +72,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'continuous',
   'event_timestamps',
   'geo',
+  'array_map',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -104,6 +107,7 @@ const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICAT
 const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
 const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
+const ARRAY_MAP_ELEMENT_ACTION_SET: ReadonlySet<string> = new Set(ARRAY_MAP_ELEMENT_ACTIONS);
 const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const NO_MATCH_FALLBACK_SET: ReadonlySet<string> = new Set(NO_MATCH_FALLBACKS);
 const NOISE_MODE_SET: ReadonlySet<string> = new Set(NOISE_MODES);
@@ -171,6 +175,9 @@ export const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'default_rule',
   'sequence_group',
   'sequence_order',
+  'element_rule',
+  'preserve_null_elements',
+  'on_element_error',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -186,6 +193,11 @@ const ALLOWED_PATH_RULE_KEYS: ReadonlySet<string> = new Set([
 ]);
 const ALLOWED_REGEX_RULE_KEYS: ReadonlySet<string> = new Set(['pattern', 'groups']);
 const ALLOWED_REGEX_GROUP_KEYS: ReadonlySet<string> = new Set([
+  'action',
+  'key_name',
+  'transform_params',
+]);
+const ALLOWED_ARRAY_ELEMENT_RULE_KEYS: ReadonlySet<string> = new Set([
   'action',
   'key_name',
   'transform_params',
@@ -504,6 +516,71 @@ function validateTransformParams(
       };
     }
     params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
+  }
+  if (raw.element_rule !== undefined && raw.element_rule !== null) {
+    const elemCtx = `${context}.element_rule`;
+    if (!isRecord(raw.element_rule)) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}: expected an object.`,
+      };
+    }
+    for (const k of Object.keys(raw.element_rule)) {
+      if (FORBIDDEN_OBJECT_KEYS.has(k) || !ALLOWED_ARRAY_ELEMENT_RULE_KEYS.has(k)) {
+        return {
+          ok: false,
+          error: `Unknown field "${k}" in ${elemCtx}.`,
+        };
+      }
+    }
+    if (
+      typeof raw.element_rule.action !== 'string' ||
+      !ARRAY_MAP_ELEMENT_ACTION_SET.has(raw.element_rule.action)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}.action "${describeValue(raw.element_rule.action)}": expected a supported single-pass element action.`,
+      };
+    }
+    if (!isOptionalNullableString(raw.element_rule.key_name)) {
+      return {
+        ok: false,
+        error: `Invalid ${elemCtx}.key_name: expected a string or null.`,
+      };
+    }
+    const subParamsRes = validateTransformParams(raw.element_rule.transform_params, elemCtx);
+    if (!subParamsRes.ok) return subParamsRes;
+    const elemRule: ArrayElementRuleParam = {
+      action: raw.element_rule.action as ColumnAction,
+    };
+    if (raw.element_rule.key_name !== undefined && raw.element_rule.key_name !== null) {
+      elemRule.key_name = raw.element_rule.key_name;
+    }
+    if (subParamsRes.value) {
+      elemRule.transform_params = subParamsRes.value;
+    }
+    params.element_rule = elemRule;
+  }
+  if (raw.preserve_null_elements !== undefined && raw.preserve_null_elements !== null) {
+    if (typeof raw.preserve_null_elements !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.preserve_null_elements for ${context}: expected a boolean.`,
+      };
+    }
+    params.preserve_null_elements = raw.preserve_null_elements;
+  }
+  if (raw.on_element_error !== undefined && raw.on_element_error !== null) {
+    if (
+      typeof raw.on_element_error !== 'string' ||
+      !PARSE_ERROR_FALLBACK_SET.has(raw.on_element_error)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_element_error "${describeValue(raw.on_element_error)}" for ${context}.`,
+      };
+    }
+    params.on_element_error = raw.on_element_error as ParseErrorFallback;
   }
   if (raw.delimiter !== undefined && raw.delimiter !== null) {
     if (typeof raw.delimiter !== 'string' || Array.from(raw.delimiter).length !== 1) {
@@ -1459,6 +1536,13 @@ function validateColumnRule(
     };
   }
 
+  if (raw.locked_for_children !== undefined && typeof raw.locked_for_children !== 'boolean') {
+    return {
+      ok: false,
+      error: `Invalid locked_for_children for ${tableKey}.${column}: expected a boolean.`,
+    };
+  }
+
   const paramsRes = validateTransformParams(raw.transform_params, `${tableKey}.${column}`);
   if (!paramsRes.ok) {
     return paramsRes;
@@ -1475,6 +1559,9 @@ function validateColumnRule(
     ...(normalizedComment !== undefined ? { comment: normalizedComment } : {}),
     ...(normalizedOutputName !== undefined ? { output_name: normalizedOutputName } : {}),
     ...(raw.fk_override !== undefined ? { fk_override: raw.fk_override } : {}),
+    ...(raw.locked_for_children !== undefined
+      ? { locked_for_children: raw.locked_for_children }
+      : {}),
   };
 
   return { ok: true, rule };
