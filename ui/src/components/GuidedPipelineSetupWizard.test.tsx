@@ -3237,4 +3237,254 @@ describe('GuidedPipelineSetupWizard', () => {
     resolveVersions();
     expect(await within(wizard).findByTestId('peer-approval-status-card')).toBeInTheDocument();
   });
+
+  it('surfaces wizard-discovery-error in the Step 3 empty-catalog callout when discovery fails', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json([]),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'SERVICE_UNAVAILABLE',
+              message: 'Discovery worker queue offline',
+            },
+          },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(
+      await within(wizard).findByText(/snapshot discovery required for a new policy draft/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /discover snapshots/i }));
+    const discoveryAlert = await within(wizard).findByTestId('wizard-discovery-error');
+    expect(discoveryAlert).toHaveAttribute('role', 'alert');
+    expect(discoveryAlert).toHaveTextContent(
+      /snapshot discovery failed:.*discovery worker queue offline/i,
+    );
+  });
+
+  it('handles discovery errors, retries, and Back to Step 1 in the Step 3 zero-eligible-tables callout', async () => {
+    const user = userEvent.setup();
+    let shouldFailDiscovery = true;
+    let activeJob: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-unsupported-callout.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(activeJob ? [activeJob] : []),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              id: 'tbl-blobs-callout',
+              schema_name: 'dbo',
+              table_name: 'unsupported_blobs',
+              estimated_rows: 20,
+              primary_key: [],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: 'c-3',
+                  ordinal: 1,
+                  name: 'payload',
+                  logical_type: 'varbinary',
+                  native_type: 'varbinary(max)',
+                  nullable: false,
+                  is_primary_key: false,
+                  unsupported_reason: 'Binary column unsupported',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.unsupported_blobs'],
+        }),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        if (shouldFailDiscovery) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'INTERNAL',
+                message: 'Unsupported-table rescan failed',
+              },
+            },
+            { status: 500 },
+          );
+        }
+        activeJob = {
+          id: '00000000-0000-4000-8010-000000000399',
+          connection_id: CONN_CLINICAL,
+          status: 'pending',
+          started_at: '2026-12-20T00:00:00Z',
+          completed_at: null,
+          error_message: null,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(
+      await within(wizard).findByText(/no tables with supported columns discovered/i),
+    ).toBeInTheDocument();
+
+    const discoverBtn = within(wizard).getByRole('button', { name: /discover snapshots/i });
+    await user.click(discoverBtn);
+
+    const discoveryAlert = await within(wizard).findByTestId('wizard-discovery-error');
+    expect(discoveryAlert).toHaveAttribute('role', 'alert');
+    expect(discoveryAlert).toHaveTextContent(
+      /snapshot discovery failed:.*unsupported-table rescan failed/i,
+    );
+
+    // Retrying clears the error alert and transitions to Discovery in progress…
+    shouldFailDiscovery = false;
+    await user.click(discoverBtn);
+    await waitFor(() => {
+      expect(within(wizard).queryByTestId('wizard-discovery-error')).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(discoverBtn).toHaveTextContent(/discovery in progress/i);
+    });
+    expect(discoverBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Back to Step 1 navigates back to Step 1
+    await user.click(within(wizard).getByRole('button', { name: /back to step 1/i }));
+    expect(await within(wizard).findByTestId('wizard-step-1')).toBeInTheDocument();
+  });
+
+  it('formats inline Reject classification review error with column and table name in Step 3', async () => {
+    const user = userEvent.setup();
+    const SUGGESTION_REJECT_ERR = '00000000-0000-4000-8007-000000000778';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-reject-err.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'encounters',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: SUGGESTION_REJECT_ERR,
+              snapshot_id: SNAP_CLINICAL,
+              table_ref: 'dbo.encounters',
+              column_name: 'member_email',
+              suggested_label: 'PHI.EMAIL',
+              confidence: 0.96,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'hash',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.encounters'],
+        }),
+      ),
+      http.post(`${API_BASE}/classifications/${SUGGESTION_REJECT_ERR}/review`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'CONFLICT',
+              message: 'Reject review conflict',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const rejectBtn = await within(wizard).findByRole('button', { name: /^reject$/i });
+    await user.click(rejectBtn);
+
+    const reviewAlert = await within(wizard).findByTestId('wizard-classification-review-error');
+    expect(reviewAlert).toHaveAttribute('role', 'alert');
+    expect(reviewAlert).toHaveTextContent(
+      /failed to review member_email \(dbo\.encounters\):.*reject review conflict/i,
+    );
+  });
 });
