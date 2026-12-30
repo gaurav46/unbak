@@ -1,4 +1,4 @@
--- Revert 0033_pipeline_dead_letter_policy.up.sql.
+-- Revert 0035_pipeline_dead_letter_policy.up.sql.
 
 ALTER TABLE compliance_reports
     DROP COLUMN IF EXISTS dead_letter_artifacts,

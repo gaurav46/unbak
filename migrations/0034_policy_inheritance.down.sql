@@ -1,4 +1,4 @@
--- 0033_policy_inheritance.down.sql
+-- 0034_policy_inheritance.down.sql
 -- Roll back parent-child policy inheritance columns and linked pipeline lineage.
 
 DROP INDEX IF EXISTS idx_pipelines_parent_pipeline_id;

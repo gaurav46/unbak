@@ -1,7 +1,7 @@
--- 0033_policy_inheritance.up.sql
+-- 0034_policy_inheritance.up.sql
 -- Add parent-child policy inheritance columns, child override patch storage,
 -- and linked pipeline lineage support.
--- Reversible via 0033_policy_inheritance.down.sql.
+-- Reversible via 0034_policy_inheritance.down.sql.
 
 ALTER TABLE policies
     ADD COLUMN parent_policy_id UUID REFERENCES policies (id) ON DELETE RESTRICT,

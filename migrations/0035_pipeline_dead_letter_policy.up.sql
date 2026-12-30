@@ -1,7 +1,7 @@
 -- Add opt-in dead-letter capture policy to pipelines and runs, plus value-free
 -- rejected-row counters, reason breakdowns, and dead-letter artifact references
 -- on runs, run_partitions, and compliance_reports.
--- Reversible via 0033_pipeline_dead_letter_policy.down.sql.
+-- Reversible via 0035_pipeline_dead_letter_policy.down.sql.
 
 ALTER TABLE pipelines
     ADD COLUMN IF NOT EXISTS dead_letter_policy JSONB;
