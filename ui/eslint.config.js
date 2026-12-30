@@ -556,6 +556,7 @@ const SCOPED_FILE_OVERRIDES = (() => {
   setFlag(['src/components/FormControls.tsx'], 'includeRawButtonDisabledTitle', false);
   setFlag(['src/components/ScrollableRegion.tsx'], 'includeRawOverflowXAuto', false);
   setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'includeUnconditionalAriaControls', false);
+  setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'broadenNonInteractiveTitle', false);
   setFlag(['src/components/Tabs.tsx'], 'includeUnconditionalAriaControls', false);
   setFlag(['src/components/DestinationNamingSection.tsx'], 'includeButtonInsideRoleStatus', false);
   setFlag(
