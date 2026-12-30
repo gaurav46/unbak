@@ -3504,4 +3504,224 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       within(alexCard).getByRole('button', { name: 'Edit access for alex.steward' }),
     ).toBeInTheDocument();
   });
+
+  it('shows persistent SSO-only override warning before and after saving signup settings', async () => {
+    const user = userEvent.setup();
+    let storedSettings = {
+      enabled: false,
+      allowed_domains: [] as string[],
+      default_role: 'viewer',
+      updated_at: null as string | null,
+      overridden_by_sso: true,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/settings/signup`, () => HttpResponse.json(storedSettings)),
+      http.put(`${API_BASE}/settings/signup`, async ({ request }) => {
+        const body = (await request.json()) as {
+          enabled: boolean;
+          allowed_domains: string[];
+          default_role: string;
+        };
+        storedSettings = {
+          enabled: body.enabled,
+          allowed_domains: body.allowed_domains,
+          default_role: body.default_role,
+          updated_at: '2026-12-30T12:00:00Z',
+          overridden_by_sso: true,
+        };
+        return HttpResponse.json(storedSettings);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+
+    const policyForm = await screen.findByRole('form', {
+      name: /self-service registration policy/i,
+    });
+
+    // Warning banner is shown immediately before submitting.
+    const ssoBanner = screen.getByTestId('signup-sso-override-banner');
+    expect(ssoBanner).toHaveTextContent(/sso-only mode is active/i);
+    expect(ssoBanner).toHaveTextContent(/public self-service signup is currently blocked/i);
+
+    // Admins can still pre-stage domains and save the policy.
+    await user.click(
+      within(policyForm).getByRole('switch', { name: /allow self-service signup/i }),
+    );
+    await user.type(within(policyForm).getByLabelText(/allowed email domains/i), 'acme.com');
+    await user.click(within(policyForm).getByRole('button', { name: /add domain/i }));
+    await user.click(within(policyForm).getByRole('button', { name: /save policy/i }));
+
+    await waitFor(() => {
+      expect(within(policyForm).getByTestId('signup-policy-status')).toHaveTextContent(
+        /policy saved — inactive while sso-only mode is enforced/i,
+      );
+    });
+    expect(screen.getByTestId('signup-sso-override-banner')).toBeInTheDocument();
+  });
+
+  it('preserves unsaved signup draft and domainDraft on background refetch failure with inline retry and unblocked save', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+    let failGetSignup = false;
+    let savedPayload: { enabled: boolean; allowed_domains: string[]; default_role: string } | null =
+      null;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({ invitations: [], smtp_configured: false }),
+      ),
+      http.get(`${API_BASE}/settings/signup`, () => {
+        if (failGetSignup) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'temporary refresh failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          enabled: false,
+          allowed_domains: [],
+          default_role: 'viewer',
+          updated_at: null,
+          overridden_by_sso: false,
+        });
+      }),
+      http.put(`${API_BASE}/settings/signup`, async ({ request }) => {
+        const body = (await request.json()) as {
+          enabled: boolean;
+          allowed_domains: string[];
+          default_role: string;
+        };
+        savedPayload = body;
+        return HttpResponse.json({
+          ...body,
+          updated_at: '2026-12-30T12:00:00Z',
+          overridden_by_sso: false,
+        });
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const policyForm = await screen.findByRole('form', {
+      name: /self-service registration policy/i,
+    });
+    const toggle = within(policyForm).getByRole('switch', { name: /allow self-service signup/i });
+    const domainInput = within(policyForm).getByLabelText(/allowed email domains/i);
+
+    // Create unsaved draft + domainDraft edits.
+    await user.click(toggle);
+    await user.type(domainInput, 'acme.com');
+    await user.click(within(policyForm).getByRole('button', { name: /add domain/i }));
+    await user.type(domainInput, 'pending.corp.io');
+
+    // Trigger a failing background refetch.
+    failGetSignup = true;
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['settings', 'signup'] });
+    });
+
+    // Inline error banner with Retry appears, while form and unsaved edits remain mounted.
+    expect(
+      await screen.findByText(/unable to refresh self-service registration policy/i),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /retry/i })).toBeInTheDocument();
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+    expect(within(policyForm).getByText('acme.com')).toBeInTheDocument();
+    expect(domainInput).toHaveValue('pending.corp.io');
+
+    // Form submission remains unblocked and saves both added and pending domains.
+    failGetSignup = false;
+    await user.click(within(policyForm).getByRole('button', { name: /save policy/i }));
+    await waitFor(() => {
+      expect(savedPayload).toEqual({
+        enabled: true,
+        allowed_domains: ['acme.com', 'pending.corp.io'],
+        default_role: 'viewer',
+      });
+    });
+    expect(within(policyForm).getByTestId('signup-policy-status')).toHaveTextContent(
+      'Policy saved',
+    );
+  });
+
+  it('guards tab navigation on unsaved signup edits and composes dirty guards with EditUserAccessPanel without clobbering', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    const policyForm = await screen.findByRole('form', {
+      name: /self-service registration policy/i,
+    });
+    const domainInput = within(policyForm).getByLabelText(/allowed email domains/i);
+
+    // 1. Typing a pending domain registers a dirty guard and prompts on tab switch.
+    await user.type(domainInput, 'acme.com');
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+
+    const signupDialog = await screen.findByRole('dialog', {
+      name: /unsaved self-service registration changes/i,
+    });
+    await user.click(within(signupDialog).getByRole('button', { name: /stay/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(domainInput).toHaveValue('acme.com');
+
+    // 2. Opening EditUserAccessPanel (clean) must not be blocked or clobber SignupSettingsCard's dirty guard.
+    const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+
+    const alexForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+
+    // Tab switch while only SignupSettingsCard is dirty still prompts for signup changes.
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const stillSignupDialog = await screen.findByRole('dialog', {
+      name: /unsaved self-service registration changes/i,
+    });
+    await user.click(within(stillSignupDialog).getByRole('button', { name: /stay/i }));
+
+    // 3. Making EditUserAccessPanel dirty as well composes both dirty guards on tab switch.
+    const displayNameInput = within(alexForm).getByLabelText(/display name/i);
+    await user.type(displayNameInput, ' Edited');
+
+    await user.click(screen.getByRole('tab', { name: /roles & permissions/i }));
+    const composedDialog = await screen.findByRole('dialog', {
+      name: /unsaved users & access changes/i,
+    });
+    expect(composedDialog).toHaveTextContent(/self-service registration policy/i);
+    expect(composedDialog).toHaveTextContent(/user access edits/i);
+
+    // Discarding all changes allows switching to Roles & Permissions cleanly.
+    await user.click(within(composedDialog).getByRole('button', { name: /discard all changes/i }));
+    expect(await screen.findByLabelText(/role list/i)).toBeInTheDocument();
+
+    // Returning to Users shows both forms reset cleanly.
+    await user.click(screen.getByRole('tab', { name: /^users$/i }));
+    const reloadedForm = await screen.findByRole('form', {
+      name: /self-service registration policy/i,
+    });
+    expect(within(reloadedForm).getByLabelText(/allowed email domains/i)).toHaveValue('');
+  });
 });

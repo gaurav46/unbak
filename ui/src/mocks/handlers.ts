@@ -14294,6 +14294,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth),
     };
   }),
   route('put', '/settings/signup', async ({ request, caller }) => {
@@ -14345,11 +14346,13 @@ export const handlers: HttpHandler[] = [
         `high-risk role \`${defaultRole}\` cannot be assigned as the default self-service signup role`,
       );
     }
+    const overriddenBySso = Boolean(state.oidcConfig.enabled && state.oidcConfig.require_sso_auth);
     state.signupSettings = {
       enabled: Boolean(body.enabled),
       allowed_domains: deduped,
       default_role: roleRec.name,
       updated_at: new Date().toISOString(),
+      overridden_by_sso: overriddenBySso,
     };
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -14366,6 +14369,7 @@ export const handlers: HttpHandler[] = [
     return {
       ...state.signupSettings,
       allowed_domains: [...state.signupSettings.allowed_domains],
+      overridden_by_sso: overriddenBySso,
     };
   }),
   route('get', '/notifications/smtp', ({ caller }) => {

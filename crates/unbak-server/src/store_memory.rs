@@ -10935,6 +10935,7 @@ impl InMemoryStore {
             allowed_domains: normalized_domains,
             default_role: role_record.name.clone(),
             updated_at: Some(Timestamp::now()),
+            overridden_by_sso: false,
         };
         guard.signup_settings = settings.clone();
         Ok(settings)
@@ -32603,6 +32604,7 @@ impl MetadataStore for InMemoryStore {
                 allowed_domains: normalized_domains,
                 default_role: role_record.name.clone(),
                 updated_at: Some(now),
+                overridden_by_sso: false,
             };
             guard.signup_settings = updated.clone();
             let audit_event = AuditEvent {

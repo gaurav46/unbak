@@ -1078,6 +1078,10 @@ pub struct WorkspaceSignupSettings {
     pub default_role: String,
     /// Timestamp of the last policy update, or `None` if still at initial defaults.
     pub updated_at: Option<Timestamp>,
+    /// Whether SSO-only mode (`require_sso_auth`) currently overrides and blocks self-service
+    /// signup. Computed by the API layer and omitted from update requests.
+    #[serde(default)]
+    pub overridden_by_sso: bool,
 }
 
 impl Default for WorkspaceSignupSettings {
@@ -1087,6 +1091,7 @@ impl Default for WorkspaceSignupSettings {
             allowed_domains: Vec::new(),
             default_role: Role::Viewer.as_str().to_owned(),
             updated_at: None,
+            overridden_by_sso: false,
         }
     }
 }

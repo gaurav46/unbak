@@ -3462,6 +3462,7 @@ export function createInitialMockState(): MockState {
       allowed_domains: [],
       default_role: 'viewer',
       updated_at: null,
+      overridden_by_sso: false,
     },
     auditCount: 0,
   };
