@@ -2290,6 +2290,20 @@ async fn change_password(
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>> {
+    user.require_interactive_session()?;
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+        && !state
+            .store
+            .is_service_account_username(&user.profile.username)
+            .await?
+    {
+        return Err(ServerError::Forbidden(
+            "local password change is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let current_aad = format!("auth.change-password.current:{}", user.id());
     let (current_password, current_transport) = resolve_credential_password(
         &state,
