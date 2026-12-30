@@ -549,6 +549,13 @@
         ],
         "type": "object"
       },
+      "AuthSource": {
+        "enum": [
+          "local",
+          "oidc"
+        ],
+        "type": "string"
+      },
       "BulkPipelineScheduleError": {
         "properties": {
           "code": {
@@ -1370,6 +1377,7 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
+          "random_boolean",
           "random_timestamp",
           "template",
           "algebraic",
@@ -3736,7 +3744,9 @@
           "uuid",
           "state",
           "zip",
-          "country"
+          "country",
+          "iban",
+          "sin"
         ],
         "type": "string"
       },
@@ -11660,6 +11670,14 @@
               }
             ]
           },
+          "percent_true": {
+            "maximum": 100,
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "preserve_case": {
             "type": [
               "boolean",
@@ -13128,6 +13146,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "auth_source": {
+            "$ref": "#/components/schemas/AuthSource"
+          },
           "created_at": {
             "format": "date-time",
             "type": "string"
@@ -13170,6 +13191,12 @@
             },
             "type": "array"
           },
+          "sso_issuer": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "username": {
             "type": "string"
           }
@@ -13183,6 +13210,7 @@
           "permission_overrides",
           "active",
           "active_sessions",
+          "auth_source",
           "created_at"
         ],
         "type": "object"
@@ -13483,6 +13511,10 @@
           "enabled": {
             "type": "boolean"
           },
+          "overridden_by_sso": {
+            "readOnly": true,
+            "type": "boolean"
+          },
           "updated_at": {
             "format": "date-time",
             "type": [
@@ -13494,7 +13526,8 @@
         "required": [
           "enabled",
           "allowed_domains",
-          "default_role"
+          "default_role",
+          "overridden_by_sso"
         ],
         "type": "object"
       },

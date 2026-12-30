@@ -3443,10 +3443,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "AuthSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3458,6 +3465,8 @@ fn build_schemas() -> Value {
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
                 "active_sessions": { "type": "integer", "minimum": 0 },
+                "auth_source": ref_schema("AuthSource"),
+                "sso_issuer": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),
@@ -3638,12 +3647,13 @@ fn build_schemas() -> Value {
         "WorkspaceSignupSettings",
         json!({
             "type": "object",
-            "required": ["enabled", "allowed_domains", "default_role"],
+            "required": ["enabled", "allowed_domains", "default_role", "overridden_by_sso"],
             "properties": {
                 "enabled": { "type": "boolean" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "default_role": { "type": "string" },
-                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "overridden_by_sso": { "type": "boolean", "readOnly": true }
             }
         }),
     );
@@ -4830,7 +4840,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_boolean", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo"] }),
     );
     add(
         "GeoRole",
@@ -4942,7 +4952,9 @@ fn build_schemas() -> Value {
                 "uuid",
                 "state",
                 "zip",
-                "country"
+                "country",
+                "iban",
+                "sin"
             ]
         }),
     );
@@ -5123,6 +5135,10 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "percent_true".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0, "maximum": 100 }),
+        );
         props.insert(
             "email_domain".to_owned(),
             json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 253 }),

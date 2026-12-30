@@ -61,7 +61,7 @@ use crate::models::{
     AbortRunRequest, ActiveSessionSummary, AddGroupMemberRequest, ApiTokenStatus, ApiTokenSummary,
     ApplyDriftColumnOverride, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
     ApprovalDecision, ApprovalDecisionRequest, ApprovalQueueEntry, ApprovalRecord, AuditEntry,
-    AuditListResponse, AuditStatus, AuditVerifyResponse, BulkPipelineScheduleError,
+    AuditListResponse, AuditStatus, AuditVerifyResponse, AuthSource, BulkPipelineScheduleError,
     BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, BulkPipelineScheduleSkipped,
     CatalogResponse, CatalogTableDto, ClassificationLabel, ClassificationListResponse,
     ClassificationRecord, ClassificationRulePackRecord, ClassificationSuggestion,
@@ -2836,6 +2836,20 @@ where
     }
 }
 
+/// Startup initialization failure returned by [`InMemoryStore::try_from_env`].
+///
+/// Separates KEK provider errors (`UNBAK_KEK_FILE`) from external secret store backend
+/// initialization errors so operators receive accurate remediation context.
+#[derive(Debug, thiserror::Error)]
+pub enum StoreInitError {
+    /// Failed to initialize the metadata store KEK provider from `UNBAK_KEK_FILE`.
+    #[error("failed to initialize metadata store KEK provider from UNBAK_KEK_FILE: {0}")]
+    KekProvider(#[source] KeyError),
+    /// Failed to initialize one or more external secret store backends from environment variables.
+    #[error("failed to initialize external secret store backends from environment: {0}")]
+    ExternalSecretStores(#[source] KeyError),
+}
+
 fn try_default_kek_provider() -> unbak_keys::Result<Arc<dyn KekProvider>> {
     resolve_kek_provider_with(FileKekProvider::from_env)
 }
@@ -5502,6 +5516,11 @@ impl StoreInner {
             .unwrap_or(u32::MAX)
         });
 
+        let (auth_source, sso_issuer) = match &user.oidc_subject {
+            Some((issuer, _subject)) => (AuthSource::Oidc, Some(issuer.clone())),
+            None => (AuthSource::Local, None),
+        };
+
         UserProfile {
             id: user.id,
             username: user.username.clone(),
@@ -5519,6 +5538,8 @@ impl StoreInner {
             permission_overrides: user.permission_overrides.clone(),
             active: user.active,
             active_sessions,
+            auth_source,
+            sso_issuer,
             created_at: user.created_at,
         }
     }
@@ -11092,19 +11113,22 @@ impl InMemoryStore {
         Ok(())
     }
 
-    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`.
+    /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`
+    /// and any explicitly configured external secret store backends from environment variables.
     ///
     /// Falls back to an ephemeral in-memory KEK provider only when `UNBAK_KEK_FILE` is unset or
-    /// empty/whitespace-only. Any other error (such as insecure Unix file permissions, missing
-    /// file, or malformed key material) fails closed.
+    /// empty/whitespace-only. Any other KEK error (such as insecure Unix file permissions, missing
+    /// file, or malformed key material) or invalid external secret store configuration fails
+    /// closed.
     ///
     /// # Errors
-    /// Returns any non-[`KeyError::MissingEnvVar`] error from [`FileKekProvider::from_env`],
-    /// including [`KeyError::InsecurePermissions`], [`KeyError::InvalidKeyFile`],
-    /// [`KeyError::InvalidKekLength`], and [`KeyError::Io`].
-    pub fn try_from_env() -> unbak_keys::Result<Self> {
-        let kek_provider = try_default_kek_provider()?;
-        let external_secret_stores = ExternalSecretStoreRegistry::from_env()?;
+    /// Returns [`StoreInitError::KekProvider`] for any non-[`KeyError::MissingEnvVar`] error from
+    /// [`FileKekProvider::from_env`], or [`StoreInitError::ExternalSecretStores`] if an explicitly
+    /// configured external secret store backend fails initialization.
+    pub fn try_from_env() -> std::result::Result<Self, StoreInitError> {
+        let kek_provider = try_default_kek_provider().map_err(StoreInitError::KekProvider)?;
+        let external_secret_stores = ExternalSecretStoreRegistry::from_env()
+            .map_err(StoreInitError::ExternalSecretStores)?;
         Ok(Self::with_limits_kek_and_external_stores(
             Argon2Limiter::default(),
             MAX_CONCURRENT_AUDIT_VERIFICATIONS,
@@ -11373,6 +11397,7 @@ impl InMemoryStore {
             allowed_domains: normalized_domains,
             default_role: role_record.name.clone(),
             updated_at: Some(Timestamp::now()),
+            overridden_by_sso: false,
         };
         guard.signup_settings = settings.clone();
         Ok(settings)
@@ -12078,7 +12103,7 @@ impl InMemoryStore {
         let mut target_pv = None;
 
         for i in 0..num_pipelines {
-            let env = if i % 2 == 0 {
+            let env = if i.is_multiple_of(2) {
                 PolicyEnvironment::ProdAnalytics
             } else {
                 PolicyEnvironment::LowerEnv
@@ -33718,6 +33743,7 @@ impl MetadataStore for InMemoryStore {
                 allowed_domains: normalized_domains,
                 default_role: role_record.name.clone(),
                 updated_at: Some(now),
+                overridden_by_sso: false,
             };
             guard.signup_settings = updated.clone();
             let audit_event = AuditEvent {
@@ -39320,7 +39346,7 @@ mod tests {
                 .await
                 .expect("lease")
                 .expect("partition");
-            let edges_for_partition = if idx % 2 == 0 {
+            let edges_for_partition = if idx.is_multiple_of(2) {
                 reverse_edges.clone()
             } else {
                 forward_edges.clone()
@@ -42123,7 +42149,7 @@ mod tests {
             for idx in 0..7u32 {
                 let run_id = Uuid::new_v4();
                 let ts = base_ts + SignedDuration::from_secs(i64::from(idx));
-                let pipe_id = if idx % 3 == 0 {
+                let pipe_id = if idx.is_multiple_of(3) {
                     other_pipeline_id
                 } else {
                     pipeline.id
@@ -44381,7 +44407,7 @@ mod tests {
             } else {
                 0.50 + ((i % 50) as f64) * 0.01
             };
-            let suggested_label = if i % 3 == 0 {
+            let suggested_label = if i.is_multiple_of(3) {
                 ClassificationLabel::PhiDirect
             } else if i % 3 == 1 {
                 ClassificationLabel::Pii
@@ -44614,12 +44640,12 @@ mod tests {
             } else {
                 "dbo.beta".to_owned()
             };
-            let suggested_label = if i % 2 == 0 {
+            let suggested_label = if i.is_multiple_of(2) {
                 ClassificationLabel::Pii
             } else {
                 ClassificationLabel::Confidential
             };
-            let score = if i % 4 == 0 { 0.90 } else { 0.60 };
+            let score = if i.is_multiple_of(4) { 0.90 } else { 0.60 };
             store
                 .register_classification_suggestion(NewClassificationSuggestion {
                     snapshot_id: snap.id,
@@ -53036,7 +53062,7 @@ mod tests {
             let entries: Vec<PushPartitionLogItem> = (0..MAX_RUN_LOG_BATCH_ENTRIES)
                 .map(|i| PushPartitionLogItem {
                     timestamp: Some(t0),
-                    level: if i % 50 == 0 {
+                    level: if i.is_multiple_of(50) {
                         RunLogLevel::Warn
                     } else {
                         RunLogLevel::Info
@@ -57830,7 +57856,7 @@ mod tests {
         {
             let mut guard = store.write().expect("write 500 changes");
             for i in 0..500u128 {
-                let is_breaking = i % 2 == 0;
+                let is_breaking = i.is_multiple_of(2);
                 let severity = if is_breaking {
                     SchemaChangeSeverity::Breaking
                 } else {
@@ -57838,7 +57864,7 @@ mod tests {
                 };
                 // Half target tables near the end of the 500-table policy (worst case for linear scan),
                 // half target unreferenced tables.
-                let (tbl, col, affected) = if i % 4 == 0 {
+                let (tbl, col, affected) = if i.is_multiple_of(4) {
                     (
                         format!("tbl_{:04}", 400 + (i % 100)),
                         Some("col_09"),
@@ -62083,7 +62109,7 @@ mod tests {
             let mut cols = Vec::with_capacity(COLS_PER_TABLE);
             for c in 0..COLS_PER_TABLE {
                 let col_id = Uuid::new_v4();
-                if t % 10 == 0 && c % 10 == 0 {
+                if t.is_multiple_of(10) && c.is_multiple_of(10) {
                     classified_col_ids.push(col_id);
                 }
                 cols.push((col_id, format!("col_{c:02}"), None));
@@ -64117,7 +64143,7 @@ mod tests {
                 let mut by_run = BTreeSet::new();
 
                 for table_idx in 0..num_tables {
-                    let schema = if table_idx % 2 == 0 {
+                    let schema = if table_idx.is_multiple_of(2) {
                         "dbo"
                     } else {
                         "analytics"
@@ -77381,7 +77407,7 @@ mod tests {
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
-                if i % 2 == 0 {
+                if i.is_multiple_of(2) {
                     let mut rollup = RunTableUsageRollup::default();
                     rollup.record("analytics", "events", 10, 10, 100);
                     rollup.record("dbo", "accounts", 20, 20, 200);

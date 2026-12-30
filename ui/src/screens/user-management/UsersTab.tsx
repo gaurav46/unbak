@@ -22,6 +22,7 @@ import {
   Users,
 } from 'lucide-react';
 import { errorMessage } from '../../api/client';
+import { useOidcStatus } from '../../api/publicAuthHooks';
 import {
   useCreateUser,
   useCreateUserInvitation,
@@ -38,6 +39,7 @@ import {
   useUsers,
 } from '../../api/hooks';
 import type {
+  AuthSource,
   Permission,
   PermissionInfo,
   PermissionOverride,
@@ -77,6 +79,7 @@ import {
   sameStringSet,
   type RegisterDirtyGuard,
   type RequestNavigation,
+  type WorkspaceDirtyGuard,
 } from '../../lib/dirtyGuard';
 import { formatRowActionLabel, formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
@@ -118,11 +121,13 @@ function matchesUserFilters(
   statusFilter: 'all' | 'active' | 'inactive',
   roleFilter: string,
   groupFilter: string,
+  authSourceFilter: 'all' | AuthSource,
 ): boolean {
   if (statusFilter === 'active' && !user.active) return false;
   if (statusFilter === 'inactive' && user.active) return false;
   if (roleFilter !== 'all' && !user.roles.includes(roleFilter)) return false;
   if (groupFilter !== 'all' && !(user.groups ?? []).some((g) => g.id === groupFilter)) return false;
+  if (authSourceFilter !== 'all' && user.auth_source !== authSourceFilter) return false;
   const q = search.trim().toLowerCase();
   if (!q) return true;
   return (
@@ -174,9 +179,83 @@ export function UsersTab({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: UsersTabProps) {
+  const signupDirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
+  const userEditDirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
+
+  const syncDirtyGuard = useCallback(() => {
+    if (!onRegisterDirtyGuard) return;
+    const signupGuard = signupDirtyGuardRef.current;
+    const userEditGuard = userEditDirtyGuardRef.current;
+    if (signupGuard && userEditGuard) {
+      const canSave = (signupGuard.canSave ?? true) && (userEditGuard.canSave ?? true);
+      const reasons = [
+        signupGuard.canSave === false ? signupGuard.saveDisabledReason : undefined,
+        userEditGuard.canSave === false ? userEditGuard.saveDisabledReason : undefined,
+      ].filter((reason): reason is string => Boolean(reason));
+      onRegisterDirtyGuard({
+        title: 'Unsaved Users & Access changes',
+        description:
+          'You have unsaved changes in both Self-service registration policy and User access edits. Save all changes, discard them, or stay on this page?',
+        saveLabel: 'Save all & continue',
+        discardLabel: 'Discard all changes',
+        canSave,
+        saveDisabledReason: reasons.length > 0 ? reasons.join(' ') : undefined,
+        discard: () => {
+          signupGuard.discard();
+          userEditGuard.discard();
+        },
+        save: async () => {
+          await signupGuard.save();
+          await userEditGuard.save();
+        },
+      });
+      return;
+    }
+    onRegisterDirtyGuard(userEditGuard ?? signupGuard ?? null);
+  }, [onRegisterDirtyGuard]);
+
+  const registerSignupDirtyGuard = useCallback(
+    (guard: WorkspaceDirtyGuard | null) => {
+      signupDirtyGuardRef.current = guard;
+      syncDirtyGuard();
+    },
+    [syncDirtyGuard],
+  );
+
+  const registerUserEditDirtyGuard = useCallback(
+    (guard: WorkspaceDirtyGuard | null) => {
+      userEditDirtyGuardRef.current = guard;
+      syncDirtyGuard();
+    },
+    [syncDirtyGuard],
+  );
+
+  useEffect(() => {
+    return () => {
+      signupDirtyGuardRef.current = null;
+      userEditDirtyGuardRef.current = null;
+      onRegisterDirtyGuard?.(null);
+    };
+  }, [onRegisterDirtyGuard]);
+
   const guardAction = (action: () => void) => {
-    if (onRequestNavigation) {
-      onRequestNavigation(action);
+    if (userEditDirtyGuardRef.current && onRequestNavigation) {
+      if (signupDirtyGuardRef.current) {
+        onRegisterDirtyGuard?.(userEditDirtyGuardRef.current);
+        onRequestNavigation(
+          () => {
+            action();
+            syncDirtyGuard();
+          },
+          {
+            onCancel: () => {
+              syncDirtyGuard();
+            },
+          },
+        );
+      } else {
+        onRequestNavigation(action);
+      }
     } else {
       action();
     }
@@ -186,6 +265,10 @@ export function UsersTab({
   const rolesQuery = useRoles(true);
   const groupsQuery = useGroups(true);
   const invitationsQuery = useUserInvitations(true);
+  const oidcStatusQuery = useOidcStatus();
+  const oidcStatus = oidcStatusQuery.data;
+  const requireSsoAuth = Boolean(oidcStatus?.enabled && oidcStatus.require_sso_auth);
+  const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
   const createUser = useCreateUser();
   const createInvitation = useCreateUserInvitation();
   const resendInvitation = useResendUserInvitation();
@@ -200,6 +283,7 @@ export function UsersTab({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [authSourceFilter, setAuthSourceFilter] = useState<'all' | AuthSource>('all');
   const [isRetryingRoleFilter, setIsRetryingRoleFilter] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showInviteForm, setShowInviteForm] = useState(false);
@@ -286,9 +370,16 @@ export function UsersTab({
   const filteredUsers = useMemo(
     () =>
       users.filter((u) =>
-        matchesUserFilters(u, search, statusFilter, effectiveRoleFilter, effectiveGroupFilter),
+        matchesUserFilters(
+          u,
+          search,
+          statusFilter,
+          effectiveRoleFilter,
+          effectiveGroupFilter,
+          authSourceFilter,
+        ),
       ),
-    [users, search, statusFilter, effectiveRoleFilter, effectiveGroupFilter],
+    [users, search, statusFilter, effectiveRoleFilter, effectiveGroupFilter, authSourceFilter],
   );
 
   const liveEditingUser = editingUserId
@@ -387,11 +478,12 @@ export function UsersTab({
     nextStatus: 'all' | 'active' | 'inactive',
     nextRole: string,
     nextGroup: string,
+    nextAuthSource: 'all' | AuthSource,
   ) => {
     if (
       editingUser &&
       !isEditingDirty &&
-      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole, nextGroup)
+      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole, nextGroup, nextAuthSource)
     ) {
       setEditingUserId(null);
     }
@@ -403,26 +495,57 @@ export function UsersTab({
       statusFilter,
       effectiveRoleFilter,
       effectiveGroupFilter,
+      authSourceFilter,
     );
     setSearch(nextSearch);
     notifyFilterChange('debounced');
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
-    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter, effectiveGroupFilter);
+    closeCleanEditorIfFilteredOut(
+      search,
+      nextStatus,
+      effectiveRoleFilter,
+      effectiveGroupFilter,
+      authSourceFilter,
+    );
     setStatusFilter(nextStatus);
     notifyFilterChange('immediate');
   };
 
   const handleRoleFilterChange = (nextRole: string) => {
-    closeCleanEditorIfFilteredOut(search, statusFilter, nextRole, effectiveGroupFilter);
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      nextRole,
+      effectiveGroupFilter,
+      authSourceFilter,
+    );
     setRoleFilter(nextRole);
     notifyFilterChange('immediate');
   };
 
   const handleGroupFilterChange = (nextGroup: string) => {
-    closeCleanEditorIfFilteredOut(search, statusFilter, effectiveRoleFilter, nextGroup);
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      effectiveRoleFilter,
+      nextGroup,
+      authSourceFilter,
+    );
     setGroupFilter(nextGroup);
+    notifyFilterChange('immediate');
+  };
+
+  const handleAuthSourceFilterChange = (nextAuthSource: 'all' | AuthSource) => {
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      effectiveRoleFilter,
+      effectiveGroupFilter,
+      nextAuthSource,
+    );
+    setAuthSourceFilter(nextAuthSource);
     notifyFilterChange('immediate');
   };
 
@@ -430,7 +553,8 @@ export function UsersTab({
     search.trim() ||
     statusFilter !== 'all' ||
     effectiveRoleFilter !== 'all' ||
-    effectiveGroupFilter !== 'all',
+    effectiveGroupFilter !== 'all' ||
+    authSourceFilter !== 'all',
   );
   const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);
   const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
@@ -460,6 +584,7 @@ export function UsersTab({
     setStatusFilter('all');
     setRoleFilter('all');
     setGroupFilter('all');
+    setAuthSourceFilter('all');
     notifyFilterChange('immediate');
   };
 
@@ -482,13 +607,14 @@ export function UsersTab({
     setEditingUserId(null);
     setIsEditingDirty(false);
     setLastEditingUser(null);
-    onRegisterDirtyGuard?.(null);
+    registerUserEditDirtyGuard(null);
   };
 
   const activeCount = users.filter((u) => u.active).length;
   const totalSessions = users.reduce((sum, u) => sum + u.active_sessions, 0);
 
   const handleResendInvitation = async (inv: UserInvitation) => {
+    if (requireSsoAuth) return;
     setFeedback(null);
     setResendingInviteIds((prev) => new Set(prev).add(inv.id));
     try {
@@ -685,7 +811,10 @@ export function UsersTab({
 
         <InlineDisclosure open={showCreateForm} onOpenChange={setShowCreateForm}>
           {({ open, triggerProps, panelProps, toggle }) => (
-            <InlineDisclosure open={showInviteForm} onOpenChange={setShowInviteForm}>
+            <InlineDisclosure
+              open={showInviteForm && !requireSsoAuth}
+              onOpenChange={(next) => setShowInviteForm(requireSsoAuth ? false : next)}
+            >
               {({
                 open: inviteOpen,
                 triggerProps: inviteTriggerProps,
@@ -772,6 +901,18 @@ export function UsersTab({
                               </option>
                             ))}
                         </Select>
+                        <Select
+                          aria-label="Filter by auth source"
+                          value={authSourceFilter}
+                          onChange={(e) =>
+                            handleAuthSourceFilterChange(e.target.value as 'all' | AuthSource)
+                          }
+                          className="rounded-lg px-3 py-2 text-sm"
+                        >
+                          <option value="all">All auth sources</option>
+                          <option value="local">Local</option>
+                          <option value="oidc">SSO</option>
+                        </Select>
                         {showRoleFilterErrorControls && (
                           <div
                             data-testid="role-filter-error-controls"
@@ -828,8 +969,15 @@ export function UsersTab({
                           {...inviteTriggerProps}
                           type="button"
                           tone="primary"
+                          disabled={requireSsoAuth}
+                          title={
+                            requireSsoAuth
+                              ? 'Local user invitations are disabled because SSO authentication is required.'
+                              : undefined
+                          }
                           icon={<Mail className="h-4 w-4" aria-hidden="true" />}
                           onClick={() => {
+                            if (requireSsoAuth) return;
                             setShowCreateForm(false);
                             toggleInvite();
                             setFeedback(null);
@@ -840,6 +988,30 @@ export function UsersTab({
                         </ActionButton>
                       </div>
                     </div>
+
+                    {requireSsoAuth && (
+                      <div
+                        role="status"
+                        aria-label="Single Sign-On required"
+                        className="mt-3 flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950"
+                      >
+                        <KeyRound
+                          className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <p className="leading-relaxed">
+                          <span className="font-semibold">Single Sign-On (SSO) is required.</span>{' '}
+                          Local user invitations and invitation resends are disabled — users sign in
+                          through{' '}
+                          {ssoProviderLabel ? (
+                            <span className="font-medium">{ssoProviderLabel}</span>
+                          ) : (
+                            'your identity provider'
+                          )}
+                          . You can still revoke legacy pending invitations below.
+                        </p>
+                      </div>
+                    )}
 
                     <LiveStatusRegion
                       message={feedback?.text ?? null}
@@ -852,7 +1024,7 @@ export function UsersTab({
                     />
                   </div>
 
-                  {inviteOpen && (
+                  {inviteOpen && !requireSsoAuth && (
                     <div {...invitePanelProps}>
                       <InviteUserForm
                         roles={roles}
@@ -863,6 +1035,7 @@ export function UsersTab({
                         permissions={permissions}
                         callerPermissions={callerPermissions}
                         smtpConfigured={smtpConfigured}
+                        requireSsoAuth={requireSsoAuth}
                         pending={createInvitation.isPending}
                         onSubmit={async (payload) => {
                           const res = await createInvitation.mutateAsync(payload);
@@ -930,6 +1103,7 @@ export function UsersTab({
         <PendingInvitationsCard
           invitations={invitations}
           smtpConfigured={smtpConfigured}
+          requireSsoAuth={requireSsoAuth}
           freshLinksById={freshLinksById}
           latestFreshLink={latestFreshLink}
           onDismissFreshLink={() => setLatestFreshLink(null)}
@@ -945,6 +1119,7 @@ export function UsersTab({
           rolesLoading={rolesQuery.isLoading}
           rolesError={rolesQuery.error}
           permissions={permissions}
+          onRegisterDirtyGuard={registerSignupDirtyGuard}
         />
 
         {/* Users List */}
@@ -989,7 +1164,7 @@ export function UsersTab({
                     aria-label={`User ${u.username}`}
                     data-selected={isSelected ? 'true' : undefined}
                     data-pinned={isPinned ? 'true' : undefined}
-                    className={`rounded-xl bg-white overflow-hidden transition-colors ${
+                    className={`rounded-xl bg-white transition-colors ${
                       isPinned
                         ? 'border-2 border-indigo-500/70'
                         : isSelected
@@ -1000,7 +1175,7 @@ export function UsersTab({
                     {isPinned && (
                       <div
                         data-testid="pinned-editing-user-banner"
-                        className="bg-slate-50 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs"
+                        className="rounded-t-[10px] bg-slate-50 px-4 py-2 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 text-xs"
                       >
                         <div className="flex items-center gap-1.5 text-slate-600 font-medium">
                           <Pin
@@ -1066,6 +1241,16 @@ export function UsersTab({
                             >
                               {u.active ? 'Active' : 'Inactive'}
                             </span>
+                            {u.auth_source === 'oidc' && (
+                              <span
+                                title={
+                                  u.sso_issuer ? `SSO (${u.sso_issuer})` : 'SSO-managed account'
+                                }
+                                className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800"
+                              >
+                                SSO
+                              </span>
+                            )}
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
@@ -1181,6 +1366,7 @@ export function UsersTab({
                                   else moreTriggerRefs.current.delete(u.id);
                                 }}
                                 onResetPassword={() => {
+                                  if (u.auth_source === 'oidc') return;
                                   guardAction(() => {
                                     setEditingUserId(null);
                                     setIsEditingDirty(false);
@@ -1265,7 +1451,7 @@ export function UsersTab({
                                 setIsEditingDirty(false);
                               });
                             }}
-                            onRegisterDirtyGuard={onRegisterDirtyGuard}
+                            onRegisterDirtyGuard={registerUserEditDirtyGuard}
                           />
                         </div>
                       )}
@@ -1324,7 +1510,7 @@ export function UsersTab({
               }
               description={
                 hasActiveFilters
-                  ? 'Adjust your search term, status, or role filter, or reset filters to view all user accounts.'
+                  ? 'Adjust your search term, status, role, or auth source filter, or reset filters to view all user accounts.'
                   : 'Create a local user account to grant console access.'
               }
               action={
@@ -1384,6 +1570,8 @@ function UserRowActionMenu({
     handleMenuKeyDown,
   } = useMenuButton({ onTriggerRef: triggerRef });
 
+  const isSso = user.auth_source === 'oidc';
+
   const runItem = (action: () => void) => {
     close();
     action();
@@ -1413,16 +1601,23 @@ function UserRowActionMenu({
           tabIndex={-1}
           aria-label={`More actions for ${user.username}`}
           onKeyDown={handleMenuKeyDown}
-          className="absolute right-0 top-full z-20 mt-1.5 w-48 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+          className="absolute right-0 top-full z-20 mt-1.5 w-60 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
         >
-          <button
+          <SoftDisabledButton
             type="button"
             role="menuitem"
+            disabled={isSso}
+            disabledReason={isSso ? 'Password is managed by your SSO identity provider' : undefined}
             onClick={() => runItem(onResetPassword)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-disabled:hover:bg-transparent"
           >
-            Reset password
-          </button>
+            <span className="block">Reset password</span>
+            {isSso && (
+              <span className="mt-0.5 block text-[11px] font-normal text-slate-500">
+                Managed by SSO identity provider
+              </span>
+            )}
+          </SoftDisabledButton>
           <button
             type="button"
             role="menuitem"
@@ -2516,6 +2711,11 @@ function EditUserAccessPanel({
                 </>
               );
             })()
+          )}
+          {user.auth_source === 'oidc' && (
+            <p className="mt-2 text-[11px] text-slate-600">
+              SSO-managed account: identity provider groups synchronize assigned roles on sign-in.
+            </p>
           )}
           {isSelf && (
             <p className="mt-2 text-[11px] text-slate-600">

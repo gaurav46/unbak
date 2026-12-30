@@ -14,6 +14,7 @@ export type RuntimeEnvironmentSettingEntry = Schemas['RuntimeEnvironmentSettingE
 export type RuntimeEnvironmentSettingsResponse = Schemas['RuntimeEnvironmentSettingsResponse'];
 export type UpdateRuntimeEnvironmentSettingRequest =
   Schemas['UpdateRuntimeEnvironmentSettingRequest'];
+export type AuthSource = Schemas['AuthSource'];
 export type UserProfile = Schemas['UserProfile'];
 export type LoginRequest = Schemas['LoginRequest'];
 export type LoginResponse = Schemas['LoginResponse'];

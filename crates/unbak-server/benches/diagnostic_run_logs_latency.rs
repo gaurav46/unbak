@@ -94,7 +94,7 @@ fn build_batch(batch_idx: usize, ts: Timestamp) -> Vec<PushPartitionLogItem> {
     (0..MAX_RUN_LOG_BATCH_ENTRIES)
         .map(|i| PushPartitionLogItem {
             timestamp: Some(ts),
-            level: if i % 10 == 0 {
+            level: if i.is_multiple_of(10) {
                 RunLogLevel::Warn
             } else {
                 RunLogLevel::Info

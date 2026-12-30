@@ -172,6 +172,9 @@ export interface ConditionalOverrideDrawerConfig {
 }
 
 const EMPTY_STRING_LIST: string[] = [];
+const NON_GEO_COLUMN_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
+  (action) => action !== 'geo',
+);
 
 export interface TransformPresetDrawerProps {
   policyId: string;
@@ -188,6 +191,12 @@ export interface TransformPresetDrawerProps {
   onClose: () => void;
   /** Optional navigation handler to open the top-level Transform Presets screen (`/presets`). */
   onManagePresets?: () => void;
+  /**
+   * Optional handoff callback invoked when the user switches the column action to `geo`.
+   * When omitted (or in conditional row-override mode), `geo` is hidden because paired
+   * latitude/longitude editing requires `GeoRuleDrawer`.
+   */
+  onRequestGeoEditor?: () => void;
   /** Optional fallback element to focus on close when the original trigger is unavailable. */
   returnFocusRef?: RefObject<HTMLElement | null>;
   /** When provided, opens the drawer in conditional row override mode. */
@@ -372,6 +381,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   onUpdateColumn,
   onClose,
   onManagePresets,
+  onRequestGeoEditor,
   returnFocusRef,
   conditionalOverride,
   docked = false,
@@ -485,7 +495,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     return Array.from(byName.values());
   }, [catalogColumns, catalogClassifications, tableRule.columns]);
 
-  const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
+  const canHandOffToGeo = !isOverrideMode && Boolean(onRequestGeoEditor);
+  const availableActions = isOverrideMode
+    ? POLICY_ROW_OVERRIDE_ACTIONS
+    : canHandOffToGeo
+      ? POLICY_COLUMN_ACTIONS
+      : NON_GEO_COLUMN_ACTIONS;
   const lowerEnvForbiddenActions = useMemo(
     () => getLowerEnvForbiddenActions(environment, effectiveRule.classification),
     [environment, effectiveRule.classification],
@@ -506,8 +521,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     ? getLowerEnvForbiddenActionReason(effectiveRule.action, effectiveRule.classification)
     : null;
   const availablePresets = useMemo(
-    () => (isOverrideMode ? presets.filter((p) => p.action !== 'drop') : presets),
-    [isOverrideMode, presets],
+    () =>
+      isOverrideMode
+        ? presets.filter((p) => p.action !== 'drop' && p.action !== 'geo')
+        : canHandOffToGeo
+          ? presets
+          : presets.filter((p) => p.action !== 'geo'),
+    [canHandOffToGeo, isOverrideMode, presets],
   );
   const blockedPresetReasons = useMemo(() => {
     const map = new Map<string, string>();
@@ -1301,6 +1321,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     const nextAction = chosen.action;
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const nextTransformParams = applyPresetTransformParams(
       nextAction,
       chosen.transform_params,
@@ -1324,6 +1350,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
     clearCsvDrafts();
+    if (nextAction === 'geo') {
+      if (canHandOffToGeo && onRequestGeoEditor) {
+        onRequestGeoEditor();
+      }
+      return;
+    }
     const patch = applyRuleActionChange(effectiveRule, nextAction, {
       environment,
       classification: effectiveRule.classification,

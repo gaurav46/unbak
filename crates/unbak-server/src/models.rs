@@ -842,6 +842,17 @@ impl SystemStatusResponse {
     }
 }
 
+/// Authentication provenance of a user account.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthSource {
+    /// Local password-authenticated account managed by `unbak-server`.
+    #[default]
+    Local,
+    /// Account provisioned and authenticated via OpenID Connect SSO.
+    Oidc,
+}
+
 /// Public user profile (never contains password hash or bearer token).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserProfile {
@@ -870,6 +881,12 @@ pub struct UserProfile {
     /// Count of non-revoked, unexpired active bearer sessions for this user.
     #[serde(default)]
     pub active_sessions: u32,
+    /// Authentication provenance for this account (`local` or `oidc`).
+    #[serde(default)]
+    pub auth_source: AuthSource,
+    /// OIDC identity provider issuer URL for SSO-managed accounts (never exposes raw OIDC `sub`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sso_issuer: Option<String>,
     /// Account creation timestamp.
     pub created_at: Timestamp,
 }
@@ -1220,6 +1237,10 @@ pub struct WorkspaceSignupSettings {
     pub default_role: String,
     /// Timestamp of the last policy update, or `None` if still at initial defaults.
     pub updated_at: Option<Timestamp>,
+    /// Whether SSO-only mode (`require_sso_auth`) currently overrides and blocks self-service
+    /// signup. Computed by the API layer and omitted from update requests.
+    #[serde(default)]
+    pub overridden_by_sso: bool,
 }
 
 impl Default for WorkspaceSignupSettings {
@@ -1229,6 +1250,7 @@ impl Default for WorkspaceSignupSettings {
             allowed_domains: Vec::new(),
             default_role: Role::Viewer.as_str().to_owned(),
             updated_at: None,
+            overridden_by_sso: false,
         }
     }
 }
@@ -3072,6 +3094,8 @@ pub enum ColumnAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`min`, `max`, optional keyed consistency).
     RandomNumber,
+    /// Data-free random boolean generator (`percent_true`, optional keyed consistency).
+    RandomBoolean,
     /// Data-free bounded uniform random timestamp generator (`start_timestamp`, `end_timestamp`, optional keyed consistency).
     RandomTimestamp,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
@@ -3090,7 +3114,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 29] = [
+    pub const ALL: [Self; 30] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -3113,6 +3137,7 @@ impl ColumnAction {
         Self::CustomCategorical,
         Self::SequentialInteger,
         Self::RandomNumber,
+        Self::RandomBoolean,
         Self::RandomTimestamp,
         Self::Template,
         Self::Algebraic,
@@ -3147,6 +3172,7 @@ impl ColumnAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::RandomBoolean => "random_boolean",
             Self::RandomTimestamp => "random_timestamp",
             Self::Template => "template",
             Self::Algebraic => "algebraic",
@@ -3414,6 +3440,9 @@ pub struct TransformParams {
     /// Optional upper clamp bound for `noise`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<FiniteF64>,
+    /// Percentage probability (`0.0..=100.0`, default: `50.0`) of emitting `true` for `random_boolean`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent_true: Option<FiniteF64>,
     /// Fixed typed literal value for `constant`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub value: Option<String>,
@@ -3558,6 +3587,7 @@ impl TransformParams {
             && self.scale.is_none()
             && self.min.is_none()
             && self.max.is_none()
+            && self.percent_true.is_none()
             && self.value.is_none()
             && self.preserve_nulls.is_none()
             && self.values.is_none()
@@ -9355,6 +9385,8 @@ mod tests {
                 permission_overrides: vec![],
                 active: true,
                 active_sessions: 1,
+                auth_source: AuthSource::Local,
+                sso_issuer: None,
                 created_at: now,
             },
         };
@@ -9519,13 +9551,14 @@ mod tests {
                 ColumnAction::CustomCategorical => 19,
                 ColumnAction::SequentialInteger => 20,
                 ColumnAction::RandomNumber => 21,
-                ColumnAction::RandomTimestamp => 22,
-                ColumnAction::Template => 23,
-                ColumnAction::Algebraic => 24,
-                ColumnAction::CrossTableSum => 25,
-                ColumnAction::Continuous => 26,
-                ColumnAction::EventTimestamps => 27,
-                ColumnAction::Geo => 28,
+                ColumnAction::RandomBoolean => 22,
+                ColumnAction::RandomTimestamp => 23,
+                ColumnAction::Template => 24,
+                ColumnAction::Algebraic => 25,
+                ColumnAction::CrossTableSum => 26,
+                ColumnAction::Continuous => 27,
+                ColumnAction::EventTimestamps => 28,
+                ColumnAction::Geo => 29,
             }
         }
 
@@ -9548,5 +9581,58 @@ mod tests {
             seen.into_iter().all(|present| present),
             "every ColumnAction variant must appear in ColumnAction::ALL"
         );
+    }
+
+    #[test]
+    fn user_profile_auth_source_serialization_and_backward_compat_default() {
+        let now = Timestamp::now();
+        let id = Uuid::new_v4();
+
+        let local_profile = UserProfile {
+            id,
+            username: "local.user".to_owned(),
+            display_name: "Local User".to_owned(),
+            email: Some("local@example.com".to_owned()),
+            roles: vec!["viewer".to_owned()],
+            permissions: vec![Permission::CatalogRead],
+            permission_overrides: vec![],
+            active: true,
+            active_sessions: 1,
+            auth_source: AuthSource::Local,
+            sso_issuer: None,
+            created_at: now,
+        };
+        let local_json = serde_json::to_value(&local_profile).expect("serialize local profile");
+        assert_eq!(local_json["auth_source"], "local");
+        assert!(
+            local_json.get("sso_issuer").is_none(),
+            "local profile should omit sso_issuer when None"
+        );
+
+        let oidc_profile = UserProfile {
+            auth_source: AuthSource::Oidc,
+            sso_issuer: Some("https://idp.example.com/oauth2/default".to_owned()),
+            ..local_profile.clone()
+        };
+        let oidc_json = serde_json::to_value(&oidc_profile).expect("serialize oidc profile");
+        assert_eq!(oidc_json["auth_source"], "oidc");
+        assert_eq!(
+            oidc_json["sso_issuer"],
+            "https://idp.example.com/oauth2/default"
+        );
+        let oidc_roundtrip: UserProfile =
+            serde_json::from_value(oidc_json).expect("deserialize oidc profile");
+        assert_eq!(oidc_roundtrip, oidc_profile);
+
+        // Backward compatibility: legacy JSON missing auth_source and sso_issuer defaults to local.
+        let mut legacy_json = local_json;
+        legacy_json
+            .as_object_mut()
+            .expect("json object")
+            .remove("auth_source");
+        let parsed_legacy: UserProfile =
+            serde_json::from_value(legacy_json).expect("deserialize legacy UserProfile");
+        assert_eq!(parsed_legacy.auth_source, AuthSource::Local);
+        assert_eq!(parsed_legacy.sso_issuer, None);
     }
 }

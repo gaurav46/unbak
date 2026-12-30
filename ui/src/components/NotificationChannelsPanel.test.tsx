@@ -1,7 +1,14 @@
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import {
+  createElement,
+  memo,
+  Profiler,
+  type ComponentType,
+  type ProfilerOnRenderCallback,
+} from 'react';
+import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE, buildApiUrl } from '../api/client';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -9,6 +16,125 @@ import { SECRET_PAGERDUTY_WEBHOOK } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
+import type * as ChannelEditorFormModule from './ChannelEditorForm';
+import type * as ConfiguredChannelsListModule from './ConfiguredChannelsList';
+import type * as DeliveryHistoryRowModule from './DeliveryHistoryRow';
+import type * as NotificationChannelHelpersModule from './notificationChannelHelpers';
+import type * as RecentDeliveriesSectionModule from './RecentDeliveriesSection';
+import type * as WorkspaceSmtpSectionModule from './WorkspaceSmtpSection';
+
+const profilerCounts = vi.hoisted(() => ({
+  smtp: 0,
+  channels: 0,
+  editor: 0,
+  deliveries: 0,
+  deliveryRow: 0,
+  formatPayloadPreview: 0,
+}));
+
+const instrumentForProfiler = vi.hoisted(
+  () =>
+    function instrumentComponent<P extends object>(
+      component: ComponentType<P>,
+      profilerId: string,
+      onRender: ProfilerOnRenderCallback,
+    ): ComponentType<P> {
+      const maybeMemo = component as unknown as {
+        $$typeof?: symbol;
+        type?: ComponentType<P>;
+        compare?: ((prev: P, next: P) => boolean) | null;
+      };
+      if (maybeMemo.$$typeof === Symbol.for('react.memo') && maybeMemo.type) {
+        const Inner = maybeMemo.type;
+        const ProfiledInner = (props: P) =>
+          createElement(Profiler, { id: profilerId, onRender }, createElement(Inner, props));
+        return memo(ProfiledInner, maybeMemo.compare ?? undefined) as ComponentType<P>;
+      }
+      return (props: P) =>
+        createElement(Profiler, { id: profilerId, onRender }, createElement(component, props));
+    },
+);
+
+vi.mock('./WorkspaceSmtpSection', async (importOriginal) => {
+  const actual = await importOriginal<typeof WorkspaceSmtpSectionModule>();
+  return {
+    ...actual,
+    WorkspaceSmtpSection: instrumentForProfiler(
+      actual.WorkspaceSmtpSection,
+      'workspace-smtp-section',
+      () => {
+        profilerCounts.smtp += 1;
+      },
+    ),
+  };
+});
+
+vi.mock('./ConfiguredChannelsList', async (importOriginal) => {
+  const actual = await importOriginal<typeof ConfiguredChannelsListModule>();
+  return {
+    ...actual,
+    ConfiguredChannelsList: instrumentForProfiler(
+      actual.ConfiguredChannelsList,
+      'configured-channels-list',
+      () => {
+        profilerCounts.channels += 1;
+      },
+    ),
+  };
+});
+
+vi.mock('./ChannelEditorForm', async (importOriginal) => {
+  const actual = await importOriginal<typeof ChannelEditorFormModule>();
+  return {
+    ...actual,
+    ChannelEditorForm: instrumentForProfiler(
+      actual.ChannelEditorForm,
+      'channel-editor-form',
+      () => {
+        profilerCounts.editor += 1;
+      },
+    ),
+  };
+});
+
+vi.mock('./RecentDeliveriesSection', async (importOriginal) => {
+  const actual = await importOriginal<typeof RecentDeliveriesSectionModule>();
+  return {
+    ...actual,
+    RecentDeliveriesSection: instrumentForProfiler(
+      actual.RecentDeliveriesSection,
+      'recent-deliveries-section',
+      () => {
+        profilerCounts.deliveries += 1;
+      },
+    ),
+  };
+});
+
+vi.mock('./DeliveryHistoryRow', async (importOriginal) => {
+  const actual = await importOriginal<typeof DeliveryHistoryRowModule>();
+  return {
+    ...actual,
+    DeliveryHistoryRow: instrumentForProfiler(
+      actual.DeliveryHistoryRow,
+      'delivery-history-row',
+      () => {
+        profilerCounts.deliveryRow += 1;
+      },
+    ),
+  };
+});
+
+vi.mock('./notificationChannelHelpers', async (importOriginal) => {
+  const actual = await importOriginal<typeof NotificationChannelHelpersModule>();
+  return {
+    ...actual,
+    formatPayloadPreview: (preview: string | null | undefined) => {
+      profilerCounts.formatPayloadPreview += 1;
+      return actual.formatPayloadPreview(preview);
+    },
+  };
+});
 
 describe('AlertsScreen — Alert Channels & Webhooks', () => {
   it('renders seeded channels and deliveries, creates a signed webhook, and sends a test notification', async () => {
@@ -4318,5 +4444,93 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
         screen.queryByRole('dialog', { name: /configure workspace smtp relay/i }),
       ).not.toBeInTheDocument();
     });
+  });
+
+  it('isolates channel form and SMTP modal keystrokes from sibling sections and memoizes expanded delivery payload formatting', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'alerts');
+
+    // Wait for all sections and seeded data to finish initial load.
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack #data-platform-ops')).toBeInTheDocument();
+
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    expect(await within(deliveriesRegion).findByText('502 Failed')).toBeInTheDocument();
+
+    const smtpRegion = screen.getByRole('region', { name: /workspace smtp relay/i });
+    const configureSmtpBtn = within(smtpRegion).getByRole('button', { name: /configure smtp/i });
+    await waitFor(() => {
+      expect(configureSmtpBtn).toBeEnabled();
+    });
+
+    // Expand the first delivery row and verify formatPayloadPreview runs once for that expansion.
+    profilerCounts.formatPayloadPreview = 0;
+    const expandButtons = within(deliveriesRegion).getAllByRole('button', {
+      name: /^details for delivery/i,
+    });
+    await user.click(expandButtons[0]!);
+    expect(
+      await within(deliveriesRegion).findByText(/request payload preview/i),
+    ).toBeInTheDocument();
+    expect(profilerCounts.formatPayloadPreview).toBe(1);
+
+    // Switch channel editor to Generic HTTPS and add a custom header row before measuring keystrokes.
+    const formRegion = screen.getByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+
+    const nameInput = within(formRegion).getByLabelText(/^name$/i);
+    const urlInput = within(formRegion).getByLabelText(/endpoint url/i);
+    const headerNameInput = within(formRegion).getByLabelText(/^custom header 1 name$/i);
+    const headerValueInput = within(formRegion).getByLabelText(/^custom header 1 value$/i);
+
+    // 1. Typing 10+ characters into channel name, webhook URL, and custom header inputs
+    //    must trigger 0 renders in ConfiguredChannelsList, RecentDeliveriesSection, DeliveryHistoryRow,
+    //    and WorkspaceSmtpSection, and 0 formatPayloadPreview calls.
+    profilerCounts.smtp = 0;
+    profilerCounts.channels = 0;
+    profilerCounts.editor = 0;
+    profilerCounts.deliveries = 0;
+    profilerCounts.deliveryRow = 0;
+    profilerCounts.formatPayloadPreview = 0;
+
+    await user.type(nameInput, 'PagerDuty1');
+    await user.type(urlInput, 'https://a.io');
+    await user.type(headerNameInput, 'X-Team-Key');
+    await user.type(headerValueInput, 'val-123456');
+
+    expect(profilerCounts.editor).toBeGreaterThan(0);
+    expect(profilerCounts.channels).toBe(0);
+    expect(profilerCounts.deliveries).toBe(0);
+    expect(profilerCounts.deliveryRow).toBe(0);
+    expect(profilerCounts.smtp).toBe(0);
+    expect(profilerCounts.formatPayloadPreview).toBe(0);
+
+    // 2. Opening the SMTP modal and typing into host and from-address inputs
+    //    must trigger 0 renders in ChannelEditorForm, ConfiguredChannelsList,
+    //    RecentDeliveriesSection, and DeliveryHistoryRow.
+    await user.click(configureSmtpBtn);
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+    const hostInput = within(modal).getByLabelText(/smtp host/i);
+    const fromInput = within(modal).getByLabelText(/from address/i);
+
+    profilerCounts.channels = 0;
+    profilerCounts.editor = 0;
+    profilerCounts.deliveries = 0;
+    profilerCounts.deliveryRow = 0;
+    profilerCounts.formatPayloadPreview = 0;
+
+    await user.type(hostInput, 'relay-01');
+    await user.type(fromInput, 'ops@ex.io');
+
+    expect(profilerCounts.editor).toBe(0);
+    expect(profilerCounts.channels).toBe(0);
+    expect(profilerCounts.deliveries).toBe(0);
+    expect(profilerCounts.deliveryRow).toBe(0);
+    expect(profilerCounts.formatPayloadPreview).toBe(0);
   });
 });
