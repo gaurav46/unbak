@@ -3062,7 +3062,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::Keep,
         Self::Drop,
         Self::Null,

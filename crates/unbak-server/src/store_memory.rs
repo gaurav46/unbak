@@ -79041,6 +79041,10 @@ mod tests {
                     error_kind: None,
                 }],
                 memory_limit_bytes: None,
+                dead_letter_policy: None,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
             });
         }
 
@@ -79085,6 +79089,10 @@ mod tests {
             diagnostic_logging: false,
             diagnostic_expires_at: None,
             diagnostic_reason: None,
+            worker_zone: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
         }
     }
 
