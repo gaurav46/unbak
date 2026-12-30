@@ -147,6 +147,14 @@ export function LoginScreen({
   const requireSsoAuth = Boolean(oidcEnabled && oidcStatus?.require_sso_auth);
   const isSignupView = signupOpen && !requireSsoAuth;
   const signupEnabled = !requireSsoAuth && signupStatusQuery.data?.enabled === true;
+
+  const documentTitle =
+    forgotPasswordOpen && !requireSsoAuth
+      ? 'Reset password'
+      : isSignupView
+        ? 'Create account'
+        : 'Sign in';
+  useDocumentTitle(documentTitle);
   const ssoProviderLabel = oidcStatus?.provider_label?.trim() || null;
   const ssoButtonLabel = ssoProviderLabel
     ? `Sign in with SSO (${ssoProviderLabel})`
@@ -177,8 +185,6 @@ export function LoginScreen({
       void signupStatusQuery.refetch();
     }
   };
-
-  useDocumentTitle(isSignupView ? 'Create account' : 'Sign in');
 
   const preservedScreen = preservedRoute?.screen ?? null;
 

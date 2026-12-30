@@ -300,7 +300,7 @@ async fn discover_refreshes_live_schema_ttl_expires_and_invalidate_clears_cache(
         PostgresConfig::default().catalog_cache_ttl,
         Some(DEFAULT_CATALOG_CACHE_TTL)
     );
-    assert_eq!(DEFAULT_CATALOG_CACHE_TTL, Duration::from_secs(300));
+    assert_eq!(DEFAULT_CATALOG_CACHE_TTL, Duration::from_mins(5));
 
     let mut mem = InMemoryPostgresBackend::new().with_database_name("synthetic_db");
     let (users_meta, users_batch) = synthetic_table("public", "users", 4);

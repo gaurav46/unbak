@@ -13,7 +13,6 @@
 //! - Preserves SQL `NULL` rows when `preserve_nulls == true` and fills `NULL` rows when
 //!   `preserve_nulls == false`.
 
-use std::fmt;
 use std::sync::Arc;
 
 use arrow_array::builder::PrimitiveBuilder;
@@ -23,140 +22,28 @@ use arrow_array::types::{
 use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, PrimitiveArray};
 use arrow_schema::DataType;
 use unbak_core::{SecretBytes, Sensitive};
-use unbak_policy::{EntityType, FiniteF64, PolicyError};
-use zeroize::Zeroizing;
+use unbak_policy::{EntityType, FiniteF64};
 
 use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityKeyColumn, FramedHmacPrefix,
+    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, ENTITY_KEY_ABSENT_TAG, EntityKeyColumn,
+    FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 use crate::numeric_clamp::Decimal128Bounds;
+use crate::random_sampler::{
+    CompiledRandomPrefixes, RandomSampler, RandomSamplerDomain, invalid_bounds_err,
+    map_u128_to_span, resolve_sampler, validate_ref_keys_len,
+};
 
 const OP_RANDOM_NUMBER: &str = "random_number";
 
-/// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::RandomNumber` rule.
-pub(crate) enum CompiledRandomNumberPrefixes {
-    SelfConsistent(FramedHmacPrefix),
-    CrossColumn {
-        present_prefix: FramedHmacPrefix,
-        absent_bits: u128,
-    },
-}
-
-impl fmt::Debug for CompiledRandomNumberPrefixes {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::SelfConsistent(_) => {
-                f.write_str("CompiledRandomNumberPrefixes::SelfConsistent(<redacted>)")
-            }
-            Self::CrossColumn { .. } => {
-                f.write_str("CompiledRandomNumberPrefixes::CrossColumn(<redacted>)")
-            }
-        }
-    }
-}
-
-fn digest_to_u128(digest: &[u8; 32]) -> u128 {
-    let mut raw = Zeroizing::new([0_u8; 16]);
-    raw.copy_from_slice(&digest[..16]);
-    u128::from_be_bytes(*raw)
-}
-
-impl CompiledRandomNumberPrefixes {
-    #[must_use]
-    pub(crate) fn compile(
-        column: &str,
-        entity_type: &EntityType,
-        key: &SecretBytes,
-        cross_column: bool,
-    ) -> Self {
-        if cross_column {
-            let ref_base = FramedHmacPrefix::new(key, DOMAIN_RANDOM_NUMBER_REF)
-                .with_part(entity_type.domain_tag().as_bytes())
-                .with_part(column.as_bytes());
-            let present_prefix = ref_base.with_part(ENTITY_KEY_PRESENT_TAG);
-            let absent_digest = Zeroizing::new(ref_base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]));
-            let absent_bits = digest_to_u128(&absent_digest);
-            Self::CrossColumn {
-                present_prefix,
-                absent_bits,
-            }
-        } else {
-            Self::SelfConsistent(
-                FramedHmacPrefix::new(key, DOMAIN_RANDOM_NUMBER)
-                    .with_part(entity_type.domain_tag().as_bytes())
-                    .with_part(column.as_bytes()),
-            )
-        }
-    }
-}
-
-enum RandomSampler<'a> {
-    Unkeyed,
-    SelfConsistent(&'a FramedHmacPrefix),
-    CrossColumn {
-        present_prefix: &'a FramedHmacPrefix,
-        absent_bits: u128,
-        ref_keys: &'a EntityKeyColumn<'a>,
-        row_indices: Option<&'a [usize]>,
-    },
-}
-
-impl RandomSampler<'_> {
-    fn sample_u128(
-        &self,
-        column: &str,
-        row: usize,
-        canonical_value_bytes: &[u8],
-        rng: &mut CsprngStream,
-    ) -> Result<u128> {
-        match self {
-            Self::Unkeyed => {
-                let hi = rng.next_u64(column, OP_RANDOM_NUMBER)?;
-                let lo = rng.next_u64(column, OP_RANDOM_NUMBER)?;
-                Ok((u128::from(hi) << 64) | u128::from(lo))
-            }
-            Self::SelfConsistent(prefix) => {
-                let digest = Zeroizing::new(prefix.finalize_with(&[canonical_value_bytes]));
-                Ok(digest_to_u128(&digest))
-            }
-            Self::CrossColumn {
-                present_prefix,
-                absent_bits,
-                ref_keys,
-                row_indices,
-            } => {
-                let row_idx = row_indices.map_or(row, |idxs| idxs[row]);
-                match ref_keys.get(row_idx) {
-                    Some(ref_val) => {
-                        let digest =
-                            Zeroizing::new(present_prefix.finalize_with(&[ref_val.as_bytes()]));
-                        Ok(digest_to_u128(&digest))
-                    }
-                    None => Ok(*absent_bits),
-                }
-            }
-        }
-    }
-}
-
-/// Map 128 uniform bits onto an offset strictly in `[0, span)`.
-fn map_u128_to_span(bits: u128, span: u128) -> u128 {
-    debug_assert!(span > 0);
-    if span == 1 {
-        return 0;
-    }
-    if span <= u128::from(u64::MAX) {
-        // Lemire's fixed-point multiply-shift using top 64 bits.
-        let top64 = bits >> 64;
-        (top64 * span) >> 64
-    } else {
-        bits % span
-    }
-}
+pub(crate) const RANDOM_NUMBER_DOMAIN: RandomSamplerDomain = RandomSamplerDomain {
+    self_domain: DOMAIN_RANDOM_NUMBER,
+    ref_domain: DOMAIN_RANDOM_NUMBER_REF,
+    operation: OP_RANDOM_NUMBER,
+};
 
 /// Map 128 uniform bits onto a finite `f64` strictly inside `[min, max)`.
 #[expect(clippy::cast_precision_loss)]
@@ -212,14 +99,6 @@ fn canonical_f64_bytes(value: f64) -> [u8; 8] {
     canonical.to_be_bytes()
 }
 
-fn invalid_bounds_err(column: &str, reason: String) -> DeidError {
-    DeidError::Policy(PolicyError::InvalidRule {
-        table: "<runtime>".to_owned(),
-        column: column.to_owned(),
-        reason,
-    })
-}
-
 fn validate_finite_bounds(column: &str, min: f64, max: f64) -> Result<()> {
     if !min.is_finite() || !max.is_finite() || min >= max {
         return Err(invalid_bounds_err(
@@ -228,90 +107,6 @@ fn validate_finite_bounds(column: &str, min: f64, max: f64) -> Result<()> {
         ));
     }
     Ok(())
-}
-
-fn validate_ref_keys_len(
-    column: &str,
-    array_len: usize,
-    ref_keys: Option<&EntityKeyColumn<'_>>,
-    row_indices: Option<&[usize]>,
-) -> Result<()> {
-    if let Some(rk) = ref_keys {
-        if let Some(idxs) = row_indices {
-            if idxs.len() != array_len {
-                return Err(DeidError::LengthMismatch {
-                    column: column.to_owned(),
-                    expected: array_len,
-                    actual: idxs.len(),
-                });
-            }
-        } else if rk.len() != array_len {
-            return Err(DeidError::LengthMismatch {
-                column: column.to_owned(),
-                expected: array_len,
-                actual: rk.len(),
-            });
-        }
-    }
-    Ok(())
-}
-
-fn resolve_sampler<'a>(
-    column: &str,
-    entity_type: &EntityType,
-    key: Option<&SecretBytes>,
-    ref_keys: Option<&'a EntityKeyColumn<'a>>,
-    row_indices: Option<&'a [usize]>,
-    precompiled: Option<&'a CompiledRandomNumberPrefixes>,
-    owned_prefixes: &'a mut Option<CompiledRandomNumberPrefixes>,
-) -> RandomSampler<'a> {
-    match (key, ref_keys) {
-        (None, _) => RandomSampler::Unkeyed,
-        (Some(k), Some(rk)) => {
-            let compiled =
-                if let Some(p @ CompiledRandomNumberPrefixes::CrossColumn { .. }) = precompiled {
-                    p
-                } else {
-                    owned_prefixes.insert(CompiledRandomNumberPrefixes::compile(
-                        column,
-                        entity_type,
-                        k,
-                        true,
-                    ))
-                };
-            match compiled {
-                CompiledRandomNumberPrefixes::CrossColumn {
-                    present_prefix,
-                    absent_bits,
-                } => RandomSampler::CrossColumn {
-                    present_prefix,
-                    absent_bits: *absent_bits,
-                    ref_keys: rk,
-                    row_indices,
-                },
-                CompiledRandomNumberPrefixes::SelfConsistent(_) => unreachable!(),
-            }
-        }
-        (Some(k), None) => {
-            let compiled =
-                if let Some(p @ CompiledRandomNumberPrefixes::SelfConsistent(_)) = precompiled {
-                    p
-                } else {
-                    owned_prefixes.insert(CompiledRandomNumberPrefixes::compile(
-                        column,
-                        entity_type,
-                        k,
-                        false,
-                    ))
-                };
-            match compiled {
-                CompiledRandomNumberPrefixes::SelfConsistent(prefix) => {
-                    RandomSampler::SelfConsistent(prefix)
-                }
-                CompiledRandomNumberPrefixes::CrossColumn { .. } => unreachable!(),
-            }
-        }
-    }
 }
 
 struct IntegerBoundsSpec {
@@ -507,7 +302,10 @@ pub(crate) fn random_number_scalar_f64(
     rng: &mut CsprngStream,
 ) -> Result<f64> {
     validate_finite_bounds(column, min, max)?;
-    let sampler = consistent_prefix.map_or(RandomSampler::Unkeyed, RandomSampler::SelfConsistent);
+    let sampler = consistent_prefix.map_or(
+        RandomSampler::Unkeyed(OP_RANDOM_NUMBER),
+        RandomSampler::SelfConsistent,
+    );
     let bits = sampler.sample_u128(column, 0, canonical_value_bytes, rng)?;
     Ok(map_u128_to_f64(bits, min, max))
 }
@@ -560,7 +358,7 @@ pub(crate) fn random_number_array_with_ref(
     key: Option<&SecretBytes>,
     ref_keys: Option<&EntityKeyColumn<'_>>,
     row_indices: Option<&[usize]>,
-    precompiled: Option<&CompiledRandomNumberPrefixes>,
+    precompiled: Option<&CompiledRandomPrefixes>,
     rng: &mut CsprngStream,
 ) -> Result<ArrayRef> {
     let min_val = min.get();
@@ -577,6 +375,7 @@ pub(crate) fn random_number_array_with_ref(
         row_indices,
         precompiled,
         &mut owned_prefixes,
+        RANDOM_NUMBER_DOMAIN,
     );
     let ctx = ArraySampleCtx {
         column,
@@ -1066,11 +865,16 @@ mod tests {
     #[test]
     fn random_number_scalar_f64_keyed_and_unkeyed_parity() {
         let key = SecretBytes::new((10_u8..42).collect::<Vec<_>>());
-        let compiled =
-            CompiledRandomNumberPrefixes::compile("score", &EntityType::Patient, &key, false);
+        let compiled = CompiledRandomPrefixes::compile(
+            "score",
+            &EntityType::Patient,
+            &key,
+            false,
+            RANDOM_NUMBER_DOMAIN,
+        );
         let prefix = match &compiled {
-            CompiledRandomNumberPrefixes::SelfConsistent(p) => p,
-            CompiledRandomNumberPrefixes::CrossColumn { .. } => unreachable!(),
+            CompiledRandomPrefixes::SelfConsistent(p) => p,
+            CompiledRandomPrefixes::CrossColumn { .. } => unreachable!(),
         };
 
         let mut rng = CsprngStream::default();

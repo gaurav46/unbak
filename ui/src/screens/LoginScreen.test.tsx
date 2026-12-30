@@ -1232,4 +1232,55 @@ describe('LoginScreen', () => {
       ).not.toBeInTheDocument();
     });
   });
+
+  it('updates document.title to Reset password when opening Forgot password and restores Sign in on close', async () => {
+    const user = userEvent.setup();
+
+    render(<App />);
+
+    await screen.findByRole('button', { name: /forgot password\?/i });
+    expect(document.title).toBe('Sign in - unbak');
+
+    await user.click(screen.getByRole('button', { name: /forgot password\?/i }));
+    expect(screen.getByRole('region', { name: /reset password/i })).toBeInTheDocument();
+    expect(document.title).toBe('Reset password - unbak');
+
+    await user.click(screen.getByRole('button', { name: /back to sign in/i }));
+    expect(screen.queryByRole('region', { name: /reset password/i })).not.toBeInTheDocument();
+    expect(document.title).toBe('Sign in - unbak');
+  });
+
+  it('keeps document.title as Sign in when require_sso_auth hides local password reset', async () => {
+    const user = userEvent.setup();
+    let releaseOidcStatus!: () => void;
+    const oidcStatusGate = new Promise<void>((resolve) => {
+      releaseOidcStatus = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/auth/oidc/status`, async () => {
+        await oidcStatusGate;
+        return HttpResponse.json({
+          enabled: true,
+          provider_label: 'Okta',
+          require_sso_auth: true,
+        });
+      }),
+    );
+
+    render(<App />);
+
+    const forgotPasswordButton = await screen.findByRole('button', { name: /forgot password\?/i });
+    expect(document.title).toBe('Sign in - unbak');
+
+    await user.click(forgotPasswordButton);
+    expect(screen.getByRole('region', { name: /reset password/i })).toBeInTheDocument();
+    expect(document.title).toBe('Reset password - unbak');
+
+    releaseOidcStatus();
+
+    await screen.findByRole('button', { name: /sign in with sso \(okta\)/i });
+    expect(screen.queryByRole('region', { name: /reset password/i })).not.toBeInTheDocument();
+    expect(document.title).toBe('Sign in - unbak');
+  });
 });

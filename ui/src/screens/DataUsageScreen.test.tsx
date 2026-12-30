@@ -786,11 +786,11 @@ describe('DataUsageScreen', () => {
     const refreshedTo = '2026-12-28T10:15:00.000Z';
     await waitFor(() => {
       expect(summaryToParams.at(-1)).toBe(refreshedTo);
+      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+        'title',
+        '2026-12-28 10:15:00 UTC',
+      );
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:15:00 UTC',
-    );
 
     // Download CSV uses the exact same windowAnchorMs even if wall-clock time advances further.
     currentNowMs = Date.parse('2026-12-28T10:20:00.000Z');
@@ -822,6 +822,191 @@ describe('DataUsageScreen', () => {
     expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
       'title',
       '2026-12-28 10:42:00 UTC',
+    );
+  });
+
+  it('shows muted -- KPI placeholders and preserves last successful Updated timestamp on failed Refresh and Retry until recovery', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let failSummary = false;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => {
+        if (failSummary) {
+          return HttpResponse.json({ message: 'Usage backend offline' }, { status: 503 });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Same-key refetch failure (cached summary stays in React Query) must still switch all four KPI cards to muted --.
+    failSummary = true;
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    const errorBanner = await screen.findByTestId('usage-query-error', {}, { timeout: 5000 });
+    expect(screen.getByTestId('usage-breakdown-error')).toBeVisible();
+    for (const testId of [
+      'usage-metric-rows-in',
+      'usage-metric-rows-out',
+      'usage-metric-bytes-written',
+      'usage-metric-total-runs',
+    ]) {
+      const metric = screen.getByTestId(testId);
+      expect(metric).toHaveTextContent('--');
+      expect(metric).toHaveClass('text-slate-400');
+      expect(metric).not.toHaveClass('text-slate-900');
+    }
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Failed Refresh at a later clock time must not advance the Updated timestamp.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-query-error')).toBeVisible();
+      expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Failed Retry at a later clock time also keeps KPI placeholders at -- and preserves the last successful Updated timestamp.
+    currentNowMs = Date.parse('2026-12-28T10:25:00.000Z');
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-query-error')).toBeVisible();
+      expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Subsequent successful Retry restores KPI values and advances the Updated timestamp.
+    failSummary = false;
+    currentNowMs = Date.parse('2026-12-28T10:35:00.000Z');
+    await user.click(
+      within(screen.getByTestId('usage-query-error')).getByRole('button', { name: /retry/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveClass('text-slate-900');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:35:00 UTC',
+    );
+  });
+
+  it('preserves cached KPI values during non-error Refresh and advances Updated only after the response resolves', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let requestCount = 0;
+    let resolveSecondRequest: (() => void) | null = null;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 2) {
+          await new Promise<void>((resolve) => {
+            resolveSecondRequest = resolve;
+          });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Start a Refresh at 10:15:00; while in flight, cached KPIs stay visible and Updated remains at 10:00:00.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(resolveSecondRequest).not.toBeNull();
+    });
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:00:00 UTC',
+    );
+
+    // Once the Refresh resolves, Updated advances to 10:15:00.
+    resolveSecondRequest!();
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+        'title',
+        '2026-12-28 10:15:00 UTC',
+      );
+    });
+  });
+
+  it('omits Updated label on initial load failure and populates it when switching presets to a successful load', async () => {
+    const user = userEvent.setup();
+
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let failSummary = true;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => {
+        if (failSummary) {
+          return HttpResponse.json({ message: 'Initial load failed' }, { status: 500 });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderStandaloneUsage({});
+
+    await screen.findByTestId('usage-query-error', {}, { timeout: 5000 });
+    expect(screen.queryByTestId('usage-window-anchor-label')).not.toBeInTheDocument();
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
+
+    // Switching presets from an error state to a successful load sets Updated to the new preset anchor.
+    failSummary = false;
+    currentNowMs = Date.parse('2026-12-28T10:12:00.000Z');
+    await user.click(screen.getByTestId('usage-range-7d'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    });
+    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
+      'title',
+      '2026-12-28 10:12:00 UTC',
     );
   });
 
@@ -1486,5 +1671,171 @@ describe('DataUsageScreen', () => {
     const restoredRows = within(tbody).getAllByRole('row');
     expect(restoredRows.length).toBeGreaterThan(0);
     expect(restoredRows.length).toBeLessThan(40);
+  });
+
+  it('sorts by read_mode and last_run with null timestamps across pipeline and table modes', async () => {
+    const user = userEvent.setup();
+    const summaryWithNullLastRun: UsageSummaryResponse = {
+      from: '2026-11-28T00:00:00Z',
+      to: '2026-12-28T00:00:00Z',
+      include_non_committed: false,
+      total_runs: 15,
+      rows_in: 12_450_000,
+      rows_out: 12_100_000,
+      bytes_written: 4_831_838_208,
+      pipelines: [
+        {
+          pipeline_id: 'pipe-streaming',
+          pipeline_name: 'stream-orders',
+          connection_id: 'conn-1',
+          sink_id: 'sink-1',
+          read_mode: 'streaming',
+          deleted: false,
+          run_count: 10,
+          rows_in: 8_450_000,
+          rows_out: 8_200_000,
+          bytes_written: 3_221_225_472,
+          last_run_at: '2026-12-28T02:00:00Z',
+        },
+        {
+          pipeline_id: null,
+          pipeline_name: 'columnstore-never-ran',
+          connection_id: null,
+          sink_id: null,
+          read_mode: 'columnstore',
+          deleted: true,
+          run_count: 0,
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          last_run_at: null,
+        },
+        {
+          pipeline_id: 'pipe-selective',
+          pipeline_name: 'selective-encounters',
+          connection_id: 'conn-1',
+          sink_id: 'sink-1',
+          read_mode: 'selective',
+          deleted: false,
+          run_count: 5,
+          rows_in: 4_000_000,
+          rows_out: 3_900_000,
+          bytes_written: 1_610_612_736,
+          last_run_at: '2026-12-20T01:00:00Z',
+        },
+      ],
+      tables: [
+        {
+          table_schema: 'public',
+          table_name: 'orders',
+          read_mode: 'streaming',
+          run_count: 10,
+          rows_in: 8_450_000,
+          rows_out: 8_200_000,
+          bytes_written: 3_221_225_472,
+          last_run_at: '2026-12-28T02:00:00Z',
+        },
+        {
+          table_schema: 'warehouse',
+          table_name: 'facts_empty',
+          read_mode: 'columnstore',
+          run_count: 0,
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          last_run_at: null,
+        },
+        {
+          table_schema: 'ehr',
+          table_name: 'encounters',
+          read_mode: 'selective',
+          run_count: 5,
+          rows_in: 4_000_000,
+          rows_out: 3_900_000,
+          bytes_written: 1_610_612_736,
+          last_run_at: '2026-12-20T01:00:00Z',
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(summaryWithNullLastRun)),
+    );
+
+    renderStandaloneUsage({});
+
+    const tbody = await screen.findByTestId('usage-table-body');
+    const readModeBtn = screen.getByRole('button', { name: 'Read mode' });
+    const lastRunBtn = screen.getByRole('button', { name: 'Last run' });
+
+    const rowFirstCells = () =>
+      within(tbody)
+        .getAllByRole('row')
+        .map((row) => within(row).getAllByRole('cell')[0]!.textContent);
+
+    const rowLastCells = () =>
+      within(tbody)
+        .getAllByRole('row')
+        .map((row) => within(row).getAllByRole('cell')[6]!);
+
+    // Pipeline mode: sort by Read mode ascending -> columnstore, selective, streaming.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual([
+      'columnstore-never-ran(deleted)',
+      'selective-encounters',
+      'stream-orders',
+    ]);
+    expect(rowLastCells()[0]).toHaveTextContent('—');
+    expect(rowLastCells()[0]).not.toHaveAttribute('title');
+
+    // Pipeline mode: toggle Read mode descending -> streaming, selective, columnstore.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual([
+      'stream-orders',
+      'selective-encounters',
+      'columnstore-never-ran(deleted)',
+    ]);
+
+    // Pipeline mode: sort by Last run descending -> newest, older, null last.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual([
+      'stream-orders',
+      'selective-encounters',
+      'columnstore-never-ran(deleted)',
+    ]);
+
+    // Pipeline mode: toggle Last run ascending -> null first, older, newest.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual([
+      'columnstore-never-ran(deleted)',
+      'selective-encounters',
+      'stream-orders',
+    ]);
+
+    // Switch to Table mode: active Last run ascending sort carries over with null first.
+    await user.click(screen.getByTestId('usage-view-table'));
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual(['warehouse.facts_empty', 'ehr.encounters', 'public.orders']);
+    expect(rowLastCells()[0]).toHaveTextContent('—');
+    expect(rowLastCells()[0]).not.toHaveAttribute('title');
+
+    // Table mode: toggle Last run descending -> newest, older, null last.
+    await user.click(lastRunBtn);
+    expect(lastRunBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual(['public.orders', 'ehr.encounters', 'warehouse.facts_empty']);
+
+    // Table mode: sort by Read mode ascending -> columnstore, selective, streaming.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'ascending');
+    expect(rowFirstCells()).toEqual(['warehouse.facts_empty', 'ehr.encounters', 'public.orders']);
+
+    // Table mode: toggle Read mode descending -> streaming, selective, columnstore.
+    await user.click(readModeBtn);
+    expect(readModeBtn.closest('th')).toHaveAttribute('aria-sort', 'descending');
+    expect(rowFirstCells()).toEqual(['public.orders', 'ehr.encounters', 'warehouse.facts_empty']);
   });
 });

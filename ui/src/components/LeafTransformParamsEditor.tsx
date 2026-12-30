@@ -329,10 +329,8 @@ export interface LeafTransformParamsEditorProps {
   draftSourceKey: string;
   compact?: boolean;
   onChange: (nextParams: TransformParams | null) => void;
-  /** Optional extra content rendered inside the `fake` section (e.g., top-level link group controls). */
-  extraFakeContent?: ReactNode;
-  /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
-  extraContinuousContent?: ReactNode;
+  /** Optional extra content rendered inside the `fake` and `continuous` sections (e.g., top-level link group controls). */
+  extraLinkGroupContent?: ReactNode;
   /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
   onContinuousDraftErrorChange?: (error: string | null) => void;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
@@ -1047,8 +1045,7 @@ export function LeafTransformParamsEditor({
   draftSourceKey,
   compact = false,
   onChange,
-  extraFakeContent,
-  extraContinuousContent,
+  extraLinkGroupContent,
   onContinuousDraftErrorChange,
   flushRef,
   tableColumns = [],
@@ -1684,7 +1681,7 @@ export function LeafTransformParamsEditor({
             </FormField>
           </div>
         )}
-        {extraFakeContent}
+        {extraLinkGroupContent}
         <ConsistentWithField
           action="fake"
           params={params}
@@ -3063,7 +3060,7 @@ export function LeafTransformParamsEditor({
           Fits a statistical distribution per partition and samples correlated numeric values.
         </p>
 
-        {extraContinuousContent}
+        {extraLinkGroupContent}
 
         <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_112px]'}>
           {showPartitionControls && (
