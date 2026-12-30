@@ -26,15 +26,16 @@ use arrow_array::{
 use arrow_schema::{DataType, Field, Schema};
 use unbak_core::{ByteBudget, ColumnMeta, TableId, TableMeta, Transform};
 use unbak_deid::{
-    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform, EntityLinkMap,
+    CategoricalProfiler, ContinuousProfiler, ContinuousProfilerConfig, DeidTransform,
+    EntityLinkMap, GeoProfiler,
 };
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
     CustomCategoryValue, DivisionByZeroBehavior, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, NullReferenceBehavior,
-    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule,
-    RowPredicate, RowRule, TablePolicy,
+    FakeKind, FiniteF64, GeneralizeMode, GeoRole, NoMatchFallback, NoiseMode,
+    NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -4398,5 +4399,218 @@ email_domain: None, },
 
         // 18. Wide CSV masking (128 fields/row, 64 index rules, with and without active ByteBudget).
         run_csv_mask_benches(&keys).await;
+
+        // 19. Geo Pass 1 profiling and Pass 2 resampling (dense, repeated keys, sparse/all-null preserved).
+        run_geo_benches(&keys).await;
     });
+}
+
+fn build_geo_batch(
+    rows: usize,
+    null_every: Option<usize>,
+    unique_entities: usize,
+) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "geo_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Utf8, false),
+            col_meta(1, "lat", LogicalType::Float64, true),
+            col_meta(2, "lon", LogicalType::Float64, true),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Utf8, false),
+        Field::new("lat", DataType::Float64, true),
+        Field::new("lon", DataType::Float64, true),
+    ]));
+
+    let keys: Vec<String> = (0..rows)
+        .map(|i| format!("PAT-{:08}", i % unique_entities.max(1)))
+        .collect();
+    let lats: Vec<Option<f64>> = (0..rows)
+        .map(|i| match null_every {
+            Some(1) => None,
+            Some(step) if i % step != 0 => None,
+            _ => Some(37.7749 + ((i % 200) as f64) * 0.0001),
+        })
+        .collect();
+    let lons: Vec<Option<f64>> = (0..rows)
+        .map(|i| match null_every {
+            Some(1) => None,
+            Some(step) if i % step != 0 => None,
+            _ => Some(-122.4194 + ((i % 200) as f64) * 0.0001),
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(StringArray::from(keys)),
+            Arc::new(Float64Array::from(lats)),
+            Arc::new(Float64Array::from(lons)),
+        ],
+    )
+    .expect("geo bench batch");
+
+    (meta, batch)
+}
+
+async fn build_geo_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    consistent: bool,
+    preserve_nulls: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let key_ref = consistent.then(|| KEY_TOKENIZE.to_owned());
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: "pol-bench-geo".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id.clone(),
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                ColumnPolicy::new(
+                    "lat",
+                    ColumnRule::Geo {
+                        role: GeoRole::Latitude,
+                        geo_group: "home_geo".to_owned(),
+                        grid_size_km: FiniteF64::new(4.9).expect("finite grid"),
+                        min_cell_count: 15,
+                        consistent,
+                        key_ref: key_ref.clone(),
+                        consistent_with: None,
+                        preserve_nulls,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "lon",
+                    ColumnRule::Geo {
+                        role: GeoRole::Longitude,
+                        geo_group: "home_geo".to_owned(),
+                        grid_size_km: FiniteF64::new(4.9).expect("finite grid"),
+                        min_cell_count: 15,
+                        consistent,
+                        key_ref,
+                        consistent_with: None,
+                        preserve_nulls,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: Some(EntityBinding {
+                table: table_id,
+                primary_entity: EntityType::Patient,
+                key_column: "patient_id".to_owned(),
+                link_entity: None,
+            }),
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications = BTreeMap::from([
+        ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+        ("lat".to_owned(), ClassificationLabel::PhiQuasi),
+        ("lon".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile geo policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build geo transform")
+}
+
+fn bench_geo_profiler_direct(name: &str, batch: &RecordBatch) {
+    if let Some(filter) = std::env::args().nth(1)
+        && !filter.starts_with('-')
+        && !name.contains(&filter)
+    {
+        return;
+    }
+    let lat = batch.column(1).as_ref();
+    let lon = batch.column(2).as_ref();
+
+    for _ in 0..WARMUP_ITERS {
+        let mut p = GeoProfiler::new("home_geo", 4.9, 15);
+        p.observe_pair_arrays("lat", lat, "lon", lon)
+            .expect("warmup geo observe");
+        black_box(p);
+    }
+
+    let start = Instant::now();
+    for _ in 0..BENCH_ITERS {
+        let mut p = GeoProfiler::new("home_geo", 4.9, 15);
+        p.observe_pair_arrays("lat", lat, "lon", lon)
+            .expect("bench geo observe");
+        black_box(p);
+    }
+    let elapsed = start.elapsed();
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let ms_per_batch = (elapsed.as_secs_f64() * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = total_rows / elapsed.as_secs_f64();
+    println!("  {name:<42} | {ms_per_batch:7.3} ms/batch | {rows_per_sec:12.0} rows/sec");
+}
+
+async fn run_geo_benches(keys: &EnvelopeKeyProvider) {
+    let (meta_dense, batch_dense) = build_geo_batch(ROWS_PER_BATCH, None, ROWS_PER_BATCH);
+    let (meta_repeat, batch_repeat) = build_geo_batch(ROWS_PER_BATCH, None, 64);
+    let (meta_all_null, batch_all_null) = build_geo_batch(ROWS_PER_BATCH, Some(1), 64);
+
+    bench_geo_profiler_direct("geo_pass1_direct_dense_4096", &batch_dense);
+
+    for (label, meta, profile_batch, apply_batch, consistent) in [
+        (
+            "geo_pass2_consistent_unique_4096",
+            &meta_dense,
+            &batch_dense,
+            &batch_dense,
+            true,
+        ),
+        (
+            "geo_pass2_consistent_repeat64_4096",
+            &meta_repeat,
+            &batch_repeat,
+            &batch_repeat,
+            true,
+        ),
+        (
+            "geo_pass2_nonconsistent_dense_4096",
+            &meta_dense,
+            &batch_dense,
+            &batch_dense,
+            false,
+        ),
+        (
+            "geo_pass2_consistent_all_null_4096",
+            &meta_all_null,
+            &batch_dense,
+            &batch_all_null,
+            true,
+        ),
+        (
+            "geo_pass2_nonconsistent_all_null_4096",
+            &meta_all_null,
+            &batch_dense,
+            &batch_all_null,
+            false,
+        ),
+    ] {
+        let mut t = build_geo_transform(meta, keys, consistent, true).await;
+        t.profile_batch(profile_batch).expect("profile geo");
+        t.finalize_categorical_profiles().expect("finalize geo");
+        bench_scenario(label, &t, apply_batch);
+    }
 }
