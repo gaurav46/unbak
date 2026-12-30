@@ -21,10 +21,14 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use tokio::net::TcpListener;
 use tower::ServiceExt as _;
-use unbak_server::models::{LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, Role};
+use unbak_server::models::{
+    AuthSource, CreateUserInvitationResponse, InvitationStatus, LoginResponse,
+    OidcAdminConfigResponse, OidcStatusResponse, PasswordResetStatusResponse,
+    RevokeUserInvitationResponse, Role, UpdateUserRequest, UserProfile,
+};
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput,
-    OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
+    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, OIDC_TX_COOKIE_NAME, OidcConfig,
+    OidcEnvInput, OidcRuntime, PQC_TOKEN_PREFIX, build_router, hash_password_async, secret_string,
 };
 
 struct MockAuthCode {
@@ -541,14 +545,64 @@ async fn oidc_full_pkce_login_syncs_roles_issues_pqc_token_and_writes_audit() {
     );
 }
 
+fn assert_oidc_error_redirect(
+    resp: &axum::response::Response,
+    expected_code: &str,
+    expected_return_to: Option<&str>,
+    expect_clear_cookie: bool,
+) {
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    assert_eq!(
+        resp.headers()
+            .get(header::CACHE_CONTROL)
+            .and_then(|v| v.to_str().ok()),
+        Some("no-store")
+    );
+    let location = resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("redirect location")
+        .to_str()
+        .expect("utf8 location");
+    assert!(
+        location.starts_with("/auth/oidc/callback?"),
+        "unexpected redirect location: {location}"
+    );
+    let parsed = reqwest::Url::parse(&format!("https://placeholder.invalid{location}"))
+        .expect("parse redirect location");
+    let query_map: HashMap<String, String> = parsed.query_pairs().into_owned().collect();
+    assert_eq!(
+        query_map.get("error_code").map(String::as_str),
+        Some(expected_code)
+    );
+    assert_eq!(
+        query_map.get("return_to").map(String::as_str),
+        expected_return_to
+    );
+    assert!(!query_map.contains_key("error"));
+    assert!(!query_map.contains_key("error_description"));
+
+    let set_cookie = resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok());
+    if expect_clear_cookie {
+        let cookie_str = set_cookie.expect("expected Set-Cookie clearing tx cookie");
+        assert!(cookie_str.starts_with(&format!("{OIDC_TX_COOKIE_NAME}=;")));
+        assert!(cookie_str.contains("Max-Age=0"));
+    } else {
+        assert!(set_cookie.is_none());
+    }
+}
+
 #[tokio::test]
-async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit() {
+async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_error_redirect_and_audit() {
     let (issuer, idp) = spawn_mock_idp().await;
     let store = Arc::new(InMemoryStore::new());
     let oidc = build_oidc_runtime(&issuer, false);
     let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
 
-    // 1. Invalid state returns 401.
+    // 1. Invalid state redirects with session_expired and clears tx cookie.
     let bad_state = app
         .clone()
         .oneshot(
@@ -559,11 +613,11 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad state");
-    assert_eq!(bad_state.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_state, "session_expired", None, true);
 
-    // 2. Invalid nonce returns 401.
+    // 2. Invalid nonce redirects with provider_error, preserves return_to, and clears tx cookie.
     *idp.next_override_nonce.lock().expect("lock") = Some("wrong-nonce".to_owned());
-    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
     let bad_nonce = app
         .clone()
         .oneshot(
@@ -574,10 +628,10 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad nonce");
-    assert_eq!(bad_nonce.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_nonce, "provider_error", Some("/pipelines"), true);
     *idp.next_override_nonce.lock().expect("lock") = None;
 
-    // 3. Invalid ID token signature returns 401.
+    // 3. Invalid ID token signature redirects with provider_error.
     *idp.next_tamper_signature.lock().expect("lock") = true;
     let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
     let bad_sig = app
@@ -590,10 +644,10 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad sig");
-    assert_eq!(bad_sig.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_sig, "provider_error", None, true);
     *idp.next_tamper_signature.lock().expect("lock") = false;
 
-    // 4. PKCE verifier rejection at token endpoint returns 401.
+    // 4. PKCE verifier rejection at token endpoint redirects with provider_error.
     *idp.reject_pkce.lock().expect("lock") = true;
     let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
     let bad_pkce = app
@@ -606,7 +660,7 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         )
         .await
         .expect("bad pkce");
-    assert_eq!(bad_pkce.status(), StatusCode::UNAUTHORIZED);
+    assert_oidc_error_redirect(&bad_pkce, "provider_error", None, true);
 
     // All 4 rejections must be recorded in the hash-chained audit log as `auth.oidc.login` rejected.
     let audit = store.list_audit(Default::default()).await.expect("audit");
@@ -616,6 +670,330 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
         .collect();
     assert_eq!(rejected.len(), 4);
+}
+
+#[tokio::test]
+async fn oidc_authorize_redirects_on_disabled_and_discovery_failure() {
+    // 1. OIDC disabled on authorize and callback redirects with sso_disabled.
+    let store = Arc::new(InMemoryStore::new());
+    let disabled_app = build_router(AppState::new(store.clone()));
+
+    let auth_disabled = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fpolicies")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("authorize disabled");
+    assert_oidc_error_redirect(&auth_disabled, "sso_disabled", Some("/policies"), false);
+
+    // Open redirect and /auth/ return_to values are dropped on error redirects.
+    let open_redirect = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=//evil.example")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("open redirect");
+    assert_oidc_error_redirect(&open_redirect, "sso_disabled", None, false);
+
+    let auth_prefix_redirect = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fauth%2Foidc%2Fcallback")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth prefix redirect");
+    assert_oidc_error_redirect(&auth_prefix_redirect, "sso_disabled", None, false);
+
+    let cb_disabled = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled");
+    assert_oidc_error_redirect(&cb_disabled, "sso_disabled", None, true);
+    let default_clear_cookie = cb_disabled
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(
+        default_clear_cookie.contains("; Secure"),
+        "disabled OIDC callback should default to Secure cookie clearing: {default_clear_cookie}"
+    );
+
+    // Explicit HTTP proxy or HTTP public_url omits `; Secure`, while HTTPS public_url emits it.
+    let cb_disabled_http_proxy = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .header("x-forwarded-proto", "http")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled http proxy");
+    assert_oidc_error_redirect(&cb_disabled_http_proxy, "sso_disabled", None, true);
+    let http_proxy_clear_cookie = cb_disabled_http_proxy
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(!http_proxy_clear_cookie.contains("; Secure"));
+
+    let https_disabled_app =
+        build_router(AppState::new(store.clone()).with_public_url("https://console.example.com"));
+    let cb_disabled_https = https_disabled_app
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback disabled https");
+    assert_eq!(cb_disabled_https.status(), StatusCode::FOUND);
+    let https_clear_cookie = cb_disabled_https
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("clear cookie");
+    assert!(https_clear_cookie.contains("; Secure"));
+
+    // 2. Discovery failure on authorize redirects with provider_error and writes rejected audit.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let broken_oidc = build_oidc_runtime(&format!("http://127.0.0.1:{dead_port}"), false);
+    let broken_app = build_router(AppState::new(store.clone()).with_oidc(broken_oidc));
+
+    let discovery_fail = broken_app
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fusers")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("discovery fail");
+    assert_oidc_error_redirect(&discovery_fail, "provider_error", Some("/users"), false);
+
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    assert!(
+        audit
+            .entries
+            .iter()
+            .any(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
+    );
+}
+
+#[tokio::test]
+async fn oidc_callback_maps_consent_cookie_role_and_deactivated_errors() {
+    let (issuer, idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(AppState::new(store.clone()).with_oidc(oidc));
+
+    // 1. IdP error=access_denied -> consent_canceled, return_to preserved, tx cookie cleared.
+    let (_code, state, cookie) = run_authorize_and_idp(&app, Some("/catalog")).await;
+    let denied = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?error=access_denied&error_description=user+clicked+cancel&state={state}"
+            ))
+            .header(header::COOKIE, &cookie)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("denied");
+    assert_oidc_error_redirect(&denied, "consent_canceled", Some("/catalog"), true);
+
+    // 2. Missing transaction cookie -> session_expired, tx cookie cleared.
+    let (code, state, _cookie) = run_authorize_and_idp(&app, Some("/catalog")).await;
+    let missing_cookie = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("missing cookie");
+    assert_oidc_error_redirect(&missing_cookie, "session_expired", None, true);
+
+    // 3. Unmapped IdP groups -> role_mapping_missing, return_to preserved, tx cookie cleared.
+    *idp.next_groups.lock().expect("lock") = vec!["unmapped-team".to_owned()];
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/policies")).await;
+    let no_role = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("no role");
+    assert_oidc_error_redirect(&no_role, "role_mapping_missing", Some("/policies"), true);
+    *idp.next_groups.lock().expect("lock") = vec!["corp-admins".to_owned()];
+
+    // 4. Deactivated OIDC user -> account_disabled, return_to preserved, tx cookie cleared.
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let ok_cb = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("first login");
+    assert_eq!(ok_cb.status(), StatusCode::FOUND);
+    let users = store.list_users().await.expect("list users");
+    let oidc_user = users.into_iter().next().expect("provisioned oidc user");
+    let admin_hash = hash_password_async(secret_string("admin-pass-12345"))
+        .await
+        .expect("hash");
+    let admin = store
+        .create_user(NewUser {
+            username: "local-admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    store
+        .update_user(
+            &AuthUser::interactive(admin),
+            oidc_user.id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: Some(false),
+                roles: None,
+                permission_overrides: None,
+            },
+        )
+        .await
+        .expect("deactivate oidc user");
+
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/users")).await;
+    let disabled_user_cb = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("disabled user cb");
+    assert_oidc_error_redirect(&disabled_user_cb, "account_disabled", Some("/users"), true);
+
+    // 5. POST /api/auth/oidc/exchange continues to return structured JSON 401 on invalid code.
+    let bad_exchange = app
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    r#"{"code":"invalid-exchange-code"}"#,
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("bad exchange");
+    assert_eq!(bad_exchange.status(), StatusCode::UNAUTHORIZED);
+    let body_bytes = axum::body::to_bytes(bad_exchange.into_body(), 16_384)
+        .await
+        .expect("body");
+    let body_json: Value = serde_json::from_slice(&body_bytes).expect("json error envelope");
+    assert_eq!(body_json["error"]["code"], "unauthorized");
+
+    // All 4 callback rejections must be audited.
+    let audit = store.list_audit(Default::default()).await.expect("audit");
+    let rejected_count = audit
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
+        .count();
+    assert_eq!(rejected_count, 4);
+}
+
+#[tokio::test]
+async fn oidc_callback_revokes_minted_session_when_exchange_code_storage_fails() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = Arc::new(build_oidc_runtime(&issuer, false));
+    let app = build_router(AppState::new(store.clone()).with_oidc(Arc::clone(&oidc)));
+
+    // Complete authorization before saturating the exchange-code table.
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
+
+    let filler_hash = hash_password_async(secret_string("filler-pass-12345"))
+        .await
+        .expect("hash");
+    let filler_user = store
+        .create_user(NewUser {
+            username: "exchange-filler".to_owned(),
+            display_name: "Exchange Filler".to_owned(),
+            password_hash: filler_hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create filler user");
+    loop {
+        let filler = LoginResponse {
+            access_token: "filler-placeholder".to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_at: Timestamp::now(),
+            pqc_transport: "oidc-pkce-s256".to_owned(),
+            token_signature_algorithm: "ML-DSA-65".to_owned(),
+            user: filler_user.clone(),
+        };
+        if oidc.store_exchange_code(filler).is_err() {
+            break;
+        }
+    }
+
+    let resp = app
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_oidc_error_redirect(&resp, "rate_limited", Some("/pipelines"), true);
+
+    let oidc_user = store
+        .list_users()
+        .await
+        .expect("list users")
+        .into_iter()
+        .find(|u| u.id != filler_user.id)
+        .expect("provisioned oidc user");
+    let probe_hash: [u8; 32] = Sha256::digest(b"oidc-rollback-session-probe").into();
+    let active_sessions = store
+        .list_user_sessions(oidc_user.id, &probe_hash)
+        .await
+        .expect("list user sessions");
+    assert!(
+        active_sessions.is_empty(),
+        "newly minted session must be revoked when store_exchange_code fails"
+    );
 }
 
 #[tokio::test]
@@ -790,6 +1168,90 @@ async fn oidc_provisioned_user_cannot_bypass_sso_via_password_reset_or_local_log
         .expect("bytes");
     let admin_login: LoginResponse =
         serde_json::from_slice(&admin_login_bytes).expect("admin login json");
+
+    // Verify auth provenance on login responses, GET /api/auth/me, and GET /api/users.
+    assert_eq!(oidc_login.user.auth_source, AuthSource::Oidc);
+    assert_eq!(oidc_login.user.sso_issuer.as_deref(), Some(issuer.as_str()));
+    assert_eq!(admin_login.user.auth_source, AuthSource::Local);
+    assert_eq!(admin_login.user.sso_issuer, None);
+
+    let oidc_me_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", oidc_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("oidc /api/auth/me");
+    assert_eq!(oidc_me_resp.status(), StatusCode::OK);
+    let oidc_me_bytes = axum::body::to_bytes(oidc_me_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let oidc_me_raw = String::from_utf8(oidc_me_bytes.to_vec()).expect("utf8");
+    assert!(
+        !oidc_me_raw.contains("idp-sub-"),
+        "raw OIDC subject identifier must never be exposed on UserProfile"
+    );
+    let oidc_me: UserProfile = serde_json::from_str(&oidc_me_raw).expect("parse oidc me");
+    assert_eq!(oidc_me.auth_source, AuthSource::Oidc);
+    assert_eq!(oidc_me.sso_issuer.as_deref(), Some(issuer.as_str()));
+
+    let local_me_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/me")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("local /api/auth/me");
+    assert_eq!(local_me_resp.status(), StatusCode::OK);
+    let local_me_bytes = axum::body::to_bytes(local_me_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let local_me_val: Value = serde_json::from_slice(&local_me_bytes).expect("parse local me val");
+    assert_eq!(local_me_val["auth_source"], "local");
+    assert!(local_me_val.get("sso_issuer").is_none());
+
+    let users_resp = app
+        .clone()
+        .oneshot(
+            Request::get("/api/users")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("GET /api/users");
+    assert_eq!(users_resp.status(), StatusCode::OK);
+    let users_bytes = axum::body::to_bytes(users_resp.into_body(), usize::MAX)
+        .await
+        .expect("bytes");
+    let users_list: Vec<UserProfile> = serde_json::from_slice(&users_bytes).expect("parse users");
+    let listed_oidc = users_list
+        .iter()
+        .find(|u| u.id == oidc_user_id)
+        .expect("OIDC user present in GET /api/users");
+    assert_eq!(listed_oidc.auth_source, AuthSource::Oidc);
+    assert_eq!(listed_oidc.sso_issuer.as_deref(), Some(issuer.as_str()));
+    let listed_local = users_list
+        .iter()
+        .find(|u| u.id == admin_login.user.id)
+        .expect("local admin present in GET /api/users");
+    assert_eq!(listed_local.auth_source, AuthSource::Local);
+    assert_eq!(listed_local.sso_issuer, None);
 
     // Configure SMTP so POST /api/auth/password-reset/request runs its user lookup path.
     let smtp_resp = app
@@ -1045,4 +1507,523 @@ async fn require_sso_auth_blocks_human_password_change_but_allows_service_accoun
         .await
         .expect("human change password when sso-only disabled");
     assert_eq!(human_change_ok_resp.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn require_sso_auth_blocks_invite_create_resend_validate_accept_but_allows_revoke() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    // Seed a local admin to create a legacy pending invitation before SSO-only mode is enabled.
+    let admin_hash = hash_password_async(secret_string("AdminPass!20260101"))
+        .await
+        .expect("hash admin");
+    store
+        .create_user(NewUser {
+            username: "local.admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    // 1. With require_sso_auth=false, invite create, resend, and validate all succeed.
+    let non_sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, false)));
+    let admin_login_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local.admin",
+                        "password": "AdminPass!20260101"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(admin_login_resp.status(), StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(admin_login_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("admin login json");
+
+    let create_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users/invitations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "email": "legacy.invitee@acme.io",
+                        "display_name": "Legacy Invitee",
+                        "username": "legacy.invitee",
+                        "roles": ["viewer"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create invitation");
+    assert_eq!(create_resp.status(), StatusCode::CREATED);
+    let created: CreateUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(create_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("create invitation json");
+    let legacy_id = created.invitation.id;
+
+    let resend_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/resend"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("resend invitation");
+    assert_eq!(resend_resp.status(), StatusCode::OK);
+    let resent: CreateUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(resend_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("resent invitation json");
+    let raw_token = resent
+        .invite_path
+        .strip_prefix("/invite/")
+        .expect("invite path prefix")
+        .to_owned();
+
+    let validate_ok = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/invitations/{raw_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("validate invitation");
+    assert_eq!(validate_ok.status(), StatusCode::OK);
+
+    // 2. Switch to require_sso_auth=true sharing the same store and authenticate an admin via OIDC.
+    let sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, true)));
+    let (code, state, cookie) = run_authorize_and_idp(&sso_app, None).await;
+    let cb_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+    let cb_location = cb_resp
+        .headers()
+        .get(header::LOCATION)
+        .expect("location")
+        .to_str()
+        .expect("utf8");
+    let parsed_cb = reqwest::Url::parse(&format!("https://console.invalid{cb_location}"))
+        .expect("parse callback url");
+    let cb_params: HashMap<String, String> = parsed_cb.query_pairs().into_owned().collect();
+    let exchange_code = cb_params.get("code").expect("exchange code");
+    let ex_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": exchange_code })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("exchange");
+    assert_eq!(ex_resp.status(), StatusCode::OK);
+    let sso_admin: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(ex_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("sso admin json");
+
+    // 2a. POST /api/users/invitations returns 403 Forbidden.
+    let blocked_create = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users/invitations")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "email": "new.invitee@acme.io",
+                        "display_name": "New Invitee",
+                        "username": "new.invitee",
+                        "roles": ["viewer"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked create");
+    assert_eq!(blocked_create.status(), StatusCode::FORBIDDEN);
+    let blocked_create_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_create.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_create_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2b. POST /api/users/invitations/{id}/resend returns 403 Forbidden.
+    let blocked_resend = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/resend"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked resend");
+    assert_eq!(blocked_resend.status(), StatusCode::FORBIDDEN);
+    let blocked_resend_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_resend.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_resend_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2c. GET /api/invitations/{token} returns 403 Forbidden.
+    let blocked_validate = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/invitations/{raw_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked validate");
+    assert_eq!(blocked_validate.status(), StatusCode::FORBIDDEN);
+    let blocked_validate_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_validate.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_validate_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    // 2d. POST /api/invitations/{token}/accept remains 403 Forbidden (defense in depth).
+    let blocked_accept = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/invitations/{raw_token}/accept"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "password": "StrongInvitePass!2026"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked accept");
+    assert_eq!(blocked_accept.status(), StatusCode::FORBIDDEN);
+
+    // 2e. POST /api/users/invitations/{id}/revoke still succeeds under require_sso_auth=true.
+    let revoke_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/users/invitations/{legacy_id}/revoke"))
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", sso_admin.access_token),
+                )
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("revoke invitation");
+    assert_eq!(revoke_resp.status(), StatusCode::OK);
+    let revoked: RevokeUserInvitationResponse = serde_json::from_slice(
+        &axum::body::to_bytes(revoke_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("revoke json");
+    assert_eq!(revoked.invitation.status, InvitationStatus::Revoked);
+}
+
+#[tokio::test]
+async fn require_sso_auth_blocks_password_reset_status_request_validate_and_confirm() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+
+    let admin_hash = hash_password_async(secret_string("AdminPass!20260101"))
+        .await
+        .expect("hash admin");
+    store
+        .create_user(NewUser {
+            username: "local.admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: admin_hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+
+    let non_sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, false)));
+    let admin_login_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local.admin",
+                        "password": "AdminPass!20260101"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(admin_login_resp.status(), StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_slice(
+        &axum::body::to_bytes(admin_login_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("admin login json");
+
+    // Create a local user with email and configure SMTP while require_sso_auth=false.
+    let create_user_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/users")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "sam.operator",
+                        "display_name": "Sam Operator",
+                        "email": "sam.operator@acme.io",
+                        "password": "InitialPass!20260101",
+                        "roles": ["operator"]
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("create user");
+    assert_eq!(create_user_resp.status(), StatusCode::CREATED);
+
+    let smtp_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::put("/api/notifications/smtp")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(
+                    header::AUTHORIZATION,
+                    format!("Bearer {}", admin_login.access_token),
+                )
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "host": "127.0.0.1",
+                        "port": 2525,
+                        "tls_mode": "starttls",
+                        "from_address": "noreply@unbak.local"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("configure smtp");
+    assert_eq!(smtp_resp.status(), StatusCode::OK);
+
+    // 1. With require_sso_auth=false, status reports smtp_configured=true and token validation succeeds.
+    let non_sso_status_resp = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/password-reset/status")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("status");
+    assert_eq!(non_sso_status_resp.status(), StatusCode::OK);
+    let non_sso_status: PasswordResetStatusResponse = serde_json::from_slice(
+        &axum::body::to_bytes(non_sso_status_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("status json");
+    assert!(non_sso_status.smtp_configured);
+
+    let created_reset = store
+        .create_password_reset_for_identifier("sam.operator@acme.io")
+        .await
+        .expect("create reset")
+        .expect("reset created");
+    let raw_reset_token = created_reset.raw_token.expose_secret().as_str().to_owned();
+
+    let non_sso_validate = non_sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/password-reset/{raw_reset_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("validate reset");
+    assert_eq!(non_sso_validate.status(), StatusCode::OK);
+
+    // 2. With require_sso_auth=true, status reports smtp_configured=false and all reset endpoints return 403.
+    let sso_app =
+        build_router(AppState::new(store.clone()).with_oidc(build_oidc_runtime(&issuer, true)));
+
+    let sso_status_resp = sso_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/password-reset/status")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("sso status");
+    assert_eq!(sso_status_resp.status(), StatusCode::OK);
+    let sso_status: PasswordResetStatusResponse = serde_json::from_slice(
+        &axum::body::to_bytes(sso_status_resp.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("sso status json");
+    assert!(!sso_status.smtp_configured);
+
+    let audit_before = store.list_audit(Default::default()).await.expect("audit");
+    let reset_events_before = audit_before
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.password_reset.request")
+        .count();
+
+    let blocked_req = sso_app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/password-reset/request")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "identifier": "sam.operator@acme.io" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("blocked reset request");
+    assert_eq!(blocked_req.status(), StatusCode::FORBIDDEN);
+    let blocked_req_body: Value = serde_json::from_slice(
+        &axum::body::to_bytes(blocked_req.into_body(), usize::MAX)
+            .await
+            .expect("bytes"),
+    )
+    .expect("error json");
+    assert!(
+        blocked_req_body["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("SSO authentication is required")
+    );
+
+    let audit_after = store.list_audit(Default::default()).await.expect("audit");
+    let reset_events_after = audit_after
+        .entries
+        .iter()
+        .filter(|e| e.action == "auth.password_reset.request")
+        .count();
+    assert_eq!(
+        reset_events_before, reset_events_after,
+        "SSO-only password reset request must not issue reset tokens or audit entries"
+    );
+
+    let blocked_validate = sso_app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/password-reset/{raw_reset_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("blocked validate reset");
+    assert_eq!(blocked_validate.status(), StatusCode::FORBIDDEN);
+
+    let blocked_confirm = sso_app
+        .clone()
+        .oneshot(
+            Request::post(format!(
+                "/api/auth/password-reset/{raw_reset_token}/confirm"
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(axum::body::Body::from(
+                serde_json::to_vec(&json!({
+                    "password": "UpdatedPass!20260101"
+                }))
+                .expect("json"),
+            ))
+            .expect("req"),
+        )
+        .await
+        .expect("blocked confirm reset");
+    assert_eq!(blocked_confirm.status(), StatusCode::FORBIDDEN);
 }

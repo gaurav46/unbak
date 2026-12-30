@@ -1,7 +1,13 @@
 import { useEffect, useRef, useState } from 'react';
 import { CircleCheck, KeyRound } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useConfirmPasswordReset, useValidatePasswordReset } from '../api/publicAuthHooks';
+import {
+  buildSsoAuthorizeUrl,
+  formatSsoSignInLabel,
+  useConfirmPasswordReset,
+  useOidcStatus,
+  useValidatePasswordReset,
+} from '../api/publicAuthHooks';
 import { ActionButton, Heading } from '../components/FormControls';
 import {
   TokenPasswordSetupScreen,
@@ -19,7 +25,11 @@ export interface PasswordResetScreenProps {
 
 export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScreenProps) {
   useDocumentTitle('Reset password');
-  const resetQuery = useValidatePasswordReset(token);
+  const oidcStatusQuery = useOidcStatus();
+  const oidcStatus = oidcStatusQuery.data;
+  const requireSsoAuth = Boolean(oidcStatus?.enabled && oidcStatus.require_sso_auth);
+  const ssoButtonLabel = formatSsoSignInLabel(oidcStatus?.provider_label);
+  const resetQuery = useValidatePasswordReset(token, !oidcStatusQuery.isLoading && !requireSsoAuth);
   const confirmMutation = useConfirmPasswordReset();
 
   const [completedUsername, setCompletedUsername] = useState<string | null>(null);
@@ -37,7 +47,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'reset-password',
     confirmPasswordFieldId: 'reset-confirm-password',
-    isTokenReady: Boolean(resetInfo),
+    isTokenReady: Boolean(resetInfo) && !requireSsoAuth,
     hasTransientTokenError: hasTransientQueryError,
     onRefetchToken: () => resetQuery.refetch(),
     getAadPrefix: () => (resetInfo ? `auth.password-reset.confirm:${resetInfo.reset_id}` : null),
@@ -58,10 +68,28 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
   return (
     <TokenPasswordSetupScreen
       title="Reset your password"
-      subtitle="Choose a new password for your unbak account."
+      subtitle={
+        requireSsoAuth
+          ? 'This workspace requires Single Sign-On (SSO).'
+          : 'Choose a new password for your unbak account.'
+      }
       securityBannerAriaLabel="Password reset security status"
       webCryptoAvailable={setup.webCryptoAvailable}
-      hideSecurityBanner={Boolean(completedUsername)}
+      hideSecurityBanner={Boolean(completedUsername) || requireSsoAuth}
+      ssoRequiredNotice={
+        requireSsoAuth
+          ? {
+              ariaLabel: 'Single Sign-On required for password recovery',
+              heading: 'Single Sign-On required',
+              message:
+                'Local password reset is disabled because this workspace requires SSO authentication. Sign in with your identity provider or manage your password there.',
+              buttonLabel: ssoButtonLabel,
+              onSsoSignIn: () => {
+                window.location.assign(buildSsoAuthorizeUrl());
+              },
+            }
+          : undefined
+      }
       completionCard={
         completedUsername ? (
           <section
@@ -103,7 +131,7 @@ export function PasswordResetScreen({ token, onBackToSignIn }: PasswordResetScre
           </section>
         ) : undefined
       }
-      isLoading={resetQuery.isLoading && !setup.isRetryingToken}
+      isLoading={oidcStatusQuery.isLoading || (resetQuery.isLoading && !setup.isRetryingToken)}
       loadingAriaLabel="Validating password reset link"
       loadingMessage="Verifying reset link…"
       isTransientError={isTransientError}

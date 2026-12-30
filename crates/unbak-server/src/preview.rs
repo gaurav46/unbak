@@ -3727,6 +3727,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         FakeKind::Mrn
     } else if lower.contains("ssn") || lower.contains("social_security") {
         FakeKind::Ssn
+    } else if lower.contains("social_insurance") || has_column_token(&lower, "sin") {
+        FakeKind::Sin
     } else if lower.contains("credit_card")
         || lower.contains("card_number")
         || lower.contains("card_num")
@@ -3734,6 +3736,8 @@ fn infer_fake_kind(column: &str) -> FakeKind {
         || lower.contains("cc_number")
     {
         FakeKind::CreditCard
+    } else if lower.contains("iban") {
+        FakeKind::Iban
     } else if lower == "ip"
         || lower.contains("ip_addr")
         || lower.contains("ip_address")
@@ -9226,8 +9230,15 @@ mod tests {
         assert_eq!(infer_fake_kind("ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("patient_ssn"), FakeKind::Ssn);
         assert_eq!(infer_fake_kind("social_security_number"), FakeKind::Ssn);
+        assert_eq!(infer_fake_kind("sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("employee_sin"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("sin_number"), FakeKind::Sin);
+        assert_eq!(infer_fake_kind("social_insurance_number"), FakeKind::Sin);
         assert_eq!(infer_fake_kind("credit_card"), FakeKind::CreditCard);
         assert_eq!(infer_fake_kind("card_number"), FakeKind::CreditCard);
+        assert_eq!(infer_fake_kind("iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("customer_iban"), FakeKind::Iban);
+        assert_eq!(infer_fake_kind("bank_iban"), FakeKind::Iban);
         assert_eq!(infer_fake_kind("ip_addr"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ip_address"), FakeKind::IpAddress);
         assert_eq!(infer_fake_kind("ipv4"), FakeKind::IpAddress);
@@ -9258,6 +9269,9 @@ mod tests {
         assert_eq!(infer_fake_kind("curly"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("security"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("pharmacy"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("business"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("single"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("using"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("company"), FakeKind::Company);
         assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
     }

@@ -1192,7 +1192,7 @@ mod tests {
 
         let mut packed = vec![0u8; nibbles.len().div_ceil(2)];
         for (i, &n) in nibbles.iter().enumerate() {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 packed[i / 2] |= n & 0x0f;
             } else {
                 packed[i / 2] |= (n & 0x0f) << 4;
@@ -3201,7 +3201,7 @@ mod tests {
         let nibbles = [0x2u8, 0x1, 0x2, 0x4, 0x5, 0x9, 0x3, 0x4, 0x0, 0xa];
         let mut cd_arr = vec![0u8; nibbles.len().div_ceil(2)];
         for (i, &n) in nibbles.iter().enumerate() {
-            if i % 2 == 0 {
+            if i.is_multiple_of(2) {
                 cd_arr[i / 2] |= n;
             } else {
                 cd_arr[i / 2] |= n << 4;
@@ -3541,6 +3541,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn presized_multi_batch_resizing_and_output_parity() {
         let (schema, cols) = mixed_schema_and_cols();
         let target_batch_bytes = 2048usize;
@@ -3550,15 +3551,19 @@ mod tests {
         for i in 0..row_count {
             let id = i32::try_from(i).expect("i32");
             let big = i64::try_from(i * 100).expect("i64");
-            let dec = if i % 2 == 0 { id * 10 } else { -id * 10 };
-            let label = if i % 9 == 0 {
+            let dec = if i.is_multiple_of(2) {
+                id * 10
+            } else {
+                -id * 10
+            };
+            let label = if i.is_multiple_of(9) {
                 None
             } else if i < 50 {
                 Some(format!("s{i:02}"))
             } else {
                 Some(format!("wide-{i:04}-{}", "a".repeat(180)))
             };
-            let blob = if i % 11 == 0 {
+            let blob = if i.is_multiple_of(11) {
                 None
             } else if i < 50 {
                 Some(vec![u8::try_from(i % 251).expect("u8"); 6])

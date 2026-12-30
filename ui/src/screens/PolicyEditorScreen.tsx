@@ -99,6 +99,7 @@ import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/Act
 import { AsyncSection } from '../components/AsyncSection';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import type { GeoColumnPairUpdate } from '../components/GeoRuleDrawer';
 import { TransformPresetOptions } from '../components/TransformPresetOptions';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -2092,6 +2093,7 @@ function PolicyVersionEditor({
   const [paramTarget, setParamTarget] = useState<{
     tableKey: string;
     column: string;
+    forceGeo?: boolean;
   } | null>(null);
   const [overrideTarget, setOverrideTarget] = useState<{
     tableKey: string;
@@ -3541,6 +3543,9 @@ function PolicyVersionEditor({
 
   const handleCloseParams = useCallback(() => {
     setParamTarget(null);
+  }, []);
+  const handleRequestParamGeoEditor = useCallback(() => {
+    setParamTarget((prev) => (prev ? { ...prev, forceGeo: true } : prev));
   }, []);
   const handleClosePreview = useCallback(() => {
     setPreviewTarget(null);
@@ -5357,36 +5362,39 @@ function PolicyVersionEditor({
           </LazyPolicyDialog>
         )}
 
-      {paramRule && activeParamColumn && activeParamColumn.action === 'geo' && (
-        <LazyPolicyDialog
-          loader={GeoRuleDrawer}
-          title="Unable to open Geo rule editor"
-          description="Something went wrong while opening the Geo rule drawer. Your unsaved policy edits are still intact."
-          chunkDescription="The Geo rule drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
-          loadingLabel="Loading Geo rule editor…"
-          returnFocusRef={paramTriggerRef}
-          onClose={handleCloseParams}
-        >
-          <GeoRuleDrawer
-            key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:geo`}
-            policyId={policy.id}
-            snapshotId={snapshot?.id ?? null}
-            environment={policy.environment}
-            tableRule={paramRule}
-            columnRule={activeParamColumn}
-            catalogTable={catalogTableByKey.get(tableKey(paramRule))}
-            catalogClassifications={paramCatalogClassifications}
-            editable={editable && paramRule.mode !== 'preserve_destination'}
-            canPreview={canPreview}
-            onApplyPair={applyParamColumnRulePairPatch}
-            onClose={handleCloseParams}
+      {paramRule &&
+        activeParamColumn &&
+        (activeParamColumn.action === 'geo' || paramTarget?.forceGeo) && (
+          <LazyPolicyDialog
+            loader={GeoRuleDrawer}
+            title="Unable to open Geo rule editor"
+            description="Something went wrong while opening the Geo rule drawer. Your unsaved policy edits are still intact."
+            chunkDescription="The Geo rule drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+            loadingLabel="Loading Geo rule editor…"
             returnFocusRef={paramTriggerRef}
-          />
-        </LazyPolicyDialog>
-      )}
+            onClose={handleCloseParams}
+          >
+            <GeoRuleDrawer
+              key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:geo`}
+              policyId={policy.id}
+              snapshotId={snapshot?.id ?? null}
+              environment={policy.environment}
+              tableRule={paramRule}
+              columnRule={activeParamColumn}
+              catalogTable={catalogTableByKey.get(tableKey(paramRule))}
+              catalogClassifications={paramCatalogClassifications}
+              editable={editable && paramRule.mode !== 'preserve_destination'}
+              canPreview={canPreview}
+              onApplyPair={applyParamColumnRulePairPatch}
+              onClose={handleCloseParams}
+              returnFocusRef={paramTriggerRef}
+            />
+          </LazyPolicyDialog>
+        )}
 
       {paramRule &&
         activeParamColumn &&
+        !paramTarget?.forceGeo &&
         activeParamColumn.action !== 'template' &&
         activeParamColumn.action !== 'algebraic' &&
         activeParamColumn.action !== 'cross_table_sum' &&
@@ -5422,6 +5430,7 @@ function PolicyVersionEditor({
               canAuthor={canAuthor}
               canPreview={canPreview}
               onUpdateColumn={applyParamColumnRulePatch}
+              onRequestGeoEditor={handleRequestParamGeoEditor}
               onClose={handleCloseParams}
               onManagePresets={
                 onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
@@ -6614,6 +6623,21 @@ function TableRuleEditor({
     [onChange, rule, rulesEditable],
   );
 
+  const handleUpdatePreviewColumns = useCallback(
+    (updates: readonly GeoColumnPairUpdate[]) => {
+      if (!rulesEditable || updates.length === 0) return;
+      const patchByColumn = new Map(updates.map((u) => [u.column, u.patch]));
+      onChange({
+        ...rule,
+        columns: rule.columns.map((c) => {
+          const patch = patchByColumn.get(c.column);
+          return patch ? { ...c, ...patch } : c;
+        }),
+      });
+    },
+    [onChange, rule, rulesEditable],
+  );
+
   return (
     <Tabs
       variant="segmented"
@@ -6654,6 +6678,7 @@ function TableRuleEditor({
                 canAuthor={canAuthor}
                 canPreview={canPreview}
                 onUpdateColumn={handleUpdatePreviewColumn}
+                onUpdateColumns={handleUpdatePreviewColumns}
                 onManagePresets={onManagePresets}
               />
             </Suspense>

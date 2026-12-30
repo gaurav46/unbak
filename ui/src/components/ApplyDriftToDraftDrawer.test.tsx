@@ -924,4 +924,28 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     });
     expect(trigger).toHaveFocus();
   });
+
+  it('excludes geo from drift action dropdown and displays Policy Editor pairing note', async () => {
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        return HttpResponse.json(buildServerPreview(PROD_POLICY, body.schema_change_ids));
+      }),
+    );
+
+    renderDrawer({
+      changes: [SAMPLE_CHANGES[0]!],
+      policies: [PROD_POLICY],
+      defaultPolicyId: PROD_POLICY.id,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const actionSelect = await within(dialog).findByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.ssn$/i,
+    );
+    expect(within(actionSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    expect(within(dialog).getByTestId('apply-drift-geo-note')).toHaveTextContent(
+      /configure latitude\/longitude pairs in the policy editor/i,
+    );
+  });
 });

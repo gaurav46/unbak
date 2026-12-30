@@ -40,7 +40,7 @@ fn main() {
             "NY-{:03}-{:04}-{}",
             i % 1000,
             (i * 7) % 10_000,
-            if i % 2 == 0 { "AB" } else { "cd" }
+            if i.is_multiple_of(2) { "AB" } else { "cd" }
         )
     }));
     let email_input =
@@ -55,7 +55,7 @@ fn main() {
         StringArray::from_iter_values((0..ROWS).map(|i| format!("SYN-{i:08}-AbCdEfGh-0123456789")));
     let entity_keys: Vec<Option<Sensitive<String>>> = (0..ROWS)
         .map(|i| {
-            if i % 100 == 0 {
+            if i.is_multiple_of(100) {
                 None
             } else {
                 Some(Sensitive::new(format!("pat-{}", i % 10_000)))
@@ -119,7 +119,7 @@ fn main() {
 
     let cont_dense = Float64Array::from_iter_values((0..ROWS).map(|i| 100.0 + (i % 1_000) as f64));
     let cont_sparse = Float64Array::from_iter((0..ROWS).map(|i| {
-        if i % 10 == 0 {
+        if i.is_multiple_of(10) {
             Some(100.0 + (i % 1_000) as f64)
         } else {
             None

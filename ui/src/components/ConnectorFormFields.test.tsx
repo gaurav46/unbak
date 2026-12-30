@@ -3258,4 +3258,65 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
     );
     expect(statusRegionsBefore).toContain(populatedStatus);
   });
+
+  it('wires conditional aria-controls and mounted panel IDs on Advanced JSON and PostgreSQL mTLS disclosures', async () => {
+    const user = userEvent.setup();
+
+    function Harness() {
+      const [form, setForm] = useState(() => ({
+        ...emptyConnectionForm('postgres'),
+        sslMode: 'require',
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-pg-disclosures"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys={false}
+          keys={[]}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    const advancedBtn = screen.getByRole('button', {
+      name: /advanced json \(optional, no secrets\)/i,
+    });
+    expect(advancedBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(advancedBtn).not.toHaveAttribute('aria-controls');
+
+    await user.click(advancedBtn);
+    expect(advancedBtn).toHaveAttribute('aria-expanded', 'true');
+    const advancedControlsId = advancedBtn.getAttribute('aria-controls');
+    expect(advancedControlsId).toBeTruthy();
+    const advancedPanel = document.getElementById(advancedControlsId!);
+    expect(advancedPanel).toBeInTheDocument();
+    expect(advancedPanel).toContainElement(
+      screen.getByRole('textbox', { name: /advanced json \(optional, no secrets\)/i }),
+    );
+
+    await user.click(advancedBtn);
+    expect(advancedBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(advancedBtn).not.toHaveAttribute('aria-controls');
+
+    const mtlsBtn = screen.getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(mtlsBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(mtlsBtn).not.toHaveAttribute('aria-controls');
+
+    await user.click(mtlsBtn);
+    expect(mtlsBtn).toHaveAttribute('aria-expanded', 'true');
+    const mtlsControlsId = mtlsBtn.getAttribute('aria-controls');
+    expect(mtlsControlsId).toBeTruthy();
+    const mtlsPanel = document.getElementById(mtlsControlsId!);
+    expect(mtlsPanel).toBeInTheDocument();
+    expect(mtlsPanel).toContainElement(screen.getByLabelText('TLS Client Certificate Secret'));
+
+    await user.click(mtlsBtn);
+    expect(mtlsBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(mtlsBtn).not.toHaveAttribute('aria-controls');
+  });
 });
