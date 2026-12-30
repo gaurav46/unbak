@@ -453,7 +453,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `algebraic_on_null`, `on_divide_by_zero`), `cross_table_sum` (`child_table`, `child_column`,
   `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`), and `array_map`
   (`ColumnAction::ArrayMap` — the 31st action in `ColumnAction::ALL`, applying an inner element
-  transform with `preserve_nulls` and element-error fallback over 1D `LogicalType::List` columns).
+  transform with `preserve_null_elements` and element-error fallback over 1D `LogicalType::List` columns).
   Workspace transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
 - **Schema-change summary & draft preview (`GET /api/schema-changes/summary`, `POST /api/schema-changes/preview-draft`):**

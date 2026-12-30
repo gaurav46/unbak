@@ -147,7 +147,7 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `RulePack::hipaa_18()` and `RulePack::secrets()`), periodically
   renews leases via `POST /api/worker/discovery/{job_id}/heartbeat`, releases leases cleanly on
   graceful shutdown without marking jobs failed, and posts only catalog metadata, masked sample
-  previews, and bounded value-free `json_schemas` payloads (extracted from JSON-bearing string
+  previews, and bounded leaf-masked `json_schemas` payloads (extracted from JSON-bearing string
   columns via `extract_table_json_schemas` in `json_schema.rs` and `discovery.rs`, with leaf values
   and sensitive-shaped object keys masked through `SampleMasker` under [`unbak_core::ByteBudget`]
   accounting) back to `unbak-server`.
