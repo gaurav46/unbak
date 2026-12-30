@@ -6299,7 +6299,7 @@ describe('PipelinesRunsScreen', () => {
     expect(ordersToggle).toHaveAttribute('aria-expanded', 'false');
     expect(ordersToggle).not.toHaveAttribute('aria-controls');
 
-    // Expanded billing.invoices shows shortened partition ID with full ID title tooltip and duration.
+    // Expanded billing.invoices shows shortened partition ID via DetailPopover (no native title) and duration.
     const billingPartitionsTable = within(detail).getByRole('table', {
       name: 'Partitions for billing.invoices',
     });
@@ -6308,8 +6308,16 @@ describe('PipelinesRunsScreen', () => {
     const billingDetailsRow = document.getElementById(billingDetailsRowId!);
     expect(billingDetailsRow).toBeInTheDocument();
     expect(billingDetailsRow).toContainElement(billingPartitionsTable);
-    const shortIdNode = within(billingPartitionsTable).getByTitle(fullHexId);
-    expect(shortIdNode).toHaveTextContent('a19f4c2b8e01…1234');
+    const shortIdTrigger = within(billingPartitionsTable).getByRole('button', {
+      name: 'a19f4c2b8e01…1234',
+    });
+    expect(shortIdTrigger).not.toHaveAttribute('title');
+    await user.click(shortIdTrigger);
+    const fullIdDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for billing.invoices (a19f4c2b8e01…1234)',
+    });
+    expect(fullIdDialog).toHaveTextContent(fullHexId);
+    await user.keyboard('{Escape}');
     expect(within(billingPartitionsTable).getByText('24.2s')).toBeInTheDocument();
     expect(within(billingPartitionsTable).getByText('1m 30s')).toBeInTheDocument();
 
@@ -6332,8 +6340,203 @@ describe('PipelinesRunsScreen', () => {
     const ordersDetailsRow = document.getElementById(ordersDetailsRowId!);
     expect(ordersDetailsRow).toBeInTheDocument();
     expect(ordersDetailsRow).toContainElement(ordersPartitionsTable);
-    expect(within(ordersPartitionsTable).getByTitle(orderHexId)).toBeInTheDocument();
+    const orderIdTrigger = within(ordersPartitionsTable).getByRole('button', {
+      name: 'b48d1e7a9c12…9012',
+    });
+    expect(orderIdTrigger).not.toHaveAttribute('title');
+    await user.click(orderIdTrigger);
+    expect(
+      screen.getByRole('dialog', {
+        name: 'Full partition ID for public.orders (b48d1e7a9c12…9012)',
+      }),
+    ).toHaveTextContent(orderHexId);
+    await user.keyboard('{Escape}');
     expect(within(ordersPartitionsTable).getByText('1m')).toBeInTheDocument();
+  });
+
+  it('exposes truncated partition IDs via keyboard-accessible DetailPopover while keeping short and empty IDs as plain text (WCAG 2.1.1, 1.3.1)', async () => {
+    const runId = '9f4a21c8-0000-4000-800c-0000000007a9';
+    const truncatedPartitionId = 'a19f4c2b8e0199887766554433221100deadbeef1234';
+    const shortPartitionId = 'dbo.Patients#0';
+    const exact16PartitionId = 'dbo.Patients#012';
+    const run: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'committed',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 4,
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000791',
+          run_id: runId,
+          partition_id: truncatedPartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000792',
+          run_id: runId,
+          partition_id: shortPartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000793',
+          run_id: runId,
+          partition_id: exact16PartitionId,
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-03',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000794',
+          run_id: runId,
+          partition_id: '',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-04',
+          lease_expires_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          started_at: '2026-12-23T10:00:00Z',
+          finished_at: '2026-12-23T10:00:10Z',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 400,
+      rows_out: 400,
+      bytes_written: 4096,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-23T10:00:00Z',
+      finished_at: '2026-12-23T10:00:10Z',
+      commit_id: 'commit-0791',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([run]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(run)),
+    );
+
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(detail).getByRole('button', { name: 'Expand dbo.Patients' }));
+
+    const partsTable = within(detail).getByRole('table', { name: 'Partitions for dbo.Patients' });
+
+    // Truncated partition ID (> 16 chars) uses DetailPopover without a native title attribute.
+    const truncatedTrigger = within(partsTable).getByRole('button', {
+      name: 'a19f4c2b8e01…1234',
+    });
+    expect(truncatedTrigger).not.toHaveAttribute('title');
+    expect(truncatedTrigger).toHaveClass('focus-ring-visible');
+    expect(truncatedTrigger).toHaveAttribute('aria-expanded', 'false');
+
+    // Opening with Enter exposes the full partition_id in a monospace dialog, and Escape restores focus.
+    truncatedTrigger.focus();
+    await user.keyboard('{Enter}');
+    const enterDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+    });
+    expect(enterDialog).toHaveTextContent('Partition ID');
+    const fullIdText = within(enterDialog).getByText(truncatedPartitionId);
+    expect(fullIdText).toHaveClass('font-mono');
+    expect(truncatedTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(truncatedTrigger).toHaveAttribute('aria-controls', enterDialog.id);
+    expect(truncatedTrigger).toHaveAttribute('aria-describedby', enterDialog.id);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+      }),
+    ).not.toBeInTheDocument();
+    expect(truncatedTrigger).toHaveFocus();
+
+    // Opening with Space also exposes the full partition_id and Escape dismisses + restores focus.
+    await user.keyboard(' ');
+    const spaceDialog = screen.getByRole('dialog', {
+      name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+    });
+    expect(spaceDialog).toHaveTextContent(truncatedPartitionId);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: 'Full partition ID for dbo.Patients (a19f4c2b8e01…1234)',
+      }),
+    ).not.toBeInTheDocument();
+    expect(truncatedTrigger).toHaveFocus();
+
+    // Short (<= 16 chars) and empty partition IDs stay plain text with no button trigger or title.
+    const shortIdNode = within(partsTable).getByText(shortPartitionId);
+    expect(shortIdNode.tagName).toBe('DIV');
+    expect(shortIdNode).not.toHaveAttribute('title');
+    expect(
+      within(partsTable).queryByRole('button', { name: shortPartitionId }),
+    ).not.toBeInTheDocument();
+
+    const exact16Node = within(partsTable).getByText(exact16PartitionId);
+    expect(exact16Node.tagName).toBe('DIV');
+    expect(exact16Node).not.toHaveAttribute('title');
+    expect(
+      within(partsTable).queryByRole('button', { name: exact16PartitionId }),
+    ).not.toBeInTheDocument();
+
+    const emptyRow = partsTable.querySelector('tr[data-partition-id=""]');
+    expect(emptyRow).not.toBeNull();
+    const emptyFirstCell = emptyRow!.querySelector('td');
+    expect(emptyFirstCell).not.toBeNull();
+    expect(within(emptyFirstCell as HTMLElement).getByText('—')).not.toHaveAttribute('title');
+    expect(within(emptyFirstCell as HTMLElement).queryByRole('button')).not.toBeInTheDocument();
   });
 
   it('renders plain dashes for missing partition durations and zero-elapsed throughput on historical runs', async () => {
