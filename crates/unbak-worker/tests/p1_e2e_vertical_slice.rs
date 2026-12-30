@@ -71,7 +71,7 @@ const SMOKE_WORKER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
 /// Coalesced `INSERT` target: leaves 12 MiB of the worker budget for queued batches.
 const SMOKE_TARGET_INSERT_BYTES: usize = 4 * 1024 * 1024;
 /// Upper bound for the 50-row live pool run (it normally takes well under a second).
-const SMOKE_POOL_TIMEOUT: Duration = Duration::from_secs(120);
+const SMOKE_POOL_TIMEOUT: Duration = Duration::from_mins(2);
 
 // ---------------------------------------------------------------------------
 // Environment & RAII Helpers (Zero Hardcoded Host Paths)

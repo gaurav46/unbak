@@ -1,5 +1,5 @@
 import { useRef, useState, type RefObject, type SubmitEvent } from 'react';
-import { Cloud, KeyRound, Lock, X } from 'lucide-react';
+import { CircleExclamationPoint, Cloud, KeyRound, Lock, RefreshCw, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretStorageBackend } from '../api/types';
@@ -9,8 +9,10 @@ import { sealSecretForUpload } from '../lib/secretEnvelope';
 import {
   CREATABLE_SECRET_PURPOSES,
   EXTERNAL_SECRET_BACKENDS,
+  formatSecretBackendLabel,
   type SecretPurposeValue,
 } from '../lib/secretMetadata';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   FormErrorSummary,
@@ -24,7 +26,7 @@ import {
 } from './FormControls';
 import { ExternalSecretRefField } from './ExternalSecretRefField';
 import { KekMetadataStatus } from './KekMetadataStatus';
-import { ModalDialog } from './ModalDialog';
+import { ModalDialog, useModalFocusContext } from './ModalDialog';
 import {
   ConnectionCredentialFields,
   connectionCredentialFieldId,
@@ -47,6 +49,99 @@ import {
   validateAndSerializeTlsClientCert,
   type TlsClientCertValue,
 } from './TlsClientCertFields';
+
+interface ExternalBackendMetadataStatusProps {
+  id: string;
+  configuredBackends: ReadonlyArray<{
+    readonly backend: SecretStorageBackend;
+    readonly label?: string;
+  }>;
+  isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  error: unknown;
+  onRetry: () => void;
+}
+
+function ExternalBackendMetadataStatus({
+  id,
+  configuredBackends,
+  isLoading,
+  isError,
+  isFetching,
+  error,
+  onRetry,
+}: ExternalBackendMetadataStatusProps) {
+  const modalFocus = useModalFocusContext();
+  const armFocusRestore = useDismissFocusRestore({
+    isVisible: isError,
+    onFallbackFocus: modalFocus?.restoreModalFocus,
+    fallbackToMainContent: modalFocus === null,
+    restoreOnUnmount: true,
+  });
+
+  const handleRetryClick = () => {
+    if (isFetching) return;
+    armFocusRestore();
+    onRetry();
+  };
+
+  if (isError) {
+    const detail = error ? errorMessage(error) : null;
+    return (
+      <div
+        role="alert"
+        className="mt-2 flex flex-wrap items-center justify-between gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+      >
+        <div className="flex min-w-0 flex-1 items-start gap-2">
+          <CircleExclamationPoint
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-700"
+            aria-hidden="true"
+          />
+          <p id={id} className="min-w-0 leading-relaxed">
+            Could not load external secret store metadata
+            {detail ? ` (${detail})` : ''}. Retry or select a provider manually.
+          </p>
+        </div>
+        <OutlinedButton
+          type="button"
+          pending={isFetching}
+          onClick={handleRetryClick}
+          size="sm"
+          className="shrink-0 bg-white text-slate-800 hover:bg-slate-50"
+        >
+          <RefreshCw className={`h-3 w-3 ${isFetching ? 'animate-spin' : ''}`} aria-hidden="true" />
+          <span>{isFetching ? 'Retrying…' : 'Retry'}</span>
+        </OutlinedButton>
+      </div>
+    );
+  }
+
+  if (isLoading) {
+    return (
+      <p id={id} className="mt-1 text-[11px] text-slate-500">
+        Loading configured external secret store backends…
+      </p>
+    );
+  }
+
+  if (configuredBackends.length > 0) {
+    return (
+      <p id={id} className="mt-1 text-[11px] text-slate-500">
+        Configured backends:{' '}
+        <span className="font-medium text-slate-700">
+          {configuredBackends.map((b) => b.label || formatSecretBackendLabel(b.backend)).join(', ')}
+        </span>
+      </p>
+    );
+  }
+
+  return (
+    <p id={id} className="mt-1 text-[11px] text-slate-500">
+      No external secret store backends are currently configured on this server.
+    </p>
+  );
+}
 
 export interface CreateSecretDialogProps {
   open: boolean;
@@ -96,6 +191,7 @@ export function CreateSecretDialog({
   const [storageMode, setStorageMode] = useState<'internal' | 'external'>('internal');
   const [externalBackend, setExternalBackend] =
     useState<SecretStorageBackend>('aws_secrets_manager');
+  const [externalBackendTouched, setExternalBackendTouched] = useState(false);
   const [externalRef, setExternalRef] = useState('');
   const [prevSyncKey, setPrevSyncKey] = useState<string>(
     `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`,
@@ -133,6 +229,7 @@ export function CreateSecretDialog({
       setPurpose(effectiveDefaultPurpose);
       setStorageMode('internal');
       setExternalBackend('aws_secrets_manager');
+      setExternalBackendTouched(false);
       setExternalRef('');
       setKekId('');
       setKekIdTouched(false);
@@ -153,6 +250,10 @@ export function CreateSecretDialog({
   }
 
   const displayedKekId = kekIdTouched ? kekId : activeKekId;
+  const selectedExternalBackend: SecretStorageBackend = externalBackendTouched
+    ? externalBackend
+    : (configuredExternalBackends[0]?.backend ?? externalBackend);
+  const configuredBackendSet = new Set(configuredExternalBackends.map((b) => b.backend));
   const isSubmitting = createKey.isPending || sealing;
   const selectedMeta = availablePurposes.find((p) => p.value === purpose);
   const isServerGenerated = selectedMeta?.serverGenerated ?? false;
@@ -278,7 +379,7 @@ export function CreateSecretDialog({
       const created = await createKey.mutateAsync({
         name: trimmedName,
         purpose,
-        storage_backend: isExternalMode ? externalBackend : 'internal_envelope',
+        storage_backend: isExternalMode ? selectedExternalBackend : 'internal_envelope',
         external_ref: isExternalMode ? trimmedExternalRef : null,
         kek_id: isExternalMode ? null : trimmedKek || null,
         ciphertext_hex: null,
@@ -333,7 +434,7 @@ export function CreateSecretDialog({
         noValidate: true,
         onSubmit: (e) => void handleSubmit(e),
         'aria-label': isExternalMode
-          ? 'Create external secret'
+          ? 'Create external secret store reference'
           : 'Create envelope-encrypted key or secret',
       }}
       bodyClassName="space-y-3.5 px-5 py-4"
@@ -420,7 +521,7 @@ export function CreateSecretDialog({
         >
           {availablePurposes.map((p) => (
             <option key={p.value} value={p.value}>
-              {p.createLabel}
+              {isExternalMode ? p.label : p.createLabel}
             </option>
           ))}
         </Select>
@@ -482,46 +583,51 @@ export function CreateSecretDialog({
 
       {isExternalMode ? (
         <div className="space-y-3">
-          <FormField
-            id="secret-external-provider"
-            label="Secret Manager Provider"
-            hint={
-              configuredExternalBackends.length > 0 ? (
-                <>
-                  Configured backends:{' '}
-                  <span className="font-medium text-slate-700">
-                    {configuredExternalBackends.map((b) => b.label).join(', ')}
-                  </span>
-                </>
-              ) : (
-                'No external secret store backends are currently configured on this server.'
-              )
-            }
-          >
-            {(controlProps) => (
-              <Select
-                {...controlProps}
-                value={externalBackend}
-                disabled={isSubmitting}
-                onChange={(e) => {
-                  setExternalBackend(e.target.value as SecretStorageBackend);
-                  setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
-              >
-                {EXTERNAL_SECRET_BACKENDS.map((b) => (
-                  <option key={b.value} value={b.value}>
-                    {b.label}
-                  </option>
-                ))}
-              </Select>
-            )}
-          </FormField>
+          <div>
+            <FormField
+              id="secret-external-provider"
+              label="Secret Manager Provider"
+              extraDescribedBy="secret-external-provider-hint"
+            >
+              {(controlProps) => (
+                <Select
+                  {...controlProps}
+                  value={selectedExternalBackend}
+                  disabled={isSubmitting}
+                  onChange={(e) => {
+                    setExternalBackendTouched(true);
+                    setExternalBackend(e.target.value as SecretStorageBackend);
+                    setFieldErrors((prev) => ({ ...prev, externalRef: undefined }));
+                  }}
+                  className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm"
+                >
+                  {EXTERNAL_SECRET_BACKENDS.map((b) => {
+                    const isUnconfigured =
+                      keyMetadata.isSuccess && !configuredBackendSet.has(b.value);
+                    return (
+                      <option key={b.value} value={b.value}>
+                        {isUnconfigured ? `${b.label} (not configured)` : b.label}
+                      </option>
+                    );
+                  })}
+                </Select>
+              )}
+            </FormField>
+            <ExternalBackendMetadataStatus
+              id="secret-external-provider-hint"
+              configuredBackends={configuredExternalBackends}
+              isLoading={keyMetadata.isLoading}
+              isError={keyMetadata.isError}
+              isFetching={keyMetadata.isFetching}
+              error={keyMetadata.error}
+              onRetry={() => void keyMetadata.refetch()}
+            />
+          </div>
 
           <ExternalSecretRefField
-            key={externalBackend}
+            key={`${selectedExternalBackend}:${purpose}`}
             id="secret-external-ref"
-            backend={externalBackend}
+            backend={selectedExternalBackend}
             value={externalRef}
             onChange={(nextValue) => {
               setExternalRef(nextValue);
