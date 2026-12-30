@@ -6,6 +6,8 @@ import type {
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
+  JsonColumnSchema,
+  JsonSchemaNode,
   LogicalTypeParam,
   NoiseMode,
   NoMatchFallback,
@@ -23,6 +25,7 @@ import type {
 
 export const MAX_LINK_GROUP_LEN = 64;
 export const MAX_EMAIL_DOMAIN_LEN = 253;
+export const MAX_PATH_RULES = 64;
 export const DEFAULT_FAKE_EMAIL_DOMAIN = 'synthetic.invalid';
 
 const LINK_GROUP_PATTERN = /^[A-Za-z0-9_-]+$/;
@@ -512,19 +515,60 @@ export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): Colum
   return LEAF_COLUMN_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
 }
 
+function sensitivityPriority(hint: string | null | undefined): number {
+  if (!hint) return 0;
+  if (hint === 'phi.direct' || hint === 'secret') return 3;
+  if (hint === 'pii' || hint === 'phi.quasi') return 2;
+  return 1;
+}
+
+/**
+ * Pick the highest-priority discovered leaf JSONPath for seeding a new `json_mask` rule.
+ *
+ * Prefers unassigned leaf paths, then higher sensitivity hints (`phi.direct`/`secret` >
+ * `phi.quasi`/`pii` > none), then higher row presence frequency, then lexicographic path order.
+ */
+export function pickPriorityDiscoveredJsonPath(
+  discoveredSchema: JsonColumnSchema | null | undefined,
+  existingPaths?: ReadonlySet<string>,
+): string | undefined {
+  if (!discoveredSchema || discoveredSchema.nodes.length === 0) return undefined;
+  const leafNodes = discoveredSchema.nodes.filter((n) => n.is_leaf && n.path !== '$');
+  if (leafNodes.length === 0) return undefined;
+
+  const unassigned = existingPaths
+    ? leafNodes.filter((n) => !existingPaths.has(n.path))
+    : leafNodes;
+  const candidates: readonly JsonSchemaNode[] = unassigned.length > 0 ? unassigned : leafNodes;
+
+  const sorted = [...candidates].sort((a, b) => {
+    const sensDiff =
+      sensitivityPriority(b.sensitivity_hint) - sensitivityPriority(a.sensitivity_hint);
+    if (sensDiff !== 0) return sensDiff;
+    const freqDiff = b.frequency - a.frequency;
+    if (Math.abs(freqDiff) > 1e-9) return freqDiff;
+    return a.path.localeCompare(b.path);
+  });
+  return sorted[0]?.path;
+}
+
 /**
  * Return a backend-compliant default path rule for `json_mask`, `xml_mask`, or `html_mask` given the
  * column's environment and classification (avoids `redact` on `lower-env` `secret` columns).
+ *
+ * When `discoveredSchema` is supplied for `json_mask` and no explicit `path` is passed, seeds the
+ * highest-priority discovered JSON path instead of the static `$.patient.ssn` fallback.
  */
 export function defaultPathRuleForAction(
   action: 'json_mask' | 'xml_mask' | 'html_mask',
   path?: string,
   context?: PolicyColumnContext,
+  discoveredSchema?: JsonColumnSchema | null,
 ): PathRuleParam {
   const resolvedPath =
     path ??
     (action === 'json_mask'
-      ? '$.patient.ssn'
+      ? (pickPriorityDiscoveredJsonPath(discoveredSchema) ?? '$.patient.ssn')
       : action === 'html_mask'
         ? '//span/@data-mrn'
         : '/record/patient/ssn');
@@ -545,8 +589,9 @@ export function defaultPathRuleForAction(
 export function defaultPathRulesForAction(
   action: 'json_mask' | 'xml_mask' | 'html_mask',
   context?: PolicyColumnContext,
+  discoveredSchema?: JsonColumnSchema | null,
 ): PathRuleParam[] {
-  return [defaultPathRuleForAction(action, undefined, context)];
+  return [defaultPathRuleForAction(action, undefined, context, discoveredSchema)];
 }
 
 /**

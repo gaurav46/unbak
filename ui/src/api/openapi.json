@@ -718,6 +718,12 @@
       },
       "CatalogResponse": {
         "properties": {
+          "json_schemas": {
+            "items": {
+              "$ref": "#/components/schemas/JsonColumnSchemaDto"
+            },
+            "type": "array"
+          },
           "snapshot": {
             "$ref": "#/components/schemas/SourceSnapshot"
           },
@@ -1736,6 +1742,12 @@
               "string",
               "null"
             ]
+          },
+          "json_schemas": {
+            "items": {
+              "$ref": "#/components/schemas/JsonColumnSchemaDto"
+            },
+            "type": "array"
           },
           "snapshot_key": {
             "type": "string"
@@ -4099,6 +4111,117 @@
           "redeemed",
           "revoked",
           "expired"
+        ],
+        "type": "string"
+      },
+      "JsonColumnSchemaDto": {
+        "properties": {
+          "column_name": {
+            "type": "string"
+          },
+          "nodes": {
+            "items": {
+              "$ref": "#/components/schemas/JsonSchemaNodeDto"
+            },
+            "type": "array"
+          },
+          "parse_error_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sample_documents": {
+            "items": {},
+            "type": "array"
+          },
+          "sampled_rows": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "table_ref": {
+            "type": "string"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "table_ref",
+          "column_name",
+          "sampled_rows",
+          "parse_error_rows",
+          "truncated",
+          "nodes"
+        ],
+        "type": "object"
+      },
+      "JsonSchemaNodeDto": {
+        "properties": {
+          "depth": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "frequency": {
+            "maximum": 1.0,
+            "minimum": 0.0,
+            "type": "number"
+          },
+          "is_leaf": {
+            "type": "boolean"
+          },
+          "key": {
+            "type": "string"
+          },
+          "masked_samples": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "parent_path": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "present_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sensitivity_hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "value_types": {
+            "items": {
+              "$ref": "#/components/schemas/JsonValueKind"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "path",
+          "key",
+          "depth",
+          "value_types",
+          "present_count",
+          "frequency",
+          "is_leaf"
+        ],
+        "type": "object"
+      },
+      "JsonValueKind": {
+        "enum": [
+          "object",
+          "array",
+          "string",
+          "number",
+          "boolean",
+          "null"
         ],
         "type": "string"
       },

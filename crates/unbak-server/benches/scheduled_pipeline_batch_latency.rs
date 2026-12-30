@@ -198,6 +198,7 @@ async fn bench_resolve_deferred_pipelines(pipeline_count: usize, iterations: usi
                     tables: Vec::new(),
                     suggestions: Vec::new(),
                     table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
                 },
             )
             .await

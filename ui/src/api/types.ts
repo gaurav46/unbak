@@ -47,6 +47,9 @@ export type DeleteSampleDatasetResponse = Schemas['DeleteSampleDatasetResponse']
 export type CatalogResponse = Schemas['CatalogResponse'];
 export type CatalogTable = Schemas['CatalogTableDto'];
 export type CatalogColumn = Schemas['CatalogColumnDto'];
+export type JsonValueKind = Schemas['JsonValueKind'];
+export type JsonSchemaNode = Schemas['JsonSchemaNodeDto'];
+export type JsonColumnSchema = Schemas['JsonColumnSchemaDto'];
 
 export type SchemaChangeKind = Schemas['SchemaChangeKind'];
 export type SchemaChangeSeverity = Schemas['SchemaChangeSeverity'];

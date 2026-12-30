@@ -39,6 +39,7 @@ import type {
   ColumnPreviewResult,
   CsvDefaultRuleParam,
   CsvIndexRuleParam,
+  JsonColumnSchema,
   NoMatchFallback,
   NullReferenceBehavior,
   ParseErrorFallback,
@@ -100,6 +101,7 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   NO_MATCH_FALLBACKS,
+  pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
   validateCsvDelimiter,
@@ -154,6 +156,7 @@ import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import { TemplateEditorSection } from './TemplateEditorSection';
+import { JsonDocumentViewModal } from './JsonDocumentViewModal';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 import type { TablePreviewStatus } from './useTablePreview';
@@ -220,6 +223,8 @@ export interface TransformPresetDrawerProps {
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
+  /** Optional worker-discovered JSON schema for this column (used for `json_mask` Document View & path seeding). */
+  jsonColumnSchema?: JsonColumnSchema | null;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -392,6 +397,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   allTables,
   catalogTables,
   virtualForeignKeys,
+  jsonColumnSchema = null,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -405,6 +411,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const openDocumentViewButtonRef = useRef<HTMLButtonElement | null>(null);
+  const [isDocumentViewOpen, setIsDocumentViewOpen] = useState(false);
   const addCsvRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -1662,9 +1670,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           ? defaultPathRulesForAction(
               effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
               columnContext,
+              effectiveRule.action === 'json_mask' ? jsonColumnSchema : undefined,
             )
           : [],
-    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext],
+    [isSemiStructured, pathRulesParam, effectiveRule.action, columnContext, jsonColumnSchema],
   );
   const [initialPathRulesState] = useState<{
     key: string;
@@ -1710,7 +1719,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (!isSemiStructured) return;
     const defaultPath =
       effectiveRule.action === 'json_mask'
-        ? '$.patient.name'
+        ? (pickPriorityDiscoveredJsonPath(
+            jsonColumnSchema,
+            new Set(currentPathRules.map((rule) => rule.path)),
+          ) ?? '$.patient.name')
         : effectiveRule.action === 'html_mask'
           ? '//span/@data-mrn'
           : '/record/patient/name';
@@ -1720,6 +1732,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
         defaultPath,
         columnContext,
+        effectiveRule.action === 'json_mask' ? jsonColumnSchema : undefined,
       ),
     ]);
   };
@@ -3182,18 +3195,32 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   {currentPathRules.length} {currentPathRules.length === 1 ? 'rule' : 'rules'}
                 </span>
               </div>
-              {editable && (
-                <OutlinedButton
-                  ref={addPathRuleButtonRef}
-                  type="button"
-                  data-testid="add-path-rule-button"
-                  onClick={handleAddPathRule}
-                  size="sm"
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  Add rule
-                </OutlinedButton>
-              )}
+              <div className="flex items-center gap-1.5">
+                {effectiveRule.action === 'json_mask' && (
+                  <OutlinedButton
+                    ref={openDocumentViewButtonRef}
+                    type="button"
+                    data-testid="open-document-view-button"
+                    onClick={() => setIsDocumentViewOpen(true)}
+                    size="sm"
+                  >
+                    <ArrowUpRight className="h-3.5 w-3.5" aria-hidden="true" />
+                    Document View
+                  </OutlinedButton>
+                )}
+                {editable && (
+                  <OutlinedButton
+                    ref={addPathRuleButtonRef}
+                    type="button"
+                    data-testid="add-path-rule-button"
+                    onClick={handleAddPathRule}
+                    size="sm"
+                  >
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                    Add rule
+                  </OutlinedButton>
+                )}
+              </div>
             </div>
             <p className="text-[11px] text-slate-500">
               Evaluated in order using{' '}
@@ -4171,6 +4198,30 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           No additional transform parameters for action{' '}
           <code className="font-mono font-semibold text-slate-800">{effectiveRule.action}</code>.
         </p>
+      )}
+      {isDocumentViewOpen && effectiveRule.action === 'json_mask' && (
+        <JsonDocumentViewModal
+          open={isDocumentViewOpen}
+          onClose={() => setIsDocumentViewOpen(false)}
+          returnFocusRef={openDocumentViewButtonRef}
+          tableRef={`${tableRule.schema_name}.${tableRule.table_name}`}
+          columnName={effectiveRule.column}
+          jsonSchema={jsonColumnSchema}
+          pathRules={currentPathRules}
+          environment={environment}
+          classification={effectiveRule.classification}
+          editable={editable}
+          maxKeepLast={maxKeepLast}
+          isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+          tokenizationKeys={tokenizationKeys}
+          canReadKeys={canReadKeys}
+          keysQueryStatus={keysQueryStatus}
+          draftSourceKey={`${columnIdentityKey}:json-doc`}
+          onApplyRules={(nextRules) => {
+            updateSemiStructuredParams(nextRules);
+            setIsDocumentViewOpen(false);
+          }}
+        />
       )}
     </>,
   );

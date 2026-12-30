@@ -121,6 +121,7 @@ async fn run_discovery(
                 tables,
                 suggestions: Vec::new(),
                 table_samples: Vec::new(),
+                json_schemas: Vec::new(),
             },
         )
         .await
