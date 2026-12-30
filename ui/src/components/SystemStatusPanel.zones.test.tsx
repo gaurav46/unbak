@@ -3,6 +3,7 @@ import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { API_BASE } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import { SystemStatusPanel } from './SystemStatusPanel';
@@ -25,7 +26,7 @@ describe('SystemStatusPanel worker zones', () => {
     const user = userEvent.setup();
     const now = Date.now();
     server.use(
-      http.get('/api/system/status', () =>
+      http.get(`${API_BASE}/system/status`, () =>
         HttpResponse.json({
           storage_mode: 'postgres',
           ephemeral: false,
@@ -35,7 +36,7 @@ describe('SystemStatusPanel worker zones', () => {
           last_worker_seen_at: new Date(now - 2_000).toISOString(),
         }),
       ),
-      http.get('/api/system/workers', () =>
+      http.get(`${API_BASE}/system/workers`, () =>
         HttpResponse.json([
           {
             worker_id: 'worker-prod-east-1',
@@ -128,7 +129,7 @@ describe('SystemStatusPanel worker zones', () => {
   it('includes --zone in the full offline remediation command when a worker zone is entered', async () => {
     const user = userEvent.setup();
     server.use(
-      http.get('/api/system/status', () =>
+      http.get(`${API_BASE}/system/status`, () =>
         HttpResponse.json({
           storage_mode: 'postgres',
           ephemeral: false,
@@ -138,7 +139,7 @@ describe('SystemStatusPanel worker zones', () => {
           last_worker_seen_at: null,
         }),
       ),
-      http.get('/api/system/workers', () => HttpResponse.json([])),
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
     );
 
     renderPanel();

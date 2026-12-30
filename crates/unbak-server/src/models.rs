@@ -6179,6 +6179,9 @@ pub struct PipelineExportConfig {
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional worker zone label restricting execution to workers serving this exact zone (`None` = unzoned default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_zone: Option<String>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,

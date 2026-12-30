@@ -530,6 +530,9 @@ async fn worker_heartbeats_record_zones_and_strict_zone_routing_isolates_all_que
     assert_eq!(p_us["kind"], "partition");
     assert_eq!(p_us["partition"]["run_id"], run["id"]);
 
+    // Verify pipeline export/import preserves, validates, and enforces worker_zone.
+    verify_pipeline_export_import_worker_zone(&app, &admin_tok, pipeline_id, snap.id).await;
+
     // Verify clearing worker_zone via PATCH sets it to null.
     let (st, patched_conn) = send_json(
         &app,
@@ -544,4 +547,108 @@ async fn worker_heartbeats_record_zones_and_strict_zone_routing_isolates_all_que
 
     // Sanity check Timestamp import is used if needed.
     let _ = Timestamp::now();
+}
+
+async fn verify_pipeline_export_import_worker_zone(
+    app: &Router,
+    admin_tok: &str,
+    pipeline_id: &str,
+    snapshot_id: Uuid,
+) {
+    let export_uri = format!("/api/pipelines/{pipeline_id}/export");
+    let (st, exported) = send_json(app, Method::GET, &export_uri, Some(admin_tok), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(exported["pipeline"]["worker_zone"], "us-east-vpc");
+
+    // Create-mode import preserves worker_zone and isolates runs from unzoned workers.
+    let create_req = json!({
+        "mode": "create",
+        "export": exported,
+        "overrides": { "name": "us-east-pipeline-imported" }
+    });
+    let (st, imported) = send_json(
+        app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(admin_tok),
+        Some(create_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "imported: {imported}");
+    assert_eq!(imported["worker_zone"], "us-east-vpc");
+    let imported_id = imported["id"].as_str().expect("imported pipeline id");
+
+    let run_uri = format!("/api/pipelines/{imported_id}/runs");
+    let run_req = json!({ "snapshot_id": snapshot_id, "partition_count": 1 });
+    let (st, imported_run) =
+        send_json(app, Method::POST, &run_uri, Some(admin_tok), Some(run_req)).await;
+    assert_eq!(st, StatusCode::CREATED);
+    assert_eq!(imported_run["worker_zone"], "us-east-vpc");
+
+    let lease_req = json!({ "worker_id": "worker-default-import" });
+    let (st, default_lease) = send_json(
+        app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(admin_tok),
+        Some(lease_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(default_lease["partition"].is_null());
+
+    // Invalid worker_zone in import bundle fails closed with 422.
+    let mut bad_export = exported.clone();
+    bad_export["pipeline"]["worker_zone"] = json!("INVALID ZONE!");
+    let bad_req = json!({
+        "mode": "create",
+        "export": bad_export,
+        "overrides": { "name": "bad-zone-import" }
+    });
+    let (st, _) = send_json(
+        app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(admin_tok),
+        Some(bad_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Update-mode import updates worker_zone on an idle pipeline.
+    let mut eu_export = exported;
+    eu_export["pipeline"]["worker_zone"] = json!("EU-Central");
+    let eu_create = json!({
+        "mode": "create",
+        "export": eu_export,
+        "overrides": { "name": "eu-central-pipeline-imported" }
+    });
+    let (st, idle) = send_json(
+        app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(admin_tok),
+        Some(eu_create),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "idle: {idle}");
+    assert_eq!(idle["worker_zone"], "eu-central");
+
+    eu_export["pipeline"]["worker_zone"] = json!("us-west-vpc");
+    let update_req = json!({
+        "mode": "update",
+        "target_pipeline_id": idle["id"].as_str().expect("idle pipeline id"),
+        "export": eu_export,
+        "overrides": { "name": "eu-central-pipeline-imported" }
+    });
+    let (st, updated) = send_json(
+        app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(admin_tok),
+        Some(update_req),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updated: {updated}");
+    assert_eq!(updated["worker_zone"], "us-west-vpc");
 }

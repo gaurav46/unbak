@@ -24632,6 +24632,7 @@ impl MetadataStore for InMemoryStore {
                 run_timeout_secs: pipeline.run_timeout_secs,
                 partition_timeout_secs: pipeline.partition_timeout_secs,
                 memory_limit_bytes: pipeline.memory_limit_bytes,
+                worker_zone: pipeline.worker_zone.clone(),
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
@@ -24742,6 +24743,8 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.memory_limit_bytes),
             None,
         )?;
+        let next_worker_zone = normalize_optional_worker_zone(cfg.worker_zone.as_deref())
+            .map_err(ServerError::Validation)?;
         let now = Timestamp::now();
         let activate_schedule = req.activate_schedule;
         let cfg_schedules = cfg.schedules;
@@ -24834,6 +24837,7 @@ impl MetadataStore for InMemoryStore {
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
         let resolved_schedules_ref = &resolved_schedules;
+        let next_worker_zone_ref = &next_worker_zone;
 
         let max_audit_events = match import_mode {
             PipelineImportMode::Create => {
@@ -25089,7 +25093,7 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
-                                    worker_zone: prev.worker_zone.clone(),
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
@@ -25152,7 +25156,7 @@ impl MetadataStore for InMemoryStore {
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
-                                    worker_zone: None,
+                                    worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
                                     destination_namespace_format: naming.namespace_format,
                                     destination_table_prefix: naming.table_prefix,
