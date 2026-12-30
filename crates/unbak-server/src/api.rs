@@ -1,11 +1,13 @@
 //! Axum HTTP router and granular permission-enforced RBAC + Post-Quantum Cryptography handlers
 //! for `unbak-server`.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State};
 use axum::http::request::Parts;
@@ -47,10 +49,11 @@ use crate::models::{
     ComplianceReport, ConfirmPasswordResetRequest, ConfirmPasswordResetResponse, Connection,
     ConnectionOverview, ConnectionTestResponse, CreateApiTokenRequest, CreateApiTokenResponse,
     CreateClassificationRulePackRequest, CreateConnectionRequest, CreateNotificationChannelRequest,
-    CreatePipelineRequest, CreatePipelineTagRequest, CreatePolicyRequest,
-    CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest, CreateSinkRequest,
-    CreateTransformPresetRequest, CreateUserInvitationRequest, CreateUserInvitationResponse,
-    CreateUserRequest, DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
+    CreateOAuthApplicationRequest, CreateOAuthApplicationResponse, CreatePipelineRequest,
+    CreatePipelineTagRequest, CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest,
+    CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    CreateUserInvitationRequest, CreateUserInvitationResponse, CreateUserRequest,
+    DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteNotificationChannelResponse, DeletePipelineResponse,
     DeletePipelineTagResponse, DeleteRoleResponse, DeleteSampleDatasetResponse,
     DeleteSecretResponse, DeleteSinkResponse, DeleteTransformPresetResponse, DeleteUserResponse,
@@ -62,12 +65,33 @@ use crate::models::{
     LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
     LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest, LoginResponse,
     LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel, NotificationDelivery,
-    OidcAdminConfigResponse, OidcExchangeRequest, OidcStatusResponse, PIPELINE_EXPORT_VERSION,
-    PartitionStatus, PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline,
-    PipelineExport, PipelineFailureAlert, PipelineHealthStatus, PipelineImportMode,
-    PipelineScheduleStatus, PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory,
-    PipelineTimelineResponse, Policy, PolicyDecisionResponse, PolicyExport,
-    PolicyInheritanceStatusResponse, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
+    OAuthApplicationSummary,
+    OAuthTokenRequest,
+    OidcAdminConfigResponse,
+    OidcExchangeRequest,
+    OidcStatusResponse,
+    PIPELINE_EXPORT_VERSION,
+    PartitionStatus,
+    PasswordResetStatusResponse,
+    Permission,
+    PermissionInfo,
+    Pipeline,
+    PipelineExport,
+    PipelineFailureAlert,
+    PipelineHealthStatus,
+    PipelineImportMode,
+    PipelineScheduleStatus,
+    PipelineSyncSummaryResponse,
+    PipelineTag,
+    PipelineTimelineCategory,
+    PipelineTimelineResponse,
+    Policy,
+    PolicyDecisionResponse,
+    PolicyExport,
+    PolicyInheritanceStatusResponse,
+    PolicyVersion,
+    PolicyVersionState,
+    PolicyVersionSummary,
     PqcChallengeResponse, PqcEncryptedEnvelope, PqcPublicKeysResponse,
     PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
     ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
@@ -76,30 +100,77 @@ use crate::models::{
     ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
     ResetPasswordRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogMode, RunPartition, RunStatus, RuntimeEnvironmentSettingCategory,
-    RuntimeEnvironmentSettingEntry, RuntimeEnvironmentSettingOverride,
-    RuntimeEnvironmentSettingReloadMode, RuntimeEnvironmentSettingSource,
-    RuntimeEnvironmentSettingValueType, RuntimeEnvironmentSettings,
-    RuntimeEnvironmentSettingsResponse, RuntimeEnvironmentStartupConfig, SchemaChange,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SetTableWatermarkRequest, SignupRequest, SignupStatusResponse,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, SyncPolicyWithParentRequest, SyncPolicyWithParentResponse,
-    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    RevokeOAuthApplicationResponse,
+    RevokeSessionResponse,
+    RevokeSessionsResponse,
+    RevokeUserInvitationResponse,
+    RoleRecord,
+    RotateOAuthApplicationSecretRequest,
+    RotateOAuthApplicationSecretResponse,
+    RotatePqcKeysRequest,
+    RotateSecretRequest,
+    Run,
+    RunListResponse,
+    RunLogEntry,
+    RunLogLevel,
+    RunLogMode,
+    RunPartition,
+    RunStatus,
+    RuntimeEnvironmentSettingCategory,
+    RuntimeEnvironmentSettingEntry,
+    RuntimeEnvironmentSettingOverride,
+    RuntimeEnvironmentSettingReloadMode,
+    RuntimeEnvironmentSettingSource,
+    RuntimeEnvironmentSettingValueType,
+    RuntimeEnvironmentSettings,
+    RuntimeEnvironmentSettingsResponse,
+    RuntimeEnvironmentStartupConfig,
+    SchemaChange,
+    SchemaChangeSeverity,
+    SchemaChangeStatus,
+    SchemaChangesSummary,
+    SecretRef,
+    SeedSampleDatasetResponse,
+    SetTableWatermarkRequest,
+    SignupRequest,
+    SignupStatusResponse,
+    SinkPolicyTablesEntry,
+    SinkRecord,
+    SourceSnapshot,
+    StartPostJobRequest,
+    StartRunRequest,
+    SuggestionStatus,
+    SyncPolicyWithParentRequest,
+    SyncPolicyWithParentResponse,
+    SystemStatusResponse,
+    TableWatermark,
+    TableWatermarkListResponse,
+    TestConnectionRequest,
+    TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse,
+    TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle,
+    TransformPresetRecord,
+    TransformPresetUsage,
+    UnmaskSampleRequest,
+    UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest,
+    UpdateNotificationChannelRequest,
+    UpdateOAuthApplicationRequest,
+    UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateRuntimeEnvironmentSettingRequest, UpdateSecretRequest, UpdateSinkRequest,
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
     UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
+    WorkspaceSignupSettings,
+    WorkspaceSmtpSettings,
+    normalize_optional_worker_zone,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -131,6 +202,241 @@ use crate::store::{
 
 const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
+const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
+const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
+const MAX_TRACKED_OAUTH_RATE_LIMIT_BUCKETS: usize = 4096;
+const OAUTH_UNAUTH_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const OAUTH_UNAUTH_AUDIT_MAX_PER_KEY: u32 = 3;
+const OAUTH_UNAUTH_AUDIT_MAX_GLOBAL: u32 = 20;
+const MAX_TRACKED_OAUTH_AUDIT_KEYS: usize = 1024;
+
+#[derive(Debug, Default)]
+struct OAuthRateLimitBuckets {
+    peer_buckets: HashMap<String, (Instant, u32)>,
+    client_peer_buckets: HashMap<(String, String), (Instant, u32)>,
+}
+
+fn evict_expired_or_oldest<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, (Instant, u32)>,
+    key: &K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) {
+    if map.len() >= max_entries && !map.contains_key(key) {
+        map.retain(|_, (started, _)| now.duration_since(*started) < window);
+        if map.len() >= max_entries
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (started, _))| *started)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+    }
+}
+
+fn bucket_would_allow<K: Eq + std::hash::Hash>(
+    map: &HashMap<K, (Instant, u32)>,
+    key: &K,
+    now: Instant,
+    window: Duration,
+    max_requests: u32,
+) -> bool {
+    match map.get(key) {
+        None => true,
+        Some((started, count)) => now.duration_since(*started) >= window || *count < max_requests,
+    }
+}
+
+fn record_bucket<K: Eq + std::hash::Hash + Clone>(
+    map: &mut HashMap<K, (Instant, u32)>,
+    key: K,
+    now: Instant,
+    window: Duration,
+    max_entries: usize,
+) {
+    evict_expired_or_oldest(map, &key, now, window, max_entries);
+    let entry = map.entry(key).or_insert((now, 0));
+    if now.duration_since(entry.0) >= window {
+        *entry = (now, 1);
+    } else {
+        entry.1 = entry.1.saturating_add(1);
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OAuthClientRateLimiter {
+    max_requests_per_client_peer: u32,
+    max_requests_per_peer: u32,
+    window: Duration,
+    max_entries: usize,
+    buckets: Arc<StdMutex<OAuthRateLimitBuckets>>,
+}
+
+impl OAuthClientRateLimiter {
+    fn new(max_requests: u32, window: Duration) -> Self {
+        let per_client_peer = max_requests.max(1);
+        let per_peer = per_client_peer.saturating_mul(2);
+        Self {
+            max_requests_per_client_peer: per_client_peer,
+            max_requests_per_peer: per_peer,
+            window: if window.is_zero() {
+                Duration::from_secs(1)
+            } else {
+                window
+            },
+            max_entries: MAX_TRACKED_OAUTH_RATE_LIMIT_BUCKETS,
+            buckets: Arc::new(StdMutex::new(OAuthRateLimitBuckets::default())),
+        }
+    }
+
+    fn check_and_record(&self, peer_key: &str, client_key: &str) -> bool {
+        let now = Instant::now();
+        // Fail closed if the mutex was ever poisoned rather than disabling rate limiting.
+        let Ok(mut guard) = self.buckets.lock() else {
+            return false;
+        };
+        let peer_owned = peer_key.to_owned();
+        let composite_key = (peer_owned.clone(), client_key.to_owned());
+
+        if !bucket_would_allow(
+            &guard.peer_buckets,
+            &peer_owned,
+            now,
+            self.window,
+            self.max_requests_per_peer,
+        ) || !bucket_would_allow(
+            &guard.client_peer_buckets,
+            &composite_key,
+            now,
+            self.window,
+            self.max_requests_per_client_peer,
+        ) {
+            return false;
+        }
+
+        record_bucket(
+            &mut guard.peer_buckets,
+            peer_owned,
+            now,
+            self.window,
+            self.max_entries,
+        );
+        record_bucket(
+            &mut guard.client_peer_buckets,
+            composite_key,
+            now,
+            self.window,
+            self.max_entries,
+        );
+        true
+    }
+}
+
+#[derive(Debug)]
+struct OAuthAuditCapState {
+    global_window_start: Instant,
+    global_emitted: u32,
+    global_suppressed: u64,
+    per_key: HashMap<(String, &'static str), (Instant, u32, u64)>,
+}
+
+impl Default for OAuthAuditCapState {
+    fn default() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_emitted: 0,
+            global_suppressed: 0,
+            per_key: HashMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct OAuthUnauthAuditCap {
+    window: Duration,
+    max_per_key: u32,
+    max_global: u32,
+    state: Arc<StdMutex<OAuthAuditCapState>>,
+}
+
+impl OAuthUnauthAuditCap {
+    fn new() -> Self {
+        Self {
+            window: OAUTH_UNAUTH_AUDIT_WINDOW,
+            max_per_key: OAUTH_UNAUTH_AUDIT_MAX_PER_KEY,
+            max_global: OAUTH_UNAUTH_AUDIT_MAX_GLOBAL,
+            state: Arc::new(StdMutex::new(OAuthAuditCapState::default())),
+        }
+    }
+
+    /// Returns `Some(suppressed_prior)` when a signed audit event should be emitted, or `None`
+    /// when the unauthenticated error audit budget is exhausted and the event should be aggregated.
+    fn try_claim_audit_slot(&self, peer_key: &str, reason: &'static str) -> Option<u64> {
+        let now = Instant::now();
+        let Ok(mut guard) = self.state.lock() else {
+            return None;
+        };
+        if now.duration_since(guard.global_window_start) >= self.window {
+            guard.global_window_start = now;
+            guard.global_emitted = 0;
+        }
+        let map_key = (peer_key.to_owned(), reason);
+        if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
+            && !guard.per_key.contains_key(&map_key)
+        {
+            let mut folded_suppressed = 0u64;
+            guard.per_key.retain(|_, (started, _, suppressed)| {
+                if now.duration_since(*started) < self.window {
+                    true
+                } else {
+                    folded_suppressed = folded_suppressed.saturating_add(*suppressed);
+                    false
+                }
+            });
+            guard.global_suppressed = guard.global_suppressed.saturating_add(folded_suppressed);
+            if guard.per_key.len() >= MAX_TRACKED_OAUTH_AUDIT_KEYS
+                && let Some(oldest) = guard
+                    .per_key
+                    .iter()
+                    .min_by_key(|(_, (started, _, _))| *started)
+                    .map(|(k, _)| k.clone())
+                && let Some((_, _, suppressed)) = guard.per_key.remove(&oldest)
+            {
+                guard.global_suppressed = guard.global_suppressed.saturating_add(suppressed);
+            }
+        }
+        let global_available = guard.global_emitted < self.max_global;
+        let (emitted, suppressed_prior, suppressed_by_global) = {
+            let entry = guard.per_key.entry(map_key).or_insert((now, 0, 0));
+            if now.duration_since(entry.0) >= self.window {
+                entry.0 = now;
+                entry.1 = 0;
+            }
+            if entry.1 < self.max_per_key && global_available {
+                entry.1 = entry.1.saturating_add(1);
+                let prior = std::mem::take(&mut entry.2);
+                (true, prior, false)
+            } else if entry.1 >= self.max_per_key {
+                entry.2 = entry.2.saturating_add(1);
+                (false, 0, false)
+            } else {
+                (false, 0, true)
+            }
+        };
+        if emitted {
+            guard.global_emitted = guard.global_emitted.saturating_add(1);
+            let global_prior = std::mem::take(&mut guard.global_suppressed);
+            Some(suppressed_prior.saturating_add(global_prior))
+        } else {
+            if suppressed_by_global {
+                guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+            }
+            None
+        }
+    }
+}
 
 /// Maximum request body size accepted by `POST /api/auth/login` (16 KiB).
 ///
@@ -228,6 +534,8 @@ pub struct AppState {
     pub request_timeout: Duration,
     /// Per-instance Argon2id concurrency limiter for authenticated password hashing.
     pub argon2_limiter: Argon2Limiter,
+    oauth_token_rate_limiter: OAuthClientRateLimiter,
+    oauth_unauth_audit_cap: OAuthUnauthAuditCap,
     signup_semaphore: Arc<Semaphore>,
     /// Network SSRF policy enforced by connection/sink test probes.
     pub probe_policy: ProbePolicy,
@@ -284,6 +592,11 @@ impl AppState {
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
+            oauth_token_rate_limiter: OAuthClientRateLimiter::new(
+                DEFAULT_OAUTH_TOKEN_RATE_LIMIT_MAX_REQUESTS,
+                DEFAULT_OAUTH_TOKEN_RATE_LIMIT_WINDOW,
+            ),
+            oauth_unauth_audit_cap: OAuthUnauthAuditCap::new(),
             signup_semaphore: Arc::new(Semaphore::new(login_concurrency_limit)),
             probe_policy: ProbePolicy::strict(),
             notification_config: NotificationDispatcherConfig::production(ProbePolicy::strict()),
@@ -557,6 +870,13 @@ impl AppState {
         self
     }
 
+    /// Override the per-client rate limit enforced on `POST /api/auth/oauth/token`.
+    #[must_use]
+    pub fn with_oauth_token_rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
+        self.oauth_token_rate_limiter = OAuthClientRateLimiter::new(max_requests, window);
+        self
+    }
+
     /// Replace the default [`EventHub`] with a custom-configured hub (for example to attach a
     /// graceful-shutdown [`tokio_util::sync::CancellationToken`] or custom connection limits).
     #[must_use]
@@ -757,6 +1077,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/auth/password-reset/{token}/confirm",
             post(confirm_password_reset),
         )
+        .route("/api/auth/oauth/token", post(oauth_token_exchange))
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -770,6 +1091,18 @@ pub fn build_router(mut state: AppState) -> Router {
             get(list_api_tokens).post(create_api_token),
         )
         .route("/api/auth/tokens/{id}", delete(revoke_api_token))
+        .route(
+            "/api/auth/applications",
+            get(list_oauth_applications).post(create_oauth_application),
+        )
+        .route(
+            "/api/auth/applications/{id}",
+            patch(update_oauth_application).delete(revoke_oauth_application),
+        )
+        .route(
+            "/api/auth/applications/{id}/rotate-secret",
+            post(rotate_oauth_application_secret),
+        )
         .layer(DefaultBodyLimit::max(LOGIN_MAX_BODY_BYTES))
         .layer(RequestBodyLimitLayer::new(LOGIN_MAX_BODY_BYTES))
         .layer(TimeoutLayer::with_status_code(
@@ -2594,6 +2927,244 @@ async fn revoke_api_token(
         EventSeverity::Warning,
     );
     Ok(Json(revoked))
+}
+
+async fn list_oauth_applications(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<Vec<OAuthApplicationSummary>>> {
+    user.require_interactive_session()?;
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.list_oauth_applications().await?))
+}
+
+async fn create_oauth_application(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateOAuthApplicationRequest>,
+) -> Result<(StatusCode, Json<CreateOAuthApplicationResponse>)> {
+    user.require_interactive_session()?;
+    user.require_permission(Permission::UsersManage)?;
+    let created = state.store.create_oauth_application(&user, req).await?;
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn update_oauth_application(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(app_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateOAuthApplicationRequest>,
+) -> Result<Json<OAuthApplicationSummary>> {
+    user.require_interactive_session()?;
+    user.require_permission(Permission::UsersManage)?;
+    let updated = state
+        .store
+        .update_oauth_application(&user, app_id, req)
+        .await?;
+    Ok(Json(updated))
+}
+
+async fn rotate_oauth_application_secret(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(app_id): ApiPath<Uuid>,
+    OptionalApiJson(req): OptionalApiJson<RotateOAuthApplicationSecretRequest>,
+) -> Result<Json<RotateOAuthApplicationSecretResponse>> {
+    user.require_interactive_session()?;
+    user.require_permission(Permission::UsersManage)?;
+    let rotated = state
+        .store
+        .rotate_oauth_application_secret(&user, app_id, req)
+        .await?;
+    Ok(Json(rotated))
+}
+
+async fn revoke_oauth_application(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(app_id): ApiPath<Uuid>,
+) -> Result<Json<RevokeOAuthApplicationResponse>> {
+    user.require_interactive_session()?;
+    user.require_permission(Permission::UsersManage)?;
+    let revoked = state.store.revoke_oauth_application(&user, app_id).await?;
+    Ok(Json(revoked))
+}
+
+/// Extractor for `POST /api/auth/oauth/token` accepting RFC 6749
+/// `application/x-www-form-urlencoded` or `application/json` payloads with sanitized errors.
+struct OAuthTokenPayload(OAuthTokenRequest);
+
+impl<S: Send + Sync> axum::extract::FromRequest<S> for OAuthTokenPayload {
+    type Rejection = Response;
+
+    async fn from_request(
+        mut req: axum::extract::Request,
+        state: &S,
+    ) -> std::result::Result<Self, Self::Rejection> {
+        let content_type = req
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if content_type.starts_with("application/x-www-form-urlencoded") {
+            let body = Bytes::from_request(req, state).await.map_err(|_| {
+                ServerError::Validation("failed to read OAuth2 form request body".to_owned())
+                    .into_response()
+            })?;
+            if body.len() > LOGIN_MAX_BODY_BYTES {
+                return Err(ServerError::Validation(
+                    "OAuth2 token request body exceeds maximum allowed size".to_owned(),
+                )
+                .into_response());
+            }
+            let raw = std::str::from_utf8(&body).map_err(|_| {
+                ServerError::Validation("form body must be valid UTF-8".to_owned()).into_response()
+            })?;
+            let mut url = reqwest::Url::parse("https://placeholder.invalid").map_err(|_| {
+                ServerError::Internal("failed to initialize form parser".to_owned()).into_response()
+            })?;
+            url.set_query(Some(raw));
+            let mut grant_type = None;
+            let mut client_id = None;
+            let mut client_secret = None;
+            let mut scope = None;
+            for (k, v) in url.query_pairs() {
+                match k.as_ref() {
+                    "grant_type" => grant_type = Some(v.into_owned()),
+                    "client_id" => client_id = Some(v.into_owned()),
+                    "client_secret" => client_secret = Some(v.into_owned()),
+                    "scope" => scope = Some(v.into_owned()),
+                    _ => {}
+                }
+            }
+            Ok(Self(OAuthTokenRequest {
+                grant_type: grant_type.unwrap_or_default(),
+                client_id: client_id.unwrap_or_default(),
+                client_secret: client_secret.unwrap_or_default(),
+                scope,
+            }))
+        } else if content_type.is_empty() || content_type.starts_with("application/json") {
+            if content_type.is_empty() {
+                req.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("application/json"),
+                );
+            }
+            let ApiJson(parsed) = ApiJson::<OAuthTokenRequest>::from_request(req, state).await?;
+            Ok(Self(parsed))
+        } else {
+            Err(ServerError::Validation(
+                "Content-Type must be application/x-www-form-urlencoded or application/json"
+                    .to_owned(),
+            )
+            .into_response())
+        }
+    }
+}
+
+async fn oauth_token_exchange(
+    State(state): State<AppState>,
+    OptionalConnectInfo(connect_info): OptionalConnectInfo,
+    OAuthTokenPayload(req): OAuthTokenPayload,
+) -> Result<Response> {
+    let peer_key = connect_info.map_or_else(|| "unknown-peer".to_owned(), |a| a.ip().to_string());
+    let client_id = req.client_id.trim();
+    let client_key = if client_id.is_empty() {
+        "anonymous".to_owned()
+    } else {
+        client_id.chars().take(80).collect()
+    };
+    if !state
+        .oauth_token_rate_limiter
+        .check_and_record(&peer_key, &client_key)
+    {
+        return Err(ServerError::TooManyRequests(
+            "OAuth2 token exchange rate limit exceeded; retry shortly".to_owned(),
+        ));
+    }
+    if req.grant_type.trim() != "client_credentials" {
+        if let Some(suppressed_prior) = state
+            .oauth_unauth_audit_cap
+            .try_claim_audit_slot(&peer_key, "unsupported_grant_type")
+        {
+            let _ = state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: None,
+                    actor_role: "anonymous".to_owned(),
+                    action: "auth.oauth.token_failed".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: client_key.clone(),
+                    metadata: json!({
+                        "client_id": client_key,
+                        "reason": "unsupported_grant_type",
+                        "suppressed_prior": suppressed_prior,
+                    }),
+                    status: crate::models::AuditStatus::Failed,
+                    error_message: Some("unsupported_grant_type".to_owned()),
+                })
+                .await;
+        } else {
+            tracing::warn!(
+                peer = %peer_key,
+                reason = "unsupported_grant_type",
+                "suppressed repeated unauthenticated OAuth2 token failure audit entry"
+            );
+        }
+        return Err(ServerError::Validation(
+            "unsupported_grant_type: grant_type must be `client_credentials`".to_owned(),
+        ));
+    }
+    if client_id.is_empty() || req.client_secret.is_empty() {
+        if let Some(suppressed_prior) = state
+            .oauth_unauth_audit_cap
+            .try_claim_audit_slot(&peer_key, "missing_credentials")
+        {
+            let _ = state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: None,
+                    actor_role: "anonymous".to_owned(),
+                    action: "auth.oauth.token_failed".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: client_key.clone(),
+                    metadata: json!({
+                        "client_id": client_key,
+                        "reason": "missing_credentials",
+                        "suppressed_prior": suppressed_prior,
+                    }),
+                    status: crate::models::AuditStatus::Failed,
+                    error_message: Some("missing_credentials".to_owned()),
+                })
+                .await;
+        } else {
+            tracing::warn!(
+                peer = %peer_key,
+                reason = "missing_credentials",
+                "suppressed repeated unauthenticated OAuth2 token failure audit entry"
+            );
+        }
+        return Err(ServerError::Unauthorized(
+            "client_id and client_secret are required".to_owned(),
+        ));
+    }
+
+    let token_response = state
+        .store
+        .exchange_oauth_client_credentials(
+            client_id,
+            secret_string(req.client_secret),
+            req.scope.as_deref(),
+        )
+        .await?;
+
+    let mut resp = Json(token_response).into_response();
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp.headers_mut()
+        .insert(header::PRAGMA, HeaderValue::from_static("no-cache"));
+    Ok(resp)
 }
 
 async fn change_password(
@@ -10976,5 +11547,45 @@ mod draft_probe_mtls_binding_tests {
         assert!(truncated, "expected byte cap truncation");
         assert!(emitted >= 1 && emitted < rows.len());
         assert!(csv.contains("'+SUM(1,2)"));
+    }
+
+    #[test]
+    fn oauth_unauth_audit_cap_counts_suppressed_prior_without_double_counting() {
+        use crate::api::{OAuthAuditCapState, OAuthUnauthAuditCap, StdMutex};
+        use std::time::Instant;
+
+        let cap = OAuthUnauthAuditCap {
+            window: Duration::from_mins(1),
+            max_per_key: 2,
+            max_global: 3,
+            state: Arc::new(StdMutex::new(OAuthAuditCapState::default())),
+        };
+        // Key A emits 2 times (hits per-key cap of 2).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(0));
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(0));
+        // Key A suppressed 2 times by per-key cap (not global cap).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), None);
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), None);
+
+        // Key B emits 1 time (hits global cap of 3); must NOT see Key A's per-key suppressions.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.2", "bad_grant"), Some(0));
+        // Key C suppressed 2 times by global cap.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), None);
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), None);
+
+        // Advance both global and per-key windows past expiry so next emits drain suppressed counts.
+        {
+            let mut guard = cap.state.lock().expect("lock");
+            let expired = Instant::now() - Duration::from_secs(61);
+            guard.global_window_start = expired;
+            for (started, _, _) in guard.per_key.values_mut() {
+                *started = expired;
+            }
+        }
+
+        // Key A emits: drains its 2 per-key suppressions + 2 global suppressions = 4 (exact total, not 6 or 8).
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(4));
+        // Key C emits: 0 remaining suppressions.
+        assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), Some(0));
     }
 }

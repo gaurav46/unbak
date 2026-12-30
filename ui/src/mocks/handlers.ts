@@ -60,6 +60,7 @@ import type {
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
+  CreateOAuthApplicationRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
   CreatePolicyRequest,
@@ -188,6 +189,9 @@ import type {
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
   UpdatePipelineTagRequest,
+  RotateOAuthApplicationSecretRequest,
+  UpdateOAuthApplicationRequest,
+  OAuthApplicationSummary,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateRuntimeEnvironmentSettingRequest,
@@ -230,6 +234,7 @@ import {
   getLowerEnvForbiddenActions,
   isLowerEnvActionForbiddenWithParams,
   hasFullAdminPermissions,
+  type MockOAuthApplication,
   MOCK_ID_KIND,
   nextAuditId,
   nextMockId,
@@ -3945,6 +3950,295 @@ export const handlers: HttpHandler[] = [
       id: existing.id,
       name: existing.name,
       revoked_at: existing.revoked_at,
+      status: 'revoked' as const,
+    };
+  }),
+  route('get', '/auth/applications', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    const nowMs = Date.now();
+    return [...state.oauthApplications]
+      .sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.localeCompare(a.id),
+      )
+      .map((app): OAuthApplicationSummary => {
+        const prevExpires =
+          app.previous_secret_expires_at && Date.parse(app.previous_secret_expires_at) > nowMs
+            ? app.previous_secret_expires_at
+            : null;
+        return {
+          id: app.id,
+          name: app.name,
+          description: app.description,
+          client_id: app.client_id,
+          scopes: [...app.scopes],
+          token_ttl_minutes: app.token_ttl_minutes,
+          status: app.revoked_at ? 'revoked' : 'active',
+          created_by: app.created_by,
+          created_by_username: app.created_by_username,
+          created_at: app.created_at,
+          updated_at: app.updated_at,
+          last_used_at: app.last_used_at,
+          revoked_at: app.revoked_at,
+          previous_secret_expires_at: prevExpires,
+        };
+      });
+  }),
+  route(
+    'post',
+    '/auth/applications',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateOAuthApplicationRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) throw validation('application name must be non-empty');
+      if (name.length > 80) throw validation('application name must be at most 80 characters');
+      const description = body.description?.trim() ?? '';
+      if (description.length > 240) {
+        throw validation('application description must be at most 240 characters');
+      }
+      const scopes = Array.from(new Set(body.scopes ?? []));
+      if (scopes.length === 0) {
+        throw validation('application must request at least one permission scope');
+      }
+      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
+        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      }
+      const ttl = body.token_ttl_minutes ?? 15;
+      if (ttl < 5 || ttl > 60) {
+        throw validation('token_ttl_minutes must be between 5 and 60 minutes');
+      }
+      if (
+        state.oauthApplications.some(
+          (a) => !a.revoked_at && a.name.toLowerCase() === name.toLowerCase(),
+        )
+      ) {
+        throw conflict(`an active OAuth2 application named \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const clientId = `unbak_app_${id.replace(/-/g, '').slice(0, 12)}`;
+      const clientSecret = `unbak_sec_${crypto.randomUUID().replace(/-/g, '')}`;
+      const record: MockOAuthApplication = {
+        id,
+        name,
+        description,
+        client_id: clientId,
+        client_secret: clientSecret,
+        previous_client_secret: null,
+        previous_secret_expires_at: null,
+        scopes,
+        token_ttl_minutes: ttl,
+        created_by: caller.id,
+        created_by_username: caller.username,
+        created_at: now,
+        updated_at: now,
+        last_used_at: null,
+        revoked_at: null,
+      };
+      state.oauthApplications.unshift(record);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.application.create',
+        resource_kind: 'oauth_application',
+        resource_id: record.id,
+        metadata: {
+          application_id: record.id,
+          name: record.name,
+          client_id: record.client_id,
+          scopes: record.scopes,
+          token_ttl_minutes: record.token_ttl_minutes,
+        },
+      });
+      return {
+        application: {
+          id: record.id,
+          name: record.name,
+          description: record.description,
+          client_id: record.client_id,
+          scopes: [...record.scopes],
+          token_ttl_minutes: record.token_ttl_minutes,
+          status: 'active' as const,
+          created_by: record.created_by,
+          created_by_username: record.created_by_username,
+          created_at: record.created_at,
+          updated_at: record.updated_at,
+          last_used_at: record.last_used_at,
+          revoked_at: record.revoked_at,
+          previous_secret_expires_at: null,
+        },
+        client_id: record.client_id,
+        client_secret: clientSecret,
+      };
+    },
+    { status: 201 },
+  ),
+  route('patch', '/auth/applications/{id}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (app.revoked_at) throw conflict('cannot update a revoked OAuth2 application');
+    const body = await jsonBody<UpdateOAuthApplicationRequest>(request);
+    if (body.name !== undefined && body.name !== null) {
+      const name = body.name.trim();
+      if (!name) throw validation('application name must be non-empty');
+      if (name.length > 80) throw validation('application name must be at most 80 characters');
+      if (
+        state.oauthApplications.some(
+          (a) => a.id !== appId && !a.revoked_at && a.name.toLowerCase() === name.toLowerCase(),
+        )
+      ) {
+        throw conflict(`an active OAuth2 application named \`${name}\` already exists`);
+      }
+      app.name = name;
+    }
+    if (body.description !== undefined && body.description !== null) {
+      const desc = body.description.trim();
+      if (desc.length > 240) {
+        throw validation('application description must be at most 240 characters');
+      }
+      app.description = desc;
+    }
+    if (body.scopes !== undefined && body.scopes !== null) {
+      const scopes = Array.from(new Set(body.scopes));
+      if (scopes.length === 0) {
+        throw validation('application must request at least one permission scope');
+      }
+      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
+        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      }
+      app.scopes = scopes;
+    }
+    if (body.token_ttl_minutes !== undefined && body.token_ttl_minutes !== null) {
+      if (body.token_ttl_minutes < 5 || body.token_ttl_minutes > 60) {
+        throw validation('token_ttl_minutes must be between 5 and 60 minutes');
+      }
+      app.token_ttl_minutes = body.token_ttl_minutes;
+    }
+    app.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.application.update',
+      resource_kind: 'oauth_application',
+      resource_id: app.id,
+      metadata: {
+        application_id: app.id,
+        name: app.name,
+        client_id: app.client_id,
+        scopes: app.scopes,
+        token_ttl_minutes: app.token_ttl_minutes,
+      },
+    });
+    return {
+      id: app.id,
+      name: app.name,
+      description: app.description,
+      client_id: app.client_id,
+      scopes: [...app.scopes],
+      token_ttl_minutes: app.token_ttl_minutes,
+      status: 'active' as const,
+      created_by: app.created_by,
+      created_by_username: app.created_by_username,
+      created_at: app.created_at,
+      updated_at: app.updated_at,
+      last_used_at: app.last_used_at,
+      revoked_at: app.revoked_at,
+      previous_secret_expires_at: app.previous_secret_expires_at,
+    };
+  }),
+  route('post', '/auth/applications/{id}/rotate-secret', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (app.revoked_at) throw conflict('cannot rotate secret for a revoked OAuth2 application');
+    const body = await jsonBody<RotateOAuthApplicationSecretRequest>(request).catch(() => ({
+      overlap_minutes: 0,
+    }));
+    const overlapMinutes = body.overlap_minutes ?? 0;
+    if (overlapMinutes > 60) {
+      throw validation('overlap_minutes must be between 0 and 60 minutes');
+    }
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextSecret = `unbak_sec_${crypto.randomUUID().replace(/-/g, '')}`;
+    if (overlapMinutes > 0) {
+      app.previous_client_secret = app.client_secret;
+      app.previous_secret_expires_at = new Date(nowMs + overlapMinutes * 60_000).toISOString();
+    } else {
+      app.previous_client_secret = null;
+      app.previous_secret_expires_at = null;
+    }
+    app.client_secret = nextSecret;
+    app.updated_at = now;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.application.rotate_secret',
+      resource_kind: 'oauth_application',
+      resource_id: app.id,
+      metadata: {
+        application_id: app.id,
+        name: app.name,
+        client_id: app.client_id,
+        overlap_minutes: overlapMinutes,
+      },
+    });
+    return {
+      application: {
+        id: app.id,
+        name: app.name,
+        description: app.description,
+        client_id: app.client_id,
+        scopes: [...app.scopes],
+        token_ttl_minutes: app.token_ttl_minutes,
+        status: 'active' as const,
+        created_by: app.created_by,
+        created_by_username: app.created_by_username,
+        created_at: app.created_at,
+        updated_at: app.updated_at,
+        last_used_at: app.last_used_at,
+        revoked_at: app.revoked_at,
+        previous_secret_expires_at: app.previous_secret_expires_at,
+      },
+      client_id: app.client_id,
+      client_secret: nextSecret,
+      rotated_at: now,
+      previous_secret_expires_at: app.previous_secret_expires_at,
+    };
+  }),
+  route('delete', '/auth/applications/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (!app.revoked_at) {
+      const now = new Date().toISOString();
+      app.revoked_at = now;
+      app.updated_at = now;
+      app.previous_client_secret = null;
+      app.previous_secret_expires_at = null;
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.application.revoke',
+        resource_kind: 'oauth_application',
+        resource_id: app.id,
+        metadata: {
+          application_id: app.id,
+          name: app.name,
+          client_id: app.client_id,
+        },
+      });
+    }
+    return {
+      id: app.id,
+      name: app.name,
+      client_id: app.client_id,
+      revoked_at: app.revoked_at,
+      revoked_tokens: 0,
       status: 'revoked' as const,
     };
   }),

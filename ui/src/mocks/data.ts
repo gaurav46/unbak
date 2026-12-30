@@ -1429,6 +1429,24 @@ export function toPublicInvitation(inv: MockUserInvitation): UserInvitation {
   };
 }
 
+export interface MockOAuthApplication {
+  id: string;
+  name: string;
+  description: string;
+  client_id: string;
+  client_secret: string;
+  previous_client_secret: string | null;
+  previous_secret_expires_at: string | null;
+  scopes: Permission[];
+  token_ttl_minutes: number;
+  created_by: string;
+  created_by_username: string;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
 export interface MockState {
   users: MockUser[];
   invitations: MockUserInvitation[];
@@ -1437,6 +1455,7 @@ export interface MockState {
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
+  oauthApplications: MockOAuthApplication[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
@@ -3640,6 +3659,60 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const seededOAuthApplications: MockOAuthApplication[] = [
+    {
+      id: '9a000000-0000-4000-8000-000000000001',
+      name: 'github-actions-deploy',
+      description: 'CI/CD deployment workflow for automated dry-runs and pipeline execution',
+      client_id: 'unbak_app_9f4c2a1b8e7d',
+      client_secret: 'unbak_sec_mock_github_actions_0001',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['runs:execute', 'pipelines:dry_run'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 14).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 14).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 30).toISOString(),
+      revoked_at: null,
+    },
+    {
+      id: '9a000000-0000-4000-8000-000000000002',
+      name: 'airflow-nightly-sync',
+      description: 'Nightly orchestrator triggering approved de-identification runs',
+      client_id: 'unbak_app_3d7e1c4a9b2f',
+      client_secret: 'unbak_sec_mock_airflow_nightly_0002',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['runs:execute', 'catalog:read'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 5).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 60 * 4).toISOString(),
+      revoked_at: null,
+    },
+    {
+      id: '9a000000-0000-4000-8000-000000000003',
+      name: 'legacy-ci-runner',
+      description: 'Retired read-only catalog polling agent',
+      client_id: 'unbak_app_6a1b8e2c5f0d',
+      client_secret: 'unbak_sec_mock_legacy_ci_0003',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['catalog:read'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 60).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+      revoked_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -3652,6 +3725,7 @@ export function createInitialMockState(): MockState {
     tokens: initialTokens,
     sessions: new Map(),
     personalTokens: seededPersonalTokens,
+    oauthApplications: seededOAuthApplications,
     pqc: null,
     pqcInit: null,
     auditEntries: [],

@@ -115,7 +115,7 @@ export const NAV_SCREEN_META: readonly NavScreenMeta[] = [
     group: 'administration',
     label: 'Users & Access',
     shortLabel: 'Access',
-    description: 'Users, custom roles, and granular permissions',
+    description: 'Users, custom roles, and OAuth2 applications',
   },
   {
     id: 'alerts',

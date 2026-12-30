@@ -7,6 +7,7 @@ import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AccessTab } from '../lib/router';
+import { ApplicationsTab } from './user-management/ApplicationsTab';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { RolesTab } from './user-management/RolesTab';
 import { UsersTab } from './user-management/UsersTab';
@@ -44,6 +45,7 @@ export function UserManagementScreen({
     const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
+    if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
     return tabs;
   }, [canManageUsers, canManageRoles]);
 
@@ -132,6 +134,14 @@ export function UserManagementScreen({
                       onSelectRole={onSelectRole}
                       onRegisterDirtyGuard={onRegisterDirtyGuard}
                       onRequestNavigation={onRequestNavigation}
+                    />
+                  );
+                }
+                if (tabId === 'applications' && canManageUsers) {
+                  return (
+                    <ApplicationsTab
+                      callerPermissions={currentUser.permissions}
+                      permissions={permissions}
                     />
                   );
                 }

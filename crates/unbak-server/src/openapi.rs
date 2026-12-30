@@ -570,6 +570,50 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/auth/applications",
+        json!({
+            "get": op("listOAuthApplications", "auth", "List workspace-owned OAuth2 applications ordered newest first (never returns client secrets or hashes; users:manage)", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("OAuthApplicationSummary") })),
+            "post": op("createOAuthApplication", "auth", "Create a workspace-owned OAuth2 application for machine client_credentials authentication (returns cleartext client_secret once; users:manage)", true, json!([]), Some(req_body("CreateOAuthApplicationRequest")), "201", ref_schema("CreateOAuthApplicationResponse"))
+        }),
+    );
+    add(
+        "/api/auth/applications/{id}",
+        json!({
+            "patch": op("updateOAuthApplication", "auth", "Update an active workspace OAuth2 application's name, description, scopes, or token TTL (users:manage)", true, json!([id_param.clone()]), Some(req_body("UpdateOAuthApplicationRequest")), "200", ref_schema("OAuthApplicationSummary")),
+            "delete": op("revokeOAuthApplication", "auth", "Revoke a workspace OAuth2 application and immediately invalidate its credentials and any active minted bearer tokens (users:manage)", true, json!([id_param.clone()]), None, "200", ref_schema("RevokeOAuthApplicationResponse"))
+        }),
+    );
+    add(
+        "/api/auth/applications/{id}/rotate-secret",
+        json!({
+            "post": op("rotateOAuthApplicationSecret", "auth", "Rotate an active workspace OAuth2 application's client_secret with an optional overlap window (returns new cleartext client_secret once; users:manage)", true, json!([id_param.clone()]), Some(json!({ "required": false, "content": { "application/json": { "schema": ref_schema("RotateOAuthApplicationSecretRequest") } } })), "200", ref_schema("RotateOAuthApplicationSecretResponse"))
+        }),
+    );
+    add(
+        "/api/auth/oauth/token",
+        json!({
+            "post": with_429_response(
+                op(
+                    "exchangeOAuthToken",
+                    "auth",
+                    "Exchange workspace OAuth2 client_credentials (application/x-www-form-urlencoded or application/json) for a short-lived ML-DSA-65 signed unbak_pqt_ bearer token",
+                    false,
+                    json!([]),
+                    Some(json!({
+                        "required": true,
+                        "content": {
+                            "application/x-www-form-urlencoded": { "schema": ref_schema("OAuthTokenRequest") },
+                            "application/json": { "schema": ref_schema("OAuthTokenRequest") }
+                        }
+                    })),
+                    "200",
+                    ref_schema("OAuthTokenResponse"),
+                ),
+                "OAuth2 token exchange rate limit or Argon2id verification concurrency limit reached; retry shortly",
+            )
+        }),
+    );
+    add(
         "/api/permissions",
         json!({ "get": op("listPermissions", "rbac", "List all granular control-plane permissions with metadata and risk classification", true, json!([]), None, "200", json!({ "type": "array", "items": ref_schema("PermissionInfo") })) }),
     );
@@ -3804,6 +3848,159 @@ fn build_schemas() -> Value {
                 "name": { "type": "string" },
                 "revoked_at": { "type": "string", "format": "date-time" },
                 "status": ref_schema("ApiTokenStatus")
+            }
+        }),
+    );
+    add(
+        "OAuthApplicationStatus",
+        json!({
+            "type": "string",
+            "enum": ["active", "revoked"]
+        }),
+    );
+    add(
+        "OAuthApplicationSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "name",
+                "client_id",
+                "scopes",
+                "token_ttl_minutes",
+                "status",
+                "created_by",
+                "created_by_username",
+                "created_at",
+                "updated_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "description": { "type": ["string", "null"] },
+                "client_id": { "type": "string" },
+                "scopes": {
+                    "type": "array",
+                    "items": ref_schema("Permission")
+                },
+                "token_ttl_minutes": { "type": "integer", "minimum": 5, "maximum": 60 },
+                "status": ref_schema("OAuthApplicationStatus"),
+                "created_by": { "type": "string", "format": "uuid" },
+                "created_by_username": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "last_used_at": { "type": ["string", "null"], "format": "date-time" },
+                "previous_secret_expires_at": { "type": ["string", "null"], "format": "date-time" },
+                "revoked_at": { "type": ["string", "null"], "format": "date-time" },
+                "revoked_by": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "CreateOAuthApplicationRequest",
+        json!({
+            "type": "object",
+            "required": ["name", "scopes"],
+            "properties": {
+                "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "description": { "type": ["string", "null"], "maxLength": 256 },
+                "scopes": {
+                    "type": "array",
+                    "minItems": 1,
+                    "items": ref_schema("Permission")
+                },
+                "token_ttl_minutes": { "type": ["integer", "null"], "minimum": 5, "maximum": 60, "default": 15 }
+            }
+        }),
+    );
+    add(
+        "CreateOAuthApplicationResponse",
+        json!({
+            "type": "object",
+            "required": ["application", "client_id", "client_secret"],
+            "properties": {
+                "application": ref_schema("OAuthApplicationSummary"),
+                "client_id": { "type": "string" },
+                "client_secret": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "UpdateOAuthApplicationRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "name": { "type": ["string", "null"], "minLength": 1, "maxLength": 80 },
+                "description": { "type": ["string", "null"], "maxLength": 256 },
+                "scopes": {
+                    "type": ["array", "null"],
+                    "minItems": 1,
+                    "items": ref_schema("Permission")
+                },
+                "token_ttl_minutes": { "type": ["integer", "null"], "minimum": 5, "maximum": 60 }
+            }
+        }),
+    );
+    add(
+        "RotateOAuthApplicationSecretRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "overlap_minutes": { "type": "integer", "minimum": 0, "maximum": 60, "default": 0 }
+            }
+        }),
+    );
+    add(
+        "RotateOAuthApplicationSecretResponse",
+        json!({
+            "type": "object",
+            "required": ["application", "client_id", "client_secret"],
+            "properties": {
+                "application": ref_schema("OAuthApplicationSummary"),
+                "client_id": { "type": "string" },
+                "client_secret": { "type": "string" },
+                "previous_secret_expires_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "RevokeOAuthApplicationResponse",
+        json!({
+            "type": "object",
+            "required": ["id", "name", "client_id", "revoked_at", "status", "revoked_tokens"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "name": { "type": "string" },
+                "client_id": { "type": "string" },
+                "revoked_at": { "type": "string", "format": "date-time" },
+                "status": ref_schema("OAuthApplicationStatus"),
+                "revoked_tokens": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "OAuthTokenRequest",
+        json!({
+            "type": "object",
+            "required": ["grant_type", "client_id", "client_secret"],
+            "properties": {
+                "grant_type": { "type": "string", "enum": ["client_credentials"] },
+                "client_id": { "type": "string" },
+                "client_secret": { "type": "string", "format": "password" },
+                "scope": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "OAuthTokenResponse",
+        json!({
+            "type": "object",
+            "required": ["access_token", "token_type", "expires_in", "scope"],
+            "properties": {
+                "access_token": { "type": "string" },
+                "token_type": { "type": "string" },
+                "expires_in": { "type": "integer", "minimum": 300, "maximum": 3600 },
+                "scope": { "type": "string" }
             }
         }),
     );

@@ -42,6 +42,7 @@ import type {
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
   CreateNotificationChannelRequest,
+  CreateOAuthApplicationRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
   CreatePolicyRequest,
@@ -106,6 +107,8 @@ import type {
   UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
+  RotateOAuthApplicationSecretRequest,
+  UpdateOAuthApplicationRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -3009,6 +3012,65 @@ export function useRevokeApiToken() {
       apiCall('delete', '/auth/tokens/{id}', { path: { id: tokenId } }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Workspace OAuth2 Applications (Users & Access)
+// ---------------------------------------------------------------------------------------------
+
+export function useOAuthApplications(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'applications'],
+    enabled,
+    queryFn: ({ signal }) => apiCall('get', '/auth/applications', { signal }),
+  });
+}
+
+export function useCreateOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateOAuthApplicationRequest) =>
+      apiCall('post', '/auth/applications', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateOAuthApplicationRequest }) =>
+      apiCall('patch', '/auth/applications/{id}', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRotateOAuthApplicationSecret() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: RotateOAuthApplicationSecretRequest }) =>
+      apiCall('post', '/auth/applications/{id}/rotate-secret', { path: { id }, body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRevokeOAuthApplication() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (id: string) => apiCall('delete', '/auth/applications/{id}', { path: { id } }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['auth', 'applications'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
     },
   });

@@ -13,9 +13,7 @@ use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use std::time::Duration;
-#[cfg(any(test, feature = "test-support"))]
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
@@ -47,8 +45,9 @@ use crate::audit::{
 };
 use crate::auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret, dummy_password_hash_async,
-    enforce_four_eyes, hash_bearer_token, mint_pqc_bearer_token, resolve_effective_permissions,
-    secret_string, token_hashes_equal, verify_pqc_bearer_token_decoded,
+    enforce_four_eyes, hash_bearer_token, is_oauth_application_allowed_permission,
+    mint_pqc_bearer_token, oauth_secret_tag, resolve_effective_permissions, secret_string,
+    token_hashes_equal, verify_pqc_bearer_token_decoded,
 };
 use crate::cron::{CronSchedule, parse_timezone};
 use crate::error::{Result, ServerError};
@@ -69,7 +68,8 @@ use crate::models::{
     CompleteProbeJobRequest, ComplianceColumnSummary, ComplianceReport,
     ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
+    CreateNotificationChannelRequest, CreateOAuthApplicationRequest,
+    CreateOAuthApplicationResponse, CreatePipelineRequest, CreatePipelineTagRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
     CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
     DEFAULT_FAILURE_AUTO_DISABLE_COUNT, DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS,
@@ -96,7 +96,8 @@ use crate::models::{
     MAX_RETRY_MAX_DELAY_SECS, MAX_SCHEDULE_LABEL_LEN, MAX_TAGS_PER_PIPELINE,
     MIN_PRE_RUN_FRESHNESS_LIMIT_SECS, MIN_RETRY_BACKOFF_MULTIPLIER, MIN_RETRY_INITIAL_DELAY_SECS,
     MIN_RETRY_MAX_ATTEMPTS, NotificationChannel, NotificationChannelKind, NotificationDelivery,
-    OidcUserUpsert, PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
+    OAuthApplicationStatus, OAuthApplicationSummary, OAuthTokenResponse, OidcUserUpsert,
+    PASSWORD_RESET_EXPIRY_SECS, PIPELINE_EXPORT_VERSION, PartitionAttemptInterval,
     PartitionAttemptOutcome, PartitionStatus, Permission, PermissionEffect, PermissionOverride,
     Pipeline, PipelineExport, PipelineExportConfig, PipelineExportReferences, PipelineExportTagRef,
     PipelineFailureAlert, PipelineHealthCounts, PipelineHealthItem, PipelineHealthRunOutcome,
@@ -105,36 +106,85 @@ use crate::models::{
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
     PipelineTimelineResponse, PipelineUsageRollup, PlannedReadMode, Policy, PolicyColumnRule,
     PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary,
-    PolicyInheritanceMode, PolicyInheritanceStatusResponse, PolicyOverridePatch, PolicyRowRule,
-    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
-    PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
+    PolicyInheritanceMode,
+    PolicyInheritanceStatusResponse,
+    PolicyOverridePatch,
+    PolicyRowRule,
+    PolicyTableRef,
+    PolicyTableRule,
+    PolicyVersion,
+    PolicyVersionState,
+    PolicyVersionSummary,
+    PostJobFailurePolicy,
+    PostJobScript,
+    PostJobScriptExecution,
+    PostJobScriptInput,
+    PostJobScriptStatus,
+    PqcChallengeResponse,
+    PqcEncryptedEnvelope,
+    PqcKeyPurpose,
+    PqcKeySummary,
+    PqcPublicKeysResponse,
+    PresetImportConflictMode,
+    PreviewSchemaChangesForDraftRequest,
+    PreviewSchemaChangesForDraftResponse,
+    ProbeJob,
+    ProbeJobStatus,
+    ProbeJobTargetKind,
+    ProbeJobTargetSpec,
+    ProbeStepResult,
+    ProbeStepStatus,
+    PropagatePolicyDraftOutcome,
+    PropagatePolicyDraftResult,
+    PropagateTransformPresetRequest,
+    PropagateTransformPresetResponse,
+    PushPartitionLogItem,
+    PushPartitionLogsRequest,
+    PushPartitionLogsResponse,
+    RecordPostJobResultRequest,
+    ReportProbeProgressRequest,
+    ReportedLineageEdge,
+    ResetTableWatermarkResponse,
+    ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest,
+    ReviewClassificationRequest,
+    ReviewDecision,
+    RevokeApiTokenResponse,
+    RevokeOAuthApplicationResponse,
+    RevokeSessionResponse,
+    RevokeSessionsResponse,
+    Role,
+    RoleRecord,
+    RotateOAuthApplicationSecretRequest,
+    RotateOAuthApplicationSecretResponse,
+    RotatePqcKeysRequest,
+    RotateSecretRequest,
     RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
     RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
     RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
     SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    SourceSnapshot,
+    StartPostJobRequest,
+    StartRunRequest,
+    SuggestionStatus,
+    SyncPolicyWithParentRequest,
+    SyncPolicyWithParentResponse,
+    TableMode,
+    TableSyncStatus,
+    TableUsageRollup,
+    TableWatermark,
+    TableWatermarkListResponse,
+    TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
-    UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation, UserProfile,
-    ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
+    UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation,
+    UserProfile, ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
     ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
     WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
     WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
@@ -159,10 +209,10 @@ use crate::store::{
     DEFAULT_NOTIFICATION_DELIVERIES_LIMIT, DEFAULT_PIPELINE_HEALTH_SPARKLINE_RUNS,
     DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT, DEFAULT_PIPELINE_TIMELINE_LIMIT,
     DEFAULT_RUN_LOGS_PAGE_LIMIT, DEFAULT_RUNS_PAGE_LIMIT, DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT,
-    DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_AUDIT_EXPORT_LIMIT,
-    MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT, MAX_CUSTOM_RULE_PACKS,
-    MAX_CUSTOM_TRANSFORM_PRESETS, MAX_DISPLAY_NAME_LEN, MAX_NOTIFICATION_CHANNELS,
-    MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
+    DIAGNOSTIC_RUN_LOG_TTL_HOURS, MAX_ACTIVE_API_TOKENS_PER_USER, MAX_ACTIVE_OAUTH_APPLICATIONS,
+    MAX_AUDIT_EXPORT_LIMIT, MAX_AUDIT_PAGE_LIMIT, MAX_CLASSIFICATIONS_PAGE_LIMIT,
+    MAX_CUSTOM_RULE_PACKS, MAX_CUSTOM_TRANSFORM_PRESETS, MAX_DISPLAY_NAME_LEN,
+    MAX_NOTIFICATION_CHANNELS, MAX_NOTIFICATION_DELIVERIES, MAX_NOTIFICATION_PAYLOAD_PREVIEW_BYTES,
     MAX_NOTIFICATION_RESPONSE_SNIPPET_BYTES, MAX_PIPELINE_SYNC_SUMMARY_LIMIT,
     MAX_PIPELINE_TIMELINE_LIMIT, MAX_RETAINED_INACTIVE_API_TOKENS_PER_USER,
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
@@ -195,10 +245,12 @@ use crate::store::{
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
-    validate_notification_webhook_url, validate_object_store_url, validate_password_strength,
-    validate_policy_definition_with_lookup, validate_role_slug,
-    validate_rule_pack_preset_references, validate_signup_allowed_domains, validate_smtp_host,
-    validate_smtp_port, validate_smtp_username, validate_username,
+    validate_notification_webhook_url, validate_oauth_application_description,
+    validate_oauth_application_name, validate_oauth_application_scopes,
+    validate_oauth_application_ttl_minutes, validate_oauth_rotation_overlap_minutes,
+    validate_object_store_url, validate_password_strength, validate_policy_definition_with_lookup,
+    validate_role_slug, validate_rule_pack_preset_references, validate_signup_allowed_domains,
+    validate_smtp_host, validate_smtp_port, validate_smtp_username, validate_username,
 };
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
@@ -2637,7 +2689,8 @@ impl Hash for TokenHashKey {
 }
 
 struct StoredToken {
-    /// Unique identifier for interactive login sessions (`None` for personal API tokens).
+    /// Unique identifier for interactive login sessions (`None` for personal API tokens and OAuth2
+    /// application tokens).
     session_id: Option<Uuid>,
     user_id: Uuid,
     created_at: Timestamp,
@@ -2648,6 +2701,8 @@ struct StoredToken {
     /// Sanitized client IP address for interactive sessions, if available.
     client_ip: Option<String>,
     personal_token_id: Option<Uuid>,
+    /// Workspace OAuth2 application ID when this token was minted via `client_credentials`.
+    oauth_application_id: Option<Uuid>,
     /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
     scopes: Option<Vec<Permission>>,
 }
@@ -2668,6 +2723,7 @@ impl StoredToken {
             device: summarize_user_agent(metadata.user_agent.as_deref()),
             client_ip: sanitize_client_ip(metadata.client_ip.as_deref()),
             personal_token_id: None,
+            oauth_application_id: None,
             scopes: None,
         }
     }
@@ -2688,9 +2744,255 @@ impl StoredToken {
             device: String::new(),
             client_ip: None,
             personal_token_id: Some(personal_token_id),
+            oauth_application_id: None,
             scopes,
         }
     }
+
+    fn new_oauth_application(
+        application_id: Uuid,
+        created_at: Timestamp,
+        expires_at: Timestamp,
+        scopes: Vec<Permission>,
+    ) -> Self {
+        Self {
+            session_id: None,
+            user_id: application_id,
+            created_at,
+            last_seen_at: created_at,
+            expires_at,
+            device: String::new(),
+            client_ip: None,
+            personal_token_id: None,
+            oauth_application_id: Some(application_id),
+            scopes: Some(scopes),
+        }
+    }
+}
+
+struct StoredOAuthApplication {
+    id: Uuid,
+    name: String,
+    description: Option<String>,
+    client_id: String,
+    client_secret_hash: ZeroizingSecret,
+    client_secret_tag: [u8; 32],
+    previous_secret_hash: Option<ZeroizingSecret>,
+    previous_secret_tag: Option<[u8; 32]>,
+    previous_secret_expires_at: Option<Timestamp>,
+    scopes: Vec<Permission>,
+    token_ttl_minutes: u16,
+    created_by: Uuid,
+    created_by_username: String,
+    created_at: Timestamp,
+    updated_at: Timestamp,
+    last_used_at: Option<Timestamp>,
+    revoked_at: Option<Timestamp>,
+    revoked_by: Option<Uuid>,
+}
+
+impl StoredOAuthApplication {
+    fn status(&self) -> OAuthApplicationStatus {
+        if self.revoked_at.is_some() {
+            OAuthApplicationStatus::Revoked
+        } else {
+            OAuthApplicationStatus::Active
+        }
+    }
+
+    fn active_previous_secret_expires_at(&self, now: Timestamp) -> Option<Timestamp> {
+        self.previous_secret_expires_at
+            .filter(|exp| self.previous_secret_hash.is_some() && *exp > now)
+    }
+
+    fn summary(&self, now: Timestamp) -> OAuthApplicationSummary {
+        OAuthApplicationSummary {
+            id: self.id,
+            name: self.name.clone(),
+            description: self.description.clone(),
+            client_id: self.client_id.clone(),
+            scopes: self.scopes.clone(),
+            token_ttl_minutes: self.token_ttl_minutes,
+            status: self.status(),
+            created_by: self.created_by,
+            created_by_username: self.created_by_username.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+            last_used_at: self.last_used_at,
+            previous_secret_expires_at: self.active_previous_secret_expires_at(now),
+            revoked_at: self.revoked_at,
+            revoked_by: self.revoked_by,
+        }
+    }
+
+    fn principal_profile(&self, token_scopes: Option<&[Permission]>) -> UserProfile {
+        let mut permissions: Vec<Permission> = self
+            .scopes
+            .iter()
+            .copied()
+            .filter(|p| is_oauth_application_allowed_permission(*p))
+            .collect();
+        if let Some(pinned) = token_scopes {
+            permissions.retain(|p| pinned.contains(p));
+        }
+        UserProfile {
+            id: self.id,
+            username: format!("app:{}", self.client_id),
+            display_name: self.name.clone(),
+            roles: vec!["oauth_application".to_owned()],
+            permissions,
+            active: self.revoked_at.is_none(),
+            created_at: self.created_at,
+            ..UserProfile::default()
+        }
+    }
+}
+
+const OAUTH_FAILURE_AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const OAUTH_FAILURE_AUDIT_MAX_PER_KEY: u32 = 3;
+const OAUTH_FAILURE_AUDIT_MAX_GLOBAL: u32 = 20;
+const MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS: usize = 1024;
+
+#[derive(Debug)]
+struct OAuthFailureAuditState {
+    global_window_start: Instant,
+    global_emitted: u32,
+    global_suppressed: u64,
+    per_key: HashMap<(String, &'static str), (Instant, u32, u64)>,
+}
+
+impl Default for OAuthFailureAuditState {
+    fn default() -> Self {
+        Self {
+            global_window_start: Instant::now(),
+            global_emitted: 0,
+            global_suppressed: 0,
+            per_key: HashMap::new(),
+        }
+    }
+}
+
+fn claim_oauth_failure_audit_slot(
+    limiter: &Arc<StdMutex<OAuthFailureAuditState>>,
+    key: (String, &'static str),
+) -> Option<u64> {
+    let now = Instant::now();
+    let Ok(mut guard) = limiter.lock() else {
+        return None;
+    };
+    if now.duration_since(guard.global_window_start) >= OAUTH_FAILURE_AUDIT_WINDOW {
+        guard.global_window_start = now;
+        guard.global_emitted = 0;
+    }
+    if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+        && !guard.per_key.contains_key(&key)
+    {
+        let mut folded_suppressed = 0u64;
+        guard.per_key.retain(|_, (started, _, suppressed)| {
+            if now.duration_since(*started) < OAUTH_FAILURE_AUDIT_WINDOW {
+                true
+            } else {
+                folded_suppressed = folded_suppressed.saturating_add(*suppressed);
+                false
+            }
+        });
+        guard.global_suppressed = guard.global_suppressed.saturating_add(folded_suppressed);
+        if guard.per_key.len() >= MAX_TRACKED_OAUTH_FAILURE_AUDIT_KEYS
+            && let Some(oldest) = guard
+                .per_key
+                .iter()
+                .min_by_key(|(_, (started, _, _))| *started)
+                .map(|(k, _)| k.clone())
+            && let Some((_, _, suppressed)) = guard.per_key.remove(&oldest)
+        {
+            guard.global_suppressed = guard.global_suppressed.saturating_add(suppressed);
+        }
+    }
+    let global_available = guard.global_emitted < OAUTH_FAILURE_AUDIT_MAX_GLOBAL;
+    let (emitted, suppressed_prior, suppressed_by_global) = {
+        let entry = guard.per_key.entry(key).or_insert((now, 0, 0));
+        if now.duration_since(entry.0) >= OAUTH_FAILURE_AUDIT_WINDOW {
+            entry.0 = now;
+            entry.1 = 0;
+        }
+        if entry.1 < OAUTH_FAILURE_AUDIT_MAX_PER_KEY && global_available {
+            entry.1 = entry.1.saturating_add(1);
+            let prior = std::mem::take(&mut entry.2);
+            (true, prior, false)
+        } else if entry.1 >= OAUTH_FAILURE_AUDIT_MAX_PER_KEY {
+            entry.2 = entry.2.saturating_add(1);
+            (false, 0, false)
+        } else {
+            (false, 0, true)
+        }
+    };
+    if emitted {
+        guard.global_emitted = guard.global_emitted.saturating_add(1);
+        let global_prior = std::mem::take(&mut guard.global_suppressed);
+        Some(suppressed_prior.saturating_add(global_prior))
+    } else {
+        if suppressed_by_global {
+            guard.global_suppressed = guard.global_suppressed.saturating_add(1);
+        }
+        None
+    }
+}
+
+fn generate_oauth_client_id() -> Result<String> {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(|e| {
+        ServerError::Crypto(format!("OS CSPRNG failed generating OAuth client_id: {e}"))
+    })?;
+    Ok(format!("unbak_app_{}", hex::encode(bytes)))
+}
+
+fn generate_oauth_client_secret() -> Result<ZeroizingSecret> {
+    let mut bytes = Zeroizing::new([0u8; 24]);
+    getrandom::fill(&mut *bytes).map_err(|e| {
+        ServerError::Crypto(format!(
+            "OS CSPRNG failed generating OAuth client_secret: {e}"
+        ))
+    })?;
+    Ok(secret_string(format!(
+        "unbak_sec_{}",
+        URL_SAFE_NO_PAD.encode(*bytes)
+    )))
+}
+
+fn parse_requested_oauth_scopes(
+    requested: Option<&str>,
+    app_scopes: &[Permission],
+) -> Result<Vec<Permission>> {
+    let allowed: BTreeSet<Permission> = app_scopes
+        .iter()
+        .copied()
+        .filter(|p| is_oauth_application_allowed_permission(*p))
+        .collect();
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(allowed.into_iter().collect());
+    };
+    let mut granted = BTreeSet::new();
+    for token in raw.split_whitespace() {
+        let perm = Permission::ALL
+            .iter()
+            .copied()
+            .find(|p| p.as_str() == token)
+            .ok_or_else(|| {
+                ServerError::Validation(format!("invalid_scope: unknown scope `{token}`"))
+            })?;
+        if !allowed.contains(&perm) {
+            return Err(ServerError::Validation(format!(
+                "invalid_scope: scope `{token}` is not permitted for this application"
+            )));
+        }
+        granted.insert(perm);
+    }
+    if granted.is_empty() {
+        return Err(ServerError::Validation(
+            "invalid_scope: at least one scope is required".to_owned(),
+        ));
+    }
+    Ok(granted.into_iter().collect())
 }
 
 struct StoredPersonalToken {
@@ -4184,6 +4486,8 @@ struct StoreInner {
     token_expiries: BTreeSet<(Timestamp, [u8; 32])>,
     personal_tokens: HashMap<Uuid, StoredPersonalToken>,
     user_personal_tokens: HashMap<Uuid, Vec<Uuid>>,
+    oauth_applications: HashMap<Uuid, StoredOAuthApplication>,
+    oauth_applications_by_client_id: HashMap<String, Uuid>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -4673,6 +4977,8 @@ impl StoreInner {
             token_expiries: BTreeSet::new(),
             personal_tokens: HashMap::new(),
             user_personal_tokens: HashMap::new(),
+            oauth_applications: HashMap::new(),
+            oauth_applications_by_client_id: HashMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -5715,6 +6021,21 @@ impl StoreInner {
         revoked
             .revoked_sessions
             .saturating_add(revoked.revoked_api_tokens)
+    }
+
+    fn revoke_oauth_application_tokens_locked(&mut self, app_id: Uuid, now: Timestamp) -> u32 {
+        let mut revoked: u32 = 0;
+        if let Some(hashes) = self.user_tokens.remove(&app_id) {
+            for key in hashes {
+                if let Some(tok) = self.tokens_by_hash.remove(&key) {
+                    self.token_expiries.remove(&(tok.expires_at, key.0));
+                    if tok.expires_at > now {
+                        revoked = revoked.saturating_add(1);
+                    }
+                }
+            }
+        }
+        revoked
     }
 
     fn index_blocking_active_run(
@@ -10662,6 +10983,7 @@ pub struct InMemoryStore {
     audit_verify_semaphore: Arc<Semaphore>,
     audit_verify_timeout: Duration,
     argon2_limiter: Argon2Limiter,
+    oauth_failure_audit_limiter: Arc<StdMutex<OAuthFailureAuditState>>,
     #[cfg(any(test, feature = "test-support"))]
     pqc_verify_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
@@ -10929,6 +11251,7 @@ impl InMemoryStore {
             audit_verify_semaphore: Arc::new(Semaphore::new(max_concurrent)),
             audit_verify_timeout: timeout,
             argon2_limiter,
+            oauth_failure_audit_limiter: Arc::new(StdMutex::new(OAuthFailureAuditState::default())),
             #[cfg(any(test, feature = "test-support"))]
             pqc_verify_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
@@ -11259,6 +11582,82 @@ impl InMemoryStore {
     ) {
         if let Ok(mut slot) = self.usage_query_blocking_gate.lock() {
             *slot = gate;
+        }
+    }
+
+    async fn record_oauth_exchange_failure(
+        &self,
+        app_id: Option<Uuid>,
+        client_id: &str,
+        reason: &'static str,
+    ) {
+        let resource_id = app_id.map_or_else(
+            || {
+                if client_id.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    client_id.chars().take(80).collect()
+                }
+            },
+            |id| id.to_string(),
+        );
+        let bucket_key = (
+            app_id.map_or_else(|| "unknown_client".to_owned(), |id| id.to_string()),
+            reason,
+        );
+        let Some(suppressed_prior) =
+            claim_oauth_failure_audit_slot(&self.oauth_failure_audit_limiter, bucket_key)
+        else {
+            tracing::warn!(
+                reason,
+                known_app = app_id.is_some(),
+                "suppressed repeated OAuth2 token exchange failure audit entry"
+            );
+            return;
+        };
+        let _ = self
+            .append_audit(AuditEvent {
+                actor_id: None,
+                actor_role: "anonymous".to_owned(),
+                action: "auth.oauth.token_failed".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id,
+                metadata: json!({
+                    "application_id": app_id,
+                    "client_id": client_id.chars().take(80).collect::<String>(),
+                    "reason": reason,
+                    "suppressed_prior": suppressed_prior,
+                }),
+                status: AuditStatus::Failed,
+                error_message: Some(reason.to_owned()),
+            })
+            .await;
+    }
+
+    async fn verify_oauth_secret_with_overlap(
+        &self,
+        app_id: Uuid,
+        client_secret: ZeroizingSecret,
+        primary_hash: ZeroizingSecret,
+        prev: Option<(ZeroizingSecret, [u8; 32])>,
+    ) -> Result<bool> {
+        let candidate_tag = oauth_secret_tag(app_id, &client_secret);
+        let selected_hash = match prev {
+            Some((fallback_hash, fallback_tag))
+                if token_hashes_equal(&candidate_tag, &fallback_tag) =>
+            {
+                fallback_hash
+            }
+            _ => primary_hash,
+        };
+        match self
+            .argon2_limiter
+            .try_verify_password_async(client_secret, selected_hash)
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(ServerError::TooManyRequests(msg)) => Err(ServerError::TooManyRequests(msg)),
+            Err(_) => Ok(false),
         }
     }
 
@@ -17679,7 +18078,7 @@ impl MetadataStore for InMemoryStore {
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
-        let (authenticated, should_touch_personal, should_touch_session) = {
+        let (authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
             let guard = self.read()?;
             let tok = guard
                 .tokens_by_hash
@@ -17688,35 +18087,73 @@ impl MetadataStore for InMemoryStore {
                 .ok_or_else(|| {
                     ServerError::Unauthorized("invalid or expired bearer token".to_owned())
                 })?;
-            let mut profile = guard
-                .users
-                .get(&tok.user_id)
-                .map(|u| guard.user_profile(u))
-                .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
-            if let Some(scopes) = &tok.scopes {
-                profile.permissions.retain(|p| scopes.contains(p));
-            }
-            let should_touch_personal = tok.personal_token_id.and_then(|pid| {
-                let rec = guard.personal_tokens.get(&pid)?;
-                let needs_update = rec.last_used_at.is_none_or(|prev| {
+            if let Some(app_id) = tok.oauth_application_id {
+                let app = guard
+                    .oauth_applications
+                    .get(&app_id)
+                    .filter(|a| a.revoked_at.is_none())
+                    .ok_or_else(|| {
+                        ServerError::Unauthorized("invalid or expired bearer token".to_owned())
+                    })?;
+                let profile = app.principal_profile(tok.scopes.as_deref());
+                let needs_touch = app.last_used_at.is_none_or(|prev| {
                     now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
                 });
-                needs_update.then_some(pid)
-            });
-            let should_touch_session = tok.personal_token_id.is_none()
-                && (now.as_second() - tok.last_seen_at.as_second()
-                    >= SESSION_LAST_SEEN_THROTTLE_SECS);
-            let authenticated = AuthenticatedToken {
-                profile,
-                personal_token_id: tok.personal_token_id,
-                explicit_scopes: tok.scopes.clone(),
-                expires_at: tok.expires_at,
-            };
-            (authenticated, should_touch_personal, should_touch_session)
+                let authenticated = AuthenticatedToken {
+                    profile,
+                    personal_token_id: None,
+                    oauth_application_id: Some(app_id),
+                    explicit_scopes: tok.scopes.clone(),
+                    expires_at: tok.expires_at,
+                };
+                (authenticated, None, needs_touch.then_some(app_id), false)
+            } else {
+                let mut profile = guard
+                    .users
+                    .get(&tok.user_id)
+                    .map(|u| guard.user_profile(u))
+                    .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
+                if let Some(scopes) = &tok.scopes {
+                    profile.permissions.retain(|p| scopes.contains(p));
+                }
+                let should_touch_personal = tok.personal_token_id.and_then(|pid| {
+                    let rec = guard.personal_tokens.get(&pid)?;
+                    let needs_update = rec.last_used_at.is_none_or(|prev| {
+                        now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+                    });
+                    needs_update.then_some(pid)
+                });
+                let should_touch_session = tok.personal_token_id.is_none()
+                    && (now.as_second() - tok.last_seen_at.as_second()
+                        >= SESSION_LAST_SEEN_THROTTLE_SECS);
+                let authenticated = AuthenticatedToken {
+                    profile,
+                    personal_token_id: tok.personal_token_id,
+                    oauth_application_id: None,
+                    explicit_scopes: tok.scopes.clone(),
+                    expires_at: tok.expires_at,
+                };
+                (
+                    authenticated,
+                    should_touch_personal,
+                    None,
+                    should_touch_session,
+                )
+            }
         };
 
         // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
-        if let Some(pid) = should_touch_personal
+        if let Some(app_id) = should_touch_app
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(app) = wguard.oauth_applications.get_mut(&app_id)
+        {
+            let still_stale = app.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
+            if still_stale {
+                app.last_used_at = Some(now);
+            }
+        } else if let Some(pid) = should_touch_personal
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(rec) = wguard.personal_tokens.get_mut(&pid)
         {
@@ -17733,6 +18170,7 @@ impl MetadataStore for InMemoryStore {
             && let Ok(mut wguard) = self.inner.try_write()
             && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
             && tok.personal_token_id.is_none()
+            && tok.oauth_application_id.is_none()
             && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
         {
             tok.last_seen_at = now;
@@ -31700,6 +32138,550 @@ impl MetadataStore for InMemoryStore {
             }
         })
         .await
+    }
+
+    async fn list_oauth_applications(&self) -> Result<Vec<OAuthApplicationSummary>> {
+        let guard = self.read()?;
+        let now = Timestamp::now();
+        let mut items: Vec<OAuthApplicationSummary> = guard
+            .oauth_applications
+            .values()
+            .map(|app| app.summary(now))
+            .collect();
+        items.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        Ok(items)
+    }
+
+    async fn create_oauth_application(
+        &self,
+        actor: &AuthUser,
+        req: CreateOAuthApplicationRequest,
+    ) -> Result<CreateOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let name = validate_oauth_application_name(&req.name)?;
+        let description = validate_oauth_application_description(req.description.as_deref())?;
+        let token_ttl_minutes = validate_oauth_application_ttl_minutes(req.token_ttl_minutes)?;
+        let _ = validate_oauth_application_scopes(&req.scopes, &actor.profile.permissions)?;
+
+        let client_id = generate_oauth_client_id()?;
+        let client_secret = generate_oauth_client_secret()?;
+        let secret_hash = self
+            .argon2_limiter
+            .hash_password_async(secret_string(client_secret.expose_secret().as_str()))
+            .await?;
+        let app_id = Uuid::new_v4();
+        let secret_tag = oauth_secret_tag(app_id, &client_secret);
+        let created_by = actor.id();
+        let created_by_username = actor.profile.username.clone();
+        let requested_scopes = req.scopes;
+
+        let summary = self
+            .audited_write(|guard| {
+                let (_, live_actor_perms) =
+                    guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let scopes =
+                    validate_oauth_application_scopes(&requested_scopes, &live_actor_perms)?;
+                let now = Timestamp::now();
+                let active_count = guard
+                    .oauth_applications
+                    .values()
+                    .filter(|a| a.revoked_at.is_none())
+                    .count();
+                if active_count >= MAX_ACTIVE_OAUTH_APPLICATIONS {
+                    return Err(ServerError::Validation(format!(
+                        "maximum of {MAX_ACTIVE_OAUTH_APPLICATIONS} active OAuth2 applications reached"
+                    )));
+                }
+                let name_lower = name.to_ascii_lowercase();
+                if guard.oauth_applications.values().any(|a| {
+                    a.revoked_at.is_none() && a.name.to_ascii_lowercase() == name_lower
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "an active OAuth2 application named `{name}` already exists"
+                    )));
+                }
+                let stored = StoredOAuthApplication {
+                    id: app_id,
+                    name: name.clone(),
+                    description: description.clone(),
+                    client_id: client_id.clone(),
+                    client_secret_hash: secret_string(secret_hash.clone()),
+                    client_secret_tag: secret_tag,
+                    previous_secret_hash: None,
+                    previous_secret_tag: None,
+                    previous_secret_expires_at: None,
+                    scopes,
+                    token_ttl_minutes,
+                    created_by,
+                    created_by_username: created_by_username.clone(),
+                    created_at: now,
+                    updated_at: now,
+                    last_used_at: None,
+                    revoked_at: None,
+                    revoked_by: None,
+                };
+                let summary = stored.summary(now);
+                guard
+                    .oauth_applications_by_client_id
+                    .insert(client_id.clone(), app_id);
+                guard.oauth_applications.insert(app_id, stored);
+                let audit_event = AuditEvent {
+                    actor_id: Some(created_by),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.application.create".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: summary.id.to_string(),
+                    metadata: json!({
+                        "application_id": summary.id,
+                        "name": summary.name,
+                        "client_id": summary.client_id,
+                        "scopes": summary.scopes,
+                        "token_ttl_minutes": summary.token_ttl_minutes,
+                    }),
+                    ..Default::default()
+                };
+                Ok((summary, audit_event))
+            })
+            .await?;
+
+        Ok(CreateOAuthApplicationResponse {
+            application: summary,
+            client_id,
+            client_secret: client_secret.expose_secret().as_str().to_owned(),
+        })
+    }
+
+    async fn update_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: UpdateOAuthApplicationRequest,
+    ) -> Result<OAuthApplicationSummary> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let next_name = req
+            .name
+            .as_deref()
+            .map(validate_oauth_application_name)
+            .transpose()?;
+        let next_description = match req.description.as_deref() {
+            Some(raw) => Some(validate_oauth_application_description(Some(raw))?),
+            None => None,
+        };
+        let requested_scopes = req.scopes;
+        let next_ttl = req
+            .token_ttl_minutes
+            .map(|ttl| validate_oauth_application_ttl_minutes(Some(ttl)))
+            .transpose()?;
+
+        self.audited_write(|guard| {
+            let (_, live_actor_perms) =
+                guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let next_scopes = requested_scopes
+                .as_deref()
+                .map(|s| validate_oauth_application_scopes(s, &live_actor_perms))
+                .transpose()?;
+            let now = Timestamp::now();
+            let existing_revoked = guard
+                .oauth_applications
+                .get(&app_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "oauth_application",
+                    id: app_id.to_string(),
+                })?
+                .revoked_at
+                .is_some();
+            if existing_revoked {
+                return Err(ServerError::Conflict(
+                    "cannot update a revoked OAuth2 application".to_owned(),
+                ));
+            }
+            if let Some(ref candidate) = next_name {
+                let candidate_lower = candidate.to_ascii_lowercase();
+                if guard.oauth_applications.values().any(|a| {
+                    a.id != app_id
+                        && a.revoked_at.is_none()
+                        && a.name.to_ascii_lowercase() == candidate_lower
+                }) {
+                    return Err(ServerError::Conflict(format!(
+                        "an active OAuth2 application named `{candidate}` already exists"
+                    )));
+                }
+            }
+            let app =
+                guard
+                    .oauth_applications
+                    .get_mut(&app_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    })?;
+            if let Some(name) = next_name.clone() {
+                app.name = name;
+            }
+            if let Some(desc) = next_description.clone() {
+                app.description = desc;
+            }
+            let mut scopes_reduced = false;
+            if let Some(scopes) = next_scopes {
+                scopes_reduced = app.scopes.iter().any(|existing| !scopes.contains(existing));
+                app.scopes = scopes;
+            }
+            if let Some(ttl) = next_ttl {
+                app.token_ttl_minutes = ttl;
+            }
+            app.updated_at = now;
+            let summary = app.summary(now);
+            if scopes_reduced {
+                guard.revoke_oauth_application_tokens_locked(app_id, now);
+            }
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.application.update".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: summary.id.to_string(),
+                metadata: json!({
+                    "application_id": summary.id,
+                    "name": summary.name,
+                    "client_id": summary.client_id,
+                    "scopes": summary.scopes,
+                    "token_ttl_minutes": summary.token_ttl_minutes,
+                }),
+                ..Default::default()
+            };
+            Ok((summary, audit_event))
+        })
+        .await
+    }
+
+    async fn rotate_oauth_application_secret(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: RotateOAuthApplicationSecretRequest,
+    ) -> Result<RotateOAuthApplicationSecretResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        let overlap_minutes = validate_oauth_rotation_overlap_minutes(req.overlap_minutes)?;
+
+        // Fail fast before running Argon2id if the application is missing or already revoked.
+        {
+            let guard = self.read()?;
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let app =
+                guard
+                    .oauth_applications
+                    .get(&app_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    })?;
+            if app.revoked_at.is_some() {
+                return Err(ServerError::Conflict(
+                    "cannot rotate secret for a revoked OAuth2 application".to_owned(),
+                ));
+            }
+        }
+
+        let new_secret = generate_oauth_client_secret()?;
+        let new_tag = oauth_secret_tag(app_id, &new_secret);
+        let new_hash = self
+            .argon2_limiter
+            .hash_password_async(secret_string(new_secret.expose_secret().as_str()))
+            .await?;
+
+        let (summary, previous_secret_expires_at) = self
+            .audited_write(|guard| {
+                let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+                let now = Timestamp::now();
+                let app = guard.oauth_applications.get_mut(&app_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "oauth_application",
+                        id: app_id.to_string(),
+                    }
+                })?;
+                if app.revoked_at.is_some() {
+                    return Err(ServerError::Conflict(
+                        "cannot rotate secret for a revoked OAuth2 application".to_owned(),
+                    ));
+                }
+                let old_hash =
+                    std::mem::replace(&mut app.client_secret_hash, secret_string(new_hash.clone()));
+                let old_tag = std::mem::replace(&mut app.client_secret_tag, new_tag);
+                let prev_exp = if overlap_minutes > 0 {
+                    let exp = now + SignedDuration::from_mins(i64::from(overlap_minutes));
+                    app.previous_secret_hash = Some(old_hash);
+                    app.previous_secret_tag = Some(old_tag);
+                    app.previous_secret_expires_at = Some(exp);
+                    Some(exp)
+                } else {
+                    app.previous_secret_hash = None;
+                    app.previous_secret_tag = None;
+                    app.previous_secret_expires_at = None;
+                    None
+                };
+                app.updated_at = now;
+                let summary = app.summary(now);
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "auth.application.rotate_secret".to_owned(),
+                    resource_kind: "oauth_application".to_owned(),
+                    resource_id: summary.id.to_string(),
+                    metadata: json!({
+                        "application_id": summary.id,
+                        "name": summary.name,
+                        "client_id": summary.client_id,
+                        "overlap_minutes": overlap_minutes,
+                        "previous_secret_expires_at": prev_exp,
+                    }),
+                    ..Default::default()
+                };
+                Ok(((summary, prev_exp), audit_event))
+            })
+            .await?;
+
+        let client_id = summary.client_id.clone();
+        Ok(RotateOAuthApplicationSecretResponse {
+            application: summary,
+            client_id,
+            client_secret: new_secret.expose_secret().as_str().to_owned(),
+            previous_secret_expires_at,
+        })
+    }
+
+    async fn revoke_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+    ) -> Result<RevokeOAuthApplicationResponse> {
+        actor.require_interactive_session()?;
+        actor.require_permission(Permission::UsersManage)?;
+        self.audited_write_optional(|guard| {
+            let _ = guard.actor_effective_state(actor, Permission::UsersManage)?;
+            let now = Timestamp::now();
+            let (name, client_id, existing_revoked) =
+                {
+                    let app = guard.oauth_applications.get(&app_id).ok_or_else(|| {
+                        ServerError::NotFound {
+                            resource: "oauth_application",
+                            id: app_id.to_string(),
+                        }
+                    })?;
+                    (app.name.clone(), app.client_id.clone(), app.revoked_at)
+                };
+            if let Some(revoked_at) = existing_revoked {
+                return Ok((
+                    RevokeOAuthApplicationResponse {
+                        id: app_id,
+                        name,
+                        client_id,
+                        revoked_at,
+                        status: OAuthApplicationStatus::Revoked,
+                        revoked_tokens: 0,
+                    },
+                    None,
+                ));
+            }
+            let revoked_tokens = guard.revoke_oauth_application_tokens_locked(app_id, now);
+            if let Some(app) = guard.oauth_applications.get_mut(&app_id) {
+                app.revoked_at = Some(now);
+                app.revoked_by = Some(actor.id());
+                app.updated_at = now;
+                app.previous_secret_hash = None;
+                app.previous_secret_tag = None;
+                app.previous_secret_expires_at = None;
+            }
+            let response = RevokeOAuthApplicationResponse {
+                id: app_id,
+                name: name.clone(),
+                client_id: client_id.clone(),
+                revoked_at: now,
+                status: OAuthApplicationStatus::Revoked,
+                revoked_tokens,
+            };
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "auth.application.revoke".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: app_id.to_string(),
+                metadata: json!({
+                    "application_id": app_id,
+                    "name": name,
+                    "client_id": client_id,
+                    "revoked_tokens": revoked_tokens,
+                }),
+                ..Default::default()
+            };
+            Ok((response, Some(audit_event)))
+        })
+        .await
+    }
+
+    async fn exchange_oauth_client_credentials(
+        &self,
+        client_id: &str,
+        client_secret: ZeroizingSecret,
+        requested_scope: Option<&str>,
+    ) -> Result<OAuthTokenResponse> {
+        let trimmed_id = client_id.trim();
+        let now = Timestamp::now();
+        let lookup = {
+            let guard = self.read()?;
+            guard
+                .oauth_applications_by_client_id
+                .get(trimmed_id)
+                .and_then(|id| guard.oauth_applications.get(id))
+                .map(|app| {
+                    let prev = app
+                        .previous_secret_expires_at
+                        .filter(|exp| *exp > now)
+                        .and_then(|_| {
+                            app.previous_secret_hash
+                                .as_ref()
+                                .zip(app.previous_secret_tag)
+                                .map(|(h, tag)| (secret_string(h.expose_secret().as_str()), tag))
+                        });
+                    (
+                        app.id,
+                        app.name.clone(),
+                        app.revoked_at.is_some(),
+                        secret_string(app.client_secret_hash.expose_secret().as_str()),
+                        prev,
+                        app.scopes.clone(),
+                        app.token_ttl_minutes,
+                    )
+                })
+        };
+
+        let Some((app_id, app_name, is_revoked, primary_hash, prev, app_scopes, ttl_minutes)) =
+            lookup
+        else {
+            let dummy = dummy_password_hash_async().await?;
+            if let Err(ServerError::TooManyRequests(msg)) = self
+                .argon2_limiter
+                .try_verify_password_async(client_secret, dummy)
+                .await
+            {
+                return Err(ServerError::TooManyRequests(msg));
+            }
+            self.record_oauth_exchange_failure(None, trimmed_id, "unknown_client")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        };
+
+        if is_revoked {
+            let dummy = dummy_password_hash_async().await?;
+            if let Err(ServerError::TooManyRequests(msg)) = self
+                .argon2_limiter
+                .try_verify_password_async(client_secret, dummy)
+                .await
+            {
+                return Err(ServerError::TooManyRequests(msg));
+            }
+            self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "application_revoked")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        }
+
+        if !self
+            .verify_oauth_secret_with_overlap(app_id, client_secret, primary_hash, prev)
+            .await?
+        {
+            self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "invalid_secret")
+                .await;
+            return Err(ServerError::Unauthorized(
+                "invalid client credentials".to_owned(),
+            ));
+        }
+
+        let granted_scopes = match parse_requested_oauth_scopes(requested_scope, &app_scopes) {
+            Ok(scopes) => scopes,
+            Err(err) => {
+                self.record_oauth_exchange_failure(Some(app_id), trimmed_id, "invalid_scope")
+                    .await;
+                return Err(err);
+            }
+        };
+
+        let token_signing = {
+            let pqc = self.pqc_read()?;
+            Arc::clone(&pqc.token_signing)
+        };
+        let issued_at = Timestamp::now();
+        let ttl_secs = i64::from(ttl_minutes) * 60;
+        let expires_at = issued_at + SignedDuration::from_secs(ttl_secs);
+
+        let (token, _sig) = tokio::task::spawn_blocking(move || {
+            mint_pqc_bearer_token(&token_signing, app_id, expires_at)
+        })
+        .await
+        .map_err(|e| ServerError::Internal(format!("PQC token signing task failed: {e}")))??;
+
+        let token_hash = hash_bearer_token(&token);
+        let scope_str = granted_scopes
+            .iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+
+        self.audited_write(|guard| {
+            let now = Timestamp::now();
+            let app = guard
+                .oauth_applications
+                .get_mut(&app_id)
+                .filter(|a| a.revoked_at.is_none())
+                .ok_or_else(|| {
+                    ServerError::Unauthorized("invalid client credentials".to_owned())
+                })?;
+            app.last_used_at = Some(now);
+            guard.prune_expired_tokens_locked(now);
+            guard.insert_token_locked(
+                token_hash,
+                StoredToken::new_oauth_application(
+                    app_id,
+                    issued_at,
+                    expires_at,
+                    granted_scopes.clone(),
+                ),
+            );
+            let audit_event = AuditEvent {
+                actor_id: None,
+                actor_role: "oauth_application".to_owned(),
+                action: "auth.oauth.token_issued".to_owned(),
+                resource_kind: "oauth_application".to_owned(),
+                resource_id: app_id.to_string(),
+                metadata: json!({
+                    "application_id": app_id,
+                    "name": app_name,
+                    "client_id": trimmed_id,
+                    "scopes": granted_scopes,
+                    "expires_in": ttl_secs,
+                    "token_signature_algorithm": PQC_SIG_ALGORITHM,
+                }),
+                ..Default::default()
+            };
+            Ok(((), audit_event))
+        })
+        .await?;
+
+        Ok(OAuthTokenResponse {
+            access_token: token.expose_secret().as_str().to_owned(),
+            token_type: "Bearer".to_owned(),
+            expires_in: u64::from(ttl_minutes) * 60,
+            scope: scope_str,
+        })
     }
 
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid> {
