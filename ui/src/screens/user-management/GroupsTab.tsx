@@ -108,6 +108,7 @@ export function GroupsTab({
   };
 
   const [showCreate, setShowCreate] = useState(false);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
@@ -323,7 +324,7 @@ export function GroupsTab({
                   saving={updateGroup.isPending || setGroupRoles.isPending}
                   deleting={deleteGroup.isPending}
                   addingMember={addGroupMember.isPending}
-                  removingMember={removeGroupMember.isPending}
+                  removingMemberId={removingMemberId}
                   groupsHeadingRef={groupsHeadingRef}
                   onDirtyChange={setIsEditorDirty}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
@@ -367,6 +368,7 @@ export function GroupsTab({
                     }
                   }}
                   onRemoveMember={async (userId, displayName) => {
+                    setRemovingMemberId(userId);
                     try {
                       await removeGroupMember.mutateAsync({
                         groupId: selectedGroup.id,
@@ -379,6 +381,8 @@ export function GroupsTab({
                     } catch (err) {
                       setFeedback({ kind: 'err', text: errorMessage(err) });
                       throw err;
+                    } finally {
+                      setRemovingMemberId((prev) => (prev === userId ? null : prev));
                     }
                   }}
                   onDelete={async () => {
@@ -611,7 +615,7 @@ interface GroupDetailEditorProps {
   saving: boolean;
   deleting: boolean;
   addingMember: boolean;
-  removingMember: boolean;
+  removingMemberId: string | null;
   groupsHeadingRef: RefObject<HTMLHeadingElement | null>;
   onDirtyChange: (dirty: boolean) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
@@ -638,7 +642,7 @@ function GroupDetailEditor({
   saving,
   deleting,
   addingMember,
-  removingMember,
+  removingMemberId,
   groupsHeadingRef,
   onDirtyChange,
   onRegisterDirtyGuard,
@@ -1060,7 +1064,13 @@ function GroupDetailEditor({
                   <SoftDisabledButton
                     ref={getMemberRemoveRef(index)}
                     type="button"
-                    pending={removingMember}
+                    pending={removingMemberId === member.user_id}
+                    disabled={removingMemberId !== null && removingMemberId !== member.user_id}
+                    disabledReason={
+                      removingMemberId !== null && removingMemberId !== member.user_id
+                        ? 'Another member removal is in progress.'
+                        : undefined
+                    }
                     aria-label={`Remove ${member.display_name}`}
                     pendingAriaLabel={`Removing ${member.display_name}…`}
                     onClick={() => {

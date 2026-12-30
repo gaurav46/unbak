@@ -137,7 +137,7 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     // Removing the first member moves focus to the surviving second member's Remove button
     await user.click(firstRemoveBtn);
     await waitFor(() => {
-      expect(within(membersSection).getAllByRole('button', { name: /^Remove /i })).toHaveLength(1);
+      expect(within(membersSection).getAllByRole('listitem')).toHaveLength(1);
     });
     const remainingRemoveBtn = within(membersSection).getByRole('button', { name: secondLabel });
     expect(remainingRemoveBtn).toHaveFocus();
@@ -145,7 +145,7 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     // Removing the last member moves focus to the Add member disclosure trigger
     await user.click(remainingRemoveBtn);
     await waitFor(() => {
-      expect(within(membersSection).queryByRole('button', { name: /^Remove /i })).toBeNull();
+      expect(within(membersSection).queryAllByRole('listitem')).toHaveLength(0);
     });
     expect(within(membersSection).getByRole('button', { name: /Add member/i })).toHaveFocus();
   });
