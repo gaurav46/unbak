@@ -23,6 +23,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   - **NIST FIPS 204 (`ML-DSA-65`)** (`MlDsa65Keypair`, `MlDsa65VerifyingKey`) with explicit domain contexts for signing control-plane bearer tokens and append-only audit log entries.
   - Wire-compatible byte-for-byte with `@noble/post-quantum` + WebCrypto in `ui/src/lib/pqcCommon.ts`, `ui/src/lib/pqcKem.ts`, `ui/src/lib/pqcDsa.ts`, and `ui/src/lib/pqcMock.ts` (verified by pinned deterministic vectors in `tests/pqc_props.rs`).
 - Provides [`EnvelopeKeyProvider`](src/provider.rs) implementing `unbak_core::KeyProvider` (requires the `test-support` Cargo feature).
+- Provides external secret store traits, reference validation, and [`ExternalSecretStoreRegistry`](src/external.rs) (`ExternalSecretStoreRegistry::from_env()`) in [`external.rs`](src/external.rs) so connector credentials can be resolved directly at runtime without storing credential ciphertext in the metadata DB, supporting four backends:
+  - **AWS Secrets Manager** (`AwsSecretsManagerStore`)
+  - **Google Cloud Secret Manager** (`GcpSecretManagerStore`)
+  - **Azure Key Vault** (`AzureKeyVaultStore`)
+  - **HashiCorp Vault** (`HashiCorpVaultStore`)
 
 ## Security invariants
 
@@ -33,6 +38,11 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   caps reads at 1 MiB, and rejects world-accessible or group-writable KEK files
   (`mode & 0o027 != 0`) when strict mode is enabled (the default for `from_env` and
   `from_path(path, true)`).
+- **External secret store hardening ([`external.rs`](src/external.rs))**: all external store HTTP
+  clients use `rustls` without `openssl`; resolved secret bytes are immediately wrapped in zeroized
+  `unbak_core::SecretBytes` (never embedded in errors, `Debug` output, or tracing logs); response
+  bodies are capped at 1 MiB (`MAX_EXTERNAL_RESPONSE_BYTES`); and all requests enforce explicit
+  timeouts (`EXTERNAL_STORE_REQUEST_TIMEOUT` = `10 s`, `EXTERNAL_STORE_HEALTH_TIMEOUT` = `3 s`).
 - **OS memory locking and core-dump limits**: Both `unbak-keys` and `unbak-worker` enforce
   `#![forbid(unsafe_code)]` and run no `mlockall` or `setrlimit` startup hook. `SecretBytes`
   ensures deterministic zeroization on drop without heap reallocation, while operators enforce
