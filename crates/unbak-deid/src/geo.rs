@@ -334,7 +334,6 @@ pub struct GeoProfiler {
     grid_size_km: f64,
     min_cell_count: usize,
     counts: HashMap<GeoCellKey, u64>,
-    total_pairs: u64,
     budget: ByteBudget,
     permit: Option<BudgetPermit>,
 }
@@ -364,7 +363,6 @@ impl GeoProfiler {
             grid_size_km,
             min_cell_count: min_cell_count.max(1),
             counts: HashMap::new(),
-            total_pairs: 0,
             budget,
             permit: None,
         }
@@ -378,21 +376,10 @@ impl GeoProfiler {
     }
 
     /// Bytes currently reserved from [`ByteBudget`] by this profiler.
+    #[cfg(test)]
     #[must_use]
-    pub fn reserved_bytes(&self) -> usize {
+    fn reserved_bytes(&self) -> usize {
         self.permit.as_ref().map_or(0, BudgetPermit::bytes)
-    }
-
-    /// Number of distinct grid cells observed so far.
-    #[must_use]
-    pub fn distinct_cells(&self) -> usize {
-        self.counts.len()
-    }
-
-    /// Total number of non-null finite `(lat, lon)` pairs observed so far.
-    #[must_use]
-    pub const fn total_pairs(&self) -> u64 {
-        self.total_pairs
     }
 
     /// Observe a batch of paired latitude and longitude Arrow arrays.
@@ -428,7 +415,6 @@ impl GeoProfiler {
                 reserve_budget_bytes(&self.budget, &mut self.permit, ESTIMATED_CELL_ENTRY_BYTES)?;
                 self.counts.insert(key, 1);
             }
-            self.total_pairs = self.total_pairs.saturating_add(1);
         }
         Ok(())
     }
@@ -523,21 +509,10 @@ pub struct GeoProfile {
 }
 
 impl GeoProfile {
-    /// Grid cell size in kilometers.
-    #[must_use]
-    pub const fn grid_size_km(&self) -> f64 {
-        self.grid_size_km
-    }
-
-    /// Configured minimum records per cell threshold.
-    #[must_use]
-    pub const fn min_cell_count(&self) -> usize {
-        self.min_cell_count
-    }
-
     /// Number of grid cells that met `count >= min_cell_count`.
+    #[cfg(test)]
     #[must_use]
-    pub fn qualifying_cell_count(&self) -> usize {
+    pub(crate) fn qualifying_cell_count(&self) -> usize {
         self.qualifying.len()
     }
 
@@ -848,7 +823,7 @@ mod tests {
         profiler
             .observe_pair_arrays("lat", &lat_arr, "lon", &lon_arr)
             .unwrap();
-        assert_eq!(profiler.total_pairs(), 21);
+        assert_eq!(profiler.counts.values().sum::<u64>(), 21);
         assert!(profiler.reserved_bytes() > 0);
 
         let profile = profiler.finish();
