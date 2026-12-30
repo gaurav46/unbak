@@ -16297,12 +16297,10 @@ impl InMemoryStore {
         for item in entries {
             let ts = item.timestamp.unwrap_or(now);
             let stage = crate::store::sanitize_run_log_stage(&item.stage);
-            let redacted_msg = crate::store::sanitize_run_log_message(&item.message);
-            if capture_diagnostic {
-                let diag_msg = Zeroizing::new(crate::store::sanitize_diagnostic_run_log_message(
-                    &item.message,
-                ));
-                prepared_diag_plain.push((ts, item.level, stage.clone(), diag_msg));
+            let (redacted_msg, diag_msg) =
+                crate::store::sanitize_run_log_message_pair(&item.message, capture_diagnostic);
+            if let Some(diag_msg) = diag_msg {
+                prepared_diag_plain.push((ts, item.level, stage.clone(), Zeroizing::new(diag_msg)));
             }
             prepared_redacted.push(RunLogEntry {
                 seq: 0,
