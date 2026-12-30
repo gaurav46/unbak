@@ -249,12 +249,12 @@ impl Sink for RecordingSink {
             }
             rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         }
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: rows,
-            bytes_written: rows * 8,
-            artifact_ids: vec![format!("part-{}", part.id)],
-        })
+        Ok(PartitionWrite::new(
+            part.id,
+            rows,
+            rows * 8,
+            vec![format!("part-{}", part.id)],
+        ))
     }
 
     async fn commit(

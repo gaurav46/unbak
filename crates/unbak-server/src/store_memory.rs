@@ -6672,6 +6672,10 @@ impl StoreInner {
             wave_index,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
         };
         self.partitions.insert(part.id, part.clone());
         self.partitions_by_run
@@ -6859,6 +6863,8 @@ impl StoreInner {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor.id(),
             started_at: Timestamp::now(),
@@ -6875,6 +6881,7 @@ impl StoreInner {
             destination_namespace_format: pipeline.destination_namespace_format.clone(),
             destination_table_prefix: pipeline.destination_table_prefix.clone(),
             include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
+            dead_letter_policy: pipeline.dead_letter_policy.clone(),
             destination_targets: destination_targets.clone(),
             selected_tables: selected_tables.clone(),
             policy_tables_total: Some(policy_tables_total),
@@ -7132,6 +7139,8 @@ impl StoreInner {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: pipeline_snapshot.created_by,
             started_at: now,
@@ -7149,6 +7158,7 @@ impl StoreInner {
             destination_table_prefix: pipeline_snapshot.destination_table_prefix.clone(),
             include_destination_metadata_columns: pipeline_snapshot
                 .include_destination_metadata_columns,
+            dead_letter_policy: pipeline_snapshot.dead_letter_policy.clone(),
             destination_targets,
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
@@ -8577,6 +8587,10 @@ impl StoreInner {
             .and_then(|run| run.pipeline_id)
             .and_then(|pid| self.pipelines.get(&pid))
             .and_then(|pipeline| pipeline.memory_limit_bytes);
+        leased.dead_letter_policy = self
+            .runs
+            .get(&leased.run_id)
+            .and_then(|run| run.dead_letter_policy.clone());
 
         Ok(Some(leased))
     }
@@ -11729,6 +11743,7 @@ impl InMemoryStore {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tags: Vec::new(),
                 created_by: actor_id,
                 created_at: now,
@@ -11773,6 +11788,8 @@ impl InMemoryStore {
             key_versions: planned.key_versions,
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at: now,
@@ -11789,6 +11806,7 @@ impl InMemoryStore {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -23211,6 +23229,9 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
+        let req_dead_letter_policy =
+            crate::store::validate_dead_letter_policy(req.dead_letter_policy)?;
+        let req_dead_letter_policy_ref = &req_dead_letter_policy;
         let req_tag_ids = &req.tag_ids;
         let post_job_scripts_ref = &post_job_scripts_input;
         let schedules_ref = &schedules;
@@ -23374,6 +23395,7 @@ impl MetadataStore for InMemoryStore {
                             destination_table_prefix: naming.table_prefix,
                             include_destination_metadata_columns:
                                 req_include_destination_metadata_columns,
+                            dead_letter_policy: req_dead_letter_policy_ref.clone(),
                             post_job_scripts,
                             tags: resolved_tags,
                             created_by: actor.id(),
@@ -23777,6 +23799,7 @@ impl MetadataStore for InMemoryStore {
                         include_destination_metadata_columns:
                             req_include_destination_metadata_columns
                                 .unwrap_or(source.include_destination_metadata_columns),
+                        dead_letter_policy: source.dead_letter_policy.clone(),
                         tags: resolved_tags,
                         created_by: actor.id(),
                         created_at: now,
@@ -23864,6 +23887,11 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_format = req.destination_namespace_format;
         let req_destination_table_prefix = req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
+        let req_dead_letter_policy = match req.dead_letter_policy {
+            Some(inner) => Some(crate::store::validate_dead_letter_policy(inner)?),
+            None => None,
+        };
+        let req_dead_letter_policy_ref = &req_dead_letter_policy;
         let req_tag_ids = req.tag_ids;
 
         let now = Timestamp::now();
@@ -24328,6 +24356,10 @@ impl MetadataStore for InMemoryStore {
                             include_destination_metadata_columns:
                                 req_include_destination_metadata_columns
                                     .unwrap_or(existing.include_destination_metadata_columns),
+                            dead_letter_policy: match req_dead_letter_policy_ref {
+                                Some(next) => next.clone(),
+                                None => existing.dead_letter_policy.clone(),
+                            },
                             post_job_scripts: next_post_job_scripts,
                             tags: next_tags,
                             created_by: existing.created_by,
@@ -24932,6 +24964,7 @@ impl MetadataStore for InMemoryStore {
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
+                                    dead_letter_policy: prev.dead_letter_policy.clone(),
                                     tags: resolved_tags,
                                     created_by: prev.created_by,
                                     created_at: prev.created_at,
@@ -24994,6 +25027,7 @@ impl MetadataStore for InMemoryStore {
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
+                                    dead_letter_policy: None,
                                     tags: resolved_tags,
                                     created_by: actor.id(),
                                     created_at: now,
@@ -27386,6 +27420,7 @@ impl MetadataStore for InMemoryStore {
                                 ctx.pipeline.destination_namespace_format.clone(),
                                 ctx.pipeline.destination_table_prefix.clone(),
                                 ctx.pipeline.include_destination_metadata_columns,
+                                ctx.pipeline.dead_letter_policy.clone(),
                                 destination_targets,
                                 policy_tables_total,
                             ))
@@ -27403,6 +27438,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_format,
                         destination_table_prefix,
                         include_destination_metadata_columns,
+                        dead_letter_policy,
                         destination_targets,
                         policy_tables_total,
                     )) = commit_meta
@@ -27465,6 +27501,8 @@ impl MetadataStore for InMemoryStore {
                         key_versions: planned.key_versions,
                         rows_in: 0,
                         rows_out: 0,
+                        rows_rejected: 0,
+                        rejection_reasons: BTreeMap::new(),
                         bytes_written: 0,
                         triggered_by: actor.id(),
                         started_at,
@@ -27481,6 +27519,7 @@ impl MetadataStore for InMemoryStore {
                         destination_namespace_format: destination_namespace_format.clone(),
                         destination_table_prefix: destination_table_prefix.clone(),
                         include_destination_metadata_columns,
+                        dead_letter_policy: dead_letter_policy.clone(),
                         destination_targets: destination_targets.clone(),
                         selected_tables: validated_selected_tables.clone(),
                         policy_tables_total: Some(policy_tables_total),
@@ -28043,12 +28082,43 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                let mut rows_rejected_total = 0u64;
+                let mut rejection_reasons_total: BTreeMap<String, u64> = BTreeMap::new();
+                let mut dead_letter_artifacts_total: Vec<crate::models::DeadLetterArtifact> =
+                    Vec::new();
+                if let Some(part_ids) = inner.partitions_by_run.get(&run_id) {
+                    for (_, part_row_id) in part_ids {
+                        if let Some(part) = inner.partitions.get(part_row_id) {
+                            let part_rejected = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(part.rows_rejected, |m| m.rows_rejected);
+                            rows_rejected_total = rows_rejected_total.saturating_add(part_rejected);
+                            let part_reasons = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(&part.rejection_reasons, |m| &m.rejection_reasons);
+                            for (reason, count) in part_reasons {
+                                let entry =
+                                    rejection_reasons_total.entry(reason.clone()).or_insert(0);
+                                *entry = entry.saturating_add(*count);
+                            }
+                            let part_artifacts = part
+                                .write_manifest
+                                .as_ref()
+                                .map_or(&part.dead_letter_artifacts, |m| &m.dead_letter_artifacts);
+                            dead_letter_artifacts_total.extend(part_artifacts.iter().cloned());
+                        }
+                    }
+                }
+
                 let mut report_hasher = Sha256::new();
                 report_hasher.update(run_id.as_bytes());
                 report_hasher.update(snapshot_hash.as_bytes());
                 report_hasher.update(policy_version_id.as_bytes());
                 report_hasher.update(rows_in.to_be_bytes());
                 report_hasher.update(rows_out.to_be_bytes());
+                report_hasher.update(rows_rejected_total.to_be_bytes());
                 let report_hash = hex::encode(report_hasher.finalize());
 
                 let report = ComplianceReport {
@@ -28064,6 +28134,9 @@ impl MetadataStore for InMemoryStore {
                     fuzzy_pages_measured: req.fuzzy_pages_measured,
                     rows_in,
                     rows_out,
+                    rows_rejected: rows_rejected_total,
+                    rejection_reasons: rejection_reasons_total,
+                    dead_letter_artifacts: dead_letter_artifacts_total,
                     report_hash,
                     created_at: Timestamp::now(),
                 };
@@ -29020,6 +29093,8 @@ impl MetadataStore for InMemoryStore {
                 terminal_failure,
                 finished_at,
                 safe_error_kind,
+                delta_rejected,
+                sanitized_fail_reasons,
                 updated,
             ) = {
                 let part =
@@ -29096,12 +29171,23 @@ impl MetadataStore for InMemoryStore {
                                 | "timeout"
                         )
                     });
+                let sanitized_fail_reasons =
+                    crate::store::sanitize_rejection_reasons(&req.rejection_reasons);
+                let sanitized_fail_artifacts =
+                    crate::store::sanitize_dead_letter_artifacts(&req.dead_letter_artifacts);
+                let prev_rejected = part.rows_rejected;
+                if req.rows_rejected > 0 || !sanitized_fail_artifacts.is_empty() {
+                    part.rows_rejected = req.rows_rejected;
+                    part.rejection_reasons = sanitized_fail_reasons.clone();
+                    part.dead_letter_artifacts = sanitized_fail_artifacts;
+                }
                 let finished_at = if !can_retry {
                     part.next_attempt_at = None;
                     Some(*part.finished_at.get_or_insert(now))
                 } else {
                     None
                 };
+                let delta_rejected = part.rows_rejected.saturating_sub(prev_rejected);
                 (
                     part.run_id,
                     old_exp,
@@ -29111,9 +29197,21 @@ impl MetadataStore for InMemoryStore {
                     !can_retry,
                     finished_at,
                     safe_kind,
+                    delta_rejected,
+                    sanitized_fail_reasons,
                     part.clone(),
                 )
             };
+
+            if delta_rejected > 0
+                && let Some(run) = guard.runs.get_mut(&run_id)
+            {
+                run.rows_rejected = run.rows_rejected.saturating_add(delta_rejected);
+                for (reason, count) in &sanitized_fail_reasons {
+                    let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
+                    *entry = entry.saturating_add(*count);
+                }
+            }
 
             guard.record_partition_status_transition(
                 run_id,
@@ -33845,8 +33943,17 @@ impl InMemoryStore {
             let old_exp = part.lease_expires_at;
             let old_attempt_started = current_attempt_started_at(part);
             let had_write_manifest = part.write_manifest.is_some();
+            let mut sanitized_manifest = req.write_manifest.clone();
+            sanitized_manifest.rejection_reasons =
+                crate::store::sanitize_rejection_reasons(&sanitized_manifest.rejection_reasons);
+            sanitized_manifest.dead_letter_artifacts = crate::store::sanitize_dead_letter_artifacts(
+                &sanitized_manifest.dead_letter_artifacts,
+            );
             part.status = PartitionStatus::Completed;
-            part.write_manifest = Some(req.write_manifest.clone());
+            part.rows_rejected = sanitized_manifest.rows_rejected;
+            part.rejection_reasons = sanitized_manifest.rejection_reasons.clone();
+            part.dead_letter_artifacts = sanitized_manifest.dead_letter_artifacts.clone();
+            part.write_manifest = Some(sanitized_manifest);
             part.lease_owner = None;
             part.lease_expires_at = None;
             let finished_at = *part.finished_at.get_or_insert(now);
@@ -33882,6 +33989,11 @@ impl InMemoryStore {
             let policy_version_id = if let Some(run) = guard.runs.get_mut(&run_id) {
                 run.rows_in = run.rows_in.saturating_add(req.write_manifest.rows_in);
                 run.rows_out = run.rows_out.saturating_add(req.write_manifest.rows_out);
+                run.rows_rejected = run.rows_rejected.saturating_add(completed.rows_rejected);
+                for (reason, count) in &completed.rejection_reasons {
+                    let entry = run.rejection_reasons.entry(reason.clone()).or_insert(0);
+                    *entry = entry.saturating_add(*count);
+                }
                 run.bytes_written = run
                     .bytes_written
                     .saturating_add(req.write_manifest.bytes_written);
@@ -34343,6 +34455,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -34429,6 +34542,9 @@ mod tests {
             rows_out: 100,
             bytes_written: 4096,
             artifact_ids: vec!["block-1".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         store
             .complete_partition(
@@ -36778,6 +36894,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -36864,6 +36981,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -38000,6 +38118,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -38097,6 +38216,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: reverse_edges.clone(),
                     log_entries: Vec::new(),
@@ -38159,6 +38281,9 @@ mod tests {
                             rows_out: 10,
                             bytes_written: 128,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: edges_for_partition,
                         log_entries: Vec::new(),
@@ -38326,6 +38451,9 @@ mod tests {
                             rows_out: 5,
                             bytes_written: 64,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -38558,6 +38686,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -38743,6 +38874,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -38899,6 +39033,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -38942,6 +39079,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -38988,6 +39128,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -39056,6 +39199,9 @@ mod tests {
                         rows_out: 1,
                         bytes_written: 16,
                         artifact_ids: vec![],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -39175,6 +39321,9 @@ mod tests {
                             rows_out: 1,
                             bytes_written: 16,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -39235,6 +39384,10 @@ mod tests {
                             wave_index: None,
                             attempt_history: Vec::new(),
                             memory_limit_bytes: None,
+                            rows_rejected: 0,
+                            rejection_reasons: std::collections::BTreeMap::new(),
+                            dead_letter_artifacts: Vec::new(),
+                            dead_letter_policy: None,
                         },
                     );
                 }
@@ -39255,6 +39408,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1024,
                     rows_out: 1024,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_384,
                     triggered_by: op.id(),
                     started_at: t0,
@@ -39272,6 +39427,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40166,6 +40322,9 @@ mod tests {
             rows_out: 95,
             bytes_written: 2_048,
             artifact_ids: vec!["art-1".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         let complete_req = CompletePartitionRequest {
             worker_id: "worker-counts".to_owned(),
@@ -40251,6 +40410,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 100,
             rows_out: 100,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 1024,
             triggered_by: op.id(),
             started_at: base_ts + jiff::SignedDuration::from_secs(offset_secs),
@@ -40268,6 +40429,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -40488,6 +40650,9 @@ mod tests {
                             rows_out: 10,
                             bytes_written: 64,
                             artifact_ids: vec![],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -40622,6 +40787,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 };
                 guard.partitions.insert(part_id, part.clone());
                 guard
@@ -40647,6 +40816,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1,
                     rows_out: 1,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -40664,6 +40835,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40839,6 +41011,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     };
                     by_run.insert((partition_id, part_id));
                     guard.partitions.insert(part_id, part.clone());
@@ -40862,6 +41038,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1_024,
                     rows_out: 1_024,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_384,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -40879,6 +41057,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -40967,6 +41146,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 10,
                     rows_out: 10,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 64,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -40984,6 +41165,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -41124,6 +41306,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1,
                     rows_out: 1,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16,
                     triggered_by: op.id(),
                     started_at: ts,
@@ -41141,6 +41325,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -43753,6 +43938,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -43812,6 +43998,9 @@ mod tests {
             rows_out: 115,
             bytes_written: 4096,
             artifact_ids: vec!["block-p0".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         store
             .complete_partition(
@@ -43871,6 +44060,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -43967,6 +44159,9 @@ mod tests {
                             rows_out: 100,
                             bytes_written: 2048,
                             artifact_ids: vec![format!("block-{}", part.partition_id)],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -44101,6 +44296,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -44179,6 +44377,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -44306,6 +44507,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -44356,6 +44560,9 @@ mod tests {
                         rows_out: 120,
                         bytes_written: 1024,
                         artifact_ids: vec!["blk-p0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -44424,6 +44631,9 @@ mod tests {
                         rows_out: 80,
                         bytes_written: 512,
                         artifact_ids: vec!["blk-p1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -44642,6 +44852,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(65),
             )
@@ -44661,6 +44874,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(70),
             )
@@ -44679,6 +44895,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(71),
             )
@@ -44736,6 +44955,9 @@ mod tests {
                 rows_out: 50,
                 bytes_written: 256,
                 artifact_ids: vec!["blk-cnt-0".to_owned()],
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             },
             lineage_edges: vec![],
             log_entries: Vec::new(),
@@ -45187,6 +45409,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45210,6 +45435,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45251,6 +45479,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_fail_max,
             )
@@ -45300,6 +45531,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(8),
             )
@@ -45347,6 +45581,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a2".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45366,6 +45603,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a3".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -45438,6 +45678,9 @@ mod tests {
                             rows_out: 100,
                             bytes_written: 512,
                             artifact_ids: vec![format!("art-{idx}")],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -45591,6 +45834,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -45699,6 +45945,9 @@ mod tests {
                             rows_out: 50,
                             bytes_written: 512,
                             artifact_ids: vec![format!("blk-{}", part.partition_id)],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: vec![],
                         log_entries: Vec::new(),
@@ -45794,6 +46043,9 @@ mod tests {
                         failure_origin: None,
                         error_category: None,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                 )
                 .await
@@ -45832,6 +46084,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -46087,6 +46342,9 @@ mod tests {
                     error_detail: "boom".to_owned(),
                     retryable: false,
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
 
                     failure_origin: None,
                     error_category: None,
@@ -46103,6 +46361,9 @@ mod tests {
                     error_detail: "boom".to_owned(),
                     retryable: false,
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
 
                     failure_origin: None,
                     error_category: None,
@@ -47278,6 +47539,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -48516,6 +48778,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -54009,6 +54272,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -54026,6 +54291,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54169,6 +54435,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec!["block-p1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: Vec::new(),
@@ -54268,6 +54537,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -54340,6 +54612,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -54406,6 +54681,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(11),
             )
@@ -54536,6 +54814,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: op.id(),
             started_at: t0,
@@ -54553,6 +54833,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -54830,6 +55111,9 @@ mod tests {
             rows_out: 1_000,
             bytes_written: 64_000,
             artifact_ids: vec!["blk-0".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         let complete_req_0 = CompletePartitionRequest {
             worker_id: "w-1".to_owned(),
@@ -54879,6 +55163,9 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "temporary io timeout".to_owned(),
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_retryable_fail_1,
             )
@@ -54918,6 +55205,9 @@ mod tests {
                     error_kind: "data".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     log_entries: vec![],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t_terminal_fail_1,
             )
@@ -54979,6 +55269,9 @@ mod tests {
                         rows_out: 500,
                         bytes_written: 32_000,
                         artifact_ids: vec!["blk-1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: vec![],
                     log_entries: vec![],
@@ -55132,6 +55425,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -55178,6 +55472,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -55230,6 +55525,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 128,
                         artifact_ids: vec!["part-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -55278,6 +55576,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -55490,6 +55789,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         post_job_scripts: vec![PostJobScriptInput {
                             id: None,
                             name: "Bad Script".to_owned(),
@@ -55542,6 +55842,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -55734,6 +56035,9 @@ mod tests {
                         error_category: None,
                         retryable: true,
                         log_entries: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     now,
                 )
@@ -55801,6 +56105,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 now,
             )
@@ -55911,6 +56218,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0,
             )
@@ -56508,6 +56818,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -56638,6 +56949,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56861,6 +57173,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -56895,6 +57208,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -57355,6 +57669,8 @@ mod tests {
                     data_committed: false,
                     rows_in: 10,
                     rows_out: 10,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 128,
                     started_at: Timestamp::now(),
                     finished_at: None,
@@ -57389,12 +57705,17 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -57443,6 +57764,8 @@ mod tests {
                     data_committed: false,
                     rows_in: 0,
                     rows_out: 0,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 0,
                     started_at: Timestamp::now(),
                     finished_at: Some(Timestamp::now()),
@@ -57477,12 +57800,17 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     }],
                     post_job_results: Vec::new(),
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -58147,6 +58475,8 @@ mod tests {
             data_committed: false,
             rows_in: 10,
             rows_out: 10,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 64,
             started_at: Timestamp::now(),
             finished_at: None,
@@ -58182,12 +58512,17 @@ mod tests {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
+                dead_letter_policy: None,
             }],
             post_job_results: Vec::new(),
             destination_namespace_mode: None,
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -58440,6 +58775,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -58456,6 +58793,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -58737,6 +59075,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in,
                 rows_out: rows_in / 2,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: rows_in.saturating_mul(64),
                 triggered_by: operator.id(),
                 started_at,
@@ -58753,6 +59093,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -58785,6 +59126,9 @@ mod tests {
                         rows_out: rows_in / 2,
                         bytes_written: rows_in.saturating_mul(64),
                         artifact_ids: vec!["a-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     }),
                     error_kind: None,
                     error_detail: None,
@@ -58795,6 +59139,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard
@@ -58896,6 +59244,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: vec![PostJobScriptInput {
                         id: None,
                         name: "Post-job check".to_owned(),
@@ -58961,6 +59310,9 @@ mod tests {
                         rows_out: 150,
                         bytes_written: 4096,
                         artifact_ids: vec!["p-a".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -59068,6 +59420,9 @@ mod tests {
                         rows_out: 225,
                         bytes_written: 8192,
                         artifact_ids: vec!["p-b".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -59257,6 +59612,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -59438,6 +59794,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59643,6 +60000,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -59816,6 +60174,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -60052,6 +60411,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -60338,6 +60698,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -60532,6 +60893,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in: 1_000,
                 rows_out: 250,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: 16_384,
                 triggered_by: operator.id(),
                 started_at: base_ts,
@@ -60548,6 +60911,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -60580,6 +60944,9 @@ mod tests {
                         rows_out: 250,
                         bytes_written: 16_384,
                         artifact_ids: vec!["target-0".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     }),
                     error_kind: None,
                     error_detail: None,
@@ -60590,6 +60957,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard
@@ -60617,6 +60988,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 100,
                     rows_out: 50,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 1024,
                     triggered_by: operator.id(),
                     started_at: ts,
@@ -60633,6 +61006,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -61149,6 +61523,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: actor_id,
             started_at,
@@ -61166,6 +61542,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -61710,6 +62087,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -61777,6 +62155,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     tag_ids: None,
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -61956,6 +62335,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
             )
             .await
@@ -62035,6 +62417,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
@@ -62289,6 +62672,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             tag_ids: Vec::new(),
             max_concurrent_partitions: None,
             run_timeout_secs: None,
@@ -62569,6 +62953,9 @@ mod tests {
                     rows_out,
                     bytes_written,
                     artifact_ids: vec![format!("artifact-{partition_id}")],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 })
             } else {
                 None
@@ -62582,6 +62969,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
 
         let make_run = |id: Uuid,
@@ -62610,6 +63001,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: 0,
             rows_out: 0,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
             bytes_written: 0,
             triggered_by: op.id(),
             started_at,
@@ -62627,6 +63020,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -62992,6 +63386,9 @@ mod tests {
                                             format!("s3://bucket/runs/{run_id}/{partition_id}/part-000.parquet"),
                                             format!("s3://bucket/runs/{run_id}/{partition_id}/part-001.parquet"),
                                         ],
+                                        rows_rejected: 0,
+                                        rejection_reasons: BTreeMap::new(),
+                                        dead_letter_artifacts: Vec::new(),
                                     })
                                 },
                                 error_kind: if is_failed {
@@ -63011,6 +63408,10 @@ mod tests {
                                 wave_index: None,
                                 attempt_history: Vec::new(),
                                 memory_limit_bytes: None,
+                                rows_rejected: 0,
+                                rejection_reasons: BTreeMap::new(),
+                                dead_letter_artifacts: Vec::new(),
+                                dead_letter_policy: None,
                             },
                         );
                     }
@@ -63042,6 +63443,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: (parts_per_run as u64) * 50_000,
                     rows_out: (parts_per_run as u64) * 50_000,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: (parts_per_run as u64) * 4_194_304,
                     triggered_by: op.id(),
                     started_at,
@@ -63064,6 +63467,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -63148,6 +63552,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             guard.partitions.insert(
@@ -63176,6 +63584,10 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 },
             );
             let mut by_run = BTreeSet::new();
@@ -63205,6 +63617,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 0,
                     rows_out: 0,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 0,
                     triggered_by: op.id(),
                     started_at: now,
@@ -63222,6 +63636,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -64669,6 +65084,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -64747,6 +65163,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t1,
             )
@@ -64792,6 +65211,9 @@ mod tests {
                             rows_out: 500,
                             bytes_written: 4096,
                             artifact_ids: vec!["art-1".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         lineage_edges: Vec::new(),
                         log_entries: Vec::new(),
@@ -65477,6 +65899,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -65879,6 +66302,8 @@ mod tests {
             key_versions: BTreeMap::new(),
             rows_in: rows_out,
             rows_out,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
             bytes_written: rows_out * 16,
             triggered_by: op.id(),
             started_at,
@@ -65896,6 +66321,7 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             include_destination_metadata_columns: false,
+            dead_letter_policy: None,
             destination_targets: Vec::new(),
             selected_tables: None,
             policy_tables_total: None,
@@ -65934,6 +66360,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
 
         let run_committed_id = Uuid::new_v4();
@@ -66413,6 +66843,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     };
                     by_run.insert((part.partition_id.clone(), part.id));
                     guard.partitions.insert(part.id, part);
@@ -66434,6 +66868,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 1_000,
                     rows_out: 1_000,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 16_000,
                     triggered_by: op.id(),
                     started_at,
@@ -66451,6 +66887,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,
@@ -66616,6 +67053,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
@@ -66771,6 +67209,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -68115,6 +68554,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -68812,6 +69252,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69758,6 +70199,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -69921,6 +70363,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: vec![tag.id],
                 },
             )
@@ -69967,6 +70410,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
             )
@@ -70285,6 +70731,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -70636,6 +71083,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
@@ -70899,6 +71347,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -71068,6 +71517,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                 },
             )
@@ -72038,6 +72488,9 @@ mod tests {
                         rows_out: 100,
                         bytes_written: 1024,
                         artifact_ids: vec![format!("artifact-{}", run.id)],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -72089,6 +72542,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "create",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72145,6 +72599,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "replace",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72377,6 +72832,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "init-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72414,6 +72870,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -72455,6 +72912,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "updated-a",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72568,6 +73026,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "before-cancel",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72605,6 +73064,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -72669,6 +73129,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         post_job_scripts: Some(mk_post_job_script_inputs(
                             "after-cancel",
                             MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72798,6 +73259,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: mk_post_job_script_inputs(
                         "bench-init",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -72835,6 +73297,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
@@ -72915,6 +73378,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     post_job_scripts: Some(mk_post_job_script_inputs(
                         "bench-replaced",
                         MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
@@ -73090,6 +73554,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                 },
             )
@@ -73125,6 +73590,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                 },
             )
@@ -73243,6 +73709,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: Some("v1_".to_owned()),
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -73404,6 +73871,7 @@ mod tests {
                         post_job_scripts: Some(vec![mk_clickhouse_script_input("opt", "ch_alpha")]),
                         destination_table_prefix: Some(Some("up_".to_owned())),
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         ..Default::default()
                     },
                 )
@@ -73635,6 +74103,7 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -74012,6 +74481,7 @@ mod tests {
                 UpdatePipelineRequest {
                     destination_table_prefix: Some(Some("raced_".to_owned())),
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     ..Default::default()
                 },
             )
@@ -74337,6 +74807,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["d1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -74359,6 +74832,9 @@ mod tests {
                     error_category: None,
                     retryable: true,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(37),
             )
@@ -74388,6 +74864,9 @@ mod tests {
                     error_category: None,
                     retryable: false,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(39),
             )
@@ -74958,6 +75437,9 @@ mod tests {
                         rows_out: 5,
                         bytes_written: 32,
                         artifact_ids: vec!["a1".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -74977,6 +75459,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t1 + SignedDuration::from_secs(2),
             )
@@ -75051,6 +75536,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t2 + SignedDuration::from_secs(1),
             )
@@ -75072,6 +75560,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t2 + SignedDuration::from_secs(20),
             )
@@ -75098,6 +75589,9 @@ mod tests {
                         rows_out: 1,
                         bytes_written: 8,
                         artifact_ids: vec!["a2".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -75191,6 +75685,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t3 + SignedDuration::from_secs(1),
             )
@@ -75210,6 +75707,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t3 + SignedDuration::from_secs(2),
             )
@@ -75327,6 +75827,9 @@ mod tests {
                         rows_out: 10,
                         bytes_written: 64,
                         artifact_ids: vec!["a4".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     },
                     lineage_edges: Vec::new(),
                     log_entries: Vec::new(),
@@ -75377,6 +75880,9 @@ mod tests {
                     failure_origin: None,
                     error_category: None,
                     log_entries: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 t5 + SignedDuration::from_secs(1),
             )
@@ -75561,6 +76067,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     tag_ids: Vec::new(),
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
@@ -75594,6 +76101,9 @@ mod tests {
                 rows_out: idx * 90,
                 bytes_written: idx * 1024,
                 artifact_ids: vec![format!("art-{idx}")],
+                rows_rejected: 0,
+                rejection_reasons: Default::default(),
+                dead_letter_artifacts: Vec::new(),
             };
             store
                 .complete_partition_at(
@@ -75963,6 +76473,9 @@ mod tests {
                     rows_out: 95,
                     bytes_written: 4096,
                     artifact_ids: Vec::new(),
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 };
                 run_rows_in += manifest.rows_in;
                 run_rows_out += manifest.rows_out;
@@ -75995,6 +76508,10 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        rows_rejected: 0,
+                        rejection_reasons: std::collections::BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                        dead_letter_policy: None,
                     },
                 );
             }
@@ -76015,6 +76532,8 @@ mod tests {
                 key_versions: BTreeMap::new(),
                 rows_in: run_rows_in,
                 rows_out: run_rows_out,
+                rows_rejected: 0,
+                rejection_reasons: std::collections::BTreeMap::new(),
                 bytes_written: run_bytes,
                 triggered_by: actor_id,
                 started_at,
@@ -76032,6 +76551,7 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_targets: Vec::new(),
                 selected_tables: None,
                 policy_tables_total: None,
@@ -76175,6 +76695,8 @@ mod tests {
                     key_versions: BTreeMap::new(),
                     rows_in: 100,
                     rows_out: 100,
+                    rows_rejected: 0,
+                    rejection_reasons: std::collections::BTreeMap::new(),
                     bytes_written: 1024,
                     triggered_by: op.id(),
                     started_at,
@@ -76192,6 +76714,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
                     destination_targets: Vec::new(),
                     selected_tables: None,
                     policy_tables_total: None,

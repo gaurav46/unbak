@@ -455,12 +455,7 @@ impl Sink for MemoryMultiTableSink {
             .lock()
             .unwrap()
             .insert((handle.target_table.clone(), part.id), collected);
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: rows,
-            bytes_written: rows * 16,
-            artifact_ids: vec![],
-        })
+        Ok(PartitionWrite::new(part.id, rows, rows * 16, vec![]))
     }
 
     async fn commit(
@@ -1063,12 +1058,7 @@ impl Sink for BarrierWaveSink {
             .entry(handle.stage_id.clone())
             .or_default()
             .insert(part.id, collected);
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: rows,
-            bytes_written: rows * 16,
-            artifact_ids: vec![],
-        })
+        Ok(PartitionWrite::new(part.id, rows, rows * 16, vec![]))
     }
 
     async fn commit(
@@ -1310,12 +1300,7 @@ impl Sink for AbortTrackingSink {
         part: &Partition,
         _batches: SendableBatchStream,
     ) -> unbak_core::Result<PartitionWrite> {
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: 0,
-            bytes_written: 0,
-            artifact_ids: vec![],
-        })
+        Ok(PartitionWrite::new(part.id, 0, 0, vec![]))
     }
 
     async fn commit(

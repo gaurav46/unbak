@@ -1,7 +1,7 @@
 //! Sink schema, staging, per-partition write manifest, commit metadata types, and shared
 //! validation/commit helpers.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -265,6 +265,32 @@ pub struct StageHandle {
     pub mode: WriteMode,
 }
 
+/// Value-free metadata for an object-store dead-letter artifact produced while quarantining
+/// malformed rows for a partition.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct DeadLetterArtifact {
+    /// Object-store URI of the dead-letter artifact (for example
+    /// `s3://bucket/prefix/run-id/part-01-dlq.parquet.enc`).
+    pub uri: String,
+    /// Number of rejected rows contained in this artifact.
+    pub row_count: u64,
+    /// Encoded payload size in bytes.
+    pub byte_size: u64,
+    /// Optional KEK or envelope-encryption key identifier used to encrypt this artifact.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub key_id: Option<String>,
+    /// Optional key version used to encrypt this artifact.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub key_version: Option<u32>,
+}
+
 /// Manifest returned by [`crate::Sink::write`] for a single completed partition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionWrite {
@@ -277,6 +303,33 @@ pub struct PartitionWrite {
     /// Sink-specific artifact identifiers (for example ClickHouse block dedup tokens or
     /// Iceberg data-file paths).
     pub artifact_ids: Vec<String>,
+    /// Total malformed rows quarantined to dead-letter storage for this partition.
+    pub rows_rejected: u64,
+    /// Value-free rejection reason counts (`reason_category -> rejected_row_count`).
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references written for this partition.
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
+}
+
+impl PartitionWrite {
+    /// Construct a [`PartitionWrite`] with zero rejected rows and no dead-letter artifacts.
+    #[must_use]
+    pub fn new(
+        partition_id: PartitionId,
+        rows_written: u64,
+        bytes_written: u64,
+        artifact_ids: Vec<String>,
+    ) -> Self {
+        Self {
+            partition_id,
+            rows_written,
+            bytes_written,
+            artifact_ids,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+        }
+    }
 }
 
 /// Summary returned by [`crate::Sink::commit`] after atomically publishing all partitions of a run.
@@ -1267,18 +1320,8 @@ mod tests {
         // Happy path.
         let ctx = test_ctx(CancellationToken::new());
         let writes = vec![
-            PartitionWrite {
-                partition_id: p1,
-                rows_written: 10,
-                bytes_written: 100,
-                artifact_ids: vec!["a1".to_owned()],
-            },
-            PartitionWrite {
-                partition_id: p2,
-                rows_written: 25,
-                bytes_written: 250,
-                artifact_ids: vec!["a2".to_owned()],
-            },
+            PartitionWrite::new(p1, 10, 100, vec!["a1".to_owned()]),
+            PartitionWrite::new(p2, 25, 250, vec!["a2".to_owned()]),
         ];
         let tally = validate_commit_writes(&ctx, &writes, "test::commit").expect("tally");
         assert_eq!(
@@ -1301,18 +1344,8 @@ mod tests {
 
         // Duplicate partition returns Error::DuplicatePartition.
         let dup_writes = vec![
-            PartitionWrite {
-                partition_id: p1,
-                rows_written: 1,
-                bytes_written: 1,
-                artifact_ids: vec![],
-            },
-            PartitionWrite {
-                partition_id: p1,
-                rows_written: 2,
-                bytes_written: 2,
-                artifact_ids: vec![],
-            },
+            PartitionWrite::new(p1, 1, 1, vec![]),
+            PartitionWrite::new(p1, 2, 2, vec![]),
         ];
         let dup_err =
             validate_commit_writes(&ctx, &dup_writes, "test::commit").expect_err("dup partition");
@@ -1324,18 +1357,8 @@ mod tests {
 
         // Row counter overflow returns ErrorKind::Data.
         let row_overflow = vec![
-            PartitionWrite {
-                partition_id: p1,
-                rows_written: u64::MAX,
-                bytes_written: 0,
-                artifact_ids: vec![],
-            },
-            PartitionWrite {
-                partition_id: p2,
-                rows_written: 1,
-                bytes_written: 0,
-                artifact_ids: vec![],
-            },
+            PartitionWrite::new(p1, u64::MAX, 0, vec![]),
+            PartitionWrite::new(p2, 1, 0, vec![]),
         ];
         let row_err =
             validate_commit_writes(&ctx, &row_overflow, "test::commit").expect_err("row overflow");
@@ -1344,18 +1367,8 @@ mod tests {
 
         // Byte counter overflow returns ErrorKind::Data.
         let byte_overflow = vec![
-            PartitionWrite {
-                partition_id: p1,
-                rows_written: 0,
-                bytes_written: u64::MAX,
-                artifact_ids: vec![],
-            },
-            PartitionWrite {
-                partition_id: p2,
-                rows_written: 0,
-                bytes_written: 1,
-                artifact_ids: vec![],
-            },
+            PartitionWrite::new(p1, 0, u64::MAX, vec![]),
+            PartitionWrite::new(p2, 0, 1, vec![]),
         ];
         let byte_err = validate_commit_writes(&ctx, &byte_overflow, "test::commit")
             .expect_err("byte overflow");

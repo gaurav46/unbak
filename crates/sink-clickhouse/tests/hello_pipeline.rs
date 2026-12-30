@@ -554,12 +554,7 @@ async fn abort_cleans_up_stage_even_after_cancellation_and_commit_rejects_duplic
         },
         None,
     );
-    let dup_write = unbak_core::PartitionWrite {
-        partition_id: part.id,
-        rows_written: 1,
-        bytes_written: 10,
-        artifact_ids: vec!["tok-0".to_owned()],
-    };
+    let dup_write = unbak_core::PartitionWrite::new(part.id, 1, 10, vec!["tok-0".to_owned()]);
     let dup_err = sink
         .commit(&ctx, handle.clone(), vec![dup_write.clone(), dup_write])
         .await

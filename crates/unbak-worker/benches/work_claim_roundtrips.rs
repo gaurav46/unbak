@@ -177,6 +177,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
             },
         )
@@ -397,6 +398,9 @@ async fn run_legacy_loop(
                     rows_out: 10,
                     bytes_written: 128,
                     artifact_ids: vec!["bench-art".to_owned()],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 },
                 lineage_edges: vec![],
                 log_entries: vec![],
@@ -463,6 +467,9 @@ fn main() {
                             rows_out: 10,
                             bytes_written: 128,
                             artifact_ids: vec!["bench-art".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         vec![],
                     ))

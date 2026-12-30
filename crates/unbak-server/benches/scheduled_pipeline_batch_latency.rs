@@ -64,6 +64,7 @@ async fn bench_evaluate_scheduled_pipelines(pipeline_count: usize, iterations: u
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                     },
                 )
@@ -143,6 +144,7 @@ async fn bench_resolve_deferred_pipelines(pipeline_count: usize, iterations: usi
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: false,
+                        dead_letter_policy: None,
                         tag_ids: Vec::new(),
                     },
                 )

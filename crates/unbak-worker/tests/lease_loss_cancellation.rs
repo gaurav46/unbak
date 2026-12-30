@@ -64,6 +64,10 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         wave_index: None,
         attempt_history: Vec::new(),
         memory_limit_bytes: None,
+        rows_rejected: 0,
+        rejection_reasons: std::collections::BTreeMap::new(),
+        dead_letter_artifacts: Vec::new(),
+        dead_letter_policy: None,
     }
 }
 
@@ -74,6 +78,9 @@ fn mk_manifest(partition_id: String) -> PartitionWriteManifest {
         rows_out: 10,
         bytes_written: 128,
         artifact_ids: vec!["art-1".to_owned()],
+        rows_rejected: 0,
+        rejection_reasons: Default::default(),
+        dead_letter_artifacts: Vec::new(),
     }
 }
 
@@ -419,12 +426,12 @@ impl Sink for CountingSink {
             let batch = item?;
             rows = rows.saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
         }
-        Ok(PartitionWrite {
-            partition_id: partition.id,
-            rows_written: rows,
-            bytes_written: rows.saturating_mul(8),
-            artifact_ids: vec![format!("art-{}", partition.id.to_hex())],
-        })
+        Ok(PartitionWrite::new(
+            partition.id,
+            rows,
+            rows.saturating_mul(8),
+            vec![format!("art-{}", partition.id.to_hex())],
+        ))
     }
 
     async fn commit(
@@ -881,6 +888,9 @@ async fn outer_shutdown_token_cancels_active_partition_and_exits_cleanly() {
                             rows_out: report.stats.rows_out,
                             bytes_written: report.stats.bytes_written,
                             artifact_ids: report.write.artifact_ids,
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         report.lineage,
                     ))
@@ -1053,6 +1063,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 tag_ids: Vec::new(),
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
@@ -1165,6 +1176,9 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                             rows_out: report.stats.rows_out,
                             bytes_written: report.stats.bytes_written,
                             artifact_ids: report.write.artifact_ids,
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         report.lineage,
                     ))

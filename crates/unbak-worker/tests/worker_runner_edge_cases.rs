@@ -195,24 +195,19 @@ impl Sink for ConfigurableSink {
     ) -> unbak_core::Result<PartitionWrite> {
         if self.drop_early {
             drop(batches);
-            return Ok(PartitionWrite {
-                partition_id: part.id,
-                rows_written: 0,
-                bytes_written: 0,
-                artifact_ids: vec![],
-            });
+            return Ok(PartitionWrite::new(part.id, 0, 0, vec![]));
         }
         let mut rows = 0u64;
         while let Some(item) = batches.next().await {
             let batch = item?;
             rows += u64::try_from(batch.num_rows()).unwrap_or(0);
         }
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: rows,
-            bytes_written: rows * 8,
-            artifact_ids: vec!["a1".to_owned()],
-        })
+        Ok(PartitionWrite::new(
+            part.id,
+            rows,
+            rows * 8,
+            vec!["a1".to_owned()],
+        ))
     }
 
     async fn commit(
@@ -564,6 +559,10 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         wave_index: None,
         attempt_history: Vec::new(),
         memory_limit_bytes: None,
+        rows_rejected: 0,
+        rejection_reasons: std::collections::BTreeMap::new(),
+        dead_letter_artifacts: Vec::new(),
+        dead_letter_policy: None,
     }
 }
 
@@ -743,6 +742,9 @@ async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idl
                             rows_out: 5,
                             bytes_written: 64,
                             artifact_ids: vec!["a1".to_owned()],
+                            rows_rejected: 0,
+                            rejection_reasons: Default::default(),
+                            dead_letter_artifacts: Vec::new(),
                         },
                         vec![],
                     ))
@@ -991,6 +993,9 @@ fn mk_manifest(partition_id: String) -> PartitionWriteManifest {
         rows_out: 5,
         bytes_written: 64,
         artifact_ids: vec!["a1".to_owned()],
+        rows_rejected: 0,
+        rejection_reasons: Default::default(),
+        dead_letter_artifacts: Vec::new(),
     }
 }
 

@@ -11,6 +11,7 @@
 
 pub mod aggregate;
 pub mod client;
+pub mod dead_letter;
 pub mod discovery;
 pub mod error;
 pub mod lineage;
@@ -30,13 +31,18 @@ pub use aggregate::{
 pub use client::{
     DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient, ProbeLeaseClient,
 };
+pub use dead_letter::{
+    DEAD_LETTER_ENVELOPE_PURPOSE, DeadLetterAccumulator, DeadLetterContext, DeadLetterStore,
+    DeadLetterSummary, InMemoryDeadLetterStore, LocalFileDeadLetterStore,
+    decrypt_dead_letter_artifact, sanitize_rejection_reason,
+};
 pub use discovery::{
     DEFAULT_DISCOVERY_SAMPLE_ROWS, DEFAULT_DISCOVERY_TABLE_CONCURRENCY, DiscoveryOptions,
     MAX_DISCOVERY_TABLE_CONCURRENCY, UNIFORM_LOCAL_SOURCE_ERROR,
     discover_and_classify_source_with_concurrency, poll_discovery_once_with,
     poll_discovery_once_with_options, sanitize_discovery_error,
 };
-pub use error::{FailureOrigin, Result, WorkerError};
+pub use error::{DeadLetterThresholdExceeded, FailureOrigin, Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
 pub use metrics::{PROMETHEUS_CONTENT_TYPE, WorkerMetrics, build_metrics_router};
 pub use post_job::{

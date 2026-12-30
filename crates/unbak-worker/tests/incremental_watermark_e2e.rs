@@ -181,12 +181,7 @@ impl Sink for RecordingSink {
             .entry(handle.stage_id.clone())
             .or_default()
             .extend(collected);
-        Ok(PartitionWrite {
-            partition_id: partition.id,
-            rows_written: rows,
-            bytes_written: rows * 16,
-            artifact_ids: vec![],
-        })
+        Ok(PartitionWrite::new(partition.id, rows, rows * 16, vec![]))
     }
 
     async fn commit(

@@ -278,12 +278,7 @@ impl Sink for WideWaveSink {
             rows += u64::try_from(batch.num_rows()).unwrap();
         }
         tokio::time::sleep(WRITE_DELAY).await;
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written: rows,
-            bytes_written: rows * 16,
-            artifact_ids: vec![],
-        })
+        Ok(PartitionWrite::new(part.id, rows, rows * 16, vec![]))
     }
 
     async fn commit(

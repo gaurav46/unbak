@@ -5626,6 +5626,96 @@ pub struct PipelineScheduleEntryInput {
     pub enabled: bool,
 }
 
+/// Default per-partition rejected-row threshold when `quarantine_continue` mode is active.
+pub const DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION: u64 = 500;
+
+/// Maximum configurable per-partition rejected-row limit.
+pub const MAX_REJECTED_ROWS_PER_PARTITION_LIMIT: u64 = 1_000_000;
+
+/// Dead-letter handling mode for non-retryable row-level data errors during partition execution.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeadLetterMode {
+    /// Fail the entire partition on the first non-retryable data error (strict default).
+    #[default]
+    FailPartition,
+    /// Isolate malformed rows into an object-store dead-letter artifact and continue writing valid rows
+    /// up to `max_rejected_rows_per_partition`.
+    QuarantineContinue,
+}
+
+impl DeadLetterMode {
+    /// Canonical lowercase wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FailPartition => "fail_partition",
+            Self::QuarantineContinue => "quarantine_continue",
+        }
+    }
+}
+
+/// Opt-in pipeline dead-letter capture policy for isolating malformed rows to object storage.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterPolicy {
+    /// Failure handling mode (`fail_partition` by default or `quarantine_continue`).
+    #[serde(default)]
+    pub mode: DeadLetterMode,
+    /// Maximum rejected rows permitted per partition before failing the partition (`1..=1_000_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_rejected_rows_per_partition: Option<u64>,
+    /// Object-store URI prefix where dead-letter artifacts are written (for example `s3://bucket/prefix/`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri_prefix: Option<String>,
+    /// Optional workspace KEK / envelope-encryption key identifier used to encrypt dead-letter payloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_id: Option<String>,
+    /// Optional encryption key version recorded for governance and compliance reporting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub encryption_key_version: Option<u32>,
+}
+
+/// Value-free metadata for an object-store dead-letter artifact written for a partition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadLetterArtifact {
+    /// Object-store URI of the dead-letter artifact.
+    pub uri: String,
+    /// Number of rejected rows contained in this artifact.
+    pub row_count: u64,
+    /// Encoded payload size in bytes.
+    pub byte_size: u64,
+    /// Optional KEK or envelope-encryption key identifier used to encrypt this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    /// Optional encryption key version used to encrypt this artifact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_version: Option<u32>,
+}
+
+impl From<unbak_core::DeadLetterArtifact> for DeadLetterArtifact {
+    fn from(value: unbak_core::DeadLetterArtifact) -> Self {
+        Self {
+            uri: value.uri,
+            row_count: value.row_count,
+            byte_size: value.byte_size,
+            key_id: value.key_id,
+            key_version: value.key_version,
+        }
+    }
+}
+
+impl From<DeadLetterArtifact> for unbak_core::DeadLetterArtifact {
+    fn from(value: DeadLetterArtifact) -> Self {
+        Self {
+            uri: value.uri,
+            row_count: value.row_count,
+            byte_size: value.byte_size,
+            key_id: value.key_id,
+            key_version: value.key_version,
+        }
+    }
+}
+
 /// Pipeline binding a connection, sink, and approved policy version.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Pipeline {
@@ -5746,6 +5836,9 @@ pub struct Pipeline {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Optional governed dead-letter capture policy (defaults to `fail_partition` when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Workspace-managed tags assigned to this pipeline.
     #[serde(default)]
     pub tags: Vec<PipelineTag>,
@@ -5834,6 +5927,9 @@ pub struct CreatePipelineRequest {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Optional governed dead-letter capture policy (defaults to `fail_partition` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Optional workspace tag IDs to assign to this pipeline (max 10).
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -5954,6 +6050,13 @@ pub struct UpdatePipelineRequest {
     /// Optional updated flag controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_destination_metadata_columns: Option<bool>,
+    /// Optional updated dead-letter capture policy (`null` clears to default `fail_partition`; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dead_letter_policy: Option<Option<DeadLetterPolicy>>,
     /// Optional updated list of workspace tag IDs assigned to this pipeline (omitted leaves unchanged; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -6679,6 +6782,15 @@ pub struct PartitionWriteManifest {
     pub bytes_written: u64,
     /// Sink artifact identifiers (block dedup tokens or Iceberg data-file paths).
     pub artifact_ids: Vec<String>,
+    /// Malformed rows quarantined to dead-letter storage for this partition.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Value-free per-reason rejection counts (`reason_category -> rejected_row_count`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references written for this partition.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Maximum number of per-attempt execution intervals retained on a [`RunPartition`].
@@ -6774,6 +6886,18 @@ pub struct RunPartition {
     /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional dead-letter capture policy snapshotted from the run and propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
+    /// Malformed rows quarantined for this partition (populated on completion or threshold-exceeded failure).
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Value-free per-reason rejection counts recorded for this partition.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references recorded for this partition (including partial artifacts on threshold failure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.
@@ -6826,6 +6950,12 @@ pub struct Run {
     pub rows_in: u64,
     /// Total rows written across completed partitions.
     pub rows_out: u64,
+    /// Total malformed rows quarantined to dead-letter storage across partitions.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Aggregated value-free rejection reason counts across partitions.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
     /// Total bytes written across completed partitions.
     pub bytes_written: u64,
     /// Triggering operator/admin user ID.
@@ -6870,6 +7000,9 @@ pub struct Run {
     /// Whether destination metadata columns (`_unbak_run_id`, `_unbak_extracted_at`) were enabled at run start.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Dead-letter capture policy snapshotted from the pipeline at run start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dead_letter_policy: Option<DeadLetterPolicy>,
     /// Resolved per-table destination namespaces and table names snapshotted at run start
     /// so historical audit trails remain accurate even if the pipeline is edited later.
     #[serde(default)]
@@ -7314,6 +7447,15 @@ pub struct FailPartitionRequest {
     /// Optional bounded batch of structured, redacted execution logs to ingest before failing.
     #[serde(default)]
     pub log_entries: Vec<PushPartitionLogItem>,
+    /// Optional count of rejected rows quarantined prior to failure (for example on threshold exceeded).
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Optional value-free per-reason rejection counts recorded prior to failure.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Optional partial dead-letter artifact references written prior to failure for operator triage.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
 }
 
 /// Severity level for structured partition execution logs.
@@ -8120,6 +8262,15 @@ pub struct ComplianceReport {
     pub rows_in: u64,
     /// Total rows written.
     pub rows_out: u64,
+    /// Total malformed rows quarantined to dead-letter storage.
+    #[serde(default)]
+    pub rows_rejected: u64,
+    /// Aggregated value-free rejection reason counts (`reason_category -> rejected_row_count`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub rejection_reasons: BTreeMap<String, u64>,
+    /// Value-free dead-letter artifact references produced across all partitions in this run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dead_letter_artifacts: Vec<DeadLetterArtifact>,
     /// SHA-256 integrity digest of this compliance report.
     pub report_hash: String,
     /// Creation timestamp.

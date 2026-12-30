@@ -68,6 +68,17 @@ describe('compliance report and lineage exports', () => {
     fuzzy_pages_measured: 4,
     rows_in: 1000,
     rows_out: 988,
+    rows_rejected: 12,
+    rejection_reasons: { 'Transform: invalid date format': 12 },
+    dead_letter_artifacts: [
+      {
+        uri: 's3://clinical-dlq-prod/unbak/run-1/part-02-dlq.parquet.enc',
+        row_count: 12,
+        byte_size: 4096,
+        key_id: 'dlq-kek',
+        key_version: 3,
+      },
+    ],
     report_hash: 'abcdef1234567890',
     created_at: '2026-12-13T10:00:00Z',
   };
@@ -89,6 +100,10 @@ describe('compliance report and lineage exports', () => {
   it('formats ComplianceReport as CSV with neutralized cells and JSON', () => {
     const csv = formatComplianceReportCsv(sampleReport);
     expect(csv).toContain('report_id,run_id,policy_version_id');
+    expect(csv).toContain('rows_rejected,rejection_reasons,dead_letter_artifacts');
+    expect(csv).toContain('Transform: invalid date format:12');
+    expect(csv).toContain('s3://clinical-dlq-prod/unbak/run-1/part-02-dlq.parquet.enc');
+    expect(csv).toContain('dlq-kek v3');
     expect(csv).toContain('patient-hmac:v3');
     expect(csv).toContain('exclude-test-patients:12');
     expect(csv).toContain("dbo.patients,'=ssn,phi.direct,tokenize");

@@ -357,6 +357,9 @@ async fn run_worker_with_options(
                     rows_out: 0,
                     bytes_written: 0,
                     artifact_ids: vec![format!("noop-{}", part.partition_id)],
+                    rows_rejected: 0,
+                    rejection_reasons: Default::default(),
+                    dead_letter_artifacts: Vec::new(),
                 };
                 Ok((manifest, Vec::new()))
             },
@@ -517,6 +520,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -686,6 +693,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -1044,6 +1055,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: Some(cap_512_mib as u64),
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -1205,6 +1220,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;

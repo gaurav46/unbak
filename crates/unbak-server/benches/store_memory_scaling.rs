@@ -172,6 +172,9 @@ async fn bench_pipeline_sync_summary() {
                         rows_out: 50_000,
                         bytes_written: 4_194_304,
                         artifact_ids: vec!["part-000.parquet".to_owned()],
+                        rows_rejected: 0,
+                        rejection_reasons: Default::default(),
+                        dead_letter_artifacts: Vec::new(),
                     }),
                     error_kind: None,
                     error_detail: None,
@@ -182,6 +185,10 @@ async fn bench_pipeline_sync_summary() {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    rows_rejected: 0,
+                    rejection_reasons: BTreeMap::new(),
+                    dead_letter_artifacts: Vec::new(),
+                    dead_letter_policy: None,
                 });
             }
         }
@@ -202,6 +209,8 @@ async fn bench_pipeline_sync_summary() {
                 key_versions: BTreeMap::new(),
                 rows_in: (parts_per_run as u64) * 50_000,
                 rows_out: (parts_per_run as u64) * 50_000,
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
                 bytes_written: (parts_per_run as u64) * 4_194_304,
                 triggered_by: op.id(),
                 started_at,
@@ -217,6 +226,7 @@ async fn bench_pipeline_sync_summary() {
                 partitions,
                 destination_namespace_mode: None,
                 include_destination_metadata_columns: false,
+                dead_letter_policy: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 destination_targets: Vec::new(),

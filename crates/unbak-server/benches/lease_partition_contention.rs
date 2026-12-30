@@ -184,6 +184,7 @@ fn create_pipeline_req(
         destination_namespace_format: None,
         destination_table_prefix: None,
         include_destination_metadata_columns: false,
+        dead_letter_policy: None,
         tag_ids: Vec::new(),
         memory_limit_bytes: None,
     }

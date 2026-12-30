@@ -171,6 +171,7 @@ export type PipelineTag = Schemas['PipelineTag'];
 export type CreatePipelineTagRequest = Schemas['CreatePipelineTagRequest'];
 export type UpdatePipelineTagRequest = Schemas['UpdatePipelineTagRequest'];
 export type Pipeline = Schemas['Pipeline'];
+export type DeadLetterArtifact = Schemas['DeadLetterArtifact'];
 export type DestinationNamespaceMode = Schemas['DestinationNamespaceMode'];
 export type RunDestinationTarget = Schemas['RunDestinationTarget'];
 export type PostJobFailurePolicy = Schemas['PostJobFailurePolicy'];

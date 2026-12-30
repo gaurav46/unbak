@@ -2823,6 +2823,10 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "include_destination_metadata_columns",
                 json!({ "type": "boolean" }),
             ),
+            (
+                "dead_letter_policy",
+                json!({ "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] }),
+            ),
         ],
     );
     insert_pipeline_schedule_properties(props);
@@ -7441,6 +7445,42 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["pending", "leased", "completed", "failed"] }),
     );
     add(
+        "DeadLetterMode",
+        json!({ "type": "string", "enum": ["fail_partition", "quarantine_continue"] }),
+    );
+    add(
+        "DeadLetterPolicy",
+        json!({
+            "type": "object",
+            "required": ["mode"],
+            "properties": {
+                "mode": ref_schema("DeadLetterMode"),
+                "max_rejected_rows_per_partition": {
+                    "type": ["integer", "null"],
+                    "minimum": 1,
+                    "maximum": 1_000_000
+                },
+                "uri_prefix": { "type": ["string", "null"], "maxLength": 512 },
+                "encryption_key_id": { "type": ["string", "null"], "maxLength": 128 },
+                "encryption_key_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
+        "DeadLetterArtifact",
+        json!({
+            "type": "object",
+            "required": ["uri", "row_count", "byte_size"],
+            "properties": {
+                "uri": { "type": "string", "maxLength": 512 },
+                "row_count": { "type": "integer", "minimum": 0 },
+                "byte_size": { "type": "integer", "minimum": 0 },
+                "key_id": { "type": ["string", "null"], "maxLength": 128 },
+                "key_version": { "type": ["integer", "null"], "minimum": 1 }
+            }
+        }),
+    );
+    add(
         "PartitionWriteManifest",
         json!({
             "type": "object",
@@ -7450,7 +7490,10 @@ fn build_schemas() -> Value {
                 "rows_in": { "type": "integer", "minimum": 0 },
                 "rows_out": { "type": "integer", "minimum": 0 },
                 "bytes_written": { "type": "integer", "minimum": 0 },
-                "artifact_ids": { "type": "array", "items": { "type": "string" } }
+                "artifact_ids": { "type": "array", "items": { "type": "string" } },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -7505,7 +7548,11 @@ fn build_schemas() -> Value {
                     "type": ["integer", "null"],
                     "minimum": 1_048_576_u64,
                     "maximum": u32::MAX
-                }
+                },
+                "dead_letter_policy": { "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -7570,6 +7617,18 @@ fn build_schemas() -> Value {
         props.insert(
             "diagnostic_reason".to_owned(),
             json!({ "type": ["string", "null"] }),
+        );
+        props.insert(
+            "rows_rejected".to_owned(),
+            json!({ "type": "integer", "minimum": 0 }),
+        );
+        props.insert(
+            "rejection_reasons".to_owned(),
+            json!({ "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } }),
+        );
+        props.insert(
+            "dead_letter_policy".to_owned(),
+            json!({ "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] }),
         );
     }
     add("Run", run_schema);
@@ -7791,7 +7850,10 @@ fn build_schemas() -> Value {
                 "retryable": { "type": "boolean" },
                 "failure_origin": { "type": ["string", "null"] },
                 "error_category": { "type": ["string", "null"] },
-                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
+                "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") }
             }
         }),
     );
@@ -7916,6 +7978,9 @@ fn build_schemas() -> Value {
                 "fuzzy_pages_measured": { "type": "integer", "minimum": 0 },
                 "rows_in": { "type": "integer", "minimum": 0 },
                 "rows_out": { "type": "integer", "minimum": 0 },
+                "rows_rejected": { "type": "integer", "minimum": 0 },
+                "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
+                "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") },
                 "report_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }
             }

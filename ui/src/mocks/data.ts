@@ -2896,6 +2896,13 @@ export function createInitialMockState(): MockState {
       destination_namespace_format: null,
       destination_table_prefix: null,
       include_destination_metadata_columns: false,
+      dead_letter_policy: {
+        mode: 'quarantine_continue',
+        max_rejected_rows_per_partition: 500,
+        uri_prefix: 's3://clinical-dlq-prod/unbak',
+        encryption_key_id: 'dlq-kek',
+        encryption_key_version: 3,
+      },
       tags: [TAG_CLINICAL, TAG_LOWER_ENV],
       created_by: OPERATOR,
       created_at: '2026-11-19T09:00:00Z',

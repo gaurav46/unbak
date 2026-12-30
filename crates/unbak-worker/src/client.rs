@@ -1,5 +1,6 @@
 //! Control-plane partition lease client ([`PartitionLeaseClient`] and [`HttpLeaseClient`]).
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -11,13 +12,13 @@ use tokio_util::sync::CancellationToken;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
     CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
-    CompleteProbeJobRequest, DiscoveryJob, FailDiscoveryJobRequest, FailPartitionRequest,
-    FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest, LeaseDiscoveryJobRequest,
-    LeaseDiscoveryJobResponse, LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest,
-    LeaseProbeJobResponse, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
-    PartitionWriteManifest, ProbeJob, ProbeStepResult, PushPartitionLogItem,
-    PushPartitionLogsRequest, PushPartitionLogsResponse, ReportProbeProgressRequest,
-    ReportedLineageEdge, RunPartition,
+    CompleteProbeJobRequest, DeadLetterArtifact, DiscoveryJob, FailDiscoveryJobRequest,
+    FailPartitionRequest, FailProbeJobRequest, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
+    LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse, LeasePartitionRequest,
+    LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse, LeaseWorkRequest,
+    LeasedDiscoveryJob, LeasedProbeJob, LeasedWork, PartitionWriteManifest, ProbeJob,
+    ProbeStepResult, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
+    ReportProbeProgressRequest, ReportedLineageEdge, RunPartition,
 };
 use uuid::Uuid;
 
@@ -171,6 +172,41 @@ pub trait PartitionLeaseClient: Send + Sync {
             error_kind,
             error_detail,
             retryable,
+            log_entries,
+        )
+    }
+
+    /// Report a partition failure with structured classification and partial dead-letter metadata
+    /// (for example when `max_rejected_rows_per_partition` is exceeded).
+    ///
+    /// Defaults to delegating to [`Self::fail_with_classification`] for test doubles that do not
+    /// inspect dead-letter failure payloads.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors fail_with_classification with value-free dead-letter triage metadata"
+    )]
+    fn fail_with_classification_and_dead_letter(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        failure_origin: Option<&str>,
+        error_category: Option<&str>,
+        log_entries: Vec<PushPartitionLogItem>,
+        _rows_rejected: u64,
+        _rejection_reasons: BTreeMap<String, u64>,
+        _dead_letter_artifacts: Vec<DeadLetterArtifact>,
+    ) -> impl Future<Output = Result<RunPartition>> + Send {
+        self.fail_with_classification(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+            failure_origin,
+            error_category,
             log_entries,
         )
     }
@@ -828,6 +864,36 @@ impl PartitionLeaseClient for HttpLeaseClient {
         error_category: Option<&str>,
         log_entries: Vec<PushPartitionLogItem>,
     ) -> Result<RunPartition> {
+        self.fail_with_classification_and_dead_letter(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+            failure_origin,
+            error_category,
+            log_entries,
+            0,
+            BTreeMap::new(),
+            Vec::new(),
+        )
+        .await
+    }
+
+    async fn fail_with_classification_and_dead_letter(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        failure_origin: Option<&str>,
+        error_category: Option<&str>,
+        log_entries: Vec<PushPartitionLogItem>,
+        rows_rejected: u64,
+        rejection_reasons: BTreeMap<String, u64>,
+        dead_letter_artifacts: Vec<DeadLetterArtifact>,
+    ) -> Result<RunPartition> {
         let req = FailPartitionRequest {
             worker_id: worker_id.to_owned(),
             error_kind: error_kind.to_owned(),
@@ -836,6 +902,9 @@ impl PartitionLeaseClient for HttpLeaseClient {
             failure_origin: failure_origin.map(str::to_owned),
             error_category: error_category.map(str::to_owned),
             log_entries,
+            rows_rejected,
+            rejection_reasons,
+            dead_letter_artifacts,
         };
         self.post_json(
             "fail",
@@ -1072,6 +1141,10 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            rows_rejected: 0,
+            rejection_reasons: std::collections::BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+            dead_letter_policy: None,
         }
     }
 
@@ -1202,6 +1275,9 @@ mod tests {
             rows_out: 10,
             bytes_written: 128,
             artifact_ids: vec!["art-1".to_owned()],
+            rows_rejected: 0,
+            rejection_reasons: Default::default(),
+            dead_letter_artifacts: Vec::new(),
         };
         let done = client
             .complete_with_logs(
