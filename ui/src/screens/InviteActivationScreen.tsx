@@ -1,6 +1,12 @@
 import { CircleCheck, Mail } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useAcceptInvitation, useValidateInvitation } from '../api/publicAuthHooks';
+import {
+  buildSsoAuthorizeUrl,
+  formatSsoSignInLabel,
+  useAcceptInvitation,
+  useOidcStatus,
+  useValidateInvitation,
+} from '../api/publicAuthHooks';
 import {
   TokenPasswordSetupScreen,
   type BackToSignInOptions,
@@ -24,7 +30,11 @@ export function InviteActivationScreen({
 }: InviteActivationScreenProps) {
   useDocumentTitle('Activate account');
   const { activateSession } = useSession();
-  const inviteQuery = useValidateInvitation(token);
+  const oidcStatusQuery = useOidcStatus();
+  const oidcStatus = oidcStatusQuery.data;
+  const requireSsoAuth = Boolean(oidcStatus?.enabled && oidcStatus.require_sso_auth);
+  const ssoButtonLabel = formatSsoSignInLabel(oidcStatus?.provider_label);
+  const inviteQuery = useValidateInvitation(token, !oidcStatusQuery.isLoading && !requireSsoAuth);
   const acceptMutation = useAcceptInvitation();
 
   const invite = inviteQuery.data;
@@ -33,7 +43,7 @@ export function InviteActivationScreen({
   const setup = useTokenPasswordSetup({
     passwordFieldId: 'invite-password',
     confirmPasswordFieldId: 'invite-confirm-password',
-    isTokenReady: Boolean(invite),
+    isTokenReady: Boolean(invite) && !requireSsoAuth,
     hasTransientTokenError: hasTransientQueryError,
     onRefetchToken: () => inviteQuery.refetch(),
     getAadPrefix: () => (invite ? `auth.invite.accept:${invite.invitation_id}` : null),
@@ -56,10 +66,29 @@ export function InviteActivationScreen({
   return (
     <TokenPasswordSetupScreen
       title="Activate your unbak account"
-      subtitle="Set a password to finish accepting your invitation."
+      subtitle={
+        requireSsoAuth
+          ? 'This workspace requires Single Sign-On (SSO).'
+          : 'Set a password to finish accepting your invitation.'
+      }
       securityBannerAriaLabel="Activation security status"
       webCryptoAvailable={setup.webCryptoAvailable}
-      isLoading={inviteQuery.isLoading && !setup.isRetryingToken}
+      hideSecurityBanner={requireSsoAuth}
+      ssoRequiredNotice={
+        requireSsoAuth
+          ? {
+              ariaLabel: 'Single Sign-On required for account activation',
+              heading: 'Single Sign-On required',
+              message:
+                'Local invitation activation is disabled because this workspace requires SSO authentication. Sign in with your identity provider to access unbak.',
+              buttonLabel: ssoButtonLabel,
+              onSsoSignIn: () => {
+                window.location.assign(buildSsoAuthorizeUrl());
+              },
+            }
+          : undefined
+      }
+      isLoading={oidcStatusQuery.isLoading || (inviteQuery.isLoading && !setup.isRetryingToken)}
       loadingAriaLabel="Validating invitation"
       loadingMessage="Verifying invitation link…"
       isTransientError={isTransientError}

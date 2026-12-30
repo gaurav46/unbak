@@ -166,7 +166,14 @@ const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
   selector:
     'JSXOpeningElement:has(JSXAttribute[name.name=/^(aria-expanded|aria-selected)$/]) > JSXAttribute[name.name="aria-controls"]:matches([value.type="Literal"], [value.expression.type="Identifier"], [value.expression.type="Literal"], [value.expression.type="TemplateLiteral"])',
   message:
-    'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+    'Omit aria-controls when the controlled panel is unmounted (e.g. aria-controls={open ? panelId : undefined}) or use InlineDisclosure / useDisclosureFocus / useDisclosureProps so assistive technologies never see a dangling ID reference (WCAG 2.2 SC 4.1.2).',
+};
+
+const NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE = {
+  selector:
+    'JSXOpeningElement:has(> JSXAttribute[name.name="aria-expanded"]):not(:has(> JSXAttribute[name.name="aria-controls"])):not(:has(> JSXSpreadAttribute))',
+  message:
+    'Elements with aria-expanded must also provide conditional aria-controls (e.g. aria-controls={open ? panelId : undefined}) or spread props from useDisclosureProps / useDisclosureFocus / InlineDisclosure so assistive technologies can locate the controlled content (WCAG 2.2 SC 4.1.2 & 1.3.1).',
 };
 
 const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
@@ -303,6 +310,35 @@ const NO_LEGACY_CONTEXT_PROVIDER_RULE = {
     'Render `<Context value={...}>` directly instead of deprecated React 19 `<Context.Provider value={...}>`.',
 };
 
+const NO_CONDITIONAL_ROLE_STATUS_RULES = [
+  {
+    selector:
+      'LogicalExpression[operator="&&"] > JSXElement > JSXOpeningElement > JSXAttribute[name.name="role"][value.value="status"]',
+    message:
+      'Do not conditionally mount a role="status" container with `&&`; screen readers often miss the first message on newly mounted polite live regions (WCAG 2.2 SC 4.1.3 / F103). Use persistent <LiveStatusRegion> or <LoadingStatus active={...}> instead.',
+  },
+  {
+    selector:
+      'ConditionalExpression > JSXElement > JSXOpeningElement > JSXAttribute[name.name="role"][value.value="status"]',
+    message:
+      'Do not conditionally mount a role="status" container in a ternary; screen readers often miss the first message on newly mounted polite live regions (WCAG 2.2 SC 4.1.3 / F103). Use persistent <LiveStatusRegion> or <LoadingStatus active={...}> instead.',
+  },
+];
+
+const NO_BUTTON_INSIDE_ROLE_STATUS_RULE = {
+  selector:
+    'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
+  message:
+    'Do not nest interactive buttons (<button>, <OutlinedButton>, <ActionButton>) inside a role="status" live region; aria-atomic="true" concatenates button labels into screen reader announcements (WCAG 2.2 SC 4.1.3). Render action controls outside role="status" (e.g. via LiveStatusRegion action/actionSlot).',
+};
+
+const NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE = {
+  selector:
+    'JSXOpeningElement[name.name="LoadingStatus"]:not(:has(JSXAttribute[name.name="active"])):not(JSXAttribute[name.name="fallback"] *)',
+  message:
+    'Pass `active={...}` to <LoadingStatus> so the role="status" container stays persistently mounted as an empty sr-only live region while idle (WCAG 2.2 SC 4.1.3 / ARIA22). Omit `active` only inside Suspense fallback boundaries.',
+};
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -358,6 +394,11 @@ export default defineConfig(
       'src/components/ScrollableRegion.tsx',
       'src/components/RecommendedRulesDrawer.tsx',
       'src/components/Tabs.tsx',
+      'src/components/DestinationNamingSection.tsx',
+      'src/components/Skeleton.tsx',
+      'src/components/LazyModalLoadingFallback.tsx',
+      'src/screens/OidcCallbackScreen.tsx',
+      'src/components/LiveStatusRegion.test.tsx',
     ],
     rules: {
       'no-restricted-syntax': [
@@ -370,8 +411,12 @@ export default defineConfig(
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -390,8 +435,12 @@ export default defineConfig(
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -410,8 +459,12 @@ export default defineConfig(
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
@@ -431,7 +484,62 @@ export default defineConfig(
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
+      ],
+    },
+  },
+  {
+    files: ['src/components/DestinationNamingSection.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
+      ],
+    },
+  },
+  {
+    files: [
+      'src/components/Skeleton.tsx',
+      'src/components/LazyModalLoadingFallback.tsx',
+      'src/screens/OidcCallbackScreen.tsx',
+      'src/components/LiveStatusRegion.test.tsx',
+    ],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,

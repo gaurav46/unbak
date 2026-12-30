@@ -208,7 +208,7 @@ describe('PqcPostureBanner', () => {
     expect(container).toBeEmptyDOMElement();
   });
 
-  it('renders nothing when keys are undefined and not loading or errored', () => {
+  it('renders only an empty sr-only role="status" container when keys are undefined and not loading or errored', () => {
     const { container } = render(
       <PqcPostureBanner
         keys={undefined}
@@ -219,6 +219,10 @@ describe('PqcPostureBanner', () => {
       />,
     );
 
-    expect(container).toBeEmptyDOMElement();
+    const status = screen.getByRole('status');
+    expect(status).toBeEmptyDOMElement();
+    expect(status).toHaveClass('sr-only');
+    expect(container.children).toHaveLength(1);
+    expect(container.firstElementChild).toBe(status);
   });
 });

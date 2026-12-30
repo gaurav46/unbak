@@ -126,6 +126,7 @@ const NON_LEAF_ACTIONS: ReadonlySet<ColumnAction> = new Set([
   'algebraic',
   'cross_table_sum',
   'template',
+  'geo',
 ]);
 
 function isNonLeafAction(action: ColumnAction): boolean {
@@ -1460,9 +1461,10 @@ export function TransformPresetsScreen({
 
               {/* Policy Usage Audit */}
               <div className="p-5 space-y-5">
-                {selectedUsageDetailQuery.isLoading ? (
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                ) : selectedUsageDetailQuery.isError ? (
+                <LoadingStatus active={selectedUsageDetailQuery.isLoading}>
+                  Loading policy usage audit…
+                </LoadingStatus>
+                {selectedUsageDetailQuery.isLoading ? null : selectedUsageDetailQuery.isError ? (
                   <QueryErrorBanner
                     tone="warning"
                     compact
@@ -1867,7 +1869,7 @@ export function TransformPresetsScreen({
         <FormField
           id={actionFieldId}
           label="Transform action"
-          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, and template rules in Policy Editor."
+          hint="Leaf transform actions only; edit JSON, XML, HTML, CSV, regex, algebraic, cross-table sum, template, and paired geo rules in Policy Editor."
         >
           {(controlProps) => (
             <Select
@@ -1927,7 +1929,8 @@ export function TransformPresetsScreen({
             <p className="text-xs leading-relaxed text-slate-600">
               {draftAction === 'algebraic' ||
               draftAction === 'cross_table_sum' ||
-              draftAction === 'template'
+              draftAction === 'template' ||
+              draftAction === 'geo'
                 ? `Table-contextual transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`
                 : `Composite transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`}
             </p>
@@ -1984,14 +1987,14 @@ export function TransformPresetsScreen({
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
                 Delete preset &ldquo;{deleteTarget?.name}&rdquo;?
               </h3>
+              <LoadingStatus active={usageQuery.isLoading} className="mt-2">
+                Loading policy usage audit…
+              </LoadingStatus>
               {usageQuery.isLoading ? (
-                <div className="space-y-2">
-                  <p className="text-sm text-amber-800">
-                    Policy usage is currently unverified while the usage audit is loading. Existing
-                    policy snapshots remain unaffected.
-                  </p>
-                  <LoadingStatus>Loading policy usage audit…</LoadingStatus>
-                </div>
+                <p className="text-sm text-amber-800">
+                  Policy usage is currently unverified while the usage audit is loading. Existing
+                  policy snapshots remain unaffected.
+                </p>
               ) : usageQuery.isError ? (
                 <div className="space-y-2">
                   <p className="text-sm text-amber-800">

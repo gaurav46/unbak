@@ -25,6 +25,7 @@ import {
 } from '../lib/runTimeline';
 import { useLiveClock } from '../lib/useLiveClock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
 const COLLAPSE_THRESHOLD_PARTITIONS = 100;
@@ -37,6 +38,10 @@ const POPOVER_WIDTH_PX = 288;
 const POPOVER_EST_HEIGHT_PX = 216;
 const POPOVER_GAP_PX = 8;
 const POPOVER_MARGIN_PX = 8;
+
+function sanitizeDomIdToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]/g, '_');
+}
 
 export interface RunTimelinePanelProps {
   run: Run;
@@ -356,6 +361,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
   }, [activeTooltip]);
 
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const partitionRowIdPrefix = useId();
   const shouldVirtualize = flatRows.length > VIRTUALIZE_THRESHOLD_ROWS;
 
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -378,6 +384,30 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
     observeElementRect: observeElementRectWithFallback,
     initialRect: { width: 900, height: 520 },
   });
+
+  const getPartitionRowDomId = useCallback(
+    (rowId: string) => `${partitionRowIdPrefix}-partition-${sanitizeDomIdToken(rowId)}`,
+    [partitionRowIdPrefix],
+  );
+
+  const virtualItems = shouldVirtualize ? rowVirtualizer.getVirtualItems() : [];
+  const mountedPartitionIdsByTable = new Map<string, string[]>();
+  const mountedRows = shouldVirtualize
+    ? virtualItems
+        .map((virtualRow) => flatRows[virtualRow.index])
+        .filter((row): row is TimelineFlatRow => row !== undefined)
+    : flatRows;
+  for (const mountedRow of mountedRows) {
+    if (mountedRow.kind === 'partition') {
+      const existing = mountedPartitionIdsByTable.get(mountedRow.tableKey);
+      const domId = getPartitionRowDomId(mountedRow.id);
+      if (existing) {
+        existing.push(domId);
+      } else {
+        mountedPartitionIdsByTable.set(mountedRow.tableKey, [domId]);
+      }
+    }
+  }
 
   const scrollCanvasStyle = useMemo(
     () => ({
@@ -502,6 +532,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
 
     if (row.kind === 'table') {
       const isExpanded = Boolean(effectiveExpandedTables[row.tableKey]);
+      const mountedPartitionIds = mountedPartitionIdsByTable.get(row.tableKey) ?? [];
       return (
         <div
           key={row.id}
@@ -515,6 +546,11 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
             <button
               type="button"
               aria-expanded={isExpanded}
+              aria-controls={
+                isExpanded && mountedPartitionIds.length > 0
+                  ? mountedPartitionIds.join(' ')
+                  : undefined
+              }
               onClick={() => handleToggleTable(row.tableKey)}
               className="flex items-center gap-1.5 min-w-0 text-left focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary rounded"
             >
@@ -561,6 +597,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
       return (
         <div
           key={row.id}
+          id={getPartitionRowDomId(row.id)}
           data-testid={`timeline-partition-row-${row.partitionId}`}
           className="flex items-center border-b border-outline-variant/60 hover:bg-surface-container-low/50 transition-colors"
           style={{ height: PARTITION_ROW_HEIGHT_PX }}
@@ -772,19 +809,19 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
       </div>
 
       {/* Historical Run Notice */}
-      {model.isHistoricalFallback && (
-        <div
-          role="status"
-          data-testid="timeline-historical-notice"
-          className="flex items-start gap-2 rounded-lg border border-outline-variant bg-surface-container-low px-3 py-2 text-xs text-on-surface-variant"
-        >
+      <LiveStatusRegion
+        message={
+          model.isHistoricalFallback
+            ? 'Historical run without recorded wave or stage commit timestamps. Commit duration is inferred from partition completion to run finish.'
+            : null
+        }
+        tone="neutral"
+        bannerTestId="timeline-historical-notice"
+        icon={
           <Info className="h-4 w-4 shrink-0 mt-0.5 text-on-surface-variant" aria-hidden="true" />
-          <span>
-            Historical run without recorded wave or stage commit timestamps. Commit duration is
-            inferred from partition completion to run finish.
-          </span>
-        </div>
-      )}
+        }
+        className="rounded-lg border-outline-variant bg-surface-container-low px-3 py-2 text-xs font-normal text-on-surface-variant"
+      />
 
       {/* Active Tooltip Card (hover or keyboard focus) */}
       <div ref={chartWrapperRef} className="relative">
@@ -951,7 +988,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
                   width: '100%',
                 }}
               >
-                {rowVirtualizer.getVirtualItems().map((virtualRow) => {
+                {virtualItems.map((virtualRow) => {
                   const row = flatRows[virtualRow.index];
                   if (!row) return null;
                   return (

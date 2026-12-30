@@ -107,7 +107,10 @@ use crate::notifications::{
     replay_notification_delivery, send_test_notification, send_transactional_email,
     test_notification_channel_draft, test_workspace_smtp_settings,
 };
-use crate::oidc::{OIDC_TX_COOKIE_NAME, OidcRuntime, extract_cookie_value};
+use crate::oidc::{
+    OIDC_TX_COOKIE_NAME, OidcErrorCode, OidcRuntime, clear_tx_cookie_header_for_secure,
+    extract_cookie_value, sanitize_return_to,
+};
 use crate::openapi::openapi_json_bytes;
 use crate::probes::{
     ProbePolicy, finalize_response_with_meta, partial_leased_timeout_response_for_target,
@@ -902,12 +905,17 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/connections/test", post(test_connection_draft))
         .route(
             "/api/connections/{id}",
-            patch(update_connection).delete(delete_connection),
+            get(get_connection)
+                .patch(update_connection)
+                .delete(delete_connection),
         )
         .route("/api/connections/{id}/test", post(test_connection_by_id))
         .route("/api/sinks", get(list_sinks).post(create_sink))
         .route("/api/sinks/test", post(test_sink_draft))
-        .route("/api/sinks/{id}", patch(update_sink).delete(delete_sink))
+        .route(
+            "/api/sinks/{id}",
+            get(get_sink).patch(update_sink).delete(delete_sink),
+        )
         .route(
             "/api/sinks/{id}/policy-tables",
             get(list_sink_policy_tables),
@@ -984,7 +992,7 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route("/api/samples/{id}/unmask", post(unmask_sample))
         .route("/api/policies", get(list_policies).post(create_policy))
-        .route("/api/policies/{id}", patch(update_policy))
+        .route("/api/policies/{id}", get(get_policy).patch(update_policy))
         .route("/api/policies/{id}/clone", post(clone_policy))
         .route(
             "/api/policies/{id}/inheritance",
@@ -1034,7 +1042,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/pipelines/{id}",
-            patch(update_pipeline).delete(delete_pipeline),
+            get(get_pipeline)
+                .patch(update_pipeline)
+                .delete(delete_pipeline),
         )
         .route("/api/pipelines/{id}/export", get(export_pipeline))
         .route("/api/pipelines/{id}/clone", post(clone_pipeline))
@@ -1127,7 +1137,10 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/keys/validate-external-ref",
             post(validate_external_secret_ref),
         )
-        .route("/api/keys/{id}", patch(update_key).delete(delete_key))
+        .route(
+            "/api/keys/{id}",
+            get(get_key).patch(update_key).delete(delete_key),
+        )
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
         .route("/api/audit", get(list_audit))
@@ -1157,7 +1170,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/notifications/channels/{id}",
-            patch(update_notification_channel).delete(delete_notification_channel),
+            get(get_notification_channel)
+                .patch(update_notification_channel)
+                .delete(delete_notification_channel),
         )
         .route(
             "/api/notifications/channels/{id}/test",
@@ -2050,27 +2065,128 @@ async fn get_oidc_admin_config(
     }
 }
 
+fn build_oidc_error_redirect(
+    public_url: Option<&str>,
+    error_code: OidcErrorCode,
+    return_to: Option<&str>,
+    clear_cookie: Option<&str>,
+) -> Response {
+    let base = public_url.unwrap_or("").trim_end_matches('/');
+    let mut callback_url = format!("{base}/auth/oidc/callback");
+    if let Ok(mut serializer) = reqwest::Url::parse("https://placeholder.invalid") {
+        {
+            let mut pairs = serializer.query_pairs_mut();
+            pairs.append_pair("error_code", error_code.as_str());
+            if let Some(safe_return_to) = sanitize_return_to(return_to) {
+                pairs.append_pair("return_to", &safe_return_to);
+            }
+        }
+        if let Some(q) = serializer.query() {
+            callback_url.push('?');
+            callback_url.push_str(q);
+        }
+    } else {
+        callback_url.push_str("?error_code=");
+        callback_url.push_str(error_code.as_str());
+    }
+
+    let location = HeaderValue::from_str(&callback_url).unwrap_or_else(|_| {
+        HeaderValue::from_static("/auth/oidc/callback?error_code=provider_error")
+    });
+
+    let mut resp = StatusCode::FOUND.into_response();
+    resp.headers_mut().insert(header::LOCATION, location);
+    if let Some(cookie_header) = clear_cookie
+        && let Ok(val) = HeaderValue::from_str(cookie_header)
+    {
+        resp.headers_mut().insert(header::SET_COOKIE, val);
+    }
+    resp.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
+fn classify_idp_error(idp_error: &str) -> OidcErrorCode {
+    if idp_error.trim().eq_ignore_ascii_case("access_denied") {
+        OidcErrorCode::ConsentCanceled
+    } else {
+        OidcErrorCode::ProviderError
+    }
+}
+
+fn classify_authorize_error(err: &ServerError) -> OidcErrorCode {
+    match err {
+        ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
+        _ => OidcErrorCode::ProviderError,
+    }
+}
+
+fn classify_upsert_error(err: &ServerError) -> OidcErrorCode {
+    match err {
+        ServerError::Unauthorized(msg) if msg.contains("deactivated") => {
+            OidcErrorCode::AccountDisabled
+        }
+        ServerError::TooManyRequests(_) => OidcErrorCode::RateLimited,
+        _ => OidcErrorCode::ProviderError,
+    }
+}
+
 async fn oidc_authorize(
     State(state): State<AppState>,
-    ApiQuery(query): ApiQuery<OidcAuthorizeQuery>,
-) -> Result<Response> {
-    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
-        resource: "oidc",
-        id: "sso".to_owned(),
-    })?;
-    let redirect = oidc.begin_authorize(query.return_to.as_deref()).await?;
+    query: Result<ApiQuery<OidcAuthorizeQuery>>,
+) -> Response {
+    let return_to = query
+        .ok()
+        .and_then(|ApiQuery(q)| sanitize_return_to(q.return_to.as_deref()));
+    let Some(oidc) = state.oidc.as_ref() else {
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::SsoDisabled,
+            return_to.as_deref(),
+            None,
+        );
+    };
 
-    let location = HeaderValue::from_str(&redirect.authorize_url)
-        .map_err(|_| ServerError::Internal("invalid OIDC authorize redirect header".to_owned()))?;
-    let set_cookie = HeaderValue::from_str(&redirect.set_cookie_header)
-        .map_err(|_| ServerError::Internal("invalid OIDC transaction cookie header".to_owned()))?;
+    let redirect = match oidc.begin_authorize(return_to.as_deref()).await {
+        Ok(r) => r,
+        Err(err) => {
+            let code = classify_authorize_error(&err);
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+                .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                code,
+                return_to.as_deref(),
+                None,
+            );
+        }
+    };
+
+    let (Ok(location), Ok(set_cookie)) = (
+        HeaderValue::from_str(&redirect.authorize_url),
+        HeaderValue::from_str(&redirect.set_cookie_header),
+    ) else {
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            "invalid OIDC authorize redirect or cookie header",
+            None,
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            return_to.as_deref(),
+            None,
+        );
+    };
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
     resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 async fn append_oidc_rejected_audit(
@@ -2103,16 +2219,62 @@ async fn append_oidc_rejected_audit(
         .await;
 }
 
+fn should_use_secure_oidc_cookie(public_url: Option<&str>, headers: &HeaderMap) -> bool {
+    if let Some(url) = public_url {
+        return !url
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"));
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| raw.split(',').next())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return !proto.eq_ignore_ascii_case("http");
+    }
+    true
+}
+
 async fn oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
-    ApiQuery(query): ApiQuery<OidcCallbackQuery>,
-) -> Result<Response> {
-    let oidc = state.oidc.as_ref().ok_or_else(|| ServerError::NotFound {
-        resource: "oidc",
-        id: "sso".to_owned(),
-    })?;
+    query: Result<ApiQuery<OidcCallbackQuery>>,
+) -> Response {
+    let Some(oidc) = state.oidc.as_ref() else {
+        let live_public_url = state.runtime_settings_snapshot().public_url;
+        let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
+        let secure = should_use_secure_oidc_cookie(effective_public_url, &headers);
+        let clear_cookie = clear_tx_cookie_header_for_secure(secure);
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::SsoDisabled,
+            None,
+            Some(&clear_cookie),
+        );
+    };
+    let clear_cookie = oidc.clear_tx_cookie_header();
+
+    let ApiQuery(query) = match query {
+        Ok(q) => q,
+        Err(err) => {
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+                .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                OidcErrorCode::ProviderError,
+                None,
+                Some(&clear_cookie),
+            );
+        }
+    };
+
+    let tx_cookie = headers
+        .get(header::COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|raw| extract_cookie_value(raw, OIDC_TX_COOKIE_NAME));
 
     if let Some(idp_error) = query.error.as_deref() {
         let detail = query
@@ -2123,23 +2285,30 @@ async fn oidc_callback(
                 || format!("identity provider rejected sign-in ({idp_error})"),
                 |desc| format!("identity provider rejected sign-in ({idp_error}: {desc})"),
             );
+        let return_to = oidc.take_return_to_for_error(query.state.as_deref(), tx_cookie);
         append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &detail, None).await;
-        return Err(ServerError::Unauthorized(detail));
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            classify_idp_error(idp_error),
+            return_to.as_deref(),
+            Some(&clear_cookie),
+        );
     }
 
     let code = query.code.as_deref().unwrap_or("");
     let state_param = query.state.as_deref().unwrap_or("");
-    let tx_cookie = headers
-        .get(header::COOKIE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|raw| extract_cookie_value(raw, OIDC_TX_COOKIE_NAME));
 
     let verified = match oidc.verify_callback(code, state_param, tx_cookie).await {
         Ok(v) => v,
-        Err(err) => {
-            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
+        Err(failure) => {
+            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &failure.detail, None)
                 .await;
-            return Err(err);
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                failure.code,
+                failure.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
         }
     };
 
@@ -2150,6 +2319,7 @@ async fn oidc_callback(
     {
         Ok(u) => u,
         Err(err) => {
+            let err_code = classify_upsert_error(&err);
             append_oidc_rejected_audit(
                 &state,
                 &oidc.config.issuer_url,
@@ -2157,21 +2327,67 @@ async fn oidc_callback(
                 Some(&verified.user_upsert.subject),
             )
             .await;
-            return Err(err);
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                err_code,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
         }
     };
 
     let ttl_hours = i64::try_from(oidc.config.session_ttl_hours).unwrap_or(8);
     let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
-    let token = state
+    let token = match state
         .store
         .mint_pqc_session_token_with_metadata(user.id, "oidc_session", expires_at, session_meta)
-        .await?;
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                classify_authorize_error(&err),
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
+    let token_hash = hash_bearer_token(&token);
+    let rollback_actor = AuthUser::interactive(user.clone());
 
-    let refreshed_user = state.store.get_user(user.id).await?;
+    let refreshed_user = match state.store.get_user(user.id).await {
+        Ok(u) => u,
+        Err(err) => {
+            let _ = state
+                .store
+                .logout_session(&rollback_actor, &token_hash)
+                .await;
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                OidcErrorCode::ProviderError,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
     let primary_role = AuthUser::interactive(refreshed_user.clone()).primary_role_label();
-    state
+    if let Err(err) = state
         .store
         .append_audit(AuditEvent {
             actor_id: Some(refreshed_user.id),
@@ -2190,7 +2406,26 @@ async fn oidc_callback(
             }),
             ..Default::default()
         })
-        .await?;
+        .await
+    {
+        let _ = state
+            .store
+            .logout_session(&rollback_actor, &token_hash)
+            .await;
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            &err.to_string(),
+            Some(&verified.user_upsert.subject),
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            verified.return_to.as_deref(),
+            Some(&clear_cookie),
+        );
+    }
 
     let login_response = LoginResponse {
         access_token: token.expose_secret().as_str().to_owned(),
@@ -2201,36 +2436,81 @@ async fn oidc_callback(
         user: refreshed_user,
     };
 
-    let exchange_code = oidc.store_exchange_code(login_response)?;
+    let exchange_code = match oidc.store_exchange_code(login_response) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = state
+                .store
+                .logout_session(&rollback_actor, &token_hash)
+                .await;
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                state.public_url.as_deref(),
+                classify_authorize_error(&err),
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
     let mut callback_url = format!(
         "{}/auth/oidc/callback",
-        state.public_url.as_deref().unwrap_or("")
+        state
+            .public_url
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/')
     );
-    let mut serializer = reqwest::Url::parse("https://placeholder.invalid")
-        .map_err(|_| ServerError::Internal("failed to build OIDC callback query".to_owned()))?;
-    {
-        let mut pairs = serializer.query_pairs_mut();
-        pairs.append_pair("code", &exchange_code);
-        if let Some(ref return_to) = verified.return_to {
-            pairs.append_pair("return_to", return_to);
+    if let Ok(mut serializer) = reqwest::Url::parse("https://placeholder.invalid") {
+        {
+            let mut pairs = serializer.query_pairs_mut();
+            pairs.append_pair("code", &exchange_code);
+            if let Some(ref return_to) = verified.return_to {
+                pairs.append_pair("return_to", return_to);
+            }
+        }
+        if let Some(q) = serializer.query() {
+            callback_url.push('?');
+            callback_url.push_str(q);
         }
     }
-    if let Some(q) = serializer.query() {
-        callback_url.push('?');
-        callback_url.push_str(q);
-    }
 
-    let location = HeaderValue::from_str(&callback_url)
-        .map_err(|_| ServerError::Internal("invalid OIDC callback redirect URL".to_owned()))?;
-    let clear_cookie = HeaderValue::from_str(&oidc.clear_tx_cookie_header())
-        .map_err(|_| ServerError::Internal("invalid clear-cookie header".to_owned()))?;
+    let (Ok(location), Ok(clear_cookie_header)) = (
+        HeaderValue::from_str(&callback_url),
+        HeaderValue::from_str(&clear_cookie),
+    ) else {
+        let _ = oidc.consume_exchange_code(&exchange_code);
+        let _ = state
+            .store
+            .logout_session(&rollback_actor, &token_hash)
+            .await;
+        append_oidc_rejected_audit(
+            &state,
+            &oidc.config.issuer_url,
+            "invalid OIDC callback redirect URL or clear-cookie header",
+            Some(&verified.user_upsert.subject),
+        )
+        .await;
+        return build_oidc_error_redirect(
+            state.public_url.as_deref(),
+            OidcErrorCode::ProviderError,
+            verified.return_to.as_deref(),
+            Some(&clear_cookie),
+        );
+    };
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
-    resp.headers_mut().insert(header::SET_COOKIE, clear_cookie);
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, clear_cookie_header);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    Ok(resp)
+    resp
 }
 
 async fn oidc_exchange(
@@ -2301,6 +2581,20 @@ async fn change_password(
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
     ApiJson(req): ApiJson<ChangePasswordRequest>,
 ) -> Result<Json<ChangePasswordResponse>> {
+    user.require_interactive_session()?;
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+        && !state
+            .store
+            .is_service_account_username(&user.profile.username)
+            .await?
+    {
+        return Err(ServerError::Forbidden(
+            "local password change is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let current_aad = format!("auth.change-password.current:{}", user.id());
     let (current_password, current_transport) = resolve_credential_password(
         &state,
@@ -2631,6 +2925,13 @@ async fn list_user_invitations(
     }))
 }
 
+fn is_sso_required(state: &AppState) -> bool {
+    state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+}
+
 async fn create_user_invitation(
     user: AuthUser,
     State(state): State<AppState>,
@@ -2638,6 +2939,11 @@ async fn create_user_invitation(
     ApiJson(req): ApiJson<CreateUserInvitationRequest>,
 ) -> Result<(StatusCode, Json<CreateUserInvitationResponse>)> {
     user.require_permission(Permission::UsersManage)?;
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local user invitations are disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let created = state.store.create_user_invitation(&user, req).await?;
     let origin = extract_console_origin(&headers, &state);
     let response = deliver_invitation_email(&state, created, origin.as_deref()).await?;
@@ -2665,6 +2971,11 @@ async fn resend_user_invitation(
     ApiPath(invitation_id): ApiPath<Uuid>,
 ) -> Result<Json<CreateUserInvitationResponse>> {
     user.require_permission(Permission::UsersManage)?;
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local user invitations are disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let created = state
         .store
         .resend_user_invitation(&user, invitation_id)
@@ -2719,6 +3030,12 @@ async fn validate_user_invitation(
     State(state): State<AppState>,
     ApiPath(token): ApiPath<String>,
 ) -> Result<Json<ValidateInvitationResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local invitation activation is disabled because SSO authentication is required"
+                .to_owned(),
+        ));
+    }
     let info = state.store.validate_user_invitation(&token).await?;
     Ok(Json(info))
 }
@@ -2729,11 +3046,7 @@ async fn accept_user_invitation(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<AcceptInvitationRequest>,
 ) -> Result<Json<LoginResponse>> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "local invitation activation is disabled because SSO authentication is required"
                 .to_owned(),
@@ -2791,10 +3104,7 @@ async fn accept_user_invitation(
 
 async fn get_signup_status(State(state): State<AppState>) -> Result<Json<SignupStatusResponse>> {
     let settings = state.store.get_signup_settings().await?;
-    let require_sso = state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth);
+    let require_sso = is_sso_required(&state);
     Ok(Json(SignupStatusResponse {
         enabled: settings.enabled && !require_sso,
     }))
@@ -2805,11 +3115,7 @@ async fn signup(
     headers: HeaderMap,
     ApiJson(req): ApiJson<SignupRequest>,
 ) -> Result<(StatusCode, Json<LoginResponse>)> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "self-service signup is disabled because SSO authentication is required".to_owned(),
         ));
@@ -2907,9 +3213,10 @@ async fn signup(
 async fn get_password_reset_status(
     State(state): State<AppState>,
 ) -> Result<Json<PasswordResetStatusResponse>> {
+    let require_sso = is_sso_required(&state);
     let smtp = state.store.get_smtp_settings().await?;
     Ok(Json(PasswordResetStatusResponse {
-        smtp_configured: smtp.configured,
+        smtp_configured: smtp.configured && !require_sso,
     }))
 }
 
@@ -2918,6 +3225,11 @@ async fn request_password_reset(
     headers: HeaderMap,
     ApiJson(req): ApiJson<RequestPasswordResetRequest>,
 ) -> Result<Json<RequestPasswordResetResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let smtp = state.store.get_smtp_settings().await?;
     if !smtp.configured {
         return Ok(Json(RequestPasswordResetResponse {
@@ -2965,6 +3277,11 @@ async fn validate_password_reset(
     State(state): State<AppState>,
     ApiPath(token): ApiPath<String>,
 ) -> Result<Json<ValidatePasswordResetResponse>> {
+    if is_sso_required(&state) {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled because SSO authentication is required".to_owned(),
+        ));
+    }
     let info = state.store.validate_password_reset(&token).await?;
     Ok(Json(info))
 }
@@ -2974,11 +3291,7 @@ async fn confirm_password_reset(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<ConfirmPasswordResetRequest>,
 ) -> Result<Json<ConfirmPasswordResetResponse>> {
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-    {
+    if is_sso_required(&state) {
         return Err(ServerError::Forbidden(
             "local password reset is disabled because SSO authentication is required".to_owned(),
         ));
@@ -3220,6 +3533,15 @@ async fn list_connections(
 ) -> Result<Json<Vec<Connection>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_connections().await?))
+}
+
+async fn get_connection(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(connection_id): ApiPath<Uuid>,
+) -> Result<Json<Connection>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_connection(connection_id).await?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -3805,6 +4127,15 @@ async fn list_sinks(
 ) -> Result<Json<Vec<SinkRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.list_sinks().await?))
+}
+
+async fn get_sink(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(sink_id): ApiPath<Uuid>,
+) -> Result<Json<SinkRecord>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_sink(sink_id).await?))
 }
 
 async fn create_sink(
@@ -4765,6 +5096,15 @@ async fn list_policies(
     ))
 }
 
+async fn get_policy(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(policy_id): ApiPath<Uuid>,
+) -> Result<Json<Policy>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_policy(policy_id).await?))
+}
+
 async fn create_policy(
     user: AuthUser,
     State(state): State<AppState>,
@@ -5479,6 +5819,15 @@ async fn list_pipelines(
     user.require_permission(Permission::CatalogRead)?;
     let params = parse_pipeline_list_params(query)?;
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
+}
+
+async fn get_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::CatalogRead)?;
+    Ok(Json(state.store.get_pipeline(pipeline_id).await?))
 }
 
 async fn get_workspace_pipeline_health_summary(
@@ -7144,6 +7493,15 @@ async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json
     Ok(Json(state.store.list_secrets().await?))
 }
 
+async fn get_key(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(secret_id): ApiPath<Uuid>,
+) -> Result<Json<SecretRef>> {
+    user.require_permission(Permission::KeysRead)?;
+    Ok(Json(state.store.get_secret(secret_id).await?))
+}
+
 async fn list_connection_credential_keys(
     user: AuthUser,
     State(state): State<AppState>,
@@ -7876,7 +8234,12 @@ async fn get_workspace_signup_settings(
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
     user.require_permission(Permission::UsersManage)?;
-    Ok(Json(state.store.get_signup_settings().await?))
+    let mut settings = state.store.get_signup_settings().await?;
+    settings.overridden_by_sso = state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth);
+    Ok(Json(settings))
 }
 
 async fn update_workspace_signup_settings(
@@ -7885,7 +8248,11 @@ async fn update_workspace_signup_settings(
     ApiJson(req): ApiJson<UpdateWorkspaceSignupSettingsRequest>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
     user.require_permission(Permission::UsersManage)?;
-    let updated = state.store.update_signup_settings(&user, req).await?;
+    let mut updated = state.store.update_signup_settings(&user, req).await?;
+    updated.overridden_by_sso = state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth);
     Ok(Json(updated))
 }
 
@@ -7968,6 +8335,17 @@ async fn list_notification_channels(
 ) -> Result<Json<Vec<NotificationChannel>>> {
     user.require_permission(Permission::NotificationsManage)?;
     Ok(Json(state.store.list_notification_channels().await?))
+}
+
+async fn get_notification_channel(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(channel_id): ApiPath<Uuid>,
+) -> Result<Json<NotificationChannel>> {
+    user.require_permission(Permission::NotificationsManage)?;
+    Ok(Json(
+        state.store.get_notification_channel(channel_id).await?,
+    ))
 }
 
 async fn create_notification_channel(

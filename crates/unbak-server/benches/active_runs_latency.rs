@@ -323,7 +323,7 @@ async fn run_benchmark() {
     // 2. update_pipeline
     let t_update = Instant::now();
     for iter in 0..iterations {
-        let drift_policy = if iter % 2 == 0 {
+        let drift_policy = if iter.is_multiple_of(2) {
             DriftPolicy::Warn
         } else {
             DriftPolicy::BlockBreaking

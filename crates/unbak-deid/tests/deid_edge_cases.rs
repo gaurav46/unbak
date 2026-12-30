@@ -317,6 +317,8 @@ fn fake_covers_all_kinds_large_utf8_nulls_and_unsupported_type() {
         FakeKind::State,
         FakeKind::Zip,
         FakeKind::Country,
+        FakeKind::Iban,
+        FakeKind::Sin,
     ] {
         let v = generate_fake(kind, &ent, "pat-99", "col", &key);
         assert!(!v.is_empty());

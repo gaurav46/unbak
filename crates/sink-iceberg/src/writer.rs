@@ -2607,18 +2607,18 @@ mod tests {
         let mut f64_vals = Vec::with_capacity(140);
         let mut validity = Vec::with_capacity(140);
         for i in 0..140_u16 {
-            let is_nan = i % 5 == 0 || i % 13 == 0;
-            let is_valid = i % 3 != 0;
+            let is_nan = i.is_multiple_of(5) || i.is_multiple_of(13);
+            let is_valid = !i.is_multiple_of(3);
             f32_vals.push(if is_nan {
                 f32::NAN
-            } else if i % 7 == 0 {
+            } else if i.is_multiple_of(7) {
                 f32::INFINITY
             } else {
                 f32::from(i) * 0.5
             });
             f64_vals.push(if is_nan {
                 f64::NAN
-            } else if i % 7 == 0 {
+            } else if i.is_multiple_of(7) {
                 f64::NEG_INFINITY
             } else {
                 f64::from(i) * 0.25
