@@ -932,7 +932,6 @@ impl ProvisioningSource {
         }
     }
 }
-}
 
 /// Public user profile (never contains password hash or bearer token).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -11001,12 +11000,15 @@ mod tests {
             display_name: "Local User".to_owned(),
             email: Some("local@example.com".to_owned()),
             roles: vec!["viewer".to_owned()],
+            groups: vec![],
             permissions: vec![Permission::CatalogRead],
             permission_overrides: vec![],
             active: true,
             active_sessions: 1,
             auth_source: AuthSource::Local,
             sso_issuer: None,
+            provisioning_source: ProvisioningSource::Local,
+            scim_external_id: None,
             created_at: now,
         };
         let local_json = serde_json::to_value(&local_profile).expect("serialize local profile");

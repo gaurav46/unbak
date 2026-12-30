@@ -470,7 +470,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
 
     const tabs = await screen.findAllByRole('tab');
-    expect(tabs).toHaveLength(3);
+    expect(tabs).toHaveLength(5);
     const usersTab = screen.getByRole('tab', { name: /^users$/i });
     const groupsTab = screen.getByRole('tab', { name: /^groups$/i });
     const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });

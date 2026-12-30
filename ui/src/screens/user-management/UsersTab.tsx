@@ -127,8 +127,7 @@ function matchesUserFilters(
   if (statusFilter === 'inactive' && user.active) return false;
   if (roleFilter !== 'all' && !user.roles.includes(roleFilter)) return false;
   if (authSourceFilter !== 'all' && user.auth_source !== authSourceFilter) return false;
-  if (groupFilter !== 'all' && !(user.groups ?? []).some((g) => g.id === groupFilter))
-    return false;
+  if (groupFilter !== 'all' && !(user.groups ?? []).some((g) => g.id === groupFilter)) return false;
   const q = search.trim().toLowerCase();
   if (!q) return true;
   return (
@@ -535,6 +534,7 @@ export function UsersTab({
       effectiveGroupFilter,
     );
     setAuthSourceFilter(nextAuthSource);
+    notifyFilterChange('immediate');
   };
   const handleGroupFilterChange = (nextGroup: string) => {
     closeCleanEditorIfFilteredOut(
@@ -552,7 +552,7 @@ export function UsersTab({
     search.trim() ||
     statusFilter !== 'all' ||
     effectiveRoleFilter !== 'all' ||
-    authSourceFilter !== 'all',
+    authSourceFilter !== 'all' ||
     effectiveGroupFilter !== 'all',
   );
   const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);

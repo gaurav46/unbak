@@ -446,11 +446,9 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       )}
 
       {/* Query states */}
-      {appsQuery.isLoading && (
-        <LoadingStatus as="p" className="text-xs text-slate-600">
-          Loading workspace OAuth2 applications…
-        </LoadingStatus>
-      )}
+      <LoadingStatus active={appsQuery.isLoading} as="p" className="text-xs text-slate-600">
+        Loading workspace OAuth2 applications…
+      </LoadingStatus>
       {appsQuery.error && (
         <QueryErrorBanner
           error={appsQuery.error}

@@ -304,9 +304,13 @@ export function ScimProvisioningTab() {
           </form>
         )}
 
+        <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+          {revealedToken
+            ? `SCIM token "${revealedToken.token.name}" generated. Copy it now; it will not be shown again.`
+            : null}
+        </div>
         {revealedToken && (
           <div
-            role="status"
             data-testid="scim-revealed-token-banner"
             className="rounded-xl border border-emerald-300 bg-emerald-50 p-4 space-y-2.5"
           >
@@ -351,11 +355,10 @@ export function ScimProvisioningTab() {
           </div>
         )}
 
-        {tokensQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-xs text-slate-600">
-            Loading SCIM bearer tokens…
-          </LoadingStatus>
-        ) : tokensQuery.isError ? (
+        <LoadingStatus active={tokensQuery.isLoading} as="p" className="text-xs text-slate-600">
+          Loading SCIM bearer tokens…
+        </LoadingStatus>
+        {tokensQuery.isLoading ? null : tokensQuery.isError ? (
           <QueryErrorBanner
             error={tokensQuery.error}
             title="Unable to load SCIM bearer tokens."
@@ -493,11 +496,10 @@ export function ScimProvisioningTab() {
           </div>
         )}
 
-        {groupsQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-xs text-slate-600">
-            Loading synced SCIM groups…
-          </LoadingStatus>
-        ) : groupsQuery.isError ? (
+        <LoadingStatus active={groupsQuery.isLoading} as="p" className="text-xs text-slate-600">
+          Loading synced SCIM groups…
+        </LoadingStatus>
+        {groupsQuery.isLoading ? null : groupsQuery.isError ? (
           <QueryErrorBanner
             error={groupsQuery.error}
             title="Unable to load synced SCIM groups."
@@ -598,11 +600,10 @@ export function ScimProvisioningTab() {
           </OutlinedButton>
         </div>
 
-        {activityQuery.isLoading ? (
-          <LoadingStatus as="p" className="text-xs text-slate-600">
-            Loading recent SCIM activity…
-          </LoadingStatus>
-        ) : activityQuery.isError ? (
+        <LoadingStatus active={activityQuery.isLoading} as="p" className="text-xs text-slate-600">
+          Loading recent SCIM activity…
+        </LoadingStatus>
+        {activityQuery.isLoading ? null : activityQuery.isError ? (
           <QueryErrorBanner
             error={activityQuery.error}
             title="Unable to load recent SCIM activity."
