@@ -304,5 +304,23 @@ describe('Parent-child policy inheritance UI', () => {
     await user.click(screen.getByRole('button', { name: /sync with parent v3/i }));
     const conflictsBox = await screen.findByTestId('policy-inheritance-sync-conflicts');
     expect(conflictsBox).toHaveTextContent(/dbo\.Patients\.ssn/i);
+
+    // Alert node announces only the concise summary; conflict list and Dismiss stay outside role="alert".
+    const alertNode = within(conflictsBox).getByRole('alert');
+    expect(alertNode).toHaveTextContent(/parent sync adjusted 1 rule/i);
+    expect(alertNode).not.toHaveTextContent(/dbo\.Patients\.ssn/i);
+    expect(within(alertNode).queryByRole('button', { name: /^dismiss$/i })).not.toBeInTheDocument();
+
+    // Dismissing with the keyboard unmounts the banner and moves focus off document.body.
+    const dismissButton = within(conflictsBox).getByRole('button', { name: /^dismiss$/i });
+    dismissButton.focus();
+    expect(dismissButton).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('policy-inheritance-sync-conflicts')).not.toBeInTheDocument();
+    });
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.activeElement).toBe(document.getElementById('main-content'));
   });
 });

@@ -330,6 +330,12 @@ const NO_CONDITIONAL_ROLE_STATUS_RULES = [
     message:
       'Do not conditionally mount a role="status" container in a ternary; screen readers often miss the first message on newly mounted polite live regions (WCAG 2.2 SC 4.1.3 / F103). Use persistent <LiveStatusRegion> or <LoadingStatus active={...}> instead.',
   },
+  {
+    selector:
+      'CallExpression[callee.property.name="map"] JSXOpeningElement > JSXAttribute[name.name="role"][value.value="status"]',
+    message:
+      'Do not dynamically mount a role="status" container inside a .map() callback; screen readers often miss the first message on newly mounted polite live regions (WCAG 2.2 SC 4.1.3 / F103). Use a persistent <LiveStatusRegion> or useLiveAnnounce() instead.',
+  },
 ];
 
 const NO_CONDITIONAL_LOADING_STATUS_RULES = [
@@ -349,10 +355,44 @@ const NO_CONDITIONAL_LOADING_STATUS_RULES = [
 
 const NO_BUTTON_INSIDE_ROLE_STATUS_RULE = {
   selector:
-    'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
+    'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton|SoftDisabledButton)$/]',
   message:
-    'Do not nest interactive buttons (<button>, <OutlinedButton>, <ActionButton>) inside a role="status" live region; aria-atomic="true" concatenates button labels into screen reader announcements (WCAG 2.2 SC 4.1.3). Render action controls outside role="status" (e.g. via LiveStatusRegion action/actionSlot).',
+    'Do not nest interactive buttons (<button>, <OutlinedButton>, <ActionButton>, <SoftDisabledButton>) inside a role="status" live region; aria-atomic="true" concatenates button labels into screen reader announcements (WCAG 2.2 SC 4.1.2 / 4.1.3). Render action controls outside role="status" (e.g. via LiveStatusRegion action/actionSlot/onDismiss).',
 };
+
+const NO_BUTTON_INSIDE_ROLE_ALERT_RULE = {
+  selector:
+    'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="alert"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton|SoftDisabledButton)$/]',
+  message:
+    'Do not nest interactive buttons (<button>, <OutlinedButton>, <ActionButton>, <SoftDisabledButton>) inside a role="alert" live region; live regions concatenate button labels into screen reader announcements and conflate interactive controls with status messages (WCAG 2.2 SC 4.1.2 / 4.1.3). Render action controls outside role="alert" (e.g. via LiveStatusRegion action/actionSlot/onDismiss).',
+};
+
+// Pre-existing alert banners that still nest recovery/retry buttons inside role="alert".
+// Keep this list shrinking over time; do not add new files.
+const LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES = [
+  'src/components/ApplyDriftToDraftDrawer.tsx',
+  'src/components/CreateSecretDialog.tsx',
+  'src/components/DialogErrorBoundary.tsx',
+  'src/components/ErrorBoundary.tsx',
+  'src/components/GlobalCommandPalette.tsx',
+  'src/components/GuidedPipelineSetupWizard.tsx',
+  'src/components/IncrementalTableModeConfig.tsx',
+  'src/components/KekMetadataStatus.tsx',
+  'src/components/QueryErrorBanner.tsx',
+  'src/components/RemoveSampleDatasetDialog.tsx',
+  'src/components/RulePackEditorDrawer.tsx',
+  'src/components/SnapshotPicker.tsx',
+  'src/components/TokenPasswordSetupScreen.tsx',
+  'src/components/TransformPresetDrawer.tsx',
+  'src/components/WorkspaceSmtpSection.tsx',
+  'src/screens/CatalogColumnPanel.tsx',
+  'src/screens/CatalogExplorerScreen.tsx',
+  'src/screens/ClassificationQueueScreen.tsx',
+  'src/screens/ConnectionsSnapshotsScreen.tsx',
+  'src/screens/PipelinesRunsScreen.tsx',
+  'src/screens/SecurityAuditScreen.tsx',
+  'src/screens/user-management/shared.tsx',
+];
 
 const NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE = {
   selector:
@@ -432,6 +472,7 @@ export default defineConfig(
       'src/components/LazyModalLoadingFallback.tsx',
       'src/screens/OidcCallbackScreen.tsx',
       'src/components/LiveStatusRegion.test.tsx',
+      ...LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES,
     ],
     rules: {
       'no-restricted-syntax': [
@@ -449,6 +490,7 @@ export default defineConfig(
         ...NO_BADGE_SPAN_TITLE_RULES,
         ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
@@ -476,6 +518,7 @@ export default defineConfig(
         ...NO_BADGE_SPAN_TITLE_RULES,
         ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
@@ -503,6 +546,7 @@ export default defineConfig(
         ...NO_BADGE_SPAN_TITLE_RULES,
         ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
@@ -531,6 +575,7 @@ export default defineConfig(
         ...NO_BADGE_SPAN_TITLE_RULES,
         ...NO_CONDITIONAL_LOADING_STATUS_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
@@ -557,6 +602,7 @@ export default defineConfig(
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
         ...NO_CONDITIONAL_LOADING_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
@@ -588,8 +634,37 @@ export default defineConfig(
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
         NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_BUTTON_INSIDE_ROLE_ALERT_RULE,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
+      ],
+    },
+  },
+  {
+    files: LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES,
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
+        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+        ...NO_BADGE_SPAN_TITLE_RULES,
+        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
+        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
+        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
         NO_LEGACY_CONTEXT_PROVIDER_RULE,
