@@ -285,6 +285,13 @@ const NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES = ACTION_BUTTON_PENDING_
   }),
 );
 
+const NO_DISABLED_TITLE_WITHOUT_REASON_RULE = {
+  selector:
+    'JSXOpeningElement[name.name=/^(ActionButton|OutlinedButton|SoftDisabledButton|Switch)$/]:has(> JSXAttribute[name.name="disabled"]):has(> JSXAttribute[name.name="title"]):not(:has(> JSXAttribute[name.name="disabledReason"]))',
+  message:
+    'Pass `disabledReason` instead of `title` alongside `disabled` on ActionButton, OutlinedButton, SoftDisabledButton, and Switch so disabled controls remain keyboard-focusable with aria-disabled="true" and an accessible aria-describedby tooltip (WCAG 2.2 SC 2.1.1, SC 1.3.1, SC 4.1.2).',
+};
+
 const RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR =
   'JSXOpeningElement[name.name="button"]:not(:has(JSXAttribute[name.name=/^(aria-pressed|aria-current)$/])):not(:has(JSXAttribute[name.name="role"][value.value=/^(tab|switch|option|menuitem|radio)$/])) > JSXAttribute[name.name="className"]';
 
@@ -420,6 +427,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -446,6 +454,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
         ...NO_BADGE_SPAN_TITLE_RULES,
@@ -470,6 +479,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -496,6 +506,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -521,6 +532,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -550,6 +562,7 @@ export default defineConfig(
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
         ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
         ...NO_RAW_PRIMARY_BUTTON_RULES,
         ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
         ...NO_CONDITIONAL_ROLE_STATUS_RULES,

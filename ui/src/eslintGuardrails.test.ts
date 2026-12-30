@@ -230,6 +230,61 @@ describe('ESLint button primitive guardrails', () => {
 
     expect(allowedInFormControls).toEqual([]);
   });
+
+  it('rejects passing disabled and title without disabledReason on ActionButton, OutlinedButton, SoftDisabledButton, and Switch', async () => {
+    const violations = await lintSnippet(
+      `
+      import { ActionButton, OutlinedButton, SoftDisabledButton, Switch } from './FormControls';
+
+      export function BadDisabledTitleControls({ blocked }: { blocked: boolean }) {
+        return (
+          <div>
+            <ActionButton disabled={blocked} title="Blocked by policy">Invite</ActionButton>
+            <OutlinedButton disabled={blocked} title="Blocked by policy">Resend</OutlinedButton>
+            <SoftDisabledButton disabled={blocked} title="Blocked by policy">Reset</SoftDisabledButton>
+            <Switch checked={false} disabled={blocked} title="Blocked by policy" aria-label="Toggle" />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toHaveLength(4);
+    for (const v of violations) {
+      expect(v.message).toContain('disabledReason');
+    }
+  });
+
+  it('allows disabledReason (with or without title), disabled alone, and title alone on button and switch primitives', async () => {
+    const violations = await lintSnippet(
+      `
+      import { ActionButton, OutlinedButton, SoftDisabledButton, Switch } from './FormControls';
+
+      export function GoodDisabledReasonControls({ blocked }: { blocked: boolean }) {
+        return (
+          <div>
+            <ActionButton disabled={blocked} disabledReason={blocked ? 'SSO required' : undefined}>
+              Invite
+            </ActionButton>
+            <OutlinedButton
+              disabled={blocked}
+              disabledReason={blocked ? 'SSO required' : undefined}
+              title="Custom hover tooltip"
+            >
+              Resend
+            </OutlinedButton>
+            <SoftDisabledButton disabled={blocked}>Busy</SoftDisabledButton>
+            <Switch checked={true} title="Enable feature" aria-label="Enable feature" />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toEqual([]);
+  });
 });
 
 describe('ESLint legacy Lucide icon alias guardrails', () => {

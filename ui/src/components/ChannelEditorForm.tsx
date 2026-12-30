@@ -1400,11 +1400,16 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                             </label>
                             <OutlinedButton
                               disabled={!canManageKeys}
+                              disabledReason={
+                                !canManageKeys
+                                  ? 'Creating secrets requires keys:manage (Admin role)'
+                                  : undefined
+                              }
                               onClick={() => setCreateSecretTarget('webhook')}
                               title={
                                 canManageKeys
                                   ? 'Create a new envelope-encrypted webhook signing secret'
-                                  : 'Creating secrets requires keys:manage (Admin role)'
+                                  : undefined
                               }
                               className="shrink-0 whitespace-nowrap"
                             >

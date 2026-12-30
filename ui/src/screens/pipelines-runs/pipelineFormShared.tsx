@@ -773,10 +773,13 @@ export function MultiScheduleListEditor({
           type="button"
           onClick={handleAdd}
           disabled={disabled || rows.length >= MAX_PIPELINE_SCHEDULES}
-          title={
+          disabledReason={
             rows.length >= MAX_PIPELINE_SCHEDULES
               ? `Maximum of ${MAX_PIPELINE_SCHEDULES} schedule configurations reached`
-              : 'Add another schedule configuration'
+              : undefined
+          }
+          title={
+            rows.length < MAX_PIPELINE_SCHEDULES ? 'Add another schedule configuration' : undefined
           }
           size="sm"
         >

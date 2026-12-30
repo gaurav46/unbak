@@ -282,7 +282,11 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
 
     const newSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
-    expect(newSecretBtn).toBeDisabled();
+    expect(newSecretBtn).not.toHaveAttribute('disabled');
+    expect(newSecretBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(newSecretBtn).toHaveAccessibleDescription(
+      'Creating secrets requires keys:manage (Admin role)',
+    );
     expect(within(formRegion).getByLabelText(/signing secret/i)).toBeDisabled();
     expect(
       within(formRegion).getByText(/attaching or changing a signing secret requires/i),
@@ -1268,7 +1272,12 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(smtpModal).getByLabelText(/smtp host/i)).toBeDisabled();
     expect(within(smtpModal).getByLabelText(/^port$/i)).toBeDisabled();
     expect(within(smtpModal).getByLabelText(/smtp password secret/i)).toBeDisabled();
-    expect(within(smtpModal).getByRole('button', { name: /\+ new secret/i })).toBeDisabled();
+    const smtpNewSecretBtn = within(smtpModal).getByRole('button', { name: /\+ new secret/i });
+    expect(smtpNewSecretBtn).not.toHaveAttribute('disabled');
+    expect(smtpNewSecretBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(smtpNewSecretBtn).toHaveAccessibleDescription(
+      'Creating secrets requires keys:manage (Admin role)',
+    );
     expect(
       within(smtpModal).getByText(/host, port, and password secret require/i),
     ).toHaveTextContent(/keys:manage.*admin role/i);
