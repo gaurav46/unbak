@@ -17028,4 +17028,197 @@ describe('PipelinesRunsScreen', () => {
       screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('scopes ClearSchedulesConfirmation alert text, groups PreRunFreshnessFields in fieldset/legend, and links helper text via aria-describedby across pipeline forms', async () => {
+    const user = userEvent.setup();
+    const multiSchedulePipe: Pipeline = {
+      id: PIPELINE_CLAIMS,
+      name: 'claims-to-iceberg-lake',
+      connection_id: '00000000-0000-4000-8002-000000000002',
+      policy_id: POLICY_CLINICAL,
+      policy_version: 2,
+      sink_id: '00000000-0000-4000-8003-000000000002',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      destination_namespace_mode: 'source_defined',
+      pre_run_freshness_check_enabled: true,
+      pre_run_freshness_limit_secs: 900,
+      pending_freshness_discovery_job_id: null,
+      pending_freshness_scheduled_for: null,
+      pending_freshness_snapshot_at: null,
+      schedule_cron: '0 2 * * *',
+      schedule_timezone: 'UTC',
+      schedule_enabled: true,
+      schedules: [
+        {
+          id: 'sched-nightly',
+          label: 'Nightly sync',
+          cron: '0 2 * * *',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-23T02:00:00Z',
+          last_scheduled_at: null,
+        },
+        {
+          id: 'sched-hourly',
+          label: 'Hourly sync',
+          cron: '0 * * * *',
+          timezone: 'UTC',
+          enabled: true,
+          next_run_at: '2026-12-23T03:00:00Z',
+          last_scheduled_at: null,
+        },
+      ],
+      next_run_at: '2026-12-23T02:00:00Z',
+      last_scheduled_at: null,
+      consecutive_failures: 0,
+      first_failure_at: null,
+      failure_warning_sent_at: null,
+      auto_disabled_at: null,
+      auto_disable_reason: null,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-11-19T09:00:00Z',
+    };
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([multiSchedulePipe])));
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    // 1. CreatePipelineForm: Schema-drift gate aria-describedby & PreRunFreshnessFields fieldset/legend + aria-describedby.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
+    const createDriftHelpId = createDriftSelect.getAttribute('aria-describedby');
+    expect(createDriftHelpId).toBe('create-pipeline-drift-policy-help');
+    expect(document.getElementById(createDriftHelpId ?? '')).toHaveTextContent(
+      /controls whether unresolved schema drift warns or blocks future runs\./i,
+    );
+
+    const createScheduleTabs = within(createForm).getByRole('tablist', { name: /schedule type/i });
+    await user.click(within(createScheduleTabs).getByRole('tab', { name: /^scheduled$/i }));
+    const createFreshnessGroup = within(createForm).getByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(createFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(createFreshnessGroup).toHaveAttribute(
+      'data-testid',
+      'create-pipeline-pre-run-freshness',
+    );
+    expect(createFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+
+    const createSwitch = within(createFreshnessGroup).getByRole('switch', {
+      name: /pre-run schema check/i,
+    });
+    const createSwitchHelpId = createSwitch.getAttribute('aria-describedby');
+    expect(createSwitchHelpId).toBe('create-pipeline-pre-run-freshness-help');
+    expect(document.getElementById(createSwitchHelpId ?? '')).toHaveTextContent(
+      /verify schema freshness before scheduled runs/i,
+    );
+
+    const createLimitSelect = within(createFreshnessGroup).getByLabelText(/freshness limit/i);
+    const createLimitHelpId = createLimitSelect.getAttribute('aria-describedby');
+    expect(createLimitHelpId).toBe('create-pipeline-freshness-limit-help');
+    expect(document.getElementById(createLimitHelpId ?? '')).toHaveTextContent(
+      /queues a source scan before starting/i,
+    );
+
+    // 2. EditPipelineForm: Schema-drift gate aria-describedby, PreRunFreshnessFields fieldset/legend, and ClearSchedulesConfirmation alert scoping.
+    const claimsCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
+    );
+    const editForm = await within(claimsCard).findByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+
+    const editDriftSelect = within(editForm).getByLabelText(/schema-drift gate/i);
+    const editDriftHelpId = editDriftSelect.getAttribute('aria-describedby');
+    expect(editDriftHelpId).toBe(`edit-pipeline-${PIPELINE_CLAIMS}-drift-policy-help`);
+    expect(document.getElementById(editDriftHelpId ?? '')).toHaveTextContent(
+      /applies to future runs\./i,
+    );
+
+    const editFreshnessGroup = within(editForm).getByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(editFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(editFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+    const editSwitch = within(editFreshnessGroup).getByRole('switch', {
+      name: /pre-run schema check/i,
+    });
+    expect(editSwitch).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-pre-run-freshness-help`,
+    );
+    const editLimitSelect = within(editFreshnessGroup).getByLabelText(/freshness limit/i);
+    expect(editLimitSelect).toHaveAttribute(
+      'aria-describedby',
+      `edit-pipeline-${PIPELINE_CLAIMS}-freshness-limit-help`,
+    );
+
+    await user.click(within(editForm).getByRole('button', { name: /remove hourly sync/i }));
+    await user.click(within(editForm).getByRole('button', { name: /remove nightly sync/i }));
+    const editClearWarning = within(editForm).getByTestId('edit-pipeline-clear-schedules-warning');
+    expect(editClearWarning).not.toHaveAttribute('role', 'alert');
+    const editClearAlert = within(editClearWarning).getByRole('alert');
+    expect(editClearAlert).toHaveTextContent(/switching to manual only will delete/i);
+    expect(within(editClearAlert).queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(
+      within(editClearWarning).getByRole('checkbox', { name: /confirm deleting all 2 schedules/i }),
+    ).toBeInTheDocument();
+    await user.click(within(editForm).getByRole('button', { name: /cancel/i }));
+
+    // 3. InlineScheduleEditor: ClearSchedulesConfirmation alert scoping.
+    await user.click(
+      within(claimsCard).getByRole('button', {
+        name: /^(add|edit) schedule for claims-to-iceberg-lake$/i,
+      }),
+    );
+    const inlineForm = await within(claimsCard).findByRole('form', {
+      name: /edit schedule for claims-to-iceberg-lake/i,
+    });
+    await user.click(within(inlineForm).getByRole('button', { name: /remove hourly sync/i }));
+    await user.click(within(inlineForm).getByRole('button', { name: /remove nightly sync/i }));
+    const inlineClearWarning = within(inlineForm).getByTestId(
+      'inline-schedule-clear-schedules-warning',
+    );
+    expect(inlineClearWarning).not.toHaveAttribute('role', 'alert');
+    const inlineClearAlert = within(inlineClearWarning).getByRole('alert');
+    expect(inlineClearAlert).toHaveTextContent(/switching to manual only will delete/i);
+    expect(within(inlineClearAlert).queryByRole('checkbox')).not.toBeInTheDocument();
+    expect(
+      within(inlineClearWarning).getByRole('checkbox', {
+        name: /confirm deleting all 2 schedules/i,
+      }),
+    ).toBeInTheDocument();
+    await user.click(within(inlineForm).getByRole('button', { name: /cancel/i }));
+
+    // 4. ClonePipelineModal: PreRunFreshnessFields fieldset/legend + aria-describedby.
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Clone claims-to-iceberg-lake' }),
+    );
+    const cloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const cloneFreshnessGroup = await within(cloneDialog).findByRole('group', {
+      name: 'Pre-run schema check',
+    });
+    expect(cloneFreshnessGroup.tagName).toBe('FIELDSET');
+    expect(cloneFreshnessGroup.querySelector('legend')).toHaveTextContent('Pre-run schema check');
+    expect(
+      within(cloneFreshnessGroup).getByRole('switch', { name: /pre-run schema check/i }),
+    ).toHaveAttribute('aria-describedby', 'clone-pipeline-pre-run-freshness-help');
+    expect(within(cloneFreshnessGroup).getByLabelText(/freshness limit/i)).toHaveAttribute(
+      'aria-describedby',
+      'clone-pipeline-freshness-limit-help',
+    );
+  });
 });

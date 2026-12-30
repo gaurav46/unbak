@@ -550,6 +550,7 @@ export function EditPipelineForm({
             <span className="font-medium text-slate-700">Schema-drift gate</span>
             <Select
               value={driftPolicy}
+              aria-describedby={`edit-pipeline-${pipeline.id}-drift-policy-help`}
               onChange={(e) => setDriftPolicy(e.target.value as DriftPolicy)}
               className="mt-1 w-full rounded-md px-2 py-1"
             >
@@ -560,7 +561,12 @@ export function EditPipelineForm({
               ))}
             </Select>
           </label>
-          <p className="mt-1 text-[11px] text-slate-500">Applies to future runs.</p>
+          <p
+            id={`edit-pipeline-${pipeline.id}-drift-policy-help`}
+            className="mt-1 text-[11px] text-slate-500"
+          >
+            Applies to future runs.
+          </p>
         </div>
         <div className="sm:col-span-2 space-y-2.5">
           <MultiScheduleListEditor

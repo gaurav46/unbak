@@ -3527,11 +3527,10 @@ export function LeafTransformParamsEditor({
             )}
           </div>
           {entries.length === 0 ? (
-            <div
-              role="alert"
-              className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800"
-            >
-              <p className="font-medium">At least one category value is required before saving.</p>
+            <div className="space-y-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800">
+              <p role="alert" className="font-medium">
+                At least one category value is required before saving.
+              </p>
               {editable && (
                 <button
                   type="button"

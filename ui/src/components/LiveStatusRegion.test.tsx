@@ -94,6 +94,54 @@ describe('LiveStatusRegion', () => {
     expect(alert).toHaveTextContent('4 reviewed, 1 failed: conflict');
   });
 
+  it('renders error children, action, actionSlot, and Dismiss inside bannerTestId and outside role="alert"', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+    const onSlotClick = vi.fn();
+    const onDismiss = vi.fn();
+
+    render(
+      <LiveStatusRegion
+        id="error-alert-msg"
+        message="Export failed due to schema drift."
+        tone="error"
+        action={{ label: 'Retry export', onClick: onAction }}
+        actionSlot={
+          <button type="button" onClick={onSlotClick}>
+            Inspect drift
+          </button>
+        }
+        onDismiss={onDismiss}
+        testId="error-status-region"
+        bannerTestId="error-banner-wrapper"
+        alertTestId="error-alert-node"
+      >
+        <p>Check the latest snapshot before retrying.</p>
+      </LiveStatusRegion>,
+    );
+
+    const status = screen.getByTestId('error-status-region');
+    expect(status).toBeEmptyDOMElement();
+
+    const banner = screen.getByTestId('error-banner-wrapper');
+    const alert = screen.getByTestId('error-alert-node');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveAttribute('id', 'error-alert-msg');
+    expect(alert).toHaveTextContent('Export failed due to schema drift.');
+    expect(alert).not.toHaveTextContent(/check the latest snapshot/i);
+    expect(within(alert).queryByRole('button', { name: /retry export/i })).not.toBeInTheDocument();
+    expect(within(alert).queryByRole('button', { name: /inspect drift/i })).not.toBeInTheDocument();
+    expect(within(alert).queryByRole('button', { name: /^dismiss$/i })).not.toBeInTheDocument();
+
+    expect(within(banner).getByText(/check the latest snapshot/i)).toBeInTheDocument();
+    await user.click(within(banner).getByRole('button', { name: /retry export/i }));
+    expect(onAction).toHaveBeenCalledTimes(1);
+    await user.click(within(banner).getByRole('button', { name: /inspect drift/i }));
+    expect(onSlotClick).toHaveBeenCalledTimes(1);
+    await user.click(within(banner).getByRole('button', { name: /^dismiss$/i }));
+    expect(onDismiss).toHaveBeenCalledTimes(1);
+  });
+
   it('forwards statusRef to the role="status" container with tabIndex=-1 for focus handoff', () => {
     const statusRef = createRef<HTMLDivElement>();
     render(

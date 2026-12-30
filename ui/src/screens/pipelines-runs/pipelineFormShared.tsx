@@ -497,11 +497,10 @@ export function ClearSchedulesConfirmation({
   const isPlural = scheduleCount !== 1;
   return (
     <div
-      role="alert"
       data-testid={testId}
       className="rounded-md border border-amber-300 bg-amber-50 px-3 py-2.5 text-amber-950 space-y-2"
     >
-      <p className="font-medium">
+      <p role="alert" className="font-medium">
         Switching to Manual only will delete{' '}
         {isPlural ? `all ${scheduleCount} existing schedules` : '1 existing schedule'} when you
         save.
@@ -1195,15 +1194,20 @@ export function PreRunFreshnessFields({
   }
   const hasPreset = PRE_RUN_FRESHNESS_LIMIT_OPTIONS.some((opt) => opt.value === limitSecs);
   const selectId = `${idPrefix}-freshness-limit`;
+  const switchHelpId = `${idPrefix}-pre-run-freshness-help`;
+  const limitHelpId = `${idPrefix}-freshness-limit-help`;
   return (
-    <div
+    <fieldset
       data-testid={`${idPrefix}-pre-run-freshness`}
-      className="rounded-lg border border-emerald-200/90 bg-emerald-50/45 p-3 space-y-2.5"
+      className="min-w-0 rounded-lg border border-emerald-200/90 bg-emerald-50/45 p-3 space-y-2.5"
     >
+      <legend className="sr-only">Pre-run schema check</legend>
       <div className="flex items-start justify-between gap-3">
         <div>
-          <p className="text-xs font-semibold text-emerald-950">Pre-run schema check</p>
-          <p className="text-[11px] text-slate-600">
+          <p aria-hidden="true" className="text-xs font-semibold text-emerald-950">
+            Pre-run schema check
+          </p>
+          <p id={switchHelpId} className="text-[11px] text-slate-600">
             Verify schema freshness before scheduled runs
           </p>
         </div>
@@ -1211,6 +1215,7 @@ export function PreRunFreshnessFields({
           size="sm"
           checked={enabled}
           aria-label="Pre-run schema check"
+          aria-describedby={switchHelpId}
           onClick={() => onEnabledChange(!enabled)}
         />
       </div>
@@ -1220,6 +1225,7 @@ export function PreRunFreshnessFields({
           id={selectId}
           value={String(limitSecs)}
           disabled={!enabled}
+          aria-describedby={limitHelpId}
           onChange={(e) => {
             const parsed = Number.parseInt(e.target.value, 10);
             if (Number.isFinite(parsed)) onLimitSecsChange(parsed);
@@ -1236,12 +1242,12 @@ export function PreRunFreshnessFields({
           ))}
         </Select>
       </label>
-      <p className="text-[11px] text-slate-600">
+      <p id={limitHelpId} className="text-[11px] text-slate-600">
         {enabled
           ? `Queues a source scan before starting if the latest snapshot is older than ${formatFreshnessLimitLong(limitSecs)}.`
           : 'Disabled — scheduled runs will evaluate schema drift against the last recorded snapshot.'}
       </p>
-    </div>
+    </fieldset>
   );
 }
 
