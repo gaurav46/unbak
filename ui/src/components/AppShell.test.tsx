@@ -63,7 +63,9 @@ describe('AppShell', () => {
     renderAppAs('casey.admin', 'users');
 
     expect(await screen.findByRole('heading', { name: 'Users & Access', level: 1 })).toBeVisible();
-    expect(screen.getByText('Users, custom roles, and granular permissions')).toBeInTheDocument();
+    expect(
+      screen.getByText('Users, groups, custom roles, OAuth2 applications, and SCIM provisioning'),
+    ).toBeInTheDocument();
     expect(screen.queryByText(/post-quantum security/i)).not.toBeInTheDocument();
 
     const nav = screen.getByRole('navigation', { name: 'Primary navigation' });

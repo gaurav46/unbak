@@ -506,6 +506,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
             active: true,
             active_sessions: 1,
             auth_source: 'local',
+            provisioning_source: 'local',
             created_at: viewer.created_at,
           },
         ],
@@ -561,6 +562,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       ...admin,
       active_sessions: 1,
       auth_source: 'local' as const,
+      provisioning_source: 'local' as const,
       roles: ['viewer'],
       permissions: ['catalog:read' as const],
     };

@@ -27,6 +27,7 @@ pub mod privacy;
 pub mod probes;
 pub mod sample_dataset;
 pub mod scheduler;
+pub mod scim;
 pub mod store;
 pub mod store_memory;
 pub mod subset_estimate;

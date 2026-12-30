@@ -68,6 +68,9 @@ services:
       - ../migrations/0033_worker_zones.up.sql:/docker-entrypoint-initdb.d/0033_worker_zones.up.sql:ro
       - ../migrations/0034_policy_inheritance.up.sql:/docker-entrypoint-initdb.d/0034_policy_inheritance.up.sql:ro
       - ../migrations/0035_pipeline_dead_letter_policy.up.sql:/docker-entrypoint-initdb.d/0035_pipeline_dead_letter_policy.up.sql:ro
+      - ../migrations/0036_oauth_applications.up.sql:/docker-entrypoint-initdb.d/0036_oauth_applications.up.sql:ro
+      - ../migrations/0037_user_groups.up.sql:/docker-entrypoint-initdb.d/0037_user_groups.up.sql:ro
+      - ../migrations/0038_scim_provisioning.up.sql:/docker-entrypoint-initdb.d/0038_scim_provisioning.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

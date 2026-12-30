@@ -38,6 +38,7 @@ import {
 import type {
   AcceptInvitationRequest,
   AbortRunRequest,
+  AddGroupMemberRequest,
   ApiTokenStatus,
   ApiTokenSummary,
   ApprovalDecisionRequest,
@@ -59,7 +60,9 @@ import type {
   CreateApiTokenRequest,
   CreateClassificationRulePackRequest,
   CreateConnectionRequest,
+  CreateGroupRequest,
   CreateNotificationChannelRequest,
+  CreateOAuthApplicationRequest,
   CreatePipelineRequest,
   CreatePipelineTagRequest,
   CreatePolicyRequest,
@@ -73,6 +76,7 @@ import type {
   DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
+  GroupMemberSummary,
   ExportedTransformPreset,
   ImportTransformPresetItemResult,
   ImportTransformPresetsRequest,
@@ -163,6 +167,7 @@ import type {
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
+  SetGroupRolesRequest,
   SignupRequest,
   ClearPipelineRequest,
   StartRunRequest,
@@ -184,10 +189,14 @@ import type {
   UnmaskSampleRequest,
   UpdateClassificationRulePackRequest,
   UpdateConnectionRequest,
+  UpdateGroupRequest,
   UpdateNotificationChannelRequest,
   UpdatePipelineRequest,
   UpdatePipelineScheduleRequest,
   UpdatePipelineTagRequest,
+  RotateOAuthApplicationSecretRequest,
+  UpdateOAuthApplicationRequest,
+  OAuthApplicationSummary,
   UpdatePolicyRequest,
   UpdateRoleRequest,
   UpdateRuntimeEnvironmentSettingRequest,
@@ -199,6 +208,7 @@ import type {
   UpdateWorkspaceSmtpSettingsRequest,
   UsageSummaryResponse,
   RequestPasswordResetRequest,
+  UserGroupRecord,
   UserProfile,
   WorkerFleetStatus,
   WorkerStatus,
@@ -230,6 +240,7 @@ import {
   getLowerEnvForbiddenActions,
   isLowerEnvActionForbiddenWithParams,
   hasFullAdminPermissions,
+  type MockOAuthApplication,
   MOCK_ID_KIND,
   nextAuditId,
   nextMockId,
@@ -479,6 +490,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   role_created: 'users',
   role_updated: 'users',
   role_deleted: 'users',
+  group_created: 'users',
+  group_updated: 'users',
+  group_deleted: 'users',
   key_created: 'keys',
   key_updated: 'keys',
   key_deleted: 'keys',
@@ -1293,7 +1307,53 @@ function toApiTokenSummary(
 
 function roleRecordWithCounts(role: RoleRecord): RoleRecord {
   const userCount = state.users.filter((u) => u.roles.includes(role.name)).length;
-  return { ...role, permissions: [...role.permissions], user_count: userCount };
+  const groupCount = state.groups.filter((g) => g.roles.includes(role.name)).length;
+  return {
+    ...role,
+    permissions: [...role.permissions],
+    user_count: userCount,
+    group_count: groupCount,
+  };
+}
+
+function toGroupRecord(group: MockState['groups'][number]): UserGroupRecord {
+  const members: GroupMemberSummary[] = group.members
+    .map((m) => {
+      const u = state.users.find((candidate) => candidate.id === m.user_id);
+      if (!u) return null;
+      return {
+        user_id: u.id,
+        username: u.username,
+        display_name: u.display_name,
+        active: u.active,
+        source: m.source,
+        added_at: m.added_at,
+      };
+    })
+    .filter((m): m is GroupMemberSummary => m !== null)
+    .sort((a, b) => a.username.localeCompare(b.username));
+  return {
+    id: group.id,
+    slug: group.slug,
+    display_name: group.display_name,
+    description: group.description,
+    external_claim: group.external_claim,
+    roles: [...group.roles],
+    effective_permissions: resolveEffectivePermissions(group.roles, [], state.roles),
+    members,
+    member_count: members.length,
+    created_at: group.created_at,
+    updated_at: group.updated_at,
+  };
+}
+
+function roleGrantsSodPrivilege(roleSlug: string): boolean {
+  if (roleSlug === 'approver') return true;
+  const role = state.roles.find((r) => r.name === roleSlug);
+  if (!role) return false;
+  return (
+    role.permissions.includes('policies:approve') || role.permissions.includes('samples:unmask')
+  );
 }
 
 function countActiveFullAdmins(opts?: {
@@ -3948,6 +4008,295 @@ export const handlers: HttpHandler[] = [
       status: 'revoked' as const,
     };
   }),
+  route('get', '/auth/applications', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    const nowMs = Date.now();
+    return [...state.oauthApplications]
+      .sort(
+        (a, b) => Date.parse(b.created_at) - Date.parse(a.created_at) || b.id.localeCompare(a.id),
+      )
+      .map((app): OAuthApplicationSummary => {
+        const prevExpires =
+          app.previous_secret_expires_at && Date.parse(app.previous_secret_expires_at) > nowMs
+            ? app.previous_secret_expires_at
+            : null;
+        return {
+          id: app.id,
+          name: app.name,
+          description: app.description,
+          client_id: app.client_id,
+          scopes: [...app.scopes],
+          token_ttl_minutes: app.token_ttl_minutes,
+          status: app.revoked_at ? 'revoked' : 'active',
+          created_by: app.created_by,
+          created_by_username: app.created_by_username,
+          created_at: app.created_at,
+          updated_at: app.updated_at,
+          last_used_at: app.last_used_at,
+          revoked_at: app.revoked_at,
+          previous_secret_expires_at: prevExpires,
+        };
+      });
+  }),
+  route(
+    'post',
+    '/auth/applications',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateOAuthApplicationRequest>(request);
+      const name = body.name?.trim() ?? '';
+      if (!name) throw validation('application name must be non-empty');
+      if (name.length > 80) throw validation('application name must be at most 80 characters');
+      const description = body.description?.trim() ?? '';
+      if (description.length > 240) {
+        throw validation('application description must be at most 240 characters');
+      }
+      const scopes = Array.from(new Set(body.scopes ?? []));
+      if (scopes.length === 0) {
+        throw validation('application must request at least one permission scope');
+      }
+      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
+        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      }
+      const ttl = body.token_ttl_minutes ?? 15;
+      if (ttl < 5 || ttl > 60) {
+        throw validation('token_ttl_minutes must be between 5 and 60 minutes');
+      }
+      if (
+        state.oauthApplications.some(
+          (a) => !a.revoked_at && a.name.toLowerCase() === name.toLowerCase(),
+        )
+      ) {
+        throw conflict(`an active OAuth2 application named \`${name}\` already exists`);
+      }
+      const now = new Date().toISOString();
+      const id = crypto.randomUUID();
+      const clientId = `unbak_app_${id.replace(/-/g, '').slice(0, 12)}`;
+      const clientSecret = `unbak_sec_${crypto.randomUUID().replace(/-/g, '')}`;
+      const record: MockOAuthApplication = {
+        id,
+        name,
+        description,
+        client_id: clientId,
+        client_secret: clientSecret,
+        previous_client_secret: null,
+        previous_secret_expires_at: null,
+        scopes,
+        token_ttl_minutes: ttl,
+        created_by: caller.id,
+        created_by_username: caller.username,
+        created_at: now,
+        updated_at: now,
+        last_used_at: null,
+        revoked_at: null,
+      };
+      state.oauthApplications.unshift(record);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.application.create',
+        resource_kind: 'oauth_application',
+        resource_id: record.id,
+        metadata: {
+          application_id: record.id,
+          name: record.name,
+          client_id: record.client_id,
+          scopes: record.scopes,
+          token_ttl_minutes: record.token_ttl_minutes,
+        },
+      });
+      return {
+        application: {
+          id: record.id,
+          name: record.name,
+          description: record.description,
+          client_id: record.client_id,
+          scopes: [...record.scopes],
+          token_ttl_minutes: record.token_ttl_minutes,
+          status: 'active' as const,
+          created_by: record.created_by,
+          created_by_username: record.created_by_username,
+          created_at: record.created_at,
+          updated_at: record.updated_at,
+          last_used_at: record.last_used_at,
+          revoked_at: record.revoked_at,
+          previous_secret_expires_at: null,
+        },
+        client_id: record.client_id,
+        client_secret: clientSecret,
+      };
+    },
+    { status: 201 },
+  ),
+  route('patch', '/auth/applications/{id}', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (app.revoked_at) throw conflict('cannot update a revoked OAuth2 application');
+    const body = await jsonBody<UpdateOAuthApplicationRequest>(request);
+    if (body.name !== undefined && body.name !== null) {
+      const name = body.name.trim();
+      if (!name) throw validation('application name must be non-empty');
+      if (name.length > 80) throw validation('application name must be at most 80 characters');
+      if (
+        state.oauthApplications.some(
+          (a) => a.id !== appId && !a.revoked_at && a.name.toLowerCase() === name.toLowerCase(),
+        )
+      ) {
+        throw conflict(`an active OAuth2 application named \`${name}\` already exists`);
+      }
+      app.name = name;
+    }
+    if (body.description !== undefined && body.description !== null) {
+      const desc = body.description.trim();
+      if (desc.length > 240) {
+        throw validation('application description must be at most 240 characters');
+      }
+      app.description = desc;
+    }
+    if (body.scopes !== undefined && body.scopes !== null) {
+      const scopes = Array.from(new Set(body.scopes));
+      if (scopes.length === 0) {
+        throw validation('application must request at least one permission scope');
+      }
+      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
+        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      }
+      app.scopes = scopes;
+    }
+    if (body.token_ttl_minutes !== undefined && body.token_ttl_minutes !== null) {
+      if (body.token_ttl_minutes < 5 || body.token_ttl_minutes > 60) {
+        throw validation('token_ttl_minutes must be between 5 and 60 minutes');
+      }
+      app.token_ttl_minutes = body.token_ttl_minutes;
+    }
+    app.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.application.update',
+      resource_kind: 'oauth_application',
+      resource_id: app.id,
+      metadata: {
+        application_id: app.id,
+        name: app.name,
+        client_id: app.client_id,
+        scopes: app.scopes,
+        token_ttl_minutes: app.token_ttl_minutes,
+      },
+    });
+    return {
+      id: app.id,
+      name: app.name,
+      description: app.description,
+      client_id: app.client_id,
+      scopes: [...app.scopes],
+      token_ttl_minutes: app.token_ttl_minutes,
+      status: 'active' as const,
+      created_by: app.created_by,
+      created_by_username: app.created_by_username,
+      created_at: app.created_at,
+      updated_at: app.updated_at,
+      last_used_at: app.last_used_at,
+      revoked_at: app.revoked_at,
+      previous_secret_expires_at: app.previous_secret_expires_at,
+    };
+  }),
+  route('post', '/auth/applications/{id}/rotate-secret', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (app.revoked_at) throw conflict('cannot rotate secret for a revoked OAuth2 application');
+    const body = await jsonBody<RotateOAuthApplicationSecretRequest>(request).catch(() => ({
+      overlap_minutes: 0,
+    }));
+    const overlapMinutes = body.overlap_minutes ?? 0;
+    if (overlapMinutes > 60) {
+      throw validation('overlap_minutes must be between 0 and 60 minutes');
+    }
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const nextSecret = `unbak_sec_${crypto.randomUUID().replace(/-/g, '')}`;
+    if (overlapMinutes > 0) {
+      app.previous_client_secret = app.client_secret;
+      app.previous_secret_expires_at = new Date(nowMs + overlapMinutes * 60_000).toISOString();
+    } else {
+      app.previous_client_secret = null;
+      app.previous_secret_expires_at = null;
+    }
+    app.client_secret = nextSecret;
+    app.updated_at = now;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'auth.application.rotate_secret',
+      resource_kind: 'oauth_application',
+      resource_id: app.id,
+      metadata: {
+        application_id: app.id,
+        name: app.name,
+        client_id: app.client_id,
+        overlap_minutes: overlapMinutes,
+      },
+    });
+    return {
+      application: {
+        id: app.id,
+        name: app.name,
+        description: app.description,
+        client_id: app.client_id,
+        scopes: [...app.scopes],
+        token_ttl_minutes: app.token_ttl_minutes,
+        status: 'active' as const,
+        created_by: app.created_by,
+        created_by_username: app.created_by_username,
+        created_at: app.created_at,
+        updated_at: app.updated_at,
+        last_used_at: app.last_used_at,
+        revoked_at: app.revoked_at,
+        previous_secret_expires_at: app.previous_secret_expires_at,
+      },
+      client_id: app.client_id,
+      client_secret: nextSecret,
+      rotated_at: now,
+      previous_secret_expires_at: app.previous_secret_expires_at,
+    };
+  }),
+  route('delete', '/auth/applications/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const appId = params.id ?? '';
+    const app = state.oauthApplications.find((a) => a.id === appId);
+    if (!app) throw notFound('oauth_application', appId);
+    if (!app.revoked_at) {
+      const now = new Date().toISOString();
+      app.revoked_at = now;
+      app.updated_at = now;
+      app.previous_client_secret = null;
+      app.previous_secret_expires_at = null;
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'auth.application.revoke',
+        resource_kind: 'oauth_application',
+        resource_id: app.id,
+        metadata: {
+          application_id: app.id,
+          name: app.name,
+          client_id: app.client_id,
+        },
+      });
+    }
+    return {
+      id: app.id,
+      name: app.name,
+      client_id: app.client_id,
+      revoked_at: app.revoked_at,
+      revoked_tokens: 0,
+      status: 'revoked' as const,
+    };
+  }),
   route('post', '/auth/change-password', async ({ request, caller }) => {
     const body = await jsonBody<ChangePasswordRequest>(request);
     const { password: currentPassword, transport: currentTransport } = await resolvePasswordInput(
@@ -4376,6 +4725,7 @@ export const handlers: HttpHandler[] = [
         roles: [...inv.roles],
         permission_overrides: inv.permission_overrides.map((ov) => ({ ...ov })),
         active: true,
+        provisioning_source: 'local' as const,
         created_at: nowIso,
         password,
       };
@@ -4564,6 +4914,7 @@ export const handlers: HttpHandler[] = [
         roles: [roleRec.name],
         permission_overrides: [] as PermissionOverride[],
         active: true,
+        provisioning_source: 'local' as const,
         created_at: nowIso,
         password,
       };
@@ -4795,6 +5146,7 @@ export const handlers: HttpHandler[] = [
         roles,
         permission_overrides: overrides,
         active: true,
+        provisioning_source: 'local' as const,
         created_at: new Date().toISOString(),
         password,
       };
@@ -5085,6 +5437,125 @@ export const handlers: HttpHandler[] = [
     });
     return { user_id: userId, revoked_count: revoked };
   }),
+  route('get', '/scim/tokens', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return state.scimTokens.map((t) => ({ ...t }));
+  }),
+  route('post', '/scim/tokens', async ({ request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
+    const body = (await request.json()) as { name?: string };
+    const name = (body.name ?? '').trim();
+    if (!name || name.length > 120) {
+      throw badRequest('SCIM token name must be 1..=120 characters');
+    }
+    const id = nextMockId(MOCK_ID_KIND.user);
+    const suffix = id.replace(/-/g, '').slice(0, 24);
+    const bearerToken = `scim_live_${suffix}`;
+    const tokenSummary = {
+      id,
+      name,
+      token_prefix: `scim_live_${suffix.slice(0, 4)}...`,
+      created_at: new Date().toISOString(),
+      last_used_at: null,
+      revoked_at: null,
+      active: true,
+    };
+    state.scimTokens.unshift(tokenSummary);
+    state.scimActivity.unshift({
+      seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+      timestamp: tokenSummary.created_at,
+      action: 'scim.token.created',
+      event_label: 'SCIM token generated',
+      target: name,
+      outcome: `Prefix ${tokenSummary.token_prefix}`,
+      actor: caller.username,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'scim.token.created',
+      resource_kind: 'scim_token',
+      resource_id: id,
+      metadata: { name, token_prefix: tokenSummary.token_prefix },
+    });
+    return {
+      token: { ...tokenSummary },
+      bearer_token: bearerToken,
+      token_type: 'Bearer',
+    };
+  }),
+  route('delete', '/scim/tokens/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    requirePermission(caller, 'roles:manage');
+    const tokenId = params.id ?? '';
+    const existing = state.scimTokens.find((t) => t.id === tokenId);
+    if (!existing) throw notFound('scim_token', tokenId);
+    if (existing.active) {
+      existing.active = false;
+      existing.revoked_at = new Date().toISOString();
+      state.scimActivity.unshift({
+        seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+        timestamp: existing.revoked_at,
+        action: 'scim.token.revoked',
+        event_label: 'SCIM token revoked',
+        target: existing.name,
+        outcome: `Prefix ${existing.token_prefix} revoked`,
+        actor: caller.username,
+      });
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'scim.token.revoked',
+        resource_kind: 'scim_token',
+        resource_id: tokenId,
+        metadata: { name: existing.name, token_prefix: existing.token_prefix },
+      });
+    }
+    return { ...existing };
+  }),
+  route('get', '/scim/groups', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return state.scimGroups.map((g) => ({ ...g }));
+  }),
+  route('put', '/scim/groups/{id}/mapping', async ({ params, request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const existing = state.scimGroups.find((g) => g.id === groupId);
+    if (!existing) throw notFound('scim_group', groupId);
+    const body = (await request.json()) as { mapped_role?: string | null };
+    const mappedRole = body.mapped_role ? body.mapped_role.trim() : null;
+    if (mappedRole && !state.roles.some((r) => r.name === mappedRole)) {
+      throw badRequest(`Unknown role: ${mappedRole}`);
+    }
+    existing.mapped_role = mappedRole;
+    existing.updated_at = new Date().toISOString();
+    state.scimActivity.unshift({
+      seq: (state.scimActivity[0]?.seq ?? 100) + 1,
+      timestamp: existing.updated_at,
+      action: 'scim.group.mapping_updated',
+      event_label: 'Group role mapping updated',
+      target: existing.display_name,
+      outcome: mappedRole ? `Mapped to ${mappedRole}` : 'Role mapping cleared',
+      actor: caller.username,
+    });
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'scim.group.mapping_updated',
+      resource_kind: 'scim_group',
+      resource_id: groupId,
+      metadata: { display_name: existing.display_name, mapped_role: mappedRole },
+    });
+    return { ...existing };
+  }),
+  route('get', '/scim/activity', ({ request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const url = new URL(request.url);
+    const limitParam = Number(url.searchParams.get('limit') ?? '50');
+    const limit = Number.isFinite(limitParam) ? Math.max(1, Math.min(200, limitParam)) : 50;
+    return state.scimActivity.slice(0, limit).map((a) => ({ ...a }));
+  }),
   route('get', '/roles', ({ caller }) => {
     requireAnyPermission(caller, ['users:manage', 'roles:manage']);
     return state.roles
@@ -5227,6 +5698,12 @@ export const handlers: HttpHandler[] = [
         `role \`${role.name}\` is still assigned to ${assigned} user(s); reassign them before deleting`,
       );
     }
+    const groupCount = state.groups.filter((g) => g.roles.includes(role.name)).length;
+    if (groupCount > 0) {
+      throw conflict(
+        `role \`${role.name}\` is still bound to ${groupCount} user group(s); remove it from those groups before deleting`,
+      );
+    }
     state.roles.splice(idx, 1);
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
@@ -5244,6 +5721,278 @@ export const handlers: HttpHandler[] = [
       severity: 'warning',
     });
     return { role_id: roleId, deleted: true };
+  }),
+
+  // --- user groups ----------------------------------------------------------------------------
+  route('get', '/groups', ({ caller }) => {
+    requireAnyPermission(caller, ['users:manage', 'roles:manage']);
+    return state.groups
+      .map(toGroupRecord)
+      .sort((a, b) => a.display_name.localeCompare(b.display_name));
+  }),
+  route('get', '/groups/{id}', ({ params, caller }) => {
+    requireAnyPermission(caller, ['users:manage', 'roles:manage']);
+    const group = state.groups.find((g) => g.id === (params.id ?? ''));
+    if (!group) throw notFound('group', params.id ?? '');
+    return toGroupRecord(group);
+  }),
+  route(
+    'post',
+    '/groups',
+    async ({ request, caller }) => {
+      requirePermission(caller, 'users:manage');
+      const body = await jsonBody<CreateGroupRequest>(request);
+      const slug = body.slug?.trim().toLowerCase() ?? '';
+      if (!/^[a-z][a-z0-9_-]{1,63}$/.test(slug)) {
+        throw validation('group slug must be 2–64 lowercase letters, digits, `_`, or `-`');
+      }
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName) throw validation('group display_name must be non-empty');
+      if (state.groups.some((g) => g.slug === slug)) {
+        throw conflict(`group \`${slug}\` already exists`);
+      }
+      const externalClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      if (externalClaim && state.groups.some((g) => g.external_claim === externalClaim)) {
+        throw conflict(`external_claim \`${externalClaim}\` is already bound to another group`);
+      }
+      const roles = [...new Set((body.roles ?? []).map((r) => r.trim()).filter(Boolean))];
+      if (roles.length > 0) {
+        requirePermission(caller, 'roles:manage');
+        for (const r of roles) {
+          if (!state.roles.some((known) => known.name === r)) {
+            throw validation(`unknown role \`${r}\``);
+          }
+        }
+      }
+      const now = new Date().toISOString();
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.group),
+        slug,
+        display_name: displayName,
+        description: body.description?.trim() ?? '',
+        external_claim: externalClaim,
+        roles,
+        members: [],
+        created_at: now,
+        updated_at: now,
+      };
+      state.groups.push(created);
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'group.create',
+        resource_kind: 'group',
+        resource_id: created.id,
+        metadata: { slug: created.slug, roles: created.roles },
+      });
+      emitMockEvent(caller, {
+        kind: 'group_created',
+        resourceKind: 'group',
+        resourceId: created.id,
+        summary: `${caller.username} created user group "${created.display_name}"`,
+        severity: 'success',
+      });
+      return toGroupRecord(created);
+    },
+    { status: 201 },
+  ),
+  route('patch', '/groups/{id}', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<UpdateGroupRequest>(request);
+    if (body.display_name !== undefined && body.display_name !== null) {
+      const next = body.display_name.trim();
+      if (!next) throw validation('group display_name must be non-empty');
+      group.display_name = next;
+    }
+    if (body.description !== undefined && body.description !== null) {
+      group.description = body.description.trim();
+    }
+    if (body.external_claim !== undefined) {
+      const nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      if (
+        nextClaim &&
+        state.groups.some((g) => g.id !== groupId && g.external_claim === nextClaim)
+      ) {
+        throw conflict(`external_claim \`${nextClaim}\` is already bound to another group`);
+      }
+      group.external_claim = nextClaim;
+    }
+    group.updated_at = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.update',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, external_claim: group.external_claim },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} updated user group "${group.display_name}"`,
+      severity: 'info',
+    });
+    return toGroupRecord(group);
+  }),
+  route('delete', '/groups/{id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const idx = state.groups.findIndex((g) => g.id === groupId);
+    if (idx === -1) throw notFound('group', groupId);
+    const group = state.groups[idx]!;
+    state.groups.splice(idx, 1);
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    for (const m of group.members) {
+      revokedSessions += revokeUserTokens(m.user_id, true).total;
+      revokedUserIds.push(m.user_id);
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.delete',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, revoked_sessions: revokedSessions },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_deleted',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} deleted user group "${group.display_name}"`,
+      severity: 'warning',
+      revokedUserIds,
+    });
+    return { group_id: groupId, deleted: true, revoked_sessions: revokedSessions };
+  }),
+  route('post', '/groups/{id}/members', async ({ request, params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<AddGroupMemberRequest>(request);
+    const target = state.users.find((u) => u.id === body.user_id);
+    if (!target) throw notFound('user', body.user_id ?? '');
+    if (body.user_id === caller.id && group.roles.some(roleGrantsSodPrivilege)) {
+      throw forbidden(
+        'separation-of-duties policy: you cannot add yourself to a group granting approver, samples:unmask, or policies:approve',
+      );
+    }
+    if (!group.members.some((m) => m.user_id === target.id)) {
+      group.members.push({
+        user_id: target.id,
+        source: 'local',
+        added_at: new Date().toISOString(),
+      });
+      group.updated_at = new Date().toISOString();
+    }
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.member.add',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, user_id: target.id },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} added ${target.username} to "${group.display_name}"`,
+      severity: 'info',
+      updatedProfiles: [toProfile(target, state)],
+    });
+    return toGroupRecord(group);
+  }),
+  route('delete', '/groups/{id}/members/{user_id}', async ({ params, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const groupId = params.id ?? '';
+    const userId = params.user_id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const idx = group.members.findIndex((m) => m.user_id === userId);
+    if (idx === -1) throw notFound('group_member', userId);
+    group.members.splice(idx, 1);
+    group.updated_at = new Date().toISOString();
+    const revoked = revokeUserTokens(userId, true).total;
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.member.remove',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, user_id: userId, revoked_sessions: revoked },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} removed a member from "${group.display_name}"`,
+      severity: 'warning',
+      revokedUserIds: [userId],
+    });
+    return toGroupRecord(group);
+  }),
+  route('put', '/groups/{id}/roles', async ({ request, params, caller }) => {
+    requirePermission(caller, 'roles:manage');
+    const groupId = params.id ?? '';
+    const group = state.groups.find((g) => g.id === groupId);
+    if (!group) throw notFound('group', groupId);
+    const body = await jsonBody<SetGroupRolesRequest>(request);
+    const nextRoles = [...new Set((body.roles ?? []).map((r) => r.trim()).filter(Boolean))];
+    for (const r of nextRoles) {
+      if (!state.roles.some((known) => known.name === r)) {
+        throw validation(`unknown role \`${r}\``);
+      }
+    }
+    const callerIsMember = group.members.some((m) => m.user_id === caller.id);
+    if (
+      callerIsMember &&
+      nextRoles.some((r) => !group.roles.includes(r) && roleGrantsSodPrivilege(r))
+    ) {
+      throw forbidden(
+        'separation-of-duties policy: you cannot attach approver, samples:unmask, or policies:approve to a group you belong to',
+      );
+    }
+    const removedAny = group.roles.some((r) => !nextRoles.includes(r));
+    group.roles = nextRoles;
+    group.updated_at = new Date().toISOString();
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    if (removedAny) {
+      for (const m of group.members) {
+        revokedSessions += revokeUserTokens(m.user_id, true).total;
+        revokedUserIds.push(m.user_id);
+      }
+    }
+    const updatedProfiles = removedAny
+      ? []
+      : group.members
+          .map((m) => state.users.find((u) => u.id === m.user_id))
+          .filter((u): u is MockState['users'][number] => u !== undefined)
+          .map((u) => toProfile(u, state));
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'group.roles.update',
+      resource_kind: 'group',
+      resource_id: groupId,
+      metadata: { slug: group.slug, roles: nextRoles, revoked_sessions: revokedSessions },
+    });
+    emitMockEvent(caller, {
+      kind: 'group_updated',
+      resourceKind: 'group',
+      resourceId: groupId,
+      summary: `${caller.username} updated roles for "${group.display_name}"`,
+      severity: removedAny ? 'warning' : 'info',
+      revokedUserIds,
+      updatedProfiles,
+    });
+    return toGroupRecord(group);
   }),
 
   // --- audit log ------------------------------------------------------------------------------

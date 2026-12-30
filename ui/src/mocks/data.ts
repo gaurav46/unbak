@@ -18,6 +18,7 @@ import type {
   ComplianceReport,
   Connection,
   DiscoveryJob,
+  GroupMembershipSource,
   InvitationDeliveryStatus,
   InvitationStatus,
   JsonColumnSchema,
@@ -36,16 +37,21 @@ import type {
   PolicyVersion,
   PqcKeySummary,
   PqcPublicKeysResponse,
+  ProvisioningSource,
   RoleRecord,
   Run,
   RunLogEntry,
   SchemaChange,
+  ScimActivityEntry,
+  ScimGroupSummary,
+  ScimTokenSummary,
   SecretRef,
   SinkRecord,
   SourceSnapshot,
   TableWatermark,
   TransformParams,
   TransformPresetRecord,
+  UserGroupSummary,
   UserInvitation,
   UserProfile,
   WorkspaceSignupSettings,
@@ -112,6 +118,7 @@ const ID = {
   transformPreset: 26,
   session: 27,
   pipelineTag: 28,
+  group: 29,
 } as const;
 export { ID as MOCK_ID_KIND };
 
@@ -422,11 +429,20 @@ export interface MockUser {
   active: boolean;
   auth_source?: AuthSource;
   sso_issuer?: string | null;
+  provisioning_source: ProvisioningSource;
+  scim_external_id?: string | null;
   created_at: string;
   password: string;
 }
 
-function seedUser(n: number, username: string, displayName: string, roles: string[]): MockUser {
+function seedUser(
+  n: number,
+  username: string,
+  displayName: string,
+  roles: string[],
+  provisioningSource: ProvisioningSource = 'local',
+  scimExternalId: string | null = null,
+): MockUser {
   return {
     id: mockId(ID.user, n),
     username,
@@ -435,6 +451,8 @@ function seedUser(n: number, username: string, displayName: string, roles: strin
     roles,
     permission_overrides: [],
     active: true,
+    provisioning_source: provisioningSource,
+    scim_external_id: scimExternalId,
     created_at: '2026-11-01T09:00:00Z',
     password: MOCK_PASSWORD,
   };
@@ -444,7 +462,7 @@ export const MOCK_USERS: readonly MockUser[] = [
   seedUser(1, 'pat.viewer', 'Pat Rivera', ['viewer']),
   seedUser(2, 'alex.steward', 'Alex Chen', ['data_steward']),
   seedUser(3, 'morgan.approver', 'Morgan Patel', ['approver']),
-  seedUser(4, 'jordan.approver', 'Jordan Ellis', ['approver']),
+  seedUser(4, 'jordan.approver', 'Jordan Ellis', ['approver'], 'scim', 'idp-usr-004'),
   seedUser(5, 'riley.operator', 'Riley Brooks', ['operator']),
   seedUser(6, 'casey.admin', 'Casey Morales', ['admin']),
 ];
@@ -455,28 +473,126 @@ function mockUserByUsername(username: string): MockUser {
   return found;
 }
 
+export interface MockGroupMember {
+  user_id: string;
+  source: GroupMembershipSource;
+  added_at: string;
+}
+
+export interface MockGroup {
+  id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  external_claim: string | null;
+  roles: string[];
+  members: MockGroupMember[];
+  created_at: string;
+  updated_at: string;
+}
+
+function createInitialGroups(): MockGroup[] {
+  const created = '2026-11-18T10:00:00Z';
+  const pat = mockUserByUsername('pat.viewer');
+  const alex = mockUserByUsername('alex.steward');
+  const morgan = mockUserByUsername('morgan.approver');
+  const jordan = mockUserByUsername('jordan.approver');
+  const riley = mockUserByUsername('riley.operator');
+  return [
+    {
+      id: mockId(ID.group, 1),
+      slug: 'data_stewards_emea',
+      display_name: 'Data Stewards EMEA',
+      description:
+        'Regional stewards managing catalog metadata, classifications, and policy drafts.',
+      external_claim: 'okta-data-stewards-emea',
+      roles: ['data_steward', 'viewer'],
+      members: [{ user_id: alex.id, source: 'oidc', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 2),
+      slug: 'platform_operators',
+      display_name: 'Platform Operators',
+      description: 'Operators executing de-identification pipelines and connector discovery.',
+      external_claim: null,
+      roles: ['operator'],
+      members: [{ user_id: riley.id, source: 'local', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 3),
+      slug: 'compliance_auditors',
+      display_name: 'Compliance Auditors',
+      description: 'Four-eyes approvers reviewing sensitive policy versions and unmask requests.',
+      external_claim: 'idp-compliance-auditors',
+      roles: ['approver'],
+      members: [
+        { user_id: morgan.id, source: 'oidc', added_at: created },
+        { user_id: jordan.id, source: 'oidc', added_at: created },
+      ],
+      created_at: created,
+      updated_at: created,
+    },
+    {
+      id: mockId(ID.group, 4),
+      slug: 'analytics_viewers',
+      display_name: 'Analytics Viewers',
+      description: 'Read-only access to catalog lineage and de-identified pipeline runs.',
+      external_claim: null,
+      roles: ['viewer'],
+      members: [{ user_id: pat.id, source: 'local', added_at: created }],
+      created_at: created,
+      updated_at: created,
+    },
+  ];
+}
+
 const DEFAULT_ROLES = createInitialRoles();
 
 export function toProfile(u: MockUser, state?: MockState): UserProfile {
   const roles = state ? state.roles : DEFAULT_ROLES;
+  const groups = state ? state.groups : [];
   let activeSessions = 0;
   if (state) {
     for (const ownerId of state.tokens.values()) {
       if (ownerId === u.id) activeSessions += 1;
     }
   }
+  const userGroups: UserGroupSummary[] = [];
+  const combinedRoles = [...u.roles];
+  for (const g of groups) {
+    const member = g.members.find((m) => m.user_id === u.id);
+    if (member) {
+      userGroups.push({
+        id: g.id,
+        slug: g.slug,
+        display_name: g.display_name,
+        external_claim: g.external_claim,
+        roles: [...g.roles],
+        source: member.source,
+      });
+      combinedRoles.push(...g.roles);
+    }
+  }
+  userGroups.sort((a, b) => a.slug.localeCompare(b.slug));
   return {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
     email: u.email,
     roles: [...u.roles],
-    permissions: resolveEffectivePermissions(u.roles, u.permission_overrides, roles),
+    groups: userGroups,
+    permissions: resolveEffectivePermissions(combinedRoles, u.permission_overrides, roles),
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,
     auth_source: u.auth_source ?? 'local',
     ...(u.sso_issuer ? { sso_issuer: u.sso_issuer } : {}),
+    provisioning_source: u.provisioning_source,
+    scim_external_id: u.scim_external_id ?? null,
     created_at: u.created_at,
   };
 }
@@ -1429,14 +1545,37 @@ export function toPublicInvitation(inv: MockUserInvitation): UserInvitation {
   };
 }
 
+export interface MockOAuthApplication {
+  id: string;
+  name: string;
+  description: string;
+  client_id: string;
+  client_secret: string;
+  previous_client_secret: string | null;
+  previous_secret_expires_at: string | null;
+  scopes: Permission[];
+  token_ttl_minutes: number;
+  created_by: string;
+  created_by_username: string;
+  created_at: string;
+  updated_at: string;
+  last_used_at: string | null;
+  revoked_at: string | null;
+}
+
 export interface MockState {
   users: MockUser[];
   invitations: MockUserInvitation[];
   passwordResets: MockPasswordReset[];
   roles: RoleRecord[];
+  groups: MockGroup[];
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
+  oauthApplications: MockOAuthApplication[];
+  scimTokens: ScimTokenSummary[];
+  scimGroups: ScimGroupSummary[];
+  scimActivity: ScimActivityEntry[];
   pqc: MockPqcKeyRuntime | null;
   pqcInit: Promise<MockPqcKeyRuntime> | null;
   auditEntries: AuditEntry[];
@@ -3640,6 +3779,60 @@ export function createInitialMockState(): MockState {
     },
   ];
 
+  const seededOAuthApplications: MockOAuthApplication[] = [
+    {
+      id: '9a000000-0000-4000-8000-000000000001',
+      name: 'github-actions-deploy',
+      description: 'CI/CD deployment workflow for automated dry-runs and pipeline execution',
+      client_id: 'unbak_app_9f4c2a1b8e7d',
+      client_secret: 'unbak_sec_mock_github_actions_0001',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['runs:execute', 'pipelines:dry_run'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 14).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 14).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 30).toISOString(),
+      revoked_at: null,
+    },
+    {
+      id: '9a000000-0000-4000-8000-000000000002',
+      name: 'airflow-nightly-sync',
+      description: 'Nightly orchestrator triggering approved de-identification runs',
+      client_id: 'unbak_app_3d7e1c4a9b2f',
+      client_secret: 'unbak_sec_mock_airflow_nightly_0002',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['runs:execute', 'catalog:read'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 30).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 5).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 60 * 4).toISOString(),
+      revoked_at: null,
+    },
+    {
+      id: '9a000000-0000-4000-8000-000000000003',
+      name: 'legacy-ci-runner',
+      description: 'Retired read-only catalog polling agent',
+      client_id: 'unbak_app_6a1b8e2c5f0d',
+      client_secret: 'unbak_sec_mock_legacy_ci_0003',
+      previous_client_secret: null,
+      previous_secret_expires_at: null,
+      scopes: ['catalog:read'],
+      token_ttl_minutes: 15,
+      created_by: MOCK_USERS[0]!.id,
+      created_by_username: MOCK_USERS[0]!.username,
+      created_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 60).toISOString(),
+      updated_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+      last_used_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+      revoked_at: new Date(Date.now() - 1000 * 60 * 60 * 24 * 12).toISOString(),
+    },
+  ];
+
   return {
     users: MOCK_USERS.map((u) => ({
       ...u,
@@ -3649,9 +3842,98 @@ export function createInitialMockState(): MockState {
     invitations: seededInvitations,
     passwordResets: seededPasswordResets,
     roles: createInitialRoles(),
+    groups: createInitialGroups(),
     tokens: initialTokens,
     sessions: new Map(),
     personalTokens: seededPersonalTokens,
+    oauthApplications: seededOAuthApplications,
+    scimTokens: [
+      {
+        id: '00000000-0000-4000-8910-000000000001',
+        name: 'IdP Production',
+        token_prefix: 'scim_live_8f2a...',
+        created_at: '2026-12-10T14:20:00Z',
+        last_used_at: '2026-12-30T04:40:00Z',
+        revoked_at: null,
+        active: true,
+      },
+      {
+        id: '00000000-0000-4000-8910-000000000002',
+        name: 'Rotation Token',
+        token_prefix: 'scim_live_c4e9...',
+        created_at: '2026-12-28T09:15:00Z',
+        last_used_at: null,
+        revoked_at: null,
+        active: true,
+      },
+    ],
+    scimGroups: [
+      {
+        id: '00000000-0000-4000-8920-000000000001',
+        display_name: 'unbak-admins',
+        external_id: 'idp-grp-admins',
+        member_count: 1,
+        mapped_role: 'admin',
+        created_at: '2026-12-10T14:25:00Z',
+        updated_at: '2026-12-29T18:00:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000002',
+        display_name: 'unbak-approvers',
+        external_id: 'idp-grp-approvers',
+        member_count: 2,
+        mapped_role: 'approver',
+        created_at: '2026-12-10T14:26:00Z',
+        updated_at: '2026-12-30T04:10:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000003',
+        display_name: 'unbak-operators',
+        external_id: 'idp-grp-operators',
+        member_count: 1,
+        mapped_role: 'operator',
+        created_at: '2026-12-10T14:27:00Z',
+        updated_at: '2026-12-27T11:30:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8920-000000000004',
+        display_name: 'unbak-viewers',
+        external_id: 'idp-grp-viewers',
+        member_count: 1,
+        mapped_role: null,
+        created_at: '2026-12-12T10:00:00Z',
+        updated_at: '2026-12-20T16:45:00Z',
+      },
+    ],
+    scimActivity: [
+      {
+        seq: 104,
+        timestamp: '2026-12-30T04:40:00Z',
+        action: 'scim.user.deactivated',
+        event_label: 'User deactivated',
+        target: 'sam.contractor@unbak.example.com',
+        outcome: 'Account disabled, 2 active sessions revoked',
+        actor: 'scim:IdP Production',
+      },
+      {
+        seq: 103,
+        timestamp: '2026-12-30T04:10:00Z',
+        action: 'scim.group.member_added',
+        event_label: 'Group member added',
+        target: 'jordan.approver@unbak.example.com',
+        outcome: 'Added to unbak-approvers (role: approver)',
+        actor: 'scim:IdP Production',
+      },
+      {
+        seq: 102,
+        timestamp: '2026-12-29T18:00:00Z',
+        action: 'scim.user.created',
+        event_label: 'User provisioned',
+        target: 'jordan.approver@unbak.example.com',
+        outcome: 'Provisioned via SCIM 2.0',
+        actor: 'scim:IdP Production',
+      },
+    ],
     pqc: null,
     pqcInit: null,
     auditEntries: [],

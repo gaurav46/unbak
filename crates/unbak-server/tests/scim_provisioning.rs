@@ -1,0 +1,1351 @@
+//! Integration tests for Native SCIM 2.0 Users & Groups provisioning (RFC 7643 & RFC 7644)
+//! and admin console management APIs (`/api/scim/*`):
+//! - Discovery endpoints (`ServiceProviderConfig`, `ResourceTypes`, `Schemas`)
+//! - SCIM bearer token lifecycle, zero-downtime rotation, revocation, and strict scope isolation
+//!   (SCIM tokens cannot access `/api/*`; user `unbak_pqt_` tokens cannot access `/scim/v2/*`)
+//! - `/scim/v2/Users` CRUD, `filter` queries (`userName`, `externalId`), Okta & Entra ID `PatchOp`
+//!   variants, and immediate revocation of interactive sessions + personal API tokens on
+//!   deactivation or `DELETE`
+//! - `/scim/v2/Groups` CRUD, `PATCH` member add/remove/replace, live RBAC role sync via
+//!   `PUT /api/scim/groups/{id}/mapping`, and preservation of explicit per-user `deny` overrides
+//! - Safety guardrails blocking SCIM mutations on local service accounts and the last active admin
+//! - Tamper-evident `ML-DSA-65` signed audit trail (`GET /api/scim/activity` and `GET /api/audit/verify`)
+
+#![forbid(unsafe_code)]
+#![expect(clippy::expect_used)]
+
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Method, Request, StatusCode, header};
+use serde_json::{Value, json};
+use tower::ServiceExt as _;
+use unbak_server::models::{
+    AuditListResponse, AuditVerifyResponse, Permission, PermissionEffect, PermissionOverride,
+    ProvisioningSource, Role, ScimActivityEntry, ScimGroupSummary, ScimTokenSummary,
+    UpdateUserRequest, UserProfile,
+};
+use unbak_server::{
+    AppState, AuthUser, InMemoryStore, MetadataStore, NewUser, build_router, hash_password,
+    secret_string,
+};
+use uuid::Uuid;
+
+async fn send_request(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    content_type: &str,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = match body {
+        Some(val) => builder
+            .header(header::CONTENT_TYPE, content_type)
+            .body(Body::from(val.to_string()))
+            .expect("request"),
+        None => builder.body(Body::empty()).expect("request"),
+    };
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let resp_ct = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(ToOwned::to_owned);
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024)
+        .await
+        .expect("read body");
+    let json_val = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    (status, resp_ct, json_val)
+}
+
+async fn send_api(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let (status, _, val) = send_request(app, method, uri, token, "application/json", body).await;
+    (status, val)
+}
+
+async fn send_scim(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Option<String>, Value) {
+    send_request(app, method, uri, token, "application/scim+json", body).await
+}
+
+async fn login(app: &Router, username: &str, password: &str) -> String {
+    let (status, body) = send_api(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {body}");
+    body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned()
+}
+
+struct ScimFixture {
+    app: Router,
+    store: Arc<InMemoryStore>,
+    admin_token: String,
+    admin_id: Uuid,
+    viewer_token: String,
+}
+
+fn runtime_password() -> String {
+    format!("Scim!{}", Uuid::new_v4())
+}
+
+async fn setup_fixture() -> ScimFixture {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = runtime_password();
+    let viewer_pw = runtime_password();
+    let admin = store
+        .create_user(NewUser {
+            username: "admin.scim".to_owned(),
+            display_name: "SCIM Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let _viewer = store
+        .create_user(NewUser {
+            username: "viewer.scim".to_owned(),
+            display_name: "SCIM Viewer".to_owned(),
+            password_hash: hash_password(&secret_string(&viewer_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create viewer");
+
+    let state = AppState::new(store.clone());
+    let app = build_router(state);
+    let admin_token = login(&app, "admin.scim", &admin_pw).await;
+    let viewer_token = login(&app, "viewer.scim", &viewer_pw).await;
+
+    ScimFixture {
+        app,
+        store,
+        admin_token,
+        admin_id: admin.id,
+        viewer_token,
+    }
+}
+
+async fn create_scim_token(
+    app: &Router,
+    admin_token: &str,
+    name: &str,
+) -> (ScimTokenSummary, String) {
+    let (status, body) = send_api(
+        app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(admin_token),
+        Some(json!({ "name": name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create scim token: {body}");
+    let summary: ScimTokenSummary =
+        serde_json::from_value(body["token"].clone()).expect("ScimTokenSummary");
+    let bearer = body["bearer_token"]
+        .as_str()
+        .expect("bearer_token")
+        .to_owned();
+    assert_eq!(body["token_type"], "Bearer");
+    assert!(bearer.starts_with("scim_live_"));
+    (summary, bearer)
+}
+
+#[tokio::test]
+async fn scim_discovery_endpoints_and_token_isolation_rotation() {
+    let fx = setup_fixture().await;
+
+    // Non-admin cannot access /api/scim/*
+    let (status, _) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/scim/tokens",
+        Some(&fx.viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.viewer_token),
+        Some(json!({ "name": "Denied" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // Create two SCIM tokens for zero-downtime rotation
+    let (tok1_meta, tok1) = create_scim_token(&fx.app, &fx.admin_token, "IdP Primary").await;
+    let (tok2_meta, tok2) = create_scim_token(&fx.app, &fx.admin_token, "IdP Rotation").await;
+    assert!(tok1_meta.active);
+    assert!(tok2_meta.active);
+    assert_ne!(tok1, tok2);
+
+    // Listing tokens never leaks plaintext bearer token
+    let (status, list_val) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let list_str = list_val.to_string();
+    assert!(!list_str.contains(&tok1));
+    assert!(!list_str.contains(&tok2));
+
+    // Strict token scope isolation:
+    // 1. SCIM token MUST NOT authenticate /api/* endpoints
+    let (status, _) = send_api(&fx.app, Method::GET, "/api/auth/me", Some(&tok1), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send_api(&fx.app, Method::GET, "/api/users", Some(&tok1), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 2. User unbak_pqt_ token MUST NOT authenticate /scim/v2/Users or /scim/v2/Groups
+    let (status, _, err_body) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(err_body["status"], "401");
+
+    // 3. Discovery endpoints succeed with SCIM token and return application/scim+json
+    let (status, ct, spc) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/ServiceProviderConfig",
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        ct.as_deref()
+            .unwrap_or("")
+            .starts_with("application/scim+json"),
+        "expected scim+json content-type, got {ct:?}"
+    );
+    assert_eq!(spc["patch"]["supported"], true);
+    assert_eq!(spc["filter"]["supported"], true);
+
+    let (status, _, rts) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/ResourceTypes",
+        Some(&tok1),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(rts["totalResults"], 2);
+
+    let (status, _, schemas) =
+        send_scim(&fx.app, Method::GET, "/scim/v2/Schemas", Some(&tok2), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(schemas["totalResults"].as_u64().unwrap_or(0) >= 2);
+
+    // Revoke token 1 -> immediately rejected, token 2 still works
+    let (status, revoked) = send_api(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/scim/tokens/{}", tok1_meta.id),
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(revoked["active"], false);
+    assert!(revoked["revoked_at"].is_string());
+
+    let (status, _, _) = send_scim(&fx.app, Method::GET, "/scim/v2/Users", Some(&tok1), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, _, _) = send_scim(&fx.app, Method::GET, "/scim/v2/Users", Some(&tok2), None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn scim_users_crud_filter_patch_and_deactivation_revokes_sessions_and_api_tokens() {
+    let fx = setup_fixture().await;
+    let (_, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "IdP Users").await;
+
+    // POST /scim/v2/Users
+    let (status, ct, created) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:User"],
+            "userName": "alice.scim@example.com",
+            "externalId": "ext-alice-001",
+            "displayName": "Alice SCIM",
+            "emails": [{ "value": "alice.scim@example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create user: {created}");
+    assert!(
+        ct.as_deref()
+            .unwrap_or("")
+            .starts_with("application/scim+json")
+    );
+    let user_id: Uuid = created["id"].as_str().expect("id").parse().expect("uuid");
+    assert_eq!(created["userName"], "alice.scim@example.com");
+    assert_eq!(created["externalId"], "ext-alice-001");
+    assert_eq!(created["active"], true);
+
+    // Duplicate userName returns 409 uniqueness
+    let (status, _, dup_err) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "alice.scim@example.com",
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(dup_err["scimType"], "uniqueness");
+
+    // Verify UserProfile exposes provisioning_source = "scim" and scim_external_id
+    let (status, users_val) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let users: Vec<UserProfile> = serde_json::from_value(users_val).expect("users");
+    let alice_profile = users
+        .iter()
+        .find(|u| u.id == user_id)
+        .expect("alice profile");
+    assert_eq!(alice_profile.provisioning_source, ProvisioningSource::Scim);
+    assert_eq!(
+        alice_profile.scim_external_id.as_deref(),
+        Some("ext-alice-001")
+    );
+
+    // Filter by userName and externalId
+    let (status, _, by_name) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=userName%20eq%20%22alice.scim%40example.com%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_name["totalResults"], 1);
+    assert_eq!(by_name["Resources"][0]["id"], user_id.to_string());
+
+    let (status, _, by_ext) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=externalId%20eq%20%22ext-alice-001%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_ext["totalResults"], 1);
+
+    // PUT /scim/v2/Users/{id}
+    let (status, _, put_res) = send_scim(
+        &fx.app,
+        Method::PUT,
+        &format!("/scim/v2/Users/{user_id}"),
+        Some(&scim_token),
+        Some(json!({
+            "userName": "alice.scim@example.com",
+            "externalId": "ext-alice-001",
+            "displayName": "Alice Updated",
+            "emails": [{ "value": "alice.updated@example.com", "primary": true }],
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PUT user: {put_res}");
+    assert_eq!(put_res["displayName"], "Alice Updated");
+
+    // Give Alice an active ML-DSA-65 session AND a personal API token
+    let alice_pw = runtime_password();
+    let (status, _) = send_api(
+        &fx.app,
+        Method::POST,
+        &format!("/api/users/{user_id}/reset-password"),
+        Some(&fx.admin_token),
+        Some(json!({ "password": alice_pw })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let alice_session = login(&fx.app, "alice.scim@example.com", &alice_pw).await;
+
+    let (status, pat_resp) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&alice_session),
+        Some(json!({ "name": "Alice CLI", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create PAT: {pat_resp}");
+    let alice_pat = pat_resp["access_token"].as_str().expect("PAT").to_owned();
+
+    // Confirm both tokens work before deactivation
+    let (s1, _) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&alice_session),
+        None,
+    )
+    .await;
+    let (s2, _) = send_api(&fx.app, Method::GET, "/api/auth/me", Some(&alice_pat), None).await;
+    assert_eq!(s1, StatusCode::OK);
+    assert_eq!(s2, StatusCode::OK);
+
+    // Okta-style PATCH deactivation (op: "replace", no path, value: { active: false })
+    let (status, _, patched) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{user_id}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "replace",
+                "value": { "active": false }
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "PATCH deactivate: {patched}");
+    assert_eq!(patched["active"], false);
+
+    // Both interactive session AND personal API token MUST immediately return 401
+    let (s1, _) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&alice_session),
+        None,
+    )
+    .await;
+    let (s2, _) = send_api(&fx.app, Method::GET, "/api/auth/me", Some(&alice_pat), None).await;
+    assert_eq!(s1, StatusCode::UNAUTHORIZED);
+    assert_eq!(s2, StatusCode::UNAUTHORIZED);
+
+    // Reactivate via Entra ID-style PATCH (op: "Replace", path: "active", value: "True")
+    let (status, _, reactivated) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{user_id}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "Replace",
+                "path": "active",
+                "value": "True"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reactivated["active"], true);
+
+    // Login again and test DELETE /scim/v2/Users/{id} -> 204 + immediate revocation
+    let alice_session2 = login(&fx.app, "alice.scim@example.com", &alice_pw).await;
+    let (status, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{user_id}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (s_after_del, _) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&alice_session2),
+        None,
+    )
+    .await;
+    assert_eq!(s_after_del, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn scim_groups_mapping_syncs_roles_and_preserves_deny_overrides() {
+    let fx = setup_fixture().await;
+    let (_, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "IdP Groups").await;
+
+    // Provision a SCIM user
+    let (status, _, user_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "bob.scim@example.com",
+            "displayName": "Bob SCIM",
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let bob_id: Uuid = user_res["id"].as_str().expect("id").parse().expect("uuid");
+
+    // Admin adds an explicit per-user DENY override on `policies:approve`
+    let admin_profile = fx.store.get_user(fx.admin_id).await.expect("admin exists");
+    let admin_actor = AuthUser::interactive(admin_profile);
+    fx.store
+        .update_user(
+            &admin_actor,
+            bob_id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: None,
+                roles: None,
+                permission_overrides: Some(vec![PermissionOverride {
+                    permission: Permission::PoliciesApprove,
+                    effect: PermissionEffect::Deny,
+                    reason: "Separation of duties".to_owned(),
+                }]),
+            },
+        )
+        .await
+        .expect("add deny override");
+
+    // POST /scim/v2/Groups with Bob as a member
+    let (status, _, grp_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "unbak-approvers",
+            "externalId": "grp-approvers-01",
+            "members": [{ "value": bob_id.to_string(), "display": "Bob SCIM" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create group: {grp_res}");
+    let group_id: Uuid = grp_res["id"].as_str().expect("id").parse().expect("uuid");
+
+    // Admin maps `unbak-approvers` -> `approver`
+    let (status, mapped_val) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{group_id}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "approver" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "map group: {mapped_val}");
+    let mapped: ScimGroupSummary = serde_json::from_value(mapped_val).expect("ScimGroupSummary");
+    assert_eq!(mapped.mapped_role.as_deref(), Some("approver"));
+    assert_eq!(mapped.member_count, 1);
+
+    // Bob now has role `approver`, BUT explicit `deny` on `policies:approve` MUST remain intact!
+    let bob = fx.store.get_user(bob_id).await.expect("bob exists");
+    assert_eq!(bob.roles, vec!["approver".to_owned()]);
+    assert!(
+        !bob.permissions.contains(&Permission::PoliciesApprove),
+        "explicit deny override on policies:approve must survive SCIM group mapping"
+    );
+    assert!(
+        bob.permission_overrides.iter().any(|o| {
+            o.permission == Permission::PoliciesApprove && o.effect == PermissionEffect::Deny
+        }),
+        "deny override must still be recorded on user"
+    );
+
+    // PATCH /scim/v2/Groups/{id} to remove Bob -> role falls back to `viewer`
+    let (status, _, patch_grp) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{group_id}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{
+                "op": "remove",
+                "path": format!("members[value eq \"{bob_id}\"]")
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "patch remove member: {patch_grp}");
+    assert_eq!(patch_grp["members"].as_array().expect("members").len(), 0);
+
+    let bob_after = fx.store.get_user(bob_id).await.expect("bob exists");
+    assert_eq!(bob_after.roles, vec!["viewer".to_owned()]);
+
+    // DELETE /scim/v2/Groups/{id} -> 204
+    let (status, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Groups/{group_id}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn scim_guardrails_block_service_account_local_accounts_and_last_admin_mutations() {
+    let fx = setup_fixture().await;
+    let (_, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "IdP Guardrails").await;
+
+    // Create a second local admin so ≥2 admins exist (proving ownership boundary blocks
+    // mutations even when last-admin protection alone would not fire).
+    let admin2_pw = runtime_password();
+    let admin2 = fx
+        .store
+        .create_user(NewUser {
+            username: "admin2.local".to_owned(),
+            display_name: "Second Local Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin2_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create second local admin");
+
+    // 1. Local accounts (including local admins when ≥2 admins exist) cannot be overwritten,
+    //    flipped from Local -> Scim, or deactivated via SCIM PUT/PATCH/DELETE.
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PUT,
+        &format!("/scim/v2/Users/{}", admin2.id),
+        Some(&scim_token),
+        Some(json!({
+            "userName": "admin2.local",
+            "displayName": "Hijacked Admin",
+            "active": false
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "local admin PUT: {err}");
+    let admin2_after_put = fx.store.get_user(admin2.id).await.expect("admin2 exists");
+    assert_eq!(
+        admin2_after_put.provisioning_source,
+        ProvisioningSource::Local
+    );
+    assert!(admin2_after_put.active);
+    assert_eq!(admin2_after_put.display_name, "Second Local Admin");
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{}", admin2.id),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{ "op": "replace", "path": "active", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "local admin PATCH: {err}");
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{}", admin2.id),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "local admin DELETE: {err}");
+
+    // 2. Adding a local admin to an unmapped SCIM group MUST preserve their non-SCIM `admin`
+    //    role (never replace it with `["viewer"]`).
+    let (status, _, grp_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:schemas:core:2.0:Group"],
+            "displayName": "unmapped-idp-group",
+            "members": [{ "value": admin2.id.to_string() }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create unmapped group: {grp_res}"
+    );
+    let unmapped_group_id: Uuid = grp_res["id"].as_str().expect("id").parse().expect("uuid");
+    let admin2_after_group = fx.store.get_user(admin2.id).await.expect("admin2 exists");
+    assert_eq!(
+        admin2_after_group.roles,
+        vec!["admin".to_owned()],
+        "local admin roles must not be wiped when added to an unmapped SCIM group"
+    );
+
+    // Mapping that group to `operator` unions with `admin`, and removing the member restores `["admin"]`.
+    let (status, _) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{unmapped_group_id}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "operator" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let admin2_with_op = fx.store.get_user(admin2.id).await.expect("admin2 exists");
+    assert_eq!(
+        admin2_with_op.roles,
+        vec!["admin".to_owned(), "operator".to_owned()]
+    );
+
+    let (status, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Groups/{unmapped_group_id}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let admin2_restored = fx.store.get_user(admin2.id).await.expect("admin2 exists");
+    assert_eq!(admin2_restored.roles, vec!["admin".to_owned()]);
+
+    // 3. Last-admin protection still returns 409 Conflict when a SCIM-provisioned user is the
+    //    last active full admin.
+    let (status, _, scim_admin_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "scim.sole.admin@example.com",
+            "displayName": "SCIM Admin",
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let scim_admin_id: Uuid = scim_admin_res["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let admin_actor = AuthUser::interactive(fx.store.get_user(fx.admin_id).await.expect("admin"));
+    fx.store
+        .update_user(
+            &admin_actor,
+            scim_admin_id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: None,
+                roles: Some(vec!["admin".to_owned()]),
+                permission_overrides: None,
+            },
+        )
+        .await
+        .expect("promote scim user to admin");
+    let scim_admin_actor =
+        AuthUser::interactive(fx.store.get_user(scim_admin_id).await.expect("scim admin"));
+    // Deactivate both local admins so the SCIM user is now the sole active full admin.
+    for local_id in [fx.admin_id, admin2.id] {
+        fx.store
+            .update_user(
+                &scim_admin_actor,
+                local_id,
+                UpdateUserRequest {
+                    display_name: None,
+                    email: None,
+                    active: Some(false),
+                    roles: None,
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("deactivate local admin");
+    }
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{scim_admin_id}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{ "op": "replace", "path": "active", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "last SCIM admin PATCH: {err}");
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{scim_admin_id}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "last SCIM admin DELETE: {err}"
+    );
+
+    // 4. Local service account cannot be mutated via SCIM
+    let svc_pw = runtime_password();
+    let svc = fx
+        .store
+        .create_user(NewUser {
+            username: "svc.worker".to_owned(),
+            display_name: "Worker Service Account".to_owned(),
+            password_hash: hash_password(&secret_string(&svc_pw)).expect("hash"),
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create svc");
+    fx.store
+        .mark_service_account(svc.id)
+        .await
+        .expect("mark service account");
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{}", svc.id),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{ "op": "replace", "path": "active", "value": false }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "service account PATCH: {err}"
+    );
+
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{}", svc.id),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "service account DELETE: {err}"
+    );
+}
+
+#[tokio::test]
+async fn scim_group_mapping_blocks_privilege_escalation_and_self_escalation() {
+    let fx = setup_fixture().await;
+    let (scim_tok_meta, scim_token) =
+        create_scim_token(&fx.app, &fx.admin_token, "IdP Escalation").await;
+
+    // Create a delegated user with `users:manage` ONLY (not full admin).
+    let delegated_pw = runtime_password();
+    let delegated = fx
+        .store
+        .create_user(NewUser {
+            username: "delegated.mgr".to_owned(),
+            display_name: "Delegated User Manager".to_owned(),
+            password_hash: hash_password(&secret_string(&delegated_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create delegated");
+    let admin_actor = AuthUser::interactive(fx.store.get_user(fx.admin_id).await.expect("admin"));
+    fx.store
+        .update_user(
+            &admin_actor,
+            delegated.id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: None,
+                roles: None,
+                permission_overrides: Some(vec![PermissionOverride {
+                    permission: Permission::UsersManage,
+                    effect: PermissionEffect::Grant,
+                    reason: "Delegated user manager".to_owned(),
+                }]),
+            },
+        )
+        .await
+        .expect("grant users:manage");
+    let delegated_token = login(&fx.app, "delegated.mgr", &delegated_pw).await;
+
+    // Create an admin-mapped SCIM group that a delegated actor might try to join via a minted token.
+    let (status, _, admin_mapped_grp) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({ "displayName": "idp-admins" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_mapped_group_id: Uuid = admin_mapped_grp["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let (status, _) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{admin_mapped_group_id}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "admin" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Delegated `users:manage`-only actor MUST NOT be able to mint or revoke SCIM bearer tokens
+    // (blocks second-order privilege escalation via `PATCH /scim/v2/Groups/{admin_mapped_group_id}`).
+    let (status, err) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&delegated_token),
+        Some(json!({ "name": "Escalation Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "delegated users:manage actor must not create SCIM token: {err}"
+    );
+    let (status, err) = send_api(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/scim/tokens/{}", scim_tok_meta.id),
+        Some(&delegated_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "delegated users:manage actor must not revoke SCIM token: {err}"
+    );
+
+    // Even an actor with both `users:manage` and `roles:manage` who has a `deny` override on a
+    // permission held by an existing mapped SCIM group role (`admin` -> `audit:read`) MUST NOT
+    // be able to mint a SCIM token (dominance check against mapped SCIM groups).
+    let restricted_admin_pw = runtime_password();
+    let restricted_admin = fx
+        .store
+        .create_user(NewUser {
+            username: "restricted.admin".to_owned(),
+            display_name: "Restricted Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&restricted_admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create restricted admin");
+    fx.store
+        .update_user(
+            &admin_actor,
+            restricted_admin.id,
+            UpdateUserRequest {
+                display_name: None,
+                email: None,
+                active: None,
+                roles: None,
+                permission_overrides: Some(vec![PermissionOverride {
+                    permission: Permission::AuditRead,
+                    effect: PermissionEffect::Deny,
+                    reason: "No audit access".to_owned(),
+                }]),
+            },
+        )
+        .await
+        .expect("deny audit:read");
+    let restricted_admin_token = login(&fx.app, "restricted.admin", &restricted_admin_pw).await;
+    let (status, err) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&restricted_admin_token),
+        Some(json!({ "name": "Restricted Admin Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "admin lacking a permission of an existing mapped SCIM group must not mint SCIM token: {err}"
+    );
+
+    // Full admin without deny overrides CAN still mint a SCIM token even with an admin-mapped group.
+    let (status, created_ok) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        Some(json!({ "name": "Full Admin Token" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "full admin should still create SCIM token: {created_ok}"
+    );
+
+    // Create a SCIM group containing the delegated user.
+    let (status, _, grp_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "escalate-me",
+            "members": [{ "value": delegated.id.to_string() }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let group_id: Uuid = grp_res["id"].as_str().expect("id").parse().expect("uuid");
+
+    // Delegated `users:manage` actor MUST NOT be able to map the group to `admin`!
+    let (status, err) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{group_id}/mapping"),
+        Some(&delegated_token),
+        Some(json!({ "mapped_role": "admin" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "delegated user mapping to admin must be blocked: {err}"
+    );
+    let delegated_after = fx.store.get_user(delegated.id).await.expect("delegated");
+    assert_eq!(delegated_after.roles, vec!["viewer".to_owned()]);
+
+    // Delegated actor CAN map to `viewer` (within their own permissions).
+    let (status, _) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{group_id}/mapping"),
+        Some(&delegated_token),
+        Some(json!({ "mapped_role": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Full admin who is a member of a SCIM group MUST NOT self-escalate to `approver` (SoD).
+    let (status, _, admin_grp_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({
+            "displayName": "admin-self-group",
+            "members": [{ "value": fx.admin_id.to_string() }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let admin_group_id: Uuid = admin_grp_res["id"]
+        .as_str()
+        .expect("id")
+        .parse()
+        .expect("uuid");
+    let (status, err) = send_api(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/scim/groups/{admin_group_id}/mapping"),
+        Some(&fx.admin_token),
+        Some(json!({ "mapped_role": "approver" })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "admin self-escalation to approver via SCIM group must be blocked: {err}"
+    );
+}
+
+#[tokio::test]
+async fn scim_hardening_utf8_filters_bounds_bearer_case_and_token_expiration() {
+    let fx = setup_fixture().await;
+
+    // Optional expires_in_days on SCIM token creation
+    let (status, bad_exp) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        Some(json!({ "name": "Bad Exp", "expires_in_days": 0 })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "zero days: {bad_exp}"
+    );
+
+    let (status, exp_resp) = send_api(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        Some(json!({ "name": "Expiring Token", "expires_in_days": 30 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "expiring token: {exp_resp}");
+    assert!(exp_resp["token"]["expires_at"].is_string());
+    let scim_token = exp_resp["bearer_token"]
+        .as_str()
+        .expect("bearer")
+        .to_owned();
+
+    // Case-insensitive Bearer scheme (`bearer <token>`)
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/scim/v2/Users")
+        .header(header::AUTHORIZATION, format!("bearer {scim_token}"))
+        .body(Body::empty())
+        .expect("req");
+    let resp = fx.app.clone().oneshot(req).await.expect("oneshot");
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    // Multi-byte UTF-8 outside quotes in `?filter=` MUST NOT panic (returns 200 or 400 cleanly)
+    let (status, _, _) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=%F0%9F%94%A5%20eq%20%22x%22%20and%20%E2%9C%93%20eq%20%22y%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Invalid boolean in `active eq "..."` returns 400 invalidFilter
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::GET,
+        "/scim/v2/Users?filter=active%20eq%20%22maybe%22",
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid active filter: {err}"
+    );
+    assert_eq!(err["scimType"], "invalidFilter");
+
+    // Oversized filter (> 2048 bytes) returns 400 invalidFilter
+    let long_val = "a".repeat(2100);
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::GET,
+        &format!("/scim/v2/Users?filter=userName%20eq%20%22{long_val}%22"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "long filter: {err}");
+    assert_eq!(err["scimType"], "invalidFilter");
+
+    // Too many PATCH operations (> 200) returns 400 tooMany
+    let (status, _, created) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({ "userName": "bounds.user@example.com", "active": true })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let uid = created["id"].as_str().expect("id");
+    let ops: Vec<Value> = (0..201)
+        .map(|_| json!({ "op": "replace", "path": "active", "value": true }))
+        .collect();
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Users/{uid}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": ops
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "too many ops: {err}");
+    assert_eq!(err["scimType"], "tooMany");
+
+    // Multi-byte UTF-8 inside members[...] path filter MUST NOT panic
+    let (status, _, grp) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Groups",
+        Some(&scim_token),
+        Some(json!({ "displayName": "utf8-path-group" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let gid = grp["id"].as_str().expect("id");
+    let (status, _, err) = send_scim(
+        &fx.app,
+        Method::PATCH,
+        &format!("/scim/v2/Groups/{gid}"),
+        Some(&scim_token),
+        Some(json!({
+            "schemas": ["urn:ietf:params:scim:api:messages:2.0:PatchOp"],
+            "Operations": [{ "op": "remove", "path": "members[🔥 eq \"x\" and value eq \"not-a-uuid\"]" }]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "utf8 members path: {err}");
+    assert_eq!(err["scimType"], "invalidPath");
+}
+
+#[tokio::test]
+async fn scim_mutations_record_pqc_signed_audit_trail_and_activity_feed() {
+    let fx = setup_fixture().await;
+    let (tok_meta, scim_token) = create_scim_token(&fx.app, &fx.admin_token, "IdP Audit").await;
+
+    let (status, _, user_res) = send_scim(
+        &fx.app,
+        Method::POST,
+        "/scim/v2/Users",
+        Some(&scim_token),
+        Some(json!({
+            "userName": "carol.scim@example.com",
+            "displayName": "Carol SCIM",
+            "active": true
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let carol_id = user_res["id"].as_str().expect("id");
+
+    let (status, _, _) = send_scim(
+        &fx.app,
+        Method::DELETE,
+        &format!("/scim/v2/Users/{carol_id}"),
+        Some(&scim_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+
+    let (status, _) = send_api(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/scim/tokens/{}", tok_meta.id),
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Recent SCIM activity feed returns scim.* entries newest-first
+    let (status, act_val) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/scim/activity?limit=20",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let entries: Vec<ScimActivityEntry> = serde_json::from_value(act_val).expect("activity");
+    assert!(entries.iter().any(|e| e.action == "scim.token.created"));
+    assert!(entries.iter().any(|e| e.action == "scim.user.created"));
+    assert!(entries.iter().any(|e| e.action == "scim.user.deleted"));
+    assert!(entries.iter().any(|e| e.action == "scim.token.revoked"));
+
+    // PQC audit verification passes and plaintext SCIM token never appears in audit log
+    let (status, verify_val) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let verify: AuditVerifyResponse = serde_json::from_value(verify_val).expect("verify");
+    assert!(
+        verify.chain_valid && verify.pqc_signatures_valid,
+        "audit chain verification failed: {verify:?}"
+    );
+
+    let (status, audit_val) = send_api(
+        &fx.app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&fx.admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let audit: AuditListResponse = serde_json::from_value(audit_val).expect("audit list");
+    let serialized = serde_json::to_string(&audit).expect("serialize");
+    assert!(
+        !serialized.contains(&scim_token),
+        "plaintext SCIM token leaked into audit log!"
+    );
+}

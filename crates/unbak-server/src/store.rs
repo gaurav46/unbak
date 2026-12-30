@@ -26,27 +26,33 @@ use unbak_policy::{
 use uuid::Uuid;
 
 use crate::audit::AuditEvent;
-use crate::auth::{Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret};
+use crate::auth::{
+    Argon2Limiter, AuthUser, AuthenticatedToken, ZeroizingSecret,
+    is_oauth_application_allowed_permission,
+};
 use crate::error::{Result, ServerError};
 use crate::events::{
     NotificationSubscriptionFilter, NotificationSubscriptionMask, RealtimeEventKind,
     RealtimeEventRouteContext,
 };
 use crate::models::{
-    AbortRunRequest, ActiveSessionSummary, AffectedPolicyRef, ApiTokenSummary,
-    ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse, ApprovalDecisionRequest,
-    ApprovalQueueEntry, AuditEntry, AuditListResponse, AuditVerifyResponse,
-    BulkPipelineScheduleRequest, BulkPipelineScheduleResponse, CatalogColumnDto, CatalogResponse,
-    CatalogTableDto, ClassificationLabel, ClassificationListResponse, ClassificationRecord,
-    ClassificationRulePackRecord, ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest,
-    ColumnAction, CommitRunRequest, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    CompletePartitionRequest, CompleteProbeJobRequest, ComplianceReport,
-    ConfirmPasswordResetResponse, Connection, ConnectionOverview, CreateApiTokenRequest,
-    CreateApiTokenResponse, CreateClassificationRulePackRequest, CreateConnectionRequest,
-    CreateNotificationChannelRequest, CreatePipelineRequest, CreatePipelineTagRequest,
-    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateSecretRequest,
-    CreateSinkRequest, CreateTransformPresetRequest, CreateUserInvitationRequest,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse,
+    AbortRunRequest, ActiveSessionSummary, AddGroupMemberRequest, AffectedPolicyRef,
+    ApiTokenSummary, ApplySchemaChangesToDraftRequest, ApplySchemaChangesToDraftResponse,
+    ApprovalDecisionRequest, ApprovalQueueEntry, AuditEntry, AuditListResponse,
+    AuditVerifyResponse, BulkPipelineScheduleRequest, BulkPipelineScheduleResponse,
+    CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel,
+    ClassificationListResponse, ClassificationRecord, ClassificationRulePackRecord,
+    ClearPipelineRequest, ClonePipelineRequest, ClonePolicyRequest, ColumnAction, CommitRunRequest,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, CompletePartitionRequest,
+    CompleteProbeJobRequest, ComplianceReport, ConfirmPasswordResetResponse, Connection,
+    ConnectionOverview, CreateApiTokenRequest, CreateApiTokenResponse,
+    CreateClassificationRulePackRequest, CreateConnectionRequest, CreateGroupRequest,
+    CreateNotificationChannelRequest, CreateOAuthApplicationRequest,
+    CreateOAuthApplicationResponse, CreatePipelineRequest, CreatePipelineTagRequest,
+    CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
+    CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
+    CreateUserInvitationRequest, DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
     DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
     DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
@@ -55,9 +61,11 @@ use crate::models::{
     ImportPipelineRequest, ImportTransformPresetsRequest, ImportTransformPresetsResponse,
     InvitationDeliveryStatus, LeaseDiscoveryJobRequest, LeasePartitionRequest,
     LeaseProbeJobRequest, LeaseWorkRequest, LeasedDiscoveryJob, LeasedProbeJob, LeasedWork,
-    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
-    NotificationChannelKind, NotificationDelivery, OidcUserUpsert, Permission, PermissionOverride,
-    Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
+    LineageEdge, LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_OAUTH_APPLICATION_TOKEN_TTL_MINUTES, MAX_OAUTH_SECRET_OVERLAP_MINUTES,
+    MIN_OAUTH_APPLICATION_TOKEN_TTL_MINUTES, NotificationChannel, NotificationChannelKind,
+    NotificationDelivery, OAuthApplicationSummary, OAuthTokenResponse, OidcUserUpsert, Permission,
+    PermissionOverride, Pipeline, PipelineExport, PipelineHealthStatus, PipelineScheduleStatus,
     PipelineSyncSummaryResponse, PipelineTag, PipelineTimelineCategory, PipelineTimelineResponse,
     Policy, PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport,
     PolicyVersion, PolicyVersionState, PolicyVersionSummary, PqcChallengeResponse,
@@ -67,24 +75,30 @@ use crate::models::{
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
     ReportProbeProgressRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
-    RunLogsResponse, RunPartition, RunStatus, RuntimeEnvironmentSettingOverride,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
+    RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
+    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
+    ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord, ScimGroupSummary,
+    ScimGroupWriteInput, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput,
+    ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef,
+    SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
     SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
     TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
     UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UsageExportResult, UsageSummaryResponse, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
-    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    UpdateConnectionRequest, UpdateGroupRequest, UpdateNotificationChannelRequest,
+    UpdateOAuthApplicationRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
+    UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
+    UserGroupRecord, UserInvitation, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
+    WorkerFleetSummary, WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2499,6 +2513,151 @@ pub fn validate_api_token_request(name: &str, expires_in_days: u16) -> Result<(S
     Ok((trimmed.to_owned(), i64::from(expires_in_days) * 24))
 }
 
+/// Maximum length for an OAuth2 application name.
+pub const MAX_OAUTH_APPLICATION_NAME_LEN: usize = 80;
+
+/// Maximum length for an OAuth2 application description.
+pub const MAX_OAUTH_APPLICATION_DESCRIPTION_LEN: usize = 256;
+
+/// Maximum number of active workspace OAuth2 applications.
+pub const MAX_ACTIVE_OAUTH_APPLICATIONS: usize = 200;
+
+/// Validate and normalize an OAuth2 application name.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the trimmed name is empty, exceeds
+/// [`MAX_OAUTH_APPLICATION_NAME_LEN`], or contains control characters.
+pub fn validate_oauth_application_name(name: &str) -> Result<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ServerError::Validation(
+            "application name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed.chars().count() > MAX_OAUTH_APPLICATION_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "application name must be at most {MAX_OAUTH_APPLICATION_NAME_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "application name must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validate and normalize an optional OAuth2 application description.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if the description exceeds
+/// [`MAX_OAUTH_APPLICATION_DESCRIPTION_LEN`] or contains control characters.
+pub fn validate_oauth_application_description(description: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = description else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > MAX_OAUTH_APPLICATION_DESCRIPTION_LEN {
+        return Err(ServerError::Validation(format!(
+            "application description must be at most {MAX_OAUTH_APPLICATION_DESCRIPTION_LEN} characters"
+        )));
+    }
+    if trimmed.chars().any(char::is_control) {
+        return Err(ServerError::Validation(
+            "application description must not contain control characters".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// Validate an OAuth2 application's short-lived access token TTL in minutes (`5..=60`, default `15`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `ttl_minutes` is outside `5..=60`.
+pub fn validate_oauth_application_ttl_minutes(ttl_minutes: Option<u16>) -> Result<u16> {
+    let ttl = ttl_minutes.unwrap_or(DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES);
+    if !(MIN_OAUTH_APPLICATION_TOKEN_TTL_MINUTES..=MAX_OAUTH_APPLICATION_TOKEN_TTL_MINUTES)
+        .contains(&ttl)
+    {
+        return Err(ServerError::Validation(format!(
+            "token_ttl_minutes must be between {MIN_OAUTH_APPLICATION_TOKEN_TTL_MINUTES} and {MAX_OAUTH_APPLICATION_TOKEN_TTL_MINUTES} minutes"
+        )));
+    }
+    Ok(ttl)
+}
+
+/// Validate an OAuth2 secret rotation overlap window in minutes (`0..=60`).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if `overlap_minutes` exceeds [`MAX_OAUTH_SECRET_OVERLAP_MINUTES`].
+pub fn validate_oauth_rotation_overlap_minutes(overlap_minutes: u16) -> Result<u16> {
+    if overlap_minutes > MAX_OAUTH_SECRET_OVERLAP_MINUTES {
+        return Err(ServerError::Validation(format!(
+            "overlap_minutes must be between 0 and {MAX_OAUTH_SECRET_OVERLAP_MINUTES} minutes"
+        )));
+    }
+    Ok(overlap_minutes)
+}
+
+/// Validate explicit permission scopes for a workspace OAuth2 application.
+///
+/// Enforces deny-by-default least privilege:
+/// - Must contain at least one permission.
+/// - Cannot include `users:manage`, `roles:manage`, or `samples:unmask` (applications cannot
+///   manage users, roles, or other applications, nor unmask raw PII samples).
+/// - Every requested permission must be within `caller_effective` to prevent privilege escalation.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if scopes are empty, contain disallowed administrative
+/// or human-only permissions, or exceed `caller_effective`.
+pub fn validate_oauth_application_scopes(
+    requested: &[Permission],
+    caller_effective: &[Permission],
+) -> Result<Vec<Permission>> {
+    if requested.is_empty() {
+        return Err(ServerError::Validation(
+            "scopes must contain at least one permission".to_owned(),
+        ));
+    }
+    let effective_set: BTreeSet<Permission> = caller_effective.iter().copied().collect();
+    let mut normalized = BTreeSet::new();
+    let mut disallowed = Vec::new();
+    let mut missing = Vec::new();
+    for &perm in requested {
+        if !is_oauth_application_allowed_permission(perm) {
+            if !disallowed.contains(&perm) {
+                disallowed.push(perm);
+            }
+            continue;
+        }
+        if !effective_set.contains(&perm) {
+            if !missing.contains(&perm) {
+                missing.push(perm);
+            }
+        } else {
+            normalized.insert(perm);
+        }
+    }
+    if !disallowed.is_empty() {
+        let names: Vec<&'static str> = disallowed.iter().map(|p| p.as_str()).collect();
+        return Err(ServerError::Validation(format!(
+            "OAuth2 applications cannot be granted user/role/application management or raw-sample unmasking permissions: {}",
+            names.join(", ")
+        )));
+    }
+    if !missing.is_empty() {
+        let names: Vec<&'static str> = missing.iter().map(|p| p.as_str()).collect();
+        return Err(ServerError::Validation(format!(
+            "cannot grant scopes outside your effective permissions: {}",
+            names.join(", ")
+        )));
+    }
+    Ok(normalized.into_iter().collect())
+}
+
 /// Sort direction for [`MetadataStore::list_audit`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AuditSortOrder {
@@ -4097,6 +4256,59 @@ pub trait MetadataStore: Send + Sync {
         token_id: Uuid,
     ) -> Result<RevokeApiTokenResponse>;
 
+    /// List all workspace-owned OAuth2 applications ordered newest first (never returning cleartext
+    /// client secrets or Argon2id hashes).
+    async fn list_oauth_applications(&self) -> Result<Vec<OAuthApplicationSummary>>;
+
+    /// Create a workspace-owned OAuth2 application (`users:manage`), hashing the generated
+    /// `client_secret` with Argon2id and recording a signed `auth.application.create` audit entry.
+    async fn create_oauth_application(
+        &self,
+        actor: &AuthUser,
+        req: CreateOAuthApplicationRequest,
+    ) -> Result<CreateOAuthApplicationResponse>;
+
+    /// Update an active workspace OAuth2 application's metadata, scopes, or token TTL
+    /// (`users:manage`) and record a signed `auth.application.update` audit entry.
+    async fn update_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: UpdateOAuthApplicationRequest,
+    ) -> Result<OAuthApplicationSummary>;
+
+    /// Rotate an active workspace OAuth2 application's `client_secret` (`users:manage`), optionally
+    /// keeping the previous secret valid for `req.overlap_minutes` (0..=60), and record a signed
+    /// `auth.application.rotate_secret` audit entry.
+    async fn rotate_oauth_application_secret(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+        req: RotateOAuthApplicationSecretRequest,
+    ) -> Result<RotateOAuthApplicationSecretResponse>;
+
+    /// Revoke a workspace OAuth2 application (`users:manage`), immediately invalidating its client
+    /// credentials and any active minted bearer tokens, and record a signed
+    /// `auth.application.revoke` audit entry.
+    async fn revoke_oauth_application(
+        &self,
+        actor: &AuthUser,
+        app_id: Uuid,
+    ) -> Result<RevokeOAuthApplicationResponse>;
+
+    /// Exchange OAuth2 `client_credentials` (`client_id` + `client_secret`) for a short-lived
+    /// `ML-DSA-65` signed `unbak_pqt_` bearer access token.
+    ///
+    /// Protected by fail-fast [`Argon2Limiter::try_verify_password_async`] concurrency shedding
+    /// and timing-equalized verification. Records signed `auth.oauth.token_failed` audit entries
+    /// on credential/scope failures without ever logging cleartext secrets.
+    async fn exchange_oauth_client_credentials(
+        &self,
+        client_id: &str,
+        client_secret: ZeroizingSecret,
+        requested_scope: Option<&str>,
+    ) -> Result<OAuthTokenResponse>;
+
     /// Cryptographically verify the `ML-DSA-65` signature and expiry of a `unbak_pqt_...` bearer token.
     async fn verify_pqc_token(&self, token: &ZeroizingSecret) -> Result<Uuid>;
 
@@ -4318,6 +4530,106 @@ pub trait MetadataStore: Send + Sync {
     /// if the target holds any permission outside the allowed set.
     async fn delete_user(&self, actor: &AuthUser, user_id: Uuid) -> Result<DeleteUserResponse>;
 
+    /// Create a scoped SCIM 2.0 bearer token (stored as SHA-256 hash), returning plaintext once.
+    async fn create_scim_token(
+        &self,
+        actor: &AuthUser,
+        req: CreateScimTokenRequest,
+    ) -> Result<CreateScimTokenResponse>;
+
+    /// List all SCIM 2.0 bearer tokens (metadata only; never hashes or plaintext).
+    async fn list_scim_tokens(&self) -> Result<Vec<ScimTokenSummary>>;
+
+    /// Revoke a SCIM 2.0 bearer token by ID and record a PQC-signed audit entry.
+    async fn revoke_scim_token(&self, actor: &AuthUser, token_id: Uuid)
+    -> Result<ScimTokenSummary>;
+
+    /// Authenticate a raw SCIM bearer token by SHA-256 hash, updating `last_used_at`.
+    async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth>;
+
+    /// List all users for SCIM `/scim/v2/Users` (excluding local service accounts).
+    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>>;
+
+    /// Fetch a single user for SCIM `GET /scim/v2/Users/{id}`.
+    async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord>;
+
+    /// Provision a new SCIM user via `POST /scim/v2/Users` and record a PQC-signed audit entry.
+    async fn scim_create_user(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimUserCreateInput,
+    ) -> Result<ScimUserRecord>;
+
+    /// Replace or patch a SCIM user via `PUT` or `PATCH /scim/v2/Users/{id}`.
+    ///
+    /// Automatically revokes all active sessions and personal API tokens whenever `active`
+    /// transitions to `false`, and rejects service accounts or last-admin deactivation.
+    async fn scim_update_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+        patch: ScimUserPatchInput,
+        is_replace: bool,
+    ) -> Result<ScimUserMutationResult>;
+
+    /// Deactivate a SCIM user via `DELETE /scim/v2/Users/{id}`, revoking all active sessions
+    /// and personal API tokens and recording a PQC-signed audit entry.
+    async fn scim_deactivate_user(
+        &self,
+        caller: &ScimTokenAuth,
+        user_id: Uuid,
+    ) -> Result<ScimUserMutationResult>;
+
+    /// List all SCIM groups for `/scim/v2/Groups`.
+    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>>;
+
+    /// List SCIM group summaries for the admin console `GET /api/scim/groups`.
+    async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>>;
+
+    /// Fetch a single SCIM group for `GET /scim/v2/Groups/{id}`.
+    async fn scim_get_group(&self, group_id: Uuid) -> Result<ScimGroupRecord>;
+
+    /// Create a SCIM group via `POST /scim/v2/Groups` and sync member roles immediately.
+    async fn scim_create_group(
+        &self,
+        caller: &ScimTokenAuth,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Replace a SCIM group via `PUT /scim/v2/Groups/{id}` and sync member roles immediately.
+    async fn scim_replace_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        input: ScimGroupWriteInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Patch a SCIM group via `PATCH /scim/v2/Groups/{id}` and sync member roles immediately.
+    async fn scim_patch_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+        patch: ScimGroupPatchInput,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Delete a SCIM group via `DELETE /scim/v2/Groups/{id}` and recompute former member roles.
+    async fn scim_delete_group(
+        &self,
+        caller: &ScimTokenAuth,
+        group_id: Uuid,
+    ) -> Result<ScimGroupMutationResult>;
+
+    /// Update the unbak RBAC role mapped to a synced SCIM group and immediately sync all members.
+    async fn update_scim_group_mapping(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateScimGroupMappingRequest,
+    ) -> Result<(ScimGroupSummary, Vec<Uuid>)>;
+
+    /// List recent SCIM lifecycle activity entries from the tamper-evident audit log.
+    async fn list_scim_activity(&self, limit: usize) -> Result<Vec<ScimActivityEntry>>;
+
     /// List all built-in and custom RBAC roles with assigned permissions and user counts.
     async fn list_roles(&self) -> Result<Vec<RoleRecord>>;
 
@@ -4364,6 +4676,59 @@ pub trait MetadataStore: Send + Sync {
     /// enforce role target-dominance (`prev_perms ⊆ actor.permissions`), returning
     /// [`ServerError::Forbidden`] if the role holds any permission `actor` lacks.
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse>;
+
+    /// List all named user groups with their assigned roles, members, and resolved effective permissions.
+    async fn list_groups(&self) -> Result<Vec<UserGroupRecord>>;
+
+    /// Fetch a single named user group by ID.
+    async fn get_group(&self, group_id: Uuid) -> Result<UserGroupRecord>;
+
+    /// Create a named user group with optional external OIDC claim binding and initial roles.
+    async fn create_group(
+        &self,
+        actor: &AuthUser,
+        req: CreateGroupRequest,
+    ) -> Result<UserGroupRecord>;
+
+    /// Update a user group's display name, description, external OIDC claim, or role bindings.
+    async fn update_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: UpdateGroupRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)>;
+
+    /// Delete a user group and immediately revoke active sessions for all affected members.
+    async fn delete_group(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+    ) -> Result<(DeleteGroupResponse, Vec<Uuid>)>;
+
+    /// Add a user as a local member of a user group (enforcing separation of duties).
+    async fn add_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: AddGroupMemberRequest,
+    ) -> Result<UserGroupRecord>;
+
+    /// Remove a user from a user group and immediately revoke their active sessions.
+    async fn remove_group_member(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<UserGroupRecord>;
+
+    /// Replace a user group's assigned RBAC roles, enforcing separation of duties and revoking
+    /// active member sessions immediately when any role is removed.
+    async fn set_group_roles(
+        &self,
+        actor: &AuthUser,
+        group_id: Uuid,
+        req: SetGroupRolesRequest,
+    ) -> Result<(UserGroupRecord, Vec<Uuid>)>;
 
     /// List all configured outbound notification channels ordered by creation timestamp.
     async fn list_notification_channels(&self) -> Result<Vec<NotificationChannel>>;

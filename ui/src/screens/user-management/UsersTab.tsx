@@ -27,6 +27,7 @@ import {
   useCreateUser,
   useCreateUserInvitation,
   useDeleteUser,
+  useGroups,
   usePqcKeys,
   useResendUserInvitation,
   useResetUserPassword,
@@ -121,18 +122,23 @@ function matchesUserFilters(
   statusFilter: 'all' | 'active' | 'inactive',
   roleFilter: string,
   authSourceFilter: 'all' | AuthSource,
+  groupFilter: string,
 ): boolean {
   if (statusFilter === 'active' && !user.active) return false;
   if (statusFilter === 'inactive' && user.active) return false;
   if (roleFilter !== 'all' && !user.roles.includes(roleFilter)) return false;
   if (authSourceFilter !== 'all' && user.auth_source !== authSourceFilter) return false;
+  if (groupFilter !== 'all' && !(user.groups ?? []).some((g) => g.id === groupFilter)) return false;
   const q = search.trim().toLowerCase();
   if (!q) return true;
   return (
     user.username.toLowerCase().includes(q) ||
     user.display_name.toLowerCase().includes(q) ||
     (user.email?.toLowerCase().includes(q) ?? false) ||
-    user.roles.some((r) => r.toLowerCase().includes(q))
+    user.roles.some((r) => r.toLowerCase().includes(q)) ||
+    (user.groups ?? []).some(
+      (g) => g.display_name.toLowerCase().includes(q) || g.slug.toLowerCase().includes(q),
+    )
   );
 }
 
@@ -258,6 +264,7 @@ export function UsersTab({
   const usersHeadingId = useId();
   const usersQuery = useUsers(true);
   const rolesQuery = useRoles(true);
+  const groupsQuery = useGroups(true);
   const invitationsQuery = useUserInvitations(true);
   const oidcStatusQuery = useOidcStatus();
   const oidcStatus = oidcStatusQuery.data;
@@ -277,6 +284,7 @@ export function UsersTab({
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'inactive'>('all');
   const [roleFilter, setRoleFilter] = useState<string>('all');
   const [authSourceFilter, setAuthSourceFilter] = useState<'all' | AuthSource>('all');
+  const [groupFilter, setGroupFilter] = useState<string>('all');
   const [isRetryingRoleFilter, setIsRetryingRoleFilter] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [showInviteForm, setShowInviteForm] = useState(false);
@@ -346,12 +354,33 @@ export function UsersTab({
   const effectiveRoleFilter =
     rolesQuery.error || rolesQuery.isLoading || !roleFilterExistsInCatalog ? 'all' : roleFilter;
 
+  const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
+  const groupFilterExistsInCatalog =
+    groupFilter === 'all' || groups.some((g) => g.id === groupFilter);
+  if (
+    groupsQuery.isSuccess &&
+    !groupsQuery.error &&
+    groupFilter !== 'all' &&
+    !groupFilterExistsInCatalog
+  ) {
+    setGroupFilter('all');
+  }
+  const effectiveGroupFilter =
+    groupsQuery.error || groupsQuery.isLoading || !groupFilterExistsInCatalog ? 'all' : groupFilter;
+
   const filteredUsers = useMemo(
     () =>
       users.filter((u) =>
-        matchesUserFilters(u, search, statusFilter, effectiveRoleFilter, authSourceFilter),
+        matchesUserFilters(
+          u,
+          search,
+          statusFilter,
+          effectiveRoleFilter,
+          authSourceFilter,
+          effectiveGroupFilter,
+        ),
       ),
-    [users, search, statusFilter, effectiveRoleFilter, authSourceFilter],
+    [users, search, statusFilter, effectiveRoleFilter, authSourceFilter, effectiveGroupFilter],
   );
 
   const liveEditingUser = editingUserId
@@ -450,37 +479,73 @@ export function UsersTab({
     nextStatus: 'all' | 'active' | 'inactive',
     nextRole: string,
     nextAuthSource: 'all' | AuthSource,
+    nextGroup: string,
   ) => {
     if (
       editingUser &&
       !isEditingDirty &&
-      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole, nextAuthSource)
+      !matchesUserFilters(editingUser, nextSearch, nextStatus, nextRole, nextAuthSource, nextGroup)
     ) {
       setEditingUserId(null);
     }
   };
 
   const handleSearchChange = (nextSearch: string) => {
-    closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter, authSourceFilter);
+    closeCleanEditorIfFilteredOut(
+      nextSearch,
+      statusFilter,
+      effectiveRoleFilter,
+      authSourceFilter,
+      effectiveGroupFilter,
+    );
     setSearch(nextSearch);
     notifyFilterChange('debounced');
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
-    closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter, authSourceFilter);
+    closeCleanEditorIfFilteredOut(
+      search,
+      nextStatus,
+      effectiveRoleFilter,
+      authSourceFilter,
+      effectiveGroupFilter,
+    );
     setStatusFilter(nextStatus);
     notifyFilterChange('immediate');
   };
 
   const handleRoleFilterChange = (nextRole: string) => {
-    closeCleanEditorIfFilteredOut(search, statusFilter, nextRole, authSourceFilter);
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      nextRole,
+      authSourceFilter,
+      effectiveGroupFilter,
+    );
     setRoleFilter(nextRole);
     notifyFilterChange('immediate');
   };
 
   const handleAuthSourceFilterChange = (nextAuthSource: 'all' | AuthSource) => {
-    closeCleanEditorIfFilteredOut(search, statusFilter, effectiveRoleFilter, nextAuthSource);
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      effectiveRoleFilter,
+      nextAuthSource,
+      effectiveGroupFilter,
+    );
     setAuthSourceFilter(nextAuthSource);
+    notifyFilterChange('immediate');
+  };
+  const handleGroupFilterChange = (nextGroup: string) => {
+    closeCleanEditorIfFilteredOut(
+      search,
+      statusFilter,
+      effectiveRoleFilter,
+      authSourceFilter,
+      nextGroup,
+    );
+    setGroupFilter(nextGroup);
     notifyFilterChange('immediate');
   };
 
@@ -488,7 +553,8 @@ export function UsersTab({
     search.trim() ||
     statusFilter !== 'all' ||
     effectiveRoleFilter !== 'all' ||
-    authSourceFilter !== 'all',
+    authSourceFilter !== 'all' ||
+    effectiveGroupFilter !== 'all',
   );
   const showRoleFilterErrorControls = Boolean(rolesQuery.error || isRetryingRoleFilter);
   const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
@@ -518,6 +584,7 @@ export function UsersTab({
     setStatusFilter('all');
     setRoleFilter('all');
     setAuthSourceFilter('all');
+    setGroupFilter('all');
     notifyFilterChange('immediate');
   };
 
@@ -823,6 +890,28 @@ export function UsersTab({
                           <option value="all">All auth sources</option>
                           <option value="local">Local</option>
                           <option value="oidc">SSO</option>
+                        </Select>
+                        <Select
+                          aria-label="Filter by group"
+                          value={effectiveGroupFilter}
+                          disabled={Boolean(groupsQuery.error || groupsQuery.isLoading)}
+                          onChange={(e) => handleGroupFilterChange(e.target.value)}
+                          className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
+                        >
+                          <option value="all">
+                            {groupsQuery.error
+                              ? 'Groups unavailable'
+                              : groupsQuery.isLoading
+                                ? 'Loading groups…'
+                                : 'All groups'}
+                          </option>
+                          {!groupsQuery.error &&
+                            !groupsQuery.isLoading &&
+                            groups.map((g) => (
+                              <option key={g.id} value={g.id}>
+                                {g.display_name}
+                              </option>
+                            ))}
                         </Select>
                         {showRoleFilterErrorControls && (
                           <div
@@ -1159,6 +1248,20 @@ export function UsersTab({
                               {u.active ? 'Active' : 'Inactive'}
                             </span>
                             {u.auth_source === 'oidc' && <SsoBadge />}
+                            {u.provisioning_source === 'scim' && (
+                              <span
+                                data-testid="user-scim-badge"
+                                // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
+                                title={
+                                  u.scim_external_id
+                                    ? `Provisioned via SCIM 2.0 (externalId: ${u.scim_external_id})`
+                                    : 'Provisioned via SCIM 2.0 directory sync'
+                                }
+                                className="inline-flex items-center gap-1 rounded-full border border-sky-200 bg-sky-50 px-2 py-0.5 text-xs font-semibold text-sky-800"
+                              >
+                                SCIM
+                              </span>
+                            )}
                             {isSelf && (
                               <span className="rounded-full bg-indigo-50 border border-indigo-200 px-2 py-0.5 text-xs font-semibold text-indigo-800">
                                 You
@@ -1185,6 +1288,25 @@ export function UsersTab({
                                 className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-medium text-slate-700"
                               >
                                 {formatRoleLabel(r)}
+                              </span>
+                            ))}
+                            {(u.groups ?? []).map((g) => (
+                              <span
+                                key={g.id}
+                                className="inline-flex items-center gap-1 rounded-lg border border-primary/25 bg-primary-container/25 px-2 py-0.5 text-xs font-medium text-on-primary-container"
+                                title={
+                                  g.source === 'oidc'
+                                    ? `Inherited via OIDC-synced group "${g.display_name}"`
+                                    : `Inherited via user group "${g.display_name}"`
+                                }
+                              >
+                                <Users className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>{g.display_name}</span>
+                                {g.source === 'oidc' && (
+                                  <span className="rounded bg-white/80 px-1 text-[10px] font-semibold uppercase text-slate-700">
+                                    OIDC
+                                  </span>
+                                )}
                               </span>
                             ))}
                             {u.permission_overrides.map((ov) => (
@@ -2449,6 +2571,26 @@ function EditUserAccessPanel({
               Return to users
             </OutlinedButton>
           )}
+        </div>
+      )}
+
+      {user.provisioning_source === 'scim' && !deletedByOtherAdmin && (
+        <div
+          role="note"
+          aria-label="SCIM managed user warning"
+          data-testid="scim-overwrite-warning"
+          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950"
+        >
+          <TriangleExclamationPoint
+            className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+            aria-hidden="true"
+          />
+          <p className="leading-relaxed">
+            <strong className="font-semibold">Managed via SCIM 2.0</strong> — Profile details,
+            active status, and group-mapped roles for this user are synchronized from your identity
+            provider and may be overwritten on the next SCIM sync. Explicit per-user permission
+            overrides are preserved across SCIM updates.
+          </p>
         </div>
       )}
 

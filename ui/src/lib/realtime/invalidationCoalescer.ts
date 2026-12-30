@@ -315,6 +315,18 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
     case 'role_deleted':
       return [
         opTarget(['roles']),
+        opTarget(['groups']),
+        opTarget(['users']),
+        opTarget(['governance', 'readiness'], { exact: true }),
+        auditTarget(),
+      ];
+    case 'group_created':
+      return [opTarget(['groups']), opTarget(['roles']), opTarget(['users']), auditTarget()];
+    case 'group_updated':
+    case 'group_deleted':
+      return [
+        opTarget(['groups']),
+        opTarget(['roles']),
         opTarget(['users']),
         opTarget(['governance', 'readiness'], { exact: true }),
         auditTarget(),

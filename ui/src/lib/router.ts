@@ -1,7 +1,7 @@
 import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from './screenMeta';
 
-export type AccessTab = 'users' | 'roles';
+export type AccessTab = 'users' | 'groups' | 'roles' | 'applications' | 'scim';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
@@ -29,6 +29,7 @@ interface RouteParams {
   purpose?: string;
   unused?: KeysUnusedParam;
   userId?: string;
+  groupId?: string;
   roleId?: string;
   tab?: AccessTab | ClassificationTab | KeysTab | SystemTab;
   view?: CatalogView;
@@ -174,7 +175,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   ],
   usage: ['pipelineId', 'connectionId', 'sinkId'],
   keys: ['tab', 'secretId', 'purpose', 'unused'],
-  users: ['tab', 'userId', 'roleId'],
+  users: ['tab', 'userId', 'groupId', 'roleId'],
   alerts: [],
   security: [],
   system: ['tab'],
@@ -198,7 +199,7 @@ const VALID_SCREENS = new Set<ScreenId>([
   'account',
 ]);
 
-const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'roles']);
+const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'groups', 'roles', 'applications', 'scim']);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
 const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);
@@ -578,6 +579,17 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'users':
+      if (
+        event.kind === 'group_created' ||
+        event.kind === 'group_updated' ||
+        event.kind === 'group_deleted' ||
+        event.resource_kind === 'group'
+      ) {
+        return {
+          screen: 'users',
+          params: { tab: 'groups', ...(resourceId ? { groupId: resourceId } : {}) },
+        };
+      }
       if (
         event.kind === 'role_created' ||
         event.kind === 'role_updated' ||
