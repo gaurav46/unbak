@@ -470,9 +470,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
 
     const tabs = await screen.findAllByRole('tab');
-    expect(tabs).toHaveLength(2);
+    expect(tabs).toHaveLength(3);
     const usersTab = screen.getByRole('tab', { name: /^users$/i });
     const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
+    const appsTab = screen.getByRole('tab', { name: /^applications$/i });
 
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
     expect(usersTab).toHaveAttribute('tabindex', '0');
@@ -509,14 +510,18 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       within(rolesPanel).getByRole('group', { name: /permission matrix/i }),
     ).toBeInTheDocument();
 
-    // ArrowRight wraps back to Users; End jumps to last tab (Roles); Home jumps to first tab (Users).
+    // ArrowRight moves to Applications, then wraps back to Users; End jumps to Applications; Home jumps to Users.
+    await user.keyboard('{ArrowRight}');
+    expect(appsTab).toHaveFocus();
+    expect(appsTab).toHaveAttribute('aria-selected', 'true');
+
     await user.keyboard('{ArrowRight}');
     expect(usersTab).toHaveFocus();
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
 
     await user.keyboard('{End}');
-    expect(rolesTab).toHaveFocus();
-    expect(rolesTab).toHaveAttribute('aria-selected', 'true');
+    expect(appsTab).toHaveFocus();
+    expect(appsTab).toHaveAttribute('aria-selected', 'true');
 
     await user.keyboard('{Home}');
     expect(usersTab).toHaveFocus();

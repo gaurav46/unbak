@@ -1519,6 +1519,237 @@ pub struct RevokeApiTokenResponse {
     pub status: ApiTokenStatus,
 }
 
+/// Default short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 15;
+
+/// Minimum allowed short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const MIN_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 5;
+
+/// Maximum allowed short-lived bearer token TTL in minutes for workspace OAuth2 applications.
+pub const MAX_OAUTH_APPLICATION_TOKEN_TTL_MINUTES: u16 = 60;
+
+/// Maximum allowed overlap window in minutes when rotating an OAuth2 application client secret.
+pub const MAX_OAUTH_SECRET_OVERLAP_MINUTES: u16 = 60;
+
+/// Lifecycle status of a workspace OAuth2 application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OAuthApplicationStatus {
+    /// Active application able to exchange client credentials for bearer tokens.
+    Active,
+    /// Permanently revoked application; credentials and active tokens are invalidated.
+    Revoked,
+}
+
+/// Metadata summary for a workspace-owned OAuth2 application (never exposes `client_secret` or its hash).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthApplicationSummary {
+    /// Unique non-human principal identifier for this application.
+    pub id: Uuid,
+    /// Human-readable application name (e.g. `"github-actions-deploy"`).
+    pub name: String,
+    /// Optional operator description of the automation workload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Explicit deny-by-default permissions granted to tokens minted for this application.
+    pub scopes: Vec<Permission>,
+    /// Lifetime in minutes of `ML-DSA-65` bearer tokens minted via `client_credentials` (5..=60).
+    pub token_ttl_minutes: u16,
+    /// Lifecycle status (`active` or `revoked`).
+    pub status: OAuthApplicationStatus,
+    /// User UUID of the administrator who created this application (informational audit metadata only).
+    pub created_by: Uuid,
+    /// Username of the administrator who created this application.
+    pub created_by_username: String,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Last metadata/scope/secret update timestamp in UTC.
+    pub updated_at: Timestamp,
+    /// Last UTC timestamp when this application exchanged credentials or authenticated a request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<Timestamp>,
+    /// Expiration timestamp of a rotated previous secret still valid during an overlap window, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<Timestamp>,
+    /// Revocation timestamp in UTC, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_at: Option<Timestamp>,
+    /// Administrator UUID who revoked the application, if revoked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revoked_by: Option<Uuid>,
+}
+
+/// Request body for `POST /api/auth/applications`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateOAuthApplicationRequest {
+    /// Human-readable application name (1..=80 characters).
+    pub name: String,
+    /// Optional short description (up to 256 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Explicit non-empty permission scopes (cannot include `users:manage` or `roles:manage`).
+    pub scopes: Vec<Permission>,
+    /// Short-lived bearer token TTL in minutes (`5..=60`, defaults to `15`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_minutes: Option<u16>,
+}
+
+/// One-time response returned by `POST /api/auth/applications`.
+///
+/// Custom [`fmt::Debug`] redacts `client_secret` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateOAuthApplicationResponse {
+    /// Persisted application metadata summary.
+    pub application: OAuthApplicationSummary,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Cleartext OAuth2 `client_secret` (`unbak_sec_...`), returned once on creation.
+    pub client_secret: String,
+}
+
+impl fmt::Debug for CreateOAuthApplicationResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateOAuthApplicationResponse")
+            .field("application", &self.application)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .finish()
+    }
+}
+
+/// Request body for `PATCH /api/auth/applications/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateOAuthApplicationRequest {
+    /// Optional updated application name (1..=80 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Optional updated description (`Some("")` clears the description).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// Optional replacement permission scopes (non-empty; cannot include `users:manage` or `roles:manage`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<Vec<Permission>>,
+    /// Optional updated bearer token TTL in minutes (`5..=60`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_ttl_minutes: Option<u16>,
+}
+
+/// Optional request body for `POST /api/auth/applications/{id}/rotate-secret`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotateOAuthApplicationSecretRequest {
+    /// Optional overlap window in minutes (`0..=60`, default `0`) during which the previous
+    /// client secret remains valid alongside the newly generated secret.
+    #[serde(default)]
+    pub overlap_minutes: u16,
+}
+
+/// One-time response returned by `POST /api/auth/applications/{id}/rotate-secret`.
+///
+/// Custom [`fmt::Debug`] redacts `client_secret` so cleartext secrets cannot reach logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RotateOAuthApplicationSecretResponse {
+    /// Updated application metadata summary.
+    pub application: OAuthApplicationSummary,
+    /// Public OAuth2 `client_id` (`unbak_app_...`).
+    pub client_id: String,
+    /// Newly generated cleartext OAuth2 `client_secret` (`unbak_sec_...`), returned once on rotation.
+    pub client_secret: String,
+    /// Expiration timestamp of the previous client secret when rotated with an overlap window, or
+    /// `None` when the previous secret was revoked immediately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_secret_expires_at: Option<Timestamp>,
+}
+
+impl fmt::Debug for RotateOAuthApplicationSecretResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RotateOAuthApplicationSecretResponse")
+            .field("application", &self.application)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field(
+                "previous_secret_expires_at",
+                &self.previous_secret_expires_at,
+            )
+            .finish()
+    }
+}
+
+/// Response returned by `DELETE /api/auth/applications/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RevokeOAuthApplicationResponse {
+    /// Revoked application ID.
+    pub id: Uuid,
+    /// Application name.
+    pub name: String,
+    /// Public OAuth2 `client_id`.
+    pub client_id: String,
+    /// UTC timestamp when the application was revoked.
+    pub revoked_at: Timestamp,
+    /// Updated lifecycle status (`revoked`).
+    pub status: OAuthApplicationStatus,
+    /// Number of active minted bearer tokens immediately invalidated by revocation.
+    pub revoked_tokens: u32,
+}
+
+/// Request payload for `POST /api/auth/oauth/token` (supports both `application/x-www-form-urlencoded`
+/// and `application/json`).
+///
+/// Custom [`fmt::Debug`] redacts `client_secret`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthTokenRequest {
+    /// OAuth2 grant type; must be `"client_credentials"`.
+    #[serde(default)]
+    pub grant_type: String,
+    /// Public OAuth2 `client_id`.
+    #[serde(default)]
+    pub client_id: String,
+    /// Cleartext OAuth2 `client_secret` (redacted in logs).
+    #[serde(default)]
+    pub client_secret: String,
+    /// Optional space-delimited subset of the application's configured permission scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+}
+
+impl fmt::Debug for OAuthTokenRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenRequest")
+            .field("grant_type", &self.grant_type)
+            .field("client_id", &self.client_id)
+            .field("client_secret", &"<redacted>")
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
+/// Standard RFC 6749 OAuth2 token response returned by `POST /api/auth/oauth/token`.
+///
+/// Custom [`fmt::Debug`] redacts `access_token`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct OAuthTokenResponse {
+    /// Short-lived `ML-DSA-65` signed bearer access token (`unbak_pqt_...`).
+    pub access_token: String,
+    /// Token type (`"Bearer"`).
+    pub token_type: String,
+    /// Access token lifetime in seconds (e.g. `900` for 15 minutes).
+    pub expires_in: u64,
+    /// Space-delimited list of granted permission scopes.
+    pub scope: String,
+}
+
+impl fmt::Debug for OAuthTokenResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OAuthTokenResponse")
+            .field("access_token", &"<redacted>")
+            .field("token_type", &self.token_type)
+            .field("expires_in", &self.expires_in)
+            .field("scope", &self.scope)
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/auth/change-password` (self-service for any authenticated active user).
 ///
 /// Accepts both current and new passwords as FIPS 203 `ML-KEM-768 + AES-256-GCM` envelopes

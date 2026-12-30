@@ -1,0 +1,898 @@
+import { useEffect, useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  CircleCheck,
+  KeyRound,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldExclamationPoint,
+  X,
+} from 'lucide-react';
+import { API_BASE, errorMessage } from '../../api/client';
+import {
+  useCreateOAuthApplication,
+  useOAuthApplications,
+  useRevokeOAuthApplication,
+  useRotateOAuthApplicationSecret,
+  useUpdateOAuthApplication,
+} from '../../api/hooks';
+import type { OAuthApplicationSummary, Permission, PermissionInfo } from '../../api/types';
+import { EmptyState } from '../../components/EmptyState';
+import {
+  ActionButton,
+  Checkbox,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../../components/FormControls';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { ScrollableRegion } from '../../components/ScrollableRegion';
+import { formatRelativeTime, formatRowActionLabel, formatTimestamp } from '../../lib/format';
+import { useCopyFeedback } from '../../lib/useCopyFeedback';
+import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
+
+const FORBIDDEN_OAUTH_SCOPES = new Set<Permission>(['users:manage', 'roles:manage']);
+const MIN_TTL_MINUTES = 5;
+const MAX_TTL_MINUTES = 60;
+const DEFAULT_TTL_MINUTES = 15;
+const OVERLAP_PRESETS = [0, 15, 30, 60] as const;
+
+interface RevealedCredentials {
+  mode: 'created' | 'rotated';
+  name: string;
+  clientId: string;
+  clientSecret: string;
+  tokenTtlMinutes: number;
+  previousSecretExpiresAt: string | null;
+}
+
+export interface ApplicationsTabProps {
+  callerPermissions: readonly Permission[];
+  permissions: readonly PermissionInfo[];
+}
+
+function buildTokenEndpointUrl(): string {
+  const origin =
+    typeof window !== 'undefined' && window.location?.origin
+      ? window.location.origin
+      : 'https://console.unbak.internal';
+  return `${origin}${API_BASE}/auth/oauth/token`;
+}
+
+function buildCurlCommand(clientId: string, clientSecret: string): string {
+  const endpoint = buildTokenEndpointUrl();
+  return `curl -X POST ${endpoint} -H "Content-Type: application/x-www-form-urlencoded" -d "grant_type=client_credentials&client_id=${clientId}&client_secret=${clientSecret}"`;
+}
+
+export function ApplicationsTab({ callerPermissions, permissions }: ApplicationsTabProps) {
+  const appsQuery = useOAuthApplications(true);
+  const createApp = useCreateOAuthApplication();
+  const updateApp = useUpdateOAuthApplication();
+  const rotateSecret = useRotateOAuthApplicationSecret();
+  const revokeApp = useRevokeOAuthApplication();
+
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('all');
+  const [revealed, setRevealed] = useState<RevealedCredentials | null>(null);
+  const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
+
+  // Create / Edit modal state
+  const [editorMode, setEditorMode] = useState<'create' | 'edit' | null>(null);
+  const [editingApp, setEditingApp] = useState<OAuthApplicationSummary | null>(null);
+  const [formName, setFormName] = useState('');
+  const [formDescription, setFormDescription] = useState('');
+  const [formScopes, setFormScopes] = useState<Permission[]>([]);
+  const [formTtl, setFormTtl] = useState<string>(String(DEFAULT_TTL_MINUTES));
+  const [formError, setFormError] = useState<string | null>(null);
+
+  // Rotate secret modal state
+  const [rotatingApp, setRotatingApp] = useState<OAuthApplicationSummary | null>(null);
+  const [overlapMinutes, setOverlapMinutes] = useState<number>(15);
+  const [rotateError, setRotateError] = useState<string | null>(null);
+
+  // Revoke confirmation modal state
+  const [revokingApp, setRevokingApp] = useState<OAuthApplicationSummary | null>(null);
+  const [revokeError, setRevokeError] = useState<string | null>(null);
+
+  const nameInputRef = useRef<HTMLInputElement>(null);
+  const editorTitleId = useId();
+  const rotateTitleId = useId();
+  const revokeTitleId = useId();
+  const searchInputId = useId();
+
+  const { copiedKey, copy } = useCopyFeedback<'client-id' | 'client-secret' | 'curl'>({
+    resetMs: 1800,
+    allowExecCommandFallback: true,
+  });
+
+  const callerPermSet = useMemo(() => new Set<Permission>(callerPermissions), [callerPermissions]);
+
+  const delegablePermissions = useMemo(
+    () =>
+      permissions.filter(
+        (p) => !FORBIDDEN_OAUTH_SCOPES.has(p.permission) && callerPermSet.has(p.permission),
+      ),
+    [permissions, callerPermSet],
+  );
+
+  const groupedDelegablePermissions = useMemo(
+    () => groupPermissions(delegablePermissions),
+    [delegablePermissions],
+  );
+
+  const apps = useMemo(() => appsQuery.data ?? [], [appsQuery.data]);
+
+  const filteredApps = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return apps.filter((app) => {
+      if (statusFilter !== 'all' && app.status !== statusFilter) return false;
+      if (!q) return true;
+      return (
+        app.name.toLowerCase().includes(q) ||
+        app.client_id.toLowerCase().includes(q) ||
+        (app.description ?? '').toLowerCase().includes(q) ||
+        app.scopes.some((s) => s.toLowerCase().includes(q))
+      );
+    });
+  }, [apps, search, statusFilter]);
+
+  useEffect(() => {
+    if (editorMode) {
+      nameInputRef.current?.focus();
+    }
+  }, [editorMode]);
+
+  useEffect(() => {
+    if (!editorMode && !rotatingApp && !revokingApp) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (editorMode) {
+        setEditorMode(null);
+        setEditingApp(null);
+        setFormError(null);
+      } else if (rotatingApp) {
+        setRotatingApp(null);
+        setRotateError(null);
+      } else if (revokingApp) {
+        setRevokingApp(null);
+        setRevokeError(null);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [editorMode, rotatingApp, revokingApp]);
+
+  const openCreateModal = () => {
+    setEditorMode('create');
+    setEditingApp(null);
+    setFormName('');
+    setFormDescription('');
+    setFormScopes([]);
+    setFormTtl(String(DEFAULT_TTL_MINUTES));
+    setFormError(null);
+  };
+
+  const openEditModal = (app: OAuthApplicationSummary) => {
+    setEditorMode('edit');
+    setEditingApp(app);
+    setFormName(app.name);
+    setFormDescription(app.description ?? '');
+    setFormScopes([...app.scopes]);
+    setFormTtl(String(app.token_ttl_minutes));
+    setFormError(null);
+  };
+
+  const toggleScope = (perm: Permission) => {
+    setFormScopes((prev) =>
+      prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
+    );
+  };
+
+  const handleSubmitEditor = async (event: FormEvent) => {
+    event.preventDefault();
+    setFormError(null);
+    const trimmedName = formName.trim();
+    if (!trimmedName) {
+      setFormError('Application name is required.');
+      return;
+    }
+    if (trimmedName.length > 80) {
+      setFormError('Application name must be at most 80 characters.');
+      return;
+    }
+    if (formScopes.length === 0) {
+      setFormError('Select at least one permission scope.');
+      return;
+    }
+    const parsedTtl = Number.parseInt(formTtl, 10);
+    if (Number.isNaN(parsedTtl) || parsedTtl < MIN_TTL_MINUTES || parsedTtl > MAX_TTL_MINUTES) {
+      setFormError(`Token TTL must be between ${MIN_TTL_MINUTES} and ${MAX_TTL_MINUTES} minutes.`);
+      return;
+    }
+
+    try {
+      if (editorMode === 'create') {
+        const res = await createApp.mutateAsync({
+          name: trimmedName,
+          description: formDescription.trim(),
+          scopes: formScopes,
+          token_ttl_minutes: parsedTtl,
+        });
+        setRevealed({
+          mode: 'created',
+          name: res.application.name,
+          clientId: res.application.client_id,
+          clientSecret: res.client_secret,
+          tokenTtlMinutes: res.application.token_ttl_minutes,
+          previousSecretExpiresAt: null,
+        });
+        setFeedback({
+          kind: 'ok',
+          text: `Created OAuth2 application ${res.application.name}.`,
+        });
+      } else if (editorMode === 'edit' && editingApp) {
+        const updated = await updateApp.mutateAsync({
+          id: editingApp.id,
+          body: {
+            name: trimmedName,
+            description: formDescription.trim(),
+            scopes: formScopes,
+            token_ttl_minutes: parsedTtl,
+          },
+        });
+        setFeedback({
+          kind: 'ok',
+          text: `Updated OAuth2 application ${updated.name}.`,
+        });
+      }
+      setEditorMode(null);
+      setEditingApp(null);
+    } catch (err) {
+      setFormError(errorMessage(err, 'Could not save OAuth2 application.'));
+    }
+  };
+
+  const handleConfirmRotate = async (event: FormEvent) => {
+    event.preventDefault();
+    if (!rotatingApp) return;
+    setRotateError(null);
+    try {
+      const res = await rotateSecret.mutateAsync({
+        id: rotatingApp.id,
+        body: { overlap_minutes: overlapMinutes },
+      });
+      setRevealed({
+        mode: 'rotated',
+        name: res.application.name,
+        clientId: res.application.client_id,
+        clientSecret: res.client_secret,
+        tokenTtlMinutes: res.application.token_ttl_minutes,
+        previousSecretExpiresAt: res.previous_secret_expires_at ?? null,
+      });
+      setFeedback({
+        kind: 'ok',
+        text:
+          overlapMinutes > 0
+            ? `Rotated secret for ${res.application.name} with a ${overlapMinutes}-minute overlap window.`
+            : `Rotated secret for ${res.application.name}. Previous secret invalidated immediately.`,
+      });
+      setRotatingApp(null);
+    } catch (err) {
+      setRotateError(errorMessage(err, 'Could not rotate client secret.'));
+    }
+  };
+
+  const handleConfirmRevoke = async () => {
+    if (!revokingApp) return;
+    setRevokeError(null);
+    try {
+      const res = await revokeApp.mutateAsync(revokingApp.id);
+      if (revealed && revealed.clientId === res.client_id) {
+        setRevealed(null);
+      }
+      setFeedback({
+        kind: 'ok',
+        text: `Revoked OAuth2 application ${res.name}. All active tokens were invalidated.`,
+      });
+      setRevokingApp(null);
+    } catch (err) {
+      setRevokeError(errorMessage(err, 'Could not revoke OAuth2 application.'));
+    }
+  };
+
+  const curlCommand = revealed ? buildCurlCommand(revealed.clientId, revealed.clientSecret) : '';
+
+  return (
+    <div className="space-y-4">
+      <LiveStatusRegion message={feedback?.text ?? null} className="sr-only" />
+
+      {/* Toolbar */}
+      <section
+        aria-label="OAuth2 applications toolbar"
+        className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5 shadow-sm"
+      >
+        <div className="flex min-w-[260px] flex-1 flex-wrap items-center gap-2.5">
+          <div className="relative w-full sm:w-72">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <TextInput
+              id={searchInputId}
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Search application name or client ID…"
+              aria-label="Search application name or client ID"
+              className="w-full py-1.5 pr-3 pl-8 text-xs"
+            />
+          </div>
+          <Select
+            aria-label="Filter by status"
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as 'all' | 'active' | 'revoked')}
+            className="w-auto py-1.5 text-xs"
+          >
+            <option value="all">All statuses</option>
+            <option value="active">Active</option>
+            <option value="revoked">Revoked</option>
+          </Select>
+        </div>
+
+        <ActionButton type="button" size="sm" onClick={openCreateModal} className="shrink-0">
+          <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+            <Plus className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            <span>Create Application</span>
+          </span>
+        </ActionButton>
+      </section>
+
+      {/* One-Time Credential Reveal Banner */}
+      {revealed && (
+        <section
+          aria-label="One-time client secret reveal"
+          className="space-y-3.5 rounded-xl border border-emerald-200 bg-emerald-50/90 p-4 shadow-sm"
+        >
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-center gap-2 text-emerald-900">
+              <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+              <h2 className="text-xs font-semibold sm:text-sm">
+                {revealed.mode === 'created' ? 'Application created: ' : 'Secret rotated: '}
+                <span className="font-mono">{revealed.name}</span> · Copy client secret now, it will
+                not be shown again
+              </h2>
+            </div>
+            <button
+              type="button"
+              aria-label="Dismiss credential banner"
+              onClick={() => setRevealed(null)}
+              className="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+
+          {revealed.previousSecretExpiresAt && (
+            <p className="text-xs text-emerald-900">
+              Previous secret remains valid during the rotation overlap window until{' '}
+              <span className="font-mono font-medium">
+                {formatTimestamp(revealed.previousSecretExpiresAt)}
+              </span>
+              .
+            </p>
+          )}
+
+          <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500">Client ID</div>
+                <div className="truncate font-mono text-xs text-slate-900">{revealed.clientId}</div>
+              </div>
+              <OutlinedButton
+                type="button"
+                size="sm"
+                onClick={() => void copy(revealed.clientId, 'client-id')}
+                className="shrink-0"
+              >
+                {copiedKey === 'client-id' ? 'Copied' : 'Copy'}
+              </OutlinedButton>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
+              <div className="min-w-0">
+                <div className="text-[11px] font-medium text-slate-500">Client Secret</div>
+                <div className="truncate font-mono text-xs text-slate-900">
+                  {revealed.clientSecret}
+                </div>
+              </div>
+              <OutlinedButton
+                type="button"
+                size="sm"
+                onClick={() => void copy(revealed.clientSecret, 'client-secret')}
+                className="shrink-0"
+              >
+                {copiedKey === 'client-secret' ? 'Copied' : 'Copy'}
+              </OutlinedButton>
+            </div>
+          </div>
+
+          <div className="flex items-start justify-between gap-3 rounded-lg border border-emerald-200 bg-white px-3 py-2.5">
+            <div className="min-w-0 flex-1">
+              <div className="mb-1 text-[11px] font-medium text-slate-500">
+                Exchange for a {revealed.tokenTtlMinutes}-minute bearer token
+              </div>
+              <ScrollableRegion axis="x" ariaLabel="OAuth2 token exchange curl command">
+                <pre className="font-mono text-[11px] break-all whitespace-pre-wrap text-slate-800">
+                  {curlCommand}
+                </pre>
+              </ScrollableRegion>
+            </div>
+            <OutlinedButton
+              type="button"
+              size="sm"
+              onClick={() => void copy(curlCommand, 'curl')}
+              className="mt-1 shrink-0"
+            >
+              {copiedKey === 'curl' ? 'Copied' : 'Copy'}
+            </OutlinedButton>
+          </div>
+        </section>
+      )}
+
+      {/* Query states */}
+      {appsQuery.isLoading && (
+        <LoadingStatus as="p" className="text-xs text-slate-600">
+          Loading workspace OAuth2 applications…
+        </LoadingStatus>
+      )}
+      {appsQuery.error && (
+        <QueryErrorBanner
+          error={appsQuery.error}
+          title="Unable to load OAuth2 applications."
+          fallback="Could not retrieve workspace OAuth2 applications."
+          onRetry={() => void appsQuery.refetch()}
+          isRetrying={appsQuery.isFetching}
+        />
+      )}
+
+      {/* Inventory Table Card */}
+      {!appsQuery.isLoading && !appsQuery.error && (
+        <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
+          <div className="border-b border-slate-200 px-5 py-4">
+            <h2 className="text-sm font-semibold text-slate-900">Workspace OAuth2 Applications</h2>
+            <p className="mt-0.5 text-xs text-slate-500">
+              Independent machine principals that survive user offboarding · 15 min default token
+              TTL
+            </p>
+          </div>
+
+          {filteredApps.length === 0 ? (
+            <div className="p-6">
+              <EmptyState
+                icon={KeyRound}
+                title={
+                  apps.length === 0
+                    ? 'No OAuth2 applications yet'
+                    : 'No applications match your filters'
+                }
+                description={
+                  apps.length === 0
+                    ? 'Create a workspace-owned OAuth2 application for CI/CD runners, orchestrators, or service integrations.'
+                    : 'Try adjusting your search query or status filter.'
+                }
+              />
+            </div>
+          ) : (
+            <ScrollableRegion axis="x" ariaLabel="Workspace OAuth2 applications table">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+                    <th scope="col" className="py-3 pr-3 pl-5">
+                      Application
+                    </th>
+                    <th scope="col" className="px-3 py-3">
+                      Client ID
+                    </th>
+                    <th scope="col" className="px-3 py-3">
+                      Scopes
+                    </th>
+                    <th scope="col" className="px-3 py-3 whitespace-nowrap">
+                      Token TTL
+                    </th>
+                    <th scope="col" className="px-3 py-3 whitespace-nowrap">
+                      Last Used
+                    </th>
+                    <th scope="col" className="px-3 py-3">
+                      Status
+                    </th>
+                    <th scope="col" className="py-3 pr-5 pl-3 text-right">
+                      Actions
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200 text-xs">
+                  {filteredApps.map((app) => {
+                    const isRevoked = app.status === 'revoked';
+                    return (
+                      <tr key={app.id} className="transition-colors hover:bg-slate-50/70">
+                        <td className="py-3.5 pr-3 pl-5 whitespace-nowrap">
+                          <div className="font-semibold text-slate-900">{app.name}</div>
+                          {app.description && (
+                            <div
+                              title={app.description}
+                              className="max-w-[200px] truncate text-[11px] text-slate-500"
+                            >
+                              {app.description}
+                            </div>
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 font-mono whitespace-nowrap text-slate-700">
+                          {app.client_id}
+                        </td>
+                        <td className="max-w-[210px] px-3 py-3.5 text-slate-600">
+                          <span className="font-mono text-[11px]">{app.scopes.join(', ')}</span>
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap text-slate-700">
+                          {app.token_ttl_minutes} min
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap text-slate-600">
+                          {app.last_used_at ? (
+                            <span title={formatTimestamp(app.last_used_at)}>
+                              {formatRelativeTime(app.last_used_at)}
+                            </span>
+                          ) : (
+                            'Never'
+                          )}
+                        </td>
+                        <td className="px-3 py-3.5 whitespace-nowrap">
+                          {isRevoked ? (
+                            <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600">
+                              Revoked
+                            </span>
+                          ) : (
+                            <div className="flex flex-col items-start gap-1">
+                              <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-700">
+                                Active
+                              </span>
+                              {app.previous_secret_expires_at && (
+                                <span className="text-[10px] text-amber-700">
+                                  Overlap until {formatRelativeTime(app.previous_secret_expires_at)}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-3.5 pr-5 pl-3 text-right whitespace-nowrap">
+                          {isRevoked ? (
+                            <span className="text-xs font-medium text-slate-400">Revoked</span>
+                          ) : (
+                            <div className="inline-flex items-center gap-1.5">
+                              <OutlinedButton
+                                type="button"
+                                size="sm"
+                                onClick={() => openEditModal(app)}
+                                aria-label={formatRowActionLabel('Edit', app.name)}
+                              >
+                                Edit
+                              </OutlinedButton>
+                              <OutlinedButton
+                                type="button"
+                                size="sm"
+                                onClick={() => {
+                                  setRotatingApp(app);
+                                  setOverlapMinutes(15);
+                                  setRotateError(null);
+                                }}
+                                aria-label={formatRowActionLabel('Rotate secret', app.name)}
+                              >
+                                Rotate secret
+                              </OutlinedButton>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRevokingApp(app);
+                                  setRevokeError(null);
+                                }}
+                                aria-label={formatRowActionLabel('Revoke', app.name)}
+                                className="rounded-full border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50"
+                              >
+                                Revoke
+                              </button>
+                            </div>
+                          )}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+          )}
+        </section>
+      )}
+
+      {/* Create / Edit Modal */}
+      {editorMode && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={editorTitleId}
+            className="max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div>
+                <h3 id={editorTitleId} className="text-base font-semibold text-slate-900">
+                  {editorMode === 'create'
+                    ? 'Create OAuth2 Application'
+                    : `Edit ${editingApp?.name ?? 'Application'}`}
+                </h3>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  Machine principals are deny-by-default and cannot hold{' '}
+                  <code className="font-mono">users:manage</code> or{' '}
+                  <code className="font-mono">roles:manage</code>.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close application form"
+                onClick={() => {
+                  setEditorMode(null);
+                  setEditingApp(null);
+                  setFormError(null);
+                }}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleSubmitEditor(e)} className="mt-4 space-y-4">
+              {formError && <InlineErrorAlert error={formError} />}
+
+              <FormField label="Application name" id="oauth-app-name">
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    ref={nameInputRef}
+                    value={formName}
+                    onChange={(e) => setFormName(e.target.value)}
+                    placeholder="e.g. github-actions-deploy"
+                    maxLength={80}
+                    required
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                label="Description"
+                id="oauth-app-description"
+                hint="Optional note explaining which service or CI job uses this application."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    value={formDescription}
+                    onChange={(e) => setFormDescription(e.target.value)}
+                    placeholder="Automated deployment workflow"
+                    maxLength={240}
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                label="Access token TTL (minutes)"
+                id="oauth-app-ttl"
+                hint="Short-lived ML-DSA-65 bearer tokens minted by /oauth/token (5–60 minutes)."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="number"
+                    min={MIN_TTL_MINUTES}
+                    max={MAX_TTL_MINUTES}
+                    value={formTtl}
+                    onChange={(e) => setFormTtl(e.target.value)}
+                    className="w-32"
+                    required
+                  />
+                )}
+              </FormField>
+
+              <fieldset className="space-y-3 rounded-lg border border-slate-200 p-3">
+                <legend className="px-1 text-xs font-semibold text-slate-800">
+                  Permission scopes ({formScopes.length} selected)
+                </legend>
+                <div className="max-h-56 space-y-3 overflow-y-auto pr-1">
+                  {groupedDelegablePermissions.map(([groupName, groupPerms]) => (
+                    <div key={groupName} className="space-y-1.5">
+                      <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+                        {groupName}
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {groupPerms.map((info) => {
+                          const checkboxId = `oauth-scope-${info.permission.replace(/[^a-z0-9]/gi, '-')}`;
+                          return (
+                            <div
+                              key={info.permission}
+                              className="flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs hover:bg-slate-50"
+                            >
+                              <Checkbox
+                                id={checkboxId}
+                                checked={formScopes.includes(info.permission)}
+                                onChange={() => toggleScope(info.permission)}
+                              />
+                              <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer">
+                                <span className="block font-mono text-[11px] font-medium text-slate-900">
+                                  {info.permission}
+                                </span>
+                                <span className="block text-[11px] text-slate-500">
+                                  {info.description}
+                                </span>
+                              </label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </fieldset>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+                <OutlinedButton
+                  type="button"
+                  onClick={() => {
+                    setEditorMode(null);
+                    setEditingApp(null);
+                    setFormError(null);
+                  }}
+                >
+                  Cancel
+                </OutlinedButton>
+                <ActionButton
+                  type="submit"
+                  pending={createApp.isPending || updateApp.isPending}
+                  pendingAriaLabel={
+                    editorMode === 'create'
+                      ? 'Creating OAuth2 application…'
+                      : 'Saving OAuth2 application…'
+                  }
+                >
+                  {editorMode === 'create' ? 'Create Application' : 'Save Changes'}
+                </ActionButton>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Rotate Secret Modal */}
+      {rotatingApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={rotateTitleId}
+            className="w-full max-w-md rounded-xl border border-slate-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2">
+                <RefreshCw className="h-4 w-4 text-slate-700" aria-hidden="true" />
+                <h3 id={rotateTitleId} className="text-base font-semibold text-slate-900">
+                  Rotate client secret
+                </h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close rotate secret dialog"
+                onClick={() => setRotatingApp(null)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <form onSubmit={(e) => void handleConfirmRotate(e)} className="mt-4 space-y-4">
+              {rotateError && <InlineErrorAlert error={rotateError} />}
+
+              <p className="text-xs text-slate-600">
+                Generate a new client secret for{' '}
+                <span className="font-mono font-semibold text-slate-900">{rotatingApp.name}</span>.
+                Choose an overlap window for zero-downtime secret rollouts, or select{' '}
+                <span className="font-semibold">0 minutes</span> to invalidate the current secret
+                immediately.
+              </p>
+
+              <FormField label="Overlap window" id="oauth-rotate-overlap">
+                {(controlProps) => (
+                  <Select
+                    {...controlProps}
+                    value={String(overlapMinutes)}
+                    onChange={(e) => setOverlapMinutes(Number.parseInt(e.target.value, 10))}
+                  >
+                    {OVERLAP_PRESETS.map((mins) => (
+                      <option key={mins} value={String(mins)}>
+                        {mins === 0 ? '0 minutes (invalidate immediately)' : `${mins} minutes`}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+              </FormField>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+                <OutlinedButton type="button" onClick={() => setRotatingApp(null)}>
+                  Cancel
+                </OutlinedButton>
+                <ActionButton
+                  type="submit"
+                  pending={rotateSecret.isPending}
+                  pendingAriaLabel="Rotating client secret…"
+                >
+                  Rotate secret
+                </ActionButton>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Revoke Confirmation Modal */}
+      {revokingApp && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/50 p-4">
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby={revokeTitleId}
+            className="w-full max-w-md rounded-xl border border-rose-200 bg-white p-5 shadow-xl"
+          >
+            <div className="flex items-start justify-between gap-3 border-b border-slate-200 pb-3">
+              <div className="flex items-center gap-2 text-rose-800">
+                <ShieldExclamationPoint className="h-4 w-4 shrink-0" aria-hidden="true" />
+                <h3 id={revokeTitleId} className="text-base font-semibold">
+                  Revoke OAuth2 application
+                </h3>
+              </div>
+              <button
+                type="button"
+                aria-label="Close revoke dialog"
+                onClick={() => setRevokingApp(null)}
+                className="rounded p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800"
+              >
+                <X className="h-4 w-4" aria-hidden="true" />
+              </button>
+            </div>
+
+            <div className="mt-4 space-y-4">
+              {revokeError && <InlineErrorAlert error={revokeError} />}
+              <p className="text-xs text-slate-600">
+                Revoking{' '}
+                <span className="font-mono font-semibold text-slate-900">{revokingApp.name}</span> (
+                <span className="font-mono">{revokingApp.client_id}</span>) will immediately
+                invalidate its client credentials and revoke all active bearer tokens minted by this
+                application. This action cannot be undone.
+              </p>
+
+              <div className="flex items-center justify-end gap-2 border-t border-slate-200 pt-3">
+                <OutlinedButton type="button" onClick={() => setRevokingApp(null)}>
+                  Cancel
+                </OutlinedButton>
+                <ActionButton
+                  type="button"
+                  onClick={() => void handleConfirmRevoke()}
+                  pending={revokeApp.isPending}
+                  pendingAriaLabel="Revoking OAuth2 application…"
+                  className="bg-rose-700 text-white hover:bg-rose-800"
+                >
+                  Revoke application
+                </ActionButton>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
