@@ -34,6 +34,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
+import { DetailPopover } from '../components/DetailPopover';
 import {
   ActionButton,
   Checkbox,
@@ -1091,6 +1092,7 @@ export function PolicyColumnGrid({
                 const preservedControlTitle = isRowPreserved
                   ? `${tKey} is in Preserve destination mode. Saved column rules are read-only until you switch table mode.`
                   : undefined;
+                const badgePopoverResetKey = `${rowKey}:${rowCount}:${isRowPreserved ? 'p' : 'e'}:${fkInheritance?.status ?? 'none'}:${col?.action ?? 'denied'}`;
                 const forbiddenActions = col
                   ? getLowerEnvForbiddenActions(environment, col.classification)
                   : [];
@@ -1185,14 +1187,19 @@ export function PolicyColumnGrid({
                         >
                           {tKey}
                         </button>
-                        {isRowPreserved && (
-                          <span
-                            title={preservedControlTitle}
-                            className="inline-flex shrink-0 items-center gap-0.5 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900"
+                        {isRowPreserved && preservedControlTitle && (
+                          <DetailPopover
+                            heading="Preserve destination mode"
+                            content={preservedControlTitle}
+                            ariaLabel={`Preserved mode details for ${ariaLabelName}`}
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center gap-0.5 rounded-full border border-sky-600 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900 hover:bg-sky-200 cursor-pointer"
                           >
-                            <Lock className="h-2.5 w-2.5" aria-hidden="true" />
-                            Preserved
-                          </span>
+                            <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <span>Preserved</span>{' '}
+                            <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         )}
                         {!tableIncluded && (
                           <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
@@ -1217,35 +1224,49 @@ export function PolicyColumnGrid({
                           {name}
                         </span>
                         {keyRole?.isPrimaryKey && (
-                          <span
-                            title="Primary key column"
-                            className="inline-flex shrink-0 items-center rounded border border-indigo-200 bg-indigo-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-indigo-800"
+                          <DetailPopover
+                            heading="Primary key"
+                            content="Primary key column"
+                            ariaLabel={`Primary key details for ${ariaLabelName}`}
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-indigo-600 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-indigo-800 hover:bg-indigo-100 cursor-pointer"
                           >
-                            PK
-                          </span>
+                            PK <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         )}
                         {keyRole?.isVirtualFk ? (
-                          <span
-                            title={
+                          <DetailPopover
+                            heading="Virtual foreign key"
+                            content={
                               keyRole.virtualFkName
                                 ? `Virtual foreign key (${keyRole.virtualFkName})`
                                 : 'Virtual foreign key column'
                             }
-                            className="inline-flex shrink-0 items-center rounded border border-emerald-200 bg-emerald-50 px-1 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
+                            ariaLabel={`Virtual foreign key details for ${ariaLabelName}`}
+                            contentMonospace={Boolean(keyRole.virtualFkName)}
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-emerald-600 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800 hover:bg-emerald-100 cursor-pointer"
                           >
-                            Virtual FK
-                          </span>
+                            Virtual FK <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         ) : keyRole?.isPhysicalFk ? (
-                          <span
-                            title={
+                          <DetailPopover
+                            heading="Foreign key"
+                            content={
                               keyRole.physicalFkTarget
                                 ? `Foreign key referencing ${keyRole.physicalFkTarget}`
                                 : 'Foreign key column'
                             }
-                            className="inline-flex shrink-0 items-center rounded border border-slate-200 bg-slate-100 px-1 py-0.5 text-[10px] font-semibold leading-none text-slate-700"
+                            ariaLabel={`Foreign key details for ${ariaLabelName}`}
+                            contentMonospace={Boolean(keyRole.physicalFkTarget)}
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded border border-outline bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-slate-700 hover:bg-slate-200 cursor-pointer"
                           >
-                            FK
-                          </span>
+                            FK <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         ) : null}
                         {similarity && similarity.similarColumns.length > 0 ? (
                           <SimilarColumnsPopover
@@ -1264,50 +1285,68 @@ export function PolicyColumnGrid({
                       </div>
                       {isFkInherited && fkInheritance && (
                         <div className="min-w-0 flex items-center">
-                          <span
-                            data-testid={`fk-inherited-badge-${tKey}-${name}`}
-                            title={`Inherits ${formatColumnAction(fkInheritance.inherited_action)} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
-                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-800"
+                          <DetailPopover
+                            heading="FK inheritance"
+                            content={`Inherits ${formatColumnAction(fkInheritance.inherited_action)} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
+                            ariaLabel={`FK inheritance details for ${ariaLabelName}`}
+                            triggerTestId={`fk-inherited-badge-${tKey}-${name}`}
+                            contentMonospace
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-0 max-w-full items-center gap-1 truncate rounded-full border border-emerald-600 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-800 hover:bg-emerald-100 cursor-pointer"
                           >
                             <LinkHorizontal className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                             <span className="truncate">
                               Inherited from {fkInheritance.source_table_ref}.
                               {fkInheritance.source_column}
-                            </span>
-                          </span>
+                            </span>{' '}
+                            <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         </div>
                       )}
                       {isFkOverridden && fkInheritance && (
                         <div className="min-w-0 flex items-center">
-                          <span
-                            data-testid={`fk-overridden-badge-${tKey}-${name}`}
-                            title={`Custom override — breaks inheritance from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} (${formatColumnAction(fkInheritance.inherited_action)})`}
-                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-900"
+                          <DetailPopover
+                            heading="Custom override"
+                            content={`Custom override — breaks inheritance from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} (${formatColumnAction(fkInheritance.inherited_action)})`}
+                            ariaLabel={`Custom override details for ${ariaLabelName}`}
+                            triggerTestId={`fk-overridden-badge-${tKey}-${name}`}
+                            contentMonospace
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-0 max-w-full items-center gap-1 truncate rounded-full border border-amber-600 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-900 hover:bg-amber-100 cursor-pointer"
                           >
                             <SlidersHorizontal
                               className="h-2.5 w-2.5 shrink-0"
                               aria-hidden="true"
                             />
-                            <span className="truncate">Custom override</span>
-                          </span>
+                            <span className="truncate">Custom override</span>{' '}
+                            <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         </div>
                       )}
                       {isFkConflict && fkInheritance && (
                         <div className="min-w-0 flex items-center">
-                          <span
-                            data-testid={`fk-conflict-badge-${tKey}-${name}`}
-                            title={
+                          <DetailPopover
+                            heading="FK conflict"
+                            content={
                               fkInheritance.conflict_reason ??
                               `Conflicts with inherited rule from ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`
                             }
-                            className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-800"
+                            ariaLabel={`FK conflict details for ${ariaLabelName}`}
+                            triggerTestId={`fk-conflict-badge-${tKey}-${name}`}
+                            contentMonospace
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-0 max-w-full items-center gap-1 truncate rounded-full border border-rose-600 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-800 hover:bg-rose-100 cursor-pointer"
                           >
                             <TriangleExclamationPoint
                               className="h-2.5 w-2.5 shrink-0"
                               aria-hidden="true"
                             />
-                            <span className="truncate">FK conflict</span>
-                          </span>
+                            <span className="truncate">FK conflict</span>{' '}
+                            <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         </div>
                       )}
                     </div>
@@ -1421,9 +1460,14 @@ export function PolicyColumnGrid({
                       {col ? (
                         isFkInherited && fkInheritance ? (
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <span
-                              title={`${formatColumnAction(fkInheritance.inherited_action)} — synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
-                              className="inline-flex min-w-0 items-center gap-1 truncate rounded-md border border-emerald-200 bg-emerald-50/80 px-2 py-1 text-xs font-medium text-emerald-900"
+                            <DetailPopover
+                              heading="Inherited action"
+                              content={`${formatColumnAction(fkInheritance.inherited_action)} — synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
+                              ariaLabel={`Inherited action details for ${ariaLabelName}`}
+                              contentMonospace
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex min-h-6 min-w-0 max-w-full items-center gap-1 truncate rounded-md border border-emerald-600 bg-emerald-50/80 px-2 py-1 text-xs font-medium text-emerald-900 hover:bg-emerald-100 cursor-pointer"
                             >
                               <LinkHorizontal
                                 className="h-3 w-3 shrink-0 text-emerald-700"
@@ -1431,8 +1475,11 @@ export function PolicyColumnGrid({
                               />
                               <span className="truncate">
                                 {formatColumnAction(fkInheritance.inherited_action)}
+                              </span>{' '}
+                              <span className="sr-only">
+                                inherited action details for {ariaLabelName}
                               </span>
-                            </span>
+                            </DetailPopover>
                             {rowEditable && onOverrideFkInheritance && (
                               <button
                                 ref={fkFocusHandoff.register(fkOverrideTargetKey(rowKey))}
@@ -1502,13 +1549,17 @@ export function PolicyColumnGrid({
                             </div>
                             {col.action === 'categorical' &&
                               col.transform_params?.differential_privacy === true && (
-                                <span
-                                  data-testid={`categorical-dp-badge-${tKey}-${name}`}
-                                  title={`Differential privacy enabled (ε=${col.transform_params.dp_epsilon ?? 1.0}, min count=${col.transform_params.dp_min_category_count ?? 15})`}
-                                  className="inline-flex shrink-0 items-center rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800"
+                                <DetailPopover
+                                  heading="Differential privacy"
+                                  content={`Differential privacy enabled (ε=${col.transform_params.dp_epsilon ?? 1.0}, min count=${col.transform_params.dp_min_category_count ?? 15})`}
+                                  ariaLabel={`Differential privacy details for ${ariaLabelName}`}
+                                  triggerTestId={`categorical-dp-badge-${tKey}-${name}`}
+                                  scrollContainerRef={scrollContainerRef}
+                                  resetKey={badgePopoverResetKey}
+                                  triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded-full border border-emerald-600 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold leading-none text-emerald-800 hover:bg-emerald-100 cursor-pointer"
                                 >
-                                  DP
-                                </span>
+                                  DP <span className="sr-only">details for {ariaLabelName}</span>
+                                </DetailPopover>
                               )}
                             {rowEditable && isFkOverridden && onRevertFkInheritance && (
                               <button
@@ -1599,16 +1650,26 @@ export function PolicyColumnGrid({
                     {keyNameColumn && (
                       <div role="cell" aria-colindex={keyNameColIndex} className="pr-2 min-w-0">
                         {isFkInherited && fkInheritance ? (
-                          <span
-                            title={
+                          <DetailPopover
+                            heading="Inherited key"
+                            content={
                               fkInheritance.inherited_key_name
                                 ? `Inherited key: ${fkInheritance.inherited_key_name}`
                                 : 'Synced from parent PK'
                             }
-                            className="inline-block max-w-full truncate font-mono text-xs text-emerald-800"
+                            ariaLabel={`Inherited key details for ${ariaLabelName}`}
+                            contentMonospace={Boolean(fkInheritance.inherited_key_name)}
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-6 max-w-full items-center truncate rounded px-1 font-mono text-xs text-emerald-800 hover:bg-emerald-50 cursor-pointer"
                           >
-                            {fkInheritance.inherited_key_name ?? '—'}
-                          </span>
+                            <span className="truncate">
+                              {fkInheritance.inherited_key_name ?? '—'}
+                            </span>{' '}
+                            <span className="sr-only">
+                              inherited key details for {ariaLabelName}
+                            </span>
+                          </DetailPopover>
                         ) : col && actionSupportsKeyName(col.action, col.transform_params) ? (
                           !keyNameColumn.canReadKeys || (!keysLoading && Boolean(keysError)) ? (
                             <TextInput
@@ -1678,12 +1739,18 @@ export function PolicyColumnGrid({
                     <div role="cell" aria-colindex={parametersColIndex} className="pr-2 min-w-0">
                       {col ? (
                         isFkInherited && fkInheritance ? (
-                          <span
-                            title={`Parameters synced from ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
-                            className="inline-flex max-w-full items-center truncate rounded-md border border-emerald-200/80 bg-emerald-50/60 px-2 py-0.5 text-[11px] font-medium text-emerald-800"
+                          <DetailPopover
+                            heading="Synced parameters"
+                            content={`Parameters synced from ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
+                            ariaLabel={`Synced parameters details for ${ariaLabelName}`}
+                            contentMonospace
+                            scrollContainerRef={scrollContainerRef}
+                            resetKey={badgePopoverResetKey}
+                            triggerClassName="inline-flex min-h-6 min-w-0 max-w-full items-center truncate rounded-md border border-emerald-600 bg-emerald-50/60 px-2 py-0.5 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 cursor-pointer"
                           >
-                            <span className="truncate">Synced from parent PK</span>
-                          </span>
+                            <span className="truncate">Synced from parent PK</span>{' '}
+                            <span className="sr-only">details for {ariaLabelName}</span>
+                          </DetailPopover>
                         ) : (
                           (() => {
                             const paramsSummary = summarizeColumnParams(col, presetsById);

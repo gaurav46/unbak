@@ -461,4 +461,133 @@ test.describe('multi-device responsiveness (iPhone, iPad, Mac, Apple TV / 4K)', 
       `Copy curl button right (${copyCurlBox!.x + copyCurlBox!.width}) overflows parent right (${parentBox!.x + parentBox!.width})`,
     ).toBeLessThanOrEqual(parentBox!.x + parentBox!.width + 1);
   });
+
+  test('320x800 and 1280x800 reflow on /usage: filter controls stay readable, unclipped, and >= 24x24px', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 320, height: 800 });
+    await page.goto('/');
+
+    await page.getByLabel('Username').fill('casey.admin');
+    await page.getByLabel('Password').fill(PASSWORD);
+    await page.getByRole('button', { name: /^sign in$/i }).click();
+    await expect(page.getByRole('region', { name: /signed-in user/i })).toContainText(
+      'casey.admin',
+    );
+
+    await navigateToPrimaryScreen(page, /data usage/i, true);
+    await expect(page.getByRole('heading', { name: 'Data Usage', level: 1 })).toBeVisible();
+    await page.waitForLoadState('networkidle');
+
+    const filtersSection = page.locator('section[aria-label="Usage filters"]');
+    const dateRangeGroup = filtersSection.getByRole('group', { name: 'Date range' });
+    const searchInput = filtersSection.getByTestId('usage-search-input');
+    const pipelineFilter = filtersSection.getByTestId('usage-pipeline-filter');
+    const breakdownGroup = filtersSection.getByRole('group', { name: 'Breakdown grouping' });
+    const byPipelineBtn = filtersSection.getByTestId('usage-view-pipeline');
+    const byTableBtn = filtersSection.getByTestId('usage-view-table');
+
+    const assertFilterGeometry = async (viewportLabel: string, viewportWidth: number) => {
+      await assertNoHorizontalOverflow(page, `${viewportLabel} /usage`);
+
+      const [
+        sectionBox,
+        dateRangeBox,
+        searchBox,
+        pipelineBox,
+        breakdownBox,
+        byPipelineBox,
+        byTableBox,
+      ] = await Promise.all([
+        filtersSection.boundingBox(),
+        dateRangeGroup.boundingBox(),
+        searchInput.boundingBox(),
+        pipelineFilter.boundingBox(),
+        breakdownGroup.boundingBox(),
+        byPipelineBtn.boundingBox(),
+        byTableBtn.boundingBox(),
+      ]);
+
+      expect(sectionBox, `${viewportLabel}: Usage filters section box`).not.toBeNull();
+      expect(dateRangeBox, `${viewportLabel}: Date range group box`).not.toBeNull();
+      expect(searchBox, `${viewportLabel}: Search input box`).not.toBeNull();
+      expect(pipelineBox, `${viewportLabel}: Pipeline filter box`).not.toBeNull();
+      expect(breakdownBox, `${viewportLabel}: Breakdown grouping box`).not.toBeNull();
+      expect(byPipelineBox, `${viewportLabel}: By pipeline button box`).not.toBeNull();
+      expect(byTableBox, `${viewportLabel}: By table button box`).not.toBeNull();
+
+      // Verify all controls remain contained inside the Usage filters section and viewport.
+      for (const [label, box] of [
+        ['usage-search-input', searchBox!],
+        ['usage-pipeline-filter', pipelineBox!],
+        ['Breakdown grouping', breakdownBox!],
+        ['usage-view-pipeline', byPipelineBox!],
+        ['usage-view-table', byTableBox!],
+      ] as const) {
+        expect(
+          box.x,
+          `${viewportLabel}: ${label} left (${box.x}) overflows section left (${sectionBox!.x})`,
+        ).toBeGreaterThanOrEqual(sectionBox!.x - 1);
+        expect(
+          box.x,
+          `${viewportLabel}: ${label} left (${box.x}) overflows viewport left (0)`,
+        ).toBeGreaterThanOrEqual(0);
+        expect(
+          box.x + box.width,
+          `${viewportLabel}: ${label} right (${box.x + box.width}) overflows section right (${sectionBox!.x + sectionBox!.width})`,
+        ).toBeLessThanOrEqual(sectionBox!.x + sectionBox!.width + 1);
+        expect(
+          box.x + box.width,
+          `${viewportLabel}: ${label} right (${box.x + box.width}) overflows viewport (${viewportWidth})`,
+        ).toBeLessThanOrEqual(viewportWidth + 1);
+      }
+
+      // WCAG 2.2 SC 2.5.8 Target Size (Minimum): >= 24x24 CSS pixels.
+      expect(pipelineBox!.width, `${viewportLabel}: pipeline filter width`).toBeGreaterThanOrEqual(
+        24,
+      );
+      expect(
+        pipelineBox!.height,
+        `${viewportLabel}: pipeline filter height`,
+      ).toBeGreaterThanOrEqual(24);
+      expect(searchBox!.height, `${viewportLabel}: search input height`).toBeGreaterThanOrEqual(24);
+
+      // Search input must retain readable inner text width (excluding horizontal padding/border).
+      const searchInnerWidth = await searchInput.evaluate((el) => {
+        const style = getComputedStyle(el);
+        return (
+          el.clientWidth -
+          Number.parseFloat(style.paddingLeft) -
+          Number.parseFloat(style.paddingRight)
+        );
+      });
+      expect(
+        searchInnerWidth,
+        `${viewportLabel}: search input inner text width (${searchInnerWidth}px) should remain readable`,
+      ).toBeGreaterThanOrEqual(120);
+
+      return { sectionBox: sectionBox!, dateRangeBox: dateRangeBox!, searchBox: searchBox! };
+    };
+
+    // 320x800 (WCAG 2.2 SC 1.4.10 Reflow): filter controls wrap below Date range onto full-width row.
+    const mobileEmpty = await assertFilterGeometry('320x800 (empty search)', 320);
+    expect(
+      mobileEmpty.searchBox.y,
+      '320x800: search input should wrap onto a row below the Date range group',
+    ).toBeGreaterThanOrEqual(mobileEmpty.dateRangeBox.y + mobileEmpty.dateRangeBox.height - 1);
+
+    // Also verify readable search width when text is entered and the side-by-side clear button renders.
+    await searchInput.fill('claims');
+    await expect(filtersSection.getByRole('button', { name: 'Clear search filter' })).toBeVisible();
+    await assertFilterGeometry('320x800 (active search)', 320);
+
+    // 1280x800 (desktop): filter controls stay contained and align on the desktop toolbar row.
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.waitForLoadState('networkidle');
+    const desktopMetrics = await assertFilterGeometry('1280x800 (desktop)', 1280);
+    expect(
+      Math.abs(desktopMetrics.searchBox.y - desktopMetrics.dateRangeBox.y),
+      '1280x800: search input should align with Date range on the desktop toolbar row',
+    ).toBeLessThanOrEqual(12);
+  });
 });

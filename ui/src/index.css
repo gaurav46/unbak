@@ -359,6 +359,50 @@
   background-size: 20px 20px;
 }
 
+/* Static hatched pattern for active/running timeline bars (WCAG 2.2 SC 2.2.2). */
+.timeline-bar-running {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    transparent,
+    transparent 6px,
+    rgba(255, 255, 255, 0.2) 6px,
+    rgba(255, 255, 255, 0.2) 12px
+  );
+}
+
+/* Optional finite entrance pulse lasting 3 seconds (<= 5s, WCAG 2.2 Technique G11). */
+@keyframes status-entrance-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+.status-entrance-pulse {
+  animation: status-entrance-pulse 1.5s ease-in-out 2;
+}
+
+/*
+ * Global reduced-motion guard (WCAG 2.2 Technique C39).
+ * Stops Tailwind animate-ping, animate-pulse, animate-spin, animate-bounce,
+ * status-entrance-pulse, and all other CSS animations while shortening transitions.
+ */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    transition-delay: 0s !important;
+    scroll-behavior: auto !important;
+  }
+}
+
 /* 10-foot and 4K display ergonomics (Apple TV, large studio displays). */
 @media (min-width: 1920px) {
   :focus-visible {
