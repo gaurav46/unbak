@@ -1,13 +1,14 @@
 //! Deterministic parent-child policy inheritance resolution, override patch computation,
 //! conflict reporting, and per-column origin classification.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::models::{
     ClassificationLabel, ColumnAction, PolicyColumnOrigin, PolicyColumnOriginKind,
     PolicyColumnOverride, PolicyColumnRule, PolicyDefinition, PolicyEnvironment,
     PolicyInheritanceConflict, PolicyInheritanceConflictKind, PolicyOverridePatch,
-    PolicyRowOverride, PolicySubsettingOverride, PolicyTableOverride, PolicyTableRule, TableMode,
+    PolicyRowOverride, PolicyRowRule, PolicySubsettingOverride, PolicyTableOverride,
+    PolicyTableRule, TableMode,
 };
 
 type TableKey = (String, String);
@@ -224,9 +225,10 @@ pub fn compute_override_patch_lenient(
                 }
 
                 if c_table.rows != p_table.rows {
+                    let parent_row_set: HashSet<&PolicyRowRule> = p_table.rows.iter().collect();
                     let mut cleaned_rows = Vec::with_capacity(c_table.rows.len());
                     for row_rule in &c_table.rows {
-                        if p_table.rows.contains(row_rule) {
+                        if parent_row_set.contains(row_rule) {
                             cleaned_rows.push(row_rule.clone());
                             continue;
                         }
@@ -259,32 +261,44 @@ pub fn compute_override_patch_lenient(
                         }
                     }
                     // Also reject dropping or altering any parent row rule that governs a locked column.
-                    for p_row in &p_table.rows {
-                        let parent_locked_keys: Vec<String> = p_row
-                            .column_overrides
-                            .keys()
-                            .filter(|col_name| {
-                                locked_col_names.contains(&col_name.to_ascii_lowercase())
-                            })
-                            .cloned()
-                            .collect();
-                        if !parent_locked_keys.is_empty() && !c_table.rows.contains(p_row) {
-                            for col_name in parent_locked_keys {
-                                conflicts.push(PolicyInheritanceConflict {
-                                    kind: PolicyInheritanceConflictKind::LockedByParent,
-                                    schema_name: Some(p_table.schema_name.clone()),
-                                    table_name: Some(p_table.table_name.clone()),
-                                    column: Some(col_name.clone()),
-                                    message: format!(
-                                        "Cannot modify or remove parent row rule affecting locked column {}.{}.{}.",
-                                        p_table.schema_name, p_table.table_name, col_name
-                                    ),
-                                });
-                            }
-                            if !cleaned_rows.contains(p_row) {
-                                cleaned_rows.push(p_row.clone());
+                    if !locked_col_names.is_empty() {
+                        let mut child_row_set: Option<HashSet<&PolicyRowRule>> = None;
+                        let mut restored_rows: Vec<&PolicyRowRule> = Vec::new();
+                        let mut cleaned_row_set: Option<HashSet<&PolicyRowRule>> = None;
+                        for p_row in &p_table.rows {
+                            let parent_locked_keys: Vec<String> = p_row
+                                .column_overrides
+                                .keys()
+                                .filter(|col_name| {
+                                    locked_col_names.contains(&col_name.to_ascii_lowercase())
+                                })
+                                .cloned()
+                                .collect();
+                            if !parent_locked_keys.is_empty()
+                                && !child_row_set
+                                    .get_or_insert_with(|| c_table.rows.iter().collect())
+                                    .contains(p_row)
+                            {
+                                for col_name in parent_locked_keys {
+                                    conflicts.push(PolicyInheritanceConflict {
+                                        kind: PolicyInheritanceConflictKind::LockedByParent,
+                                        schema_name: Some(p_table.schema_name.clone()),
+                                        table_name: Some(p_table.table_name.clone()),
+                                        column: Some(col_name.clone()),
+                                        message: format!(
+                                            "Cannot modify or remove parent row rule affecting locked column {}.{}.{}.",
+                                            p_table.schema_name, p_table.table_name, col_name
+                                        ),
+                                    });
+                                }
+                                let seen = cleaned_row_set
+                                    .get_or_insert_with(|| cleaned_rows.iter().collect());
+                                if seen.insert(p_row) {
+                                    restored_rows.push(p_row);
+                                }
                             }
                         }
+                        cleaned_rows.extend(restored_rows.into_iter().cloned());
                     }
                     if cleaned_rows != p_table.rows {
                         row_overrides.push(PolicyRowOverride {
@@ -427,11 +441,18 @@ pub fn resolve_child_definition(
         .iter()
         .map(|t| (table_key(&t.schema_name, &t.table_name), t))
         .collect();
-    let col_override_map: BTreeMap<ColumnKey, &PolicyColumnOverride> = patch
-        .column_overrides
-        .iter()
-        .map(|c| (column_key(&c.schema_name, &c.table_name, &c.column), c))
-        .collect();
+    let mut col_override_map: BTreeMap<ColumnKey, &PolicyColumnOverride> = BTreeMap::new();
+    let mut col_overrides_by_table: HashMap<TableKey, Vec<(ColumnKey, &PolicyColumnOverride)>> =
+        HashMap::new();
+    for c in &patch.column_overrides {
+        let schema_lc = c.schema_name.to_ascii_lowercase();
+        let table_lc = c.table_name.to_ascii_lowercase();
+        let col_lc = c.column.to_ascii_lowercase();
+        let tk = (schema_lc.clone(), table_lc.clone());
+        let ck = (schema_lc, table_lc, col_lc);
+        col_override_map.insert(ck.clone(), c);
+        col_overrides_by_table.entry(tk).or_default().push((ck, c));
+    }
     let row_override_map: BTreeMap<TableKey, &PolicyRowOverride> = patch
         .row_overrides
         .iter()
@@ -596,26 +617,25 @@ pub fn resolve_child_definition(
         }
 
         // Append child-only columns on this parent table in deterministic order.
-        for c_ov in &patch.column_overrides {
-            let ck = column_key(&c_ov.schema_name, &c_ov.table_name, &c_ov.column);
-            if table_key(&c_ov.schema_name, &c_ov.table_name) == tk
-                && !target_parent_col_keys.contains(&ck)
-            {
-                if prev_parent_cols.contains_key(&ck) {
-                    conflicts.push(PolicyInheritanceConflict {
-                        kind: PolicyInheritanceConflictKind::ParentRemovedColumn,
-                        schema_name: Some(c_ov.schema_name.clone()),
-                        table_name: Some(c_ov.table_name.clone()),
-                        column: Some(c_ov.column.clone()),
-                        message: format!(
-                            "Parent removed column {}.{}.{}; child override was dropped.",
-                            c_ov.schema_name, c_ov.table_name, c_ov.column
-                        ),
-                    });
-                } else if let Some(ref child_rule) = c_ov.rule {
-                    kept_column_overrides.push(c_ov.clone());
-                    kept_overrides += 1;
-                    merged_columns.push(strip_parent_lock(child_rule.clone()));
+        if let Some(table_col_overrides) = col_overrides_by_table.get(&tk) {
+            for (ck, c_ov) in table_col_overrides {
+                if !target_parent_col_keys.contains(ck) {
+                    if prev_parent_cols.contains_key(ck) {
+                        conflicts.push(PolicyInheritanceConflict {
+                            kind: PolicyInheritanceConflictKind::ParentRemovedColumn,
+                            schema_name: Some(c_ov.schema_name.clone()),
+                            table_name: Some(c_ov.table_name.clone()),
+                            column: Some(c_ov.column.clone()),
+                            message: format!(
+                                "Parent removed column {}.{}.{}; child override was dropped.",
+                                c_ov.schema_name, c_ov.table_name, c_ov.column
+                            ),
+                        });
+                    } else if let Some(ref child_rule) = c_ov.rule {
+                        kept_column_overrides.push((*c_ov).clone());
+                        kept_overrides += 1;
+                        merged_columns.push(strip_parent_lock(child_rule.clone()));
+                    }
                 }
             }
         }
@@ -634,9 +654,10 @@ pub fn resolve_child_definition(
                 kept_row_overrides.push(r_ov.clone());
                 kept_overrides += 1;
             } else {
+                let parent_row_set: HashSet<&PolicyRowRule> = p_table.rows.iter().collect();
                 let mut cleaned_rows = Vec::with_capacity(r_ov.rows.len());
                 for row_rule in &r_ov.rows {
-                    if p_table.rows.contains(row_rule) {
+                    if parent_row_set.contains(row_rule) {
                         cleaned_rows.push(row_rule.clone());
                         continue;
                     }
@@ -668,6 +689,9 @@ pub fn resolve_child_definition(
                         cleaned_rows.push(cleaned_rule);
                     }
                 }
+                let mut override_row_set: Option<HashSet<&PolicyRowRule>> = None;
+                let mut restored_rows: Vec<&PolicyRowRule> = Vec::new();
+                let mut cleaned_row_set: Option<HashSet<&PolicyRowRule>> = None;
                 for p_row in &p_table.rows {
                     let parent_locked_keys: Vec<String> = p_row
                         .column_overrides
@@ -677,7 +701,11 @@ pub fn resolve_child_definition(
                         })
                         .cloned()
                         .collect();
-                    if !parent_locked_keys.is_empty() && !r_ov.rows.contains(p_row) {
+                    if !parent_locked_keys.is_empty()
+                        && !override_row_set
+                            .get_or_insert_with(|| r_ov.rows.iter().collect())
+                            .contains(p_row)
+                    {
                         for col_name in parent_locked_keys {
                             conflicts.push(PolicyInheritanceConflict {
                                 kind: PolicyInheritanceConflictKind::LockedByParent,
@@ -690,11 +718,14 @@ pub fn resolve_child_definition(
                                 ),
                             });
                         }
-                        if !cleaned_rows.contains(p_row) {
-                            cleaned_rows.push(p_row.clone());
+                        let seen =
+                            cleaned_row_set.get_or_insert_with(|| cleaned_rows.iter().collect());
+                        if seen.insert(p_row) {
+                            restored_rows.push(p_row);
                         }
                     }
                 }
+                cleaned_rows.extend(restored_rows.into_iter().cloned());
                 if cleaned_rows != p_table.rows {
                     merged_table.rows = cleaned_rows.clone();
                     kept_row_overrides.push(PolicyRowOverride {
@@ -734,18 +765,21 @@ pub fn resolve_child_definition(
         if t_ov.excluded {
             continue;
         }
-        let child_cols: Vec<PolicyColumnRule> = patch
-            .column_overrides
-            .iter()
-            .filter(|c| table_key(&c.schema_name, &c.table_name) == tk)
-            .filter_map(|c| {
-                c.rule.as_ref().map(|r| {
-                    kept_column_overrides.push(c.clone());
-                    kept_overrides += 1;
-                    strip_parent_lock(r.clone())
-                })
+        let child_cols: Vec<PolicyColumnRule> = col_overrides_by_table
+            .get(&tk)
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter_map(|(_, c)| {
+                        c.rule.as_ref().map(|r| {
+                            kept_column_overrides.push((*c).clone());
+                            kept_overrides += 1;
+                            strip_parent_lock(r.clone())
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         let child_rows = row_override_map
             .get(&tk)
             .map(|r| {
@@ -1151,5 +1185,246 @@ mod tests {
                 .all(|c| c.kind == PolicyInheritanceConflictKind::LockedByParent)
         );
         assert!(merged.cleaned_patch.table_overrides.is_empty());
+    }
+
+    #[test]
+    fn resolve_child_handles_mixed_case_keys_child_only_columns_and_parent_removed_conflicts() {
+        let prev_parent = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "Public".to_owned(),
+                table_name: "Customers".to_owned(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    col("Customer_ID", ColumnAction::Keep, false),
+                    col("Legacy_Note", ColumnAction::Redact, false),
+                    col("Deprecated_Code", ColumnAction::Redact, false),
+                ],
+                rows: vec![],
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+
+        // Target parent removes Legacy_Note and Deprecated_Code.
+        let target_parent = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "PUBLIC".to_owned(),
+                table_name: "CUSTOMERS".to_owned(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![col("customer_id", ColumnAction::Keep, false)],
+                rows: vec![],
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+
+        // Patch uses mixed-case identifiers, includes two child-only columns on the parent table,
+        // two overrides for columns removed by parent, and a child-only table with ordered columns.
+        let patch = PolicyOverridePatch {
+            table_overrides: vec![PolicyTableOverride {
+                schema_name: "Analytics".to_owned(),
+                table_name: "Extra_Metrics".to_owned(),
+                excluded: false,
+                mode: Some(TableMode::DeIdentify),
+                incremental: Some(None),
+                entity_type: Some(None),
+                entity_key_column: Some(None),
+            }],
+            column_overrides: vec![
+                PolicyColumnOverride {
+                    schema_name: "public".to_owned(),
+                    table_name: "customers".to_owned(),
+                    column: "LEGACY_NOTE".to_owned(),
+                    rule: Some(col("LEGACY_NOTE", ColumnAction::Fake, false)),
+                },
+                PolicyColumnOverride {
+                    schema_name: "pUbLiC".to_owned(),
+                    table_name: "CuStOmErS".to_owned(),
+                    column: "zeta_extra".to_owned(),
+                    rule: Some(col("zeta_extra", ColumnAction::Tokenize, true)),
+                },
+                PolicyColumnOverride {
+                    schema_name: "ANALYTICS".to_owned(),
+                    table_name: "extra_metrics".to_owned(),
+                    column: "metric_b".to_owned(),
+                    rule: Some(col("metric_b", ColumnAction::Keep, true)),
+                },
+                PolicyColumnOverride {
+                    schema_name: "Public".to_owned(),
+                    table_name: "Customers".to_owned(),
+                    column: "alpha_extra".to_owned(),
+                    rule: Some(col("alpha_extra", ColumnAction::Fake, false)),
+                },
+                PolicyColumnOverride {
+                    schema_name: "public".to_owned(),
+                    table_name: "CUSTOMERS".to_owned(),
+                    column: "deprecated_code".to_owned(),
+                    rule: Some(col("deprecated_code", ColumnAction::Null, false)),
+                },
+                PolicyColumnOverride {
+                    schema_name: "analytics".to_owned(),
+                    table_name: "EXTRA_METRICS".to_owned(),
+                    column: "metric_a".to_owned(),
+                    rule: Some(col("metric_a", ColumnAction::Redact, false)),
+                },
+            ],
+            row_overrides: vec![],
+            subsetting_override: None,
+            virtual_foreign_keys_override: None,
+        };
+
+        let merged = resolve_child_definition(
+            &target_parent,
+            &patch,
+            Some(&prev_parent),
+            PolicyEnvironment::LowerEnv,
+        );
+
+        assert_eq!(merged.definition.tables.len(), 2);
+
+        // Parent table preserves child-only columns in exact patch slice order (zeta_extra before alpha_extra)
+        // and strips locked_for_children.
+        let parent_cols: Vec<&str> = merged.definition.tables[0]
+            .columns
+            .iter()
+            .map(|c| c.column.as_str())
+            .collect();
+        assert_eq!(
+            parent_cols,
+            vec!["customer_id", "zeta_extra", "alpha_extra"]
+        );
+        assert!(!merged.definition.tables[0].columns[1].locked_for_children);
+
+        // Child-only table preserves columns in exact patch slice order (metric_b before metric_a)
+        // and strips locked_for_children.
+        let child_table_cols: Vec<&str> = merged.definition.tables[1]
+            .columns
+            .iter()
+            .map(|c| c.column.as_str())
+            .collect();
+        assert_eq!(child_table_cols, vec!["metric_b", "metric_a"]);
+        assert!(!merged.definition.tables[1].columns[0].locked_for_children);
+
+        // Parent-removed column conflicts emitted in exact patch slice order with exact messages.
+        assert_eq!(merged.conflicts.len(), 2);
+        assert_eq!(
+            merged.conflicts[0].kind,
+            PolicyInheritanceConflictKind::ParentRemovedColumn
+        );
+        assert_eq!(merged.conflicts[0].column.as_deref(), Some("LEGACY_NOTE"));
+        assert_eq!(
+            merged.conflicts[0].message,
+            "Parent removed column public.customers.LEGACY_NOTE; child override was dropped."
+        );
+        assert_eq!(
+            merged.conflicts[1].kind,
+            PolicyInheritanceConflictKind::ParentRemovedColumn
+        );
+        assert_eq!(
+            merged.conflicts[1].column.as_deref(),
+            Some("deprecated_code")
+        );
+        assert_eq!(
+            merged.conflicts[1].message,
+            "Parent removed column public.CUSTOMERS.deprecated_code; child override was dropped."
+        );
+
+        // 1 child-only table + 2 parent child-only columns + 2 child-only table columns = 5 kept overrides.
+        assert_eq!(merged.kept_overrides, 5);
+        assert_eq!(merged.cleaned_patch.column_overrides.len(), 4);
+    }
+
+    #[test]
+    fn locked_row_rule_restoration_preserves_order_and_deduplicates_repeated_parent_rules() {
+        use crate::models::{PolicyRowRule, RowColumnOverride};
+
+        let make_rule = |when: &str, col_name: &str, action: ColumnAction| {
+            let mut column_overrides = BTreeMap::new();
+            column_overrides.insert(col_name.to_owned(), RowColumnOverride::Action(action));
+            PolicyRowRule {
+                exclude_when: None,
+                when: Some(when.to_owned()),
+                column_overrides,
+            }
+        };
+
+        let parent_locked_first = make_rule("tier == 'vip'", "SSN", ColumnAction::Redact);
+        let parent_locked_second = make_rule("tier == 'gold'", "ssn", ColumnAction::Null);
+        let shared_unlocked = make_rule("region == 'us'", "email", ColumnAction::Fake);
+        let child_new_unlocked = make_rule("region == 'eu'", "email", ColumnAction::Tokenize);
+
+        // Parent has two distinct locked row rules and repeats the first one to test deduplication.
+        let mut parent = base_def(vec![
+            col("customer_id", ColumnAction::Keep, false),
+            col("email", ColumnAction::Redact, false),
+            col("ssn", ColumnAction::Redact, true),
+        ]);
+        parent.tables[0].rows = vec![
+            parent_locked_first.clone(),
+            shared_unlocked.clone(),
+            parent_locked_second.clone(),
+            parent_locked_first.clone(),
+        ];
+
+        // Child keeps shared_unlocked and adds child_new_unlocked, dropping both locked parent rules.
+        let mut child = parent.clone();
+        child.tables[0].rows = vec![shared_unlocked.clone(), child_new_unlocked.clone()];
+
+        let (lenient_patch, lenient_conflicts) = compute_override_patch_lenient(&parent, &child);
+        // Conflict reported for each missing locked rule occurrence in parent (first, second, duplicate first).
+        assert_eq!(lenient_conflicts.len(), 3);
+        assert!(
+            lenient_conflicts
+                .iter()
+                .all(|c| c.kind == PolicyInheritanceConflictKind::LockedByParent)
+        );
+        // Restored rows appear after child rows in exact parent slice order, without duplicating parent_locked_first.
+        assert_eq!(lenient_patch.row_overrides.len(), 1);
+        assert_eq!(
+            lenient_patch.row_overrides[0].rows,
+            vec![
+                shared_unlocked.clone(),
+                child_new_unlocked.clone(),
+                parent_locked_first.clone(),
+                parent_locked_second.clone(),
+            ]
+        );
+
+        // Same restoration order and deduplication in resolve_child_definition.
+        let raw_patch = PolicyOverridePatch {
+            table_overrides: vec![],
+            column_overrides: vec![],
+            row_overrides: vec![PolicyRowOverride {
+                schema_name: "public".to_owned(),
+                table_name: "customers".to_owned(),
+                rows: vec![shared_unlocked.clone(), child_new_unlocked.clone()],
+            }],
+            subsetting_override: None,
+            virtual_foreign_keys_override: None,
+        };
+        let merged =
+            resolve_child_definition(&parent, &raw_patch, None, PolicyEnvironment::LowerEnv);
+        assert_eq!(merged.conflicts.len(), 3);
+        assert!(
+            merged
+                .conflicts
+                .iter()
+                .all(|c| c.kind == PolicyInheritanceConflictKind::LockedByParent)
+        );
+        assert_eq!(
+            merged.definition.tables[0].rows,
+            vec![
+                shared_unlocked,
+                child_new_unlocked,
+                parent_locked_first,
+                parent_locked_second,
+            ]
+        );
     }
 }

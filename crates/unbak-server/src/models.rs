@@ -3638,7 +3638,7 @@ pub enum TargetMode {
 }
 
 /// Column transformation action allowed in a policy version.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColumnAction {
     /// Keep value unchanged (forbidden for `phi.direct` in `lower-env`).
@@ -3783,7 +3783,7 @@ impl ColumnAction {
 ///
 /// Mirrors `unbak_policy::model::logical_type_serde` so policy definitions and presets serialize
 /// identically to the policy compiler's `LogicalType` representation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum LogicalTypeParam {
     /// Boolean (`true` / `false`).
@@ -3868,7 +3868,7 @@ impl LogicalTypeParam {
 
 /// Single ordered path-targeted sub-rule inside [`TransformParams::path_rules`] for
 /// [`ColumnAction::JsonMask`] (`JSONPath`) or [`ColumnAction::XmlMask`] (`XPath`).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct PathRuleParam {
     /// `JSONPath` (for `json_mask`, e.g. `$.patient.ssn`) or `XPath` (for `xml_mask`, e.g. `/record/patient/ssn`).
@@ -3885,7 +3885,7 @@ pub struct PathRuleParam {
 
 /// Leaf transform configuration for a single top-level unnamed capture group inside
 /// [`RegexRuleParam::groups`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct RegexCaptureGroupParam {
     /// Leaf scalar transformation action (`regex_mask`, `json_mask`, and `xml_mask` cannot be nested).
@@ -3900,7 +3900,7 @@ pub struct RegexCaptureGroupParam {
 
 /// Single ordered zero-based field index sub-rule inside [`TransformParams::index_rules`] for
 /// [`ColumnAction::CsvMask`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct CsvIndexRuleParam {
     /// Zero-based field index (`0..1024`).
@@ -3916,7 +3916,7 @@ pub struct CsvIndexRuleParam {
 }
 
 /// Optional fallback leaf rule applied to unmapped CSV fields in [`ColumnAction::CsvMask`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct CsvDefaultRuleParam {
     /// Leaf scalar transformation action.
@@ -3930,7 +3930,7 @@ pub struct CsvDefaultRuleParam {
 }
 
 /// Inner element transformation rule for [`ColumnAction::ArrayMap`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct ArrayElementRuleParam {
     /// Element-wise transformation action (nested `array_map` and cross-element/two-pass actions are forbidden).
@@ -3945,7 +3945,7 @@ pub struct ArrayElementRuleParam {
 
 /// Single ordered regex masking rule inside [`TransformParams::regex_rules`] for
 /// [`ColumnAction::RegexMask`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct RegexRuleParam {
     /// Linear-time Rust `regex` pattern string containing zero or more top-level unnamed capture groups.
@@ -3968,7 +3968,7 @@ pub struct RegexRuleParam {
 /// - `regex_mask`: `regex_rules`, `replace_all`, `on_no_match`
 /// - `noise`: `noise_mode`, `scale`, `min`, `max`, `consistent`, `preserve_nulls`
 /// - `constant`: `value`, `preserve_nulls`
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct TransformParams {
     /// Masking character for `redact` (single non-control character, default `'*'`).
@@ -4583,7 +4583,7 @@ pub struct PolicyColumnRule {
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(deny_unknown_fields)]
 pub struct RowColumnOverrideSpec {
     /// Replacement transformation action applied when the row predicate matches.
@@ -4604,7 +4604,7 @@ pub struct RowColumnOverrideSpec {
 /// Untagged union supporting both legacy bare [`ColumnAction`] strings (e.g. `"redact"`) and
 /// structured [`RowColumnOverrideSpec`] objects carrying `key_name`, `transform_params`, and
 /// `preset_id`.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(untagged)]
 pub enum RowColumnOverride {
     /// Legacy bare action string without explicit key or transform parameters.
@@ -4664,7 +4664,7 @@ impl From<RowColumnOverrideSpec> for RowColumnOverride {
 }
 
 /// Row exclusion or conditional column rule.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 pub struct PolicyRowRule {
     /// Optional predicate excluding matching rows.
     pub exclude_when: Option<String>,

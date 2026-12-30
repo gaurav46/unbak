@@ -156,3 +156,7 @@ harness = false
 [[bench]]
 name = "diagnostic_run_logs_latency"
 harness = false
+
+[[bench]]
+name = "policy_inheritance_scaling"
+harness = false

@@ -413,7 +413,7 @@ pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
 
 /// A single allowed value with an optional positive integer weight for
 /// [`ColumnRule::CustomCategorical`].
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomCategoryValue {
     /// Synthetic category value to emit.
