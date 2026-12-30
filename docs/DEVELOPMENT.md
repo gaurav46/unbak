@@ -183,7 +183,9 @@ from the file so it never appears in shell history):
 jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login
 ```
 
-Server flags (19): `--bind` (default `127.0.0.1:8080`), `--cors-origin` (repeatable),
+Server flags (23): `--bind` (default `127.0.0.1:8080`), `--metrics-bind` (optional socket address
+for the dedicated Prometheus `/metrics` scrape listener, e.g. `127.0.0.1:9464`; falls back to
+`UNBAK_METRICS_BIND` when omitted and disabled by default), `--cors-origin` (repeatable),
 `--public-url` (optional public console origin such as `https://console.example.com` used to build
 absolute links in invitation and password-reset emails; falls back to `UNBAK_PUBLIC_URL` when
 omitted, treats blank env values as unset, and fails closed on malformed origins),
@@ -209,16 +211,27 @@ while user invitations fall back to manual link delivery), `--smtp-port` (defaul
 STARTTLS; use `465` for implicit TLS), `--smtp-tls-mode` (`starttls` default or `tls`),
 `--smtp-username` (optional SMTP auth username; requires `--smtp-host`), `--smtp-password-file`
 (optional path to SMTP relay password file, encrypted at rest in `unbak-keys` under purpose
-`smtp_credential`; requires `--smtp-host`), and `--seed-sample-dataset` (default `false`; seeds the
+`smtp_credential`; requires `--smtp-host`), `--seed-sample-dataset` (default `false`; seeds the
 built-in synthetic
 healthcare sample dataset — source connection, target sink, discovered snapshot, 4 catalog tables,
-and 5 masked classification suggestions — at startup). Passing only one flag from any bootstrap
-pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username` or
-`--smtp-password-file` without `--smtp-host`) returns a CLI argument error.
+and 5 masked classification suggestions — at startup), `--signup-enabled` (default `false`; enables
+opt-in self-service account registration on the sign-in screen, requiring at least one
+`--signup-allowed-domain` or `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`; falls back to
+`UNBAK_SIGNUP_ENABLED` when omitted), `--signup-allowed-domain` (repeatable; allowed corporate email
+domain for self-service signup; falls back to comma-separated `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`
+when omitted), and `--signup-default-role` (default `viewer`; non-high-risk RBAC role slug assigned
+to self-registered users; falls back to `UNBAK_SIGNUP_DEFAULT_ROLE` when omitted). Passing only one
+flag from any bootstrap pair or the `--smtp-host` / `--smtp-from` pair (or passing `--smtp-username`
+or `--smtp-password-file` without `--smtp-host`) returns a CLI argument error.
 Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a startup warning.
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
 unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
+`unbak-server` also reads `UNBAK_OIDC_*` (plus legacy `UNBAK_COOKIE_SECURE` and
+`UNBAK_SESSION_TTL_HOURS` fallbacks) for OIDC SSO configuration, and both `unbak-server` and
+`unbak-worker` load optional external secret store backends via
+`ExternalSecretStoreRegistry::from_env()` from `UNBAK_AWS_SECRETS_*`, `UNBAK_GCP_SECRETS_*`,
+`UNBAK_AZURE_KEYVAULT_*`, and `UNBAK_VAULT_*`.
 Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG`.
 
 ### 5.3 A worker
