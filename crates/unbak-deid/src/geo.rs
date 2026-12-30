@@ -36,6 +36,10 @@ const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 /// Conservative byte accounting per distinct [`GeoCellKey`] entry in [`GeoProfiler`].
 const ESTIMATED_CELL_ENTRY_BYTES: usize = 48;
 
+/// Maximum number of distinct entity keys memoized per batch in consistent `geo` mode so
+/// unique-key batches stay `O(1)` heap while repeated-key batches still hit the cache.
+const MAX_UNIFORM_CACHE_ENTRIES: usize = 1_024;
+
 /// Default [`ByteBudget`] capacity (`16 MiB`) bounding Pass 1 [`GeoProfiler`] state when no
 /// external worker budget is supplied.
 pub const DEFAULT_GEO_PROFILER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
@@ -728,9 +732,14 @@ fn derive_consistent_uniforms<'a>(
     cache: &mut HashMap<&'a [u8], (f64, f64, f64)>,
 ) -> (f64, f64, f64) {
     if let Some(key_bytes) = entity_keys.and_then(|k| k.get(row)).map(str::as_bytes) {
-        *cache
-            .entry(key_bytes)
-            .or_insert_with(|| prefix.derive_uniforms(Some(key_bytes), None))
+        if let Some(&uniforms) = cache.get(key_bytes) {
+            return uniforms;
+        }
+        let uniforms = prefix.derive_uniforms(Some(key_bytes), None);
+        if cache.len() < MAX_UNIFORM_CACHE_ENTRIES {
+            cache.insert(key_bytes, uniforms);
+        }
+        uniforms
     } else {
         prefix.derive_uniforms(None, Some(row as u64))
     }
@@ -1289,5 +1298,75 @@ mod tests {
             err,
             DeidError::MissingKey { ref key_ref } if key_ref == "missing_key_group"
         ));
+    }
+
+    #[test]
+    fn uniform_cache_is_capped_and_deterministic_past_limit() {
+        let key = SecretBytes::new(vec![0x7B; 32]);
+        let prefix = CompiledGeoPrefix::compile("capped_cache", &EntityType::Patient, &key, false);
+
+        let distinct = MAX_UNIFORM_CACHE_ENTRIES + 8;
+        let mut key_strings: Vec<String> = (0..distinct).map(|i| format!("ent-{i:05}")).collect();
+        // Repeat a cached key (index 0) and an uncached key past the cap (index distinct - 1).
+        key_strings.push(key_strings[0].clone());
+        key_strings.push(key_strings[distinct - 1].clone());
+
+        let keys_arr = StringArray::from(key_strings.clone());
+        let entity_keys = EntityKeyColumn::Utf8(&keys_arr);
+        let mut cache: HashMap<&[u8], (f64, f64, f64)> = HashMap::new();
+
+        for (row, key_str) in key_strings.iter().enumerate() {
+            let got = derive_consistent_uniforms(&prefix, Some(&entity_keys), row, &mut cache);
+            let expected = prefix.derive_uniforms(Some(key_str.as_bytes()), None);
+            assert_eq!(got.0.to_bits(), expected.0.to_bits());
+            assert_eq!(got.1.to_bits(), expected.1.to_bits());
+            assert_eq!(got.2.to_bits(), expected.2.to_bits());
+            assert!(cache.len() <= MAX_UNIFORM_CACHE_ENTRIES);
+        }
+        assert_eq!(cache.len(), MAX_UNIFORM_CACHE_ENTRIES);
+
+        // Verify end-to-end geo_pair_arrays determinism across cached and uncached repeated keys.
+        let lats = Float64Array::from(vec![37.7749; key_strings.len()]);
+        let lons = Float64Array::from(vec![-122.4194; key_strings.len()]);
+        let mut profiler = GeoProfiler::new("capped_cache", 4.9, 15);
+        profiler
+            .observe_pair_arrays("lat", &lats, "lon", &lons)
+            .unwrap();
+        let profile = profiler.finish();
+
+        let (out_lat_ref, out_lon_ref) = geo_pair_arrays(
+            "lat",
+            &lats,
+            "lon",
+            &lons,
+            &profile,
+            true,
+            true,
+            Some(&EntityType::Patient),
+            Some(&key),
+            Some(&keys_arr),
+        )
+        .unwrap();
+        let out_lat = out_lat_ref.as_any().downcast_ref::<Float64Array>().unwrap();
+        let out_lon = out_lon_ref.as_any().downcast_ref::<Float64Array>().unwrap();
+
+        // Repeated cached key (0 and distinct) -> bit-identical.
+        assert_eq!(
+            out_lat.value(0).to_bits(),
+            out_lat.value(distinct).to_bits()
+        );
+        assert_eq!(
+            out_lon.value(0).to_bits(),
+            out_lon.value(distinct).to_bits()
+        );
+        // Repeated uncached key past the cap (distinct - 1 and distinct + 1) -> bit-identical.
+        assert_eq!(
+            out_lat.value(distinct - 1).to_bits(),
+            out_lat.value(distinct + 1).to_bits()
+        );
+        assert_eq!(
+            out_lon.value(distinct - 1).to_bits(),
+            out_lon.value(distinct + 1).to_bits()
+        );
     }
 }
