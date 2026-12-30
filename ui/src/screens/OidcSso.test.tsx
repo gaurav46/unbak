@@ -110,8 +110,8 @@ describe('OIDC SSO frontend flows', () => {
     await waitFor(() => {
       expect(window.location.pathname).toBe('/users');
     });
-    expect(exchangeCalls).toBe(1);
     expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
+    expect(exchangeCalls).toBe(1);
   });
 
   it('shows an error card with Back to sign in when OIDC callback fails', async () => {
