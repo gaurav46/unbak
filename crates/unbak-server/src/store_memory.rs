@@ -12029,6 +12029,8 @@ pub struct InMemoryStore {
     #[cfg(test)]
     clone_policy_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
+    sync_policy_with_parent_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
     approve_policy_version_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     run_planning_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
@@ -12348,6 +12350,8 @@ impl InMemoryStore {
             apply_schema_changes_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             clone_policy_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            sync_policy_with_parent_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             approve_policy_version_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -12774,6 +12778,16 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.clone_policy_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_sync_policy_with_parent_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.sync_policy_with_parent_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -17962,6 +17976,597 @@ impl InMemoryStore {
                     commit_clone_policy(guard, actor, source_policy_id, &req, ready);
                 Ok((
                     OptimisticCommitOutcome::Committed(cloned),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
+    }
+
+    async fn sync_policy_with_parent_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: SyncPolicyWithParentRequest,
+        after_precompute_hook: F,
+    ) -> Result<SyncPolicyWithParentResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        #[derive(Clone)]
+        struct SyncPolicyWithParentFingerprint {
+            child_connection_id: Uuid,
+            child_environment: PolicyEnvironment,
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            child_latest_version: u32,
+            child_latest_approved_version: Option<u32>,
+            parent_latest_approved_version: Option<u32>,
+            target_parent_pv: LatestPolicyVersionFingerprint,
+            prev_parent_pv: Option<LatestPolicyVersionFingerprint>,
+            latest_child_pv: Option<LatestPolicyVersionFingerprint>,
+            patch_base_version: Option<u32>,
+            patch_base_pv: Option<LatestPolicyVersionFingerprint>,
+        }
+
+        enum SyncPatchSource {
+            Empty,
+            StoredPatch(PolicyOverridePatch),
+            ComputeLenient {
+                custom_base_def: Option<PolicyDefinition>,
+                child_def: PolicyDefinition,
+            },
+        }
+
+        struct SyncPolicyWithParentSnapshot {
+            child_connection_id: Uuid,
+            child_environment: PolicyEnvironment,
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            target_parent_ver: u32,
+            target_parent_def: PolicyDefinition,
+            prev_parent_def: Option<PolicyDefinition>,
+            patch_source: SyncPatchSource,
+            lower_env_classifications: LowerEnvClassificationSnapshot,
+            fingerprint: SyncPolicyWithParentFingerprint,
+        }
+
+        struct PrecomputedSyncPolicyWithParent {
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            target_parent_ver: u32,
+            definition: PolicyDefinition,
+            response_definition: PolicyDefinition,
+            definition_hash: String,
+            target_index: PolicyTargetIndex,
+            cleaned_patch: PolicyOverridePatch,
+            added_parent_rules: usize,
+            updated_parent_rules: usize,
+            kept_overrides: usize,
+            conflicts: Vec<crate::models::PolicyInheritanceConflict>,
+        }
+
+        fn pv_fingerprint(pv: &PolicyVersion) -> LatestPolicyVersionFingerprint {
+            LatestPolicyVersionFingerprint {
+                id: pv.id,
+                version: pv.version,
+                state: pv.state,
+                definition_hash: pv.definition_hash.clone(),
+            }
+        }
+
+        fn version_fp_matches(
+            actual: Option<&PolicyVersion>,
+            expected: Option<&LatestPolicyVersionFingerprint>,
+        ) -> bool {
+            match (actual, expected) {
+                (Some(pv), Some(fp)) => {
+                    pv.id == fp.id
+                        && pv.version == fp.version
+                        && pv.state == fp.state
+                        && pv.definition_hash == fp.definition_hash
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        }
+
+        fn capture_sync_policy_with_parent_snapshot(
+            guard: &StoreInner,
+            policy_id: Uuid,
+            req: &SyncPolicyWithParentRequest,
+        ) -> Result<SyncPolicyWithParentSnapshot> {
+            let child = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            if child.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be synced with parent",
+                    child.name
+                )));
+            }
+            let parent_id = child.parent_policy_id.ok_or_else(|| {
+                ServerError::Validation(format!(
+                    "policy `{}` is not linked to a parent policy",
+                    child.name
+                ))
+            })?;
+            let parent = guard
+                .policies
+                .get(&parent_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: parent_id.to_string(),
+                })?;
+
+            let target_parent_ver = match req.parent_version {
+                Some(v) => v,
+                None => guard
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v)
+                    .ok_or_else(|| {
+                        ServerError::Validation(format!(
+                            "parent policy `{}` has no approved version to sync",
+                            parent.name
+                        ))
+                    })?,
+            };
+            let target_parent_pv = guard
+                .policy_versions
+                .get(&(parent_id, target_parent_ver))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{parent_id}:v{target_parent_ver}"),
+                })?;
+            if target_parent_pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(format!(
+                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
+                    target_parent_pv.state
+                )));
+            }
+
+            let from_parent_version = child.inherited_parent_version;
+            let prev_parent_pv =
+                from_parent_version.and_then(|v| guard.policy_versions.get(&(parent_id, v)));
+            let prev_parent_def = prev_parent_pv.map(|pv| pv.definition.clone());
+
+            let latest_child_pv = if child.latest_version > 0 {
+                guard
+                    .policy_versions
+                    .get(&(policy_id, child.latest_version))
+            } else {
+                None
+            };
+
+            let mut patch_base_version = None;
+            let mut patch_base_pv_fp = None;
+            let patch_source = match latest_child_pv {
+                Some(pv) if pv.override_patch.is_some() => {
+                    SyncPatchSource::StoredPatch(pv.override_patch.clone().unwrap_or_default())
+                }
+                Some(pv) => {
+                    let custom_base_def = if let Some(base_ver) = pv.inherited_parent_version {
+                        if Some(base_ver) == from_parent_version && prev_parent_def.is_some() {
+                            None
+                        } else {
+                            patch_base_version = Some(base_ver);
+                            let base_pv = guard.policy_versions.get(&(parent_id, base_ver));
+                            patch_base_pv_fp = base_pv.map(pv_fingerprint);
+                            base_pv.map(|p| p.definition.clone())
+                        }
+                    } else {
+                        None
+                    };
+                    SyncPatchSource::ComputeLenient {
+                        custom_base_def,
+                        child_def: pv.definition.clone(),
+                    }
+                }
+                None => SyncPatchSource::Empty,
+            };
+
+            let mut lower_env_classifications = capture_lower_env_classifications_for_definition(
+                guard,
+                child.connection_id,
+                child.environment,
+                &target_parent_pv.definition,
+            );
+            if child.environment == PolicyEnvironment::LowerEnv
+                && let Some(pv) = latest_child_pv
+            {
+                let mut canonical_tables: BTreeMap<(String, String), (&str, &str)> =
+                    target_parent_pv
+                        .definition
+                        .tables
+                        .iter()
+                        .map(|t| {
+                            (
+                                (
+                                    t.schema_name.to_ascii_lowercase(),
+                                    t.table_name.to_ascii_lowercase(),
+                                ),
+                                (t.schema_name.as_str(), t.table_name.as_str()),
+                            )
+                        })
+                        .collect();
+                if let Some(ref patch) = pv.override_patch {
+                    for t_ov in &patch.table_overrides {
+                        if !t_ov.excluded {
+                            canonical_tables
+                                .entry((
+                                    t_ov.schema_name.to_ascii_lowercase(),
+                                    t_ov.table_name.to_ascii_lowercase(),
+                                ))
+                                .or_insert((t_ov.schema_name.as_str(), t_ov.table_name.as_str()));
+                        }
+                    }
+                }
+                for table in &pv.definition.tables {
+                    let key = (
+                        table.schema_name.to_ascii_lowercase(),
+                        table.table_name.to_ascii_lowercase(),
+                    );
+                    let canonical = canonical_tables.get(&key).copied();
+                    for col in &table.columns {
+                        record_lower_env_classification_entry(
+                            &mut lower_env_classifications,
+                            guard,
+                            child.connection_id,
+                            &table.schema_name,
+                            &table.table_name,
+                            &col.column,
+                        );
+                        if let Some((c_schema, c_table)) = canonical
+                            && (c_schema != table.schema_name || c_table != table.table_name)
+                        {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                c_schema,
+                                c_table,
+                                &col.column,
+                            );
+                        }
+                    }
+                }
+                if let Some(ref patch) = pv.override_patch {
+                    for c_ov in &patch.column_overrides {
+                        record_lower_env_classification_entry(
+                            &mut lower_env_classifications,
+                            guard,
+                            child.connection_id,
+                            &c_ov.schema_name,
+                            &c_ov.table_name,
+                            &c_ov.column,
+                        );
+                        if let Some(ref rule) = c_ov.rule {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                &c_ov.schema_name,
+                                &c_ov.table_name,
+                                &rule.column,
+                            );
+                        }
+                        let key = (
+                            c_ov.schema_name.to_ascii_lowercase(),
+                            c_ov.table_name.to_ascii_lowercase(),
+                        );
+                        if let Some(&(c_schema, c_table)) = canonical_tables.get(&key) {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                c_schema,
+                                c_table,
+                                &c_ov.column,
+                            );
+                            if let Some(ref rule) = c_ov.rule {
+                                record_lower_env_classification_entry(
+                                    &mut lower_env_classifications,
+                                    guard,
+                                    child.connection_id,
+                                    c_schema,
+                                    c_table,
+                                    &rule.column,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let fingerprint = SyncPolicyWithParentFingerprint {
+                child_connection_id: child.connection_id,
+                child_environment: child.environment,
+                parent_id,
+                from_parent_version,
+                child_latest_version: child.latest_version,
+                child_latest_approved_version: child.latest_approved_version,
+                parent_latest_approved_version: parent.latest_approved_version,
+                target_parent_pv: pv_fingerprint(target_parent_pv),
+                prev_parent_pv: prev_parent_pv.map(pv_fingerprint),
+                latest_child_pv: latest_child_pv.map(pv_fingerprint),
+                patch_base_version,
+                patch_base_pv: patch_base_pv_fp,
+            };
+
+            Ok(SyncPolicyWithParentSnapshot {
+                child_connection_id: child.connection_id,
+                child_environment: child.environment,
+                parent_id,
+                from_parent_version,
+                target_parent_ver,
+                target_parent_def: target_parent_pv.definition.clone(),
+                prev_parent_def,
+                patch_source,
+                lower_env_classifications,
+                fingerprint,
+            })
+        }
+
+        fn precompute_sync_policy_with_parent(
+            snapshot: SyncPolicyWithParentSnapshot,
+        ) -> Result<PrecomputedSyncPolicyWithParent> {
+            let (current_patch, pre_conflicts) = match snapshot.patch_source {
+                SyncPatchSource::Empty => (PolicyOverridePatch::default(), Vec::new()),
+                SyncPatchSource::StoredPatch(patch) => (patch, Vec::new()),
+                SyncPatchSource::ComputeLenient {
+                    custom_base_def,
+                    child_def,
+                } => match custom_base_def
+                    .as_ref()
+                    .or(snapshot.prev_parent_def.as_ref())
+                {
+                    Some(base_def) => compute_override_patch_lenient(base_def, &child_def),
+                    None => (PolicyOverridePatch::default(), Vec::new()),
+                },
+            };
+
+            let mut merged = resolve_child_definition(
+                &snapshot.target_parent_def,
+                &current_patch,
+                snapshot.prev_parent_def.as_ref(),
+                snapshot.child_environment,
+            );
+            if !pre_conflicts.is_empty() {
+                let mut combined_conflicts = pre_conflicts;
+                combined_conflicts.append(&mut merged.conflicts);
+                merged.conflicts = combined_conflicts;
+            }
+
+            // Enforce all policy and lower-env guardrails on the effective merged child definition.
+            validate_policy_definition_with_lookup(
+                snapshot.child_environment,
+                &merged.definition,
+                |schema, table, column| {
+                    lookup_lower_env_classification(
+                        &snapshot.lower_env_classifications,
+                        snapshot.child_connection_id,
+                        schema,
+                        table,
+                        column,
+                    )
+                },
+            )?;
+            normalize_policy_definition_output_names(&mut merged.definition);
+            let definition_hash = hash_policy_definition(&merged.definition)?;
+            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
+            let response_definition = merged.definition.clone();
+
+            Ok(PrecomputedSyncPolicyWithParent {
+                parent_id: snapshot.parent_id,
+                from_parent_version: snapshot.from_parent_version,
+                target_parent_ver: snapshot.target_parent_ver,
+                definition: merged.definition,
+                response_definition,
+                definition_hash,
+                target_index,
+                cleaned_patch: merged.cleaned_patch,
+                added_parent_rules: merged.added_parent_rules,
+                updated_parent_rules: merged.updated_parent_rules,
+                kept_overrides: merged.kept_overrides,
+                conflicts: merged.conflicts,
+            })
+        }
+
+        fn sync_policy_with_parent_snapshot_is_fresh(
+            guard: &StoreInner,
+            policy_id: Uuid,
+            req_parent_version: Option<u32>,
+            fp: &SyncPolicyWithParentFingerprint,
+            lower_env_classifications: &LowerEnvClassificationSnapshot,
+        ) -> bool {
+            let Some(child) = guard.policies.get(&policy_id) else {
+                return false;
+            };
+            if child.archived_at.is_some()
+                || child.connection_id != fp.child_connection_id
+                || child.environment != fp.child_environment
+                || child.parent_policy_id != Some(fp.parent_id)
+                || child.inherited_parent_version != fp.from_parent_version
+                || child.latest_version != fp.child_latest_version
+                || child.latest_approved_version != fp.child_latest_approved_version
+            {
+                return false;
+            }
+            let Some(parent) = guard.policies.get(&fp.parent_id) else {
+                return false;
+            };
+            if parent.latest_approved_version != fp.parent_latest_approved_version {
+                return false;
+            }
+            if req_parent_version.is_none() {
+                let current_latest_approved = guard
+                    .policy_versions
+                    .range((fp.parent_id, 0)..=(fp.parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                if current_latest_approved != Some(fp.target_parent_pv.version) {
+                    return false;
+                }
+            }
+            if !version_fp_matches(
+                guard
+                    .policy_versions
+                    .get(&(fp.parent_id, fp.target_parent_pv.version)),
+                Some(&fp.target_parent_pv),
+            ) {
+                return false;
+            }
+            if let Some(prev_ver) = fp.from_parent_version
+                && !version_fp_matches(
+                    guard.policy_versions.get(&(fp.parent_id, prev_ver)),
+                    fp.prev_parent_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            if fp.child_latest_version > 0
+                && !version_fp_matches(
+                    guard
+                        .policy_versions
+                        .get(&(policy_id, fp.child_latest_version)),
+                    fp.latest_child_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            if let Some(base_ver) = fp.patch_base_version
+                && !version_fp_matches(
+                    guard.policy_versions.get(&(fp.parent_id, base_ver)),
+                    fp.patch_base_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            lower_env_classifications_are_fresh(guard, lower_env_classifications)
+        }
+
+        fn commit_sync_policy_with_parent(
+            guard: &mut StoreInner,
+            actor: &AuthUser,
+            policy_id: Uuid,
+            ready: PrecomputedSyncPolicyWithParent,
+        ) -> Result<(SyncPolicyWithParentResponse, AuditEvent)> {
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
+                policy_id,
+                actor.id(),
+                ready.definition,
+                ready.response_definition,
+                ready.definition_hash,
+                ready.target_index,
+                Some(ready.target_parent_ver),
+                Some(ready.cleaned_patch),
+            )?;
+
+            guard.sync_policy_preset_index(policy_id);
+            let updated_policy = guard
+                .policies
+                .get(&policy_id)
+                .map(|p| guard.enrich_policy(p))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.sync_parent".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": updated_policy.name,
+                    "parent_policy_id": ready.parent_id,
+                    "from_parent_version": ready.from_parent_version,
+                    "to_parent_version": ready.target_parent_ver,
+                    "new_child_version": enriched_pv.version,
+                    "added_parent_rules": ready.added_parent_rules,
+                    "updated_parent_rules": ready.updated_parent_rules,
+                    "kept_overrides": ready.kept_overrides,
+                    "conflict_count": ready.conflicts.len(),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                SyncPolicyWithParentResponse {
+                    policy: updated_policy,
+                    version: enriched_pv,
+                    from_parent_version: ready.from_parent_version,
+                    to_parent_version: ready.target_parent_ver,
+                    added_parent_rules: ready.added_parent_rules,
+                    updated_parent_rules: ready.updated_parent_rules,
+                    kept_overrides: ready.kept_overrides,
+                    conflicts: ready.conflicts,
+                },
+                audit_event,
+            ))
+        }
+
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "sync_policy_with_parent precompute",
+            #[cfg(test)]
+            &self.sync_policy_with_parent_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Validate child/parent preconditions, resolve target parent version,
+                // clone inputs, and capture fingerprints and LowerEnv classifications under a
+                // short read lock.
+                let snapshot = capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, snapshot))
+            },
+            // Phase 2: Run override-patch extraction, inheritance merge, guardrail validation,
+            // output-name normalization, SHA-256 hashing, and PolicyTargetIndex construction
+            // off-lock in `spawn_blocking`.
+            precompute_sync_policy_with_parent,
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Revalidate captured fingerprints under the write lock and commit
+                // atomically, retrying or falling back synchronously if concurrent writes raced.
+                let is_fresh = sync_policy_with_parent_snapshot_is_fresh(
+                    guard,
+                    policy_id,
+                    req.parent_version,
+                    &fingerprint,
+                    &lower_env_classifications,
+                );
+
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
+                    }
+                    let fresh_snapshot =
+                        capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                    let fresh_ready = precompute_sync_policy_with_parent(fresh_snapshot)?;
+                    let (resp, audit_event) =
+                        commit_sync_policy_with_parent(guard, actor, policy_id, fresh_ready)?;
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(resp),
+                        Some(audit_event),
+                    ));
+                }
+
+                let (resp, audit_event) =
+                    commit_sync_policy_with_parent(guard, actor, policy_id, ready)?;
+                Ok((
+                    OptimisticCommitOutcome::Committed(resp),
                     Some(audit_event),
                 ))
             },
@@ -24568,178 +25173,8 @@ impl MetadataStore for InMemoryStore {
         policy_id: Uuid,
         req: SyncPolicyWithParentRequest,
     ) -> Result<SyncPolicyWithParentResponse> {
-        self.audited_write(|guard| {
-            let child = guard
-                .policies
-                .get(&policy_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            if child.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be synced with parent",
-                    child.name
-                )));
-            }
-            let parent_id = child.parent_policy_id.ok_or_else(|| {
-                ServerError::Validation(format!(
-                    "policy `{}` is not linked to a parent policy",
-                    child.name
-                ))
-            })?;
-            let parent = guard
-                .policies
-                .get(&parent_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: parent_id.to_string(),
-                })?;
-
-            let target_parent_ver = match req.parent_version {
-                Some(v) => v,
-                None => guard
-                    .policy_versions
-                    .range((parent_id, 0)..=(parent_id, u32::MAX))
-                    .rev()
-                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                    .map(|((_, v), _)| *v)
-                    .ok_or_else(|| {
-                        ServerError::Validation(format!(
-                            "parent policy `{}` has no approved version to sync",
-                            parent.name
-                        ))
-                    })?,
-            };
-            let target_parent_pv = guard
-                .policy_versions
-                .get(&(parent_id, target_parent_ver))
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{parent_id}:v{target_parent_ver}"),
-                })?;
-            if target_parent_pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
-                    target_parent_pv.state
-                )));
-            }
-
-            let from_parent_version = child.inherited_parent_version;
-            let prev_parent_def = from_parent_version
-                .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
-                .map(|pv| pv.definition.clone());
-
-            let (current_patch, pre_conflicts) = if child.latest_version > 0 {
-                let latest_child_pv = guard
-                    .policy_versions
-                    .get(&(policy_id, child.latest_version))
-                    .cloned();
-                match latest_child_pv {
-                    Some(pv) if pv.override_patch.is_some() => {
-                        (pv.override_patch.unwrap_or_default(), Vec::new())
-                    }
-                    Some(pv) => {
-                        let patch_base_def = pv
-                            .inherited_parent_version
-                            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
-                            .map(|p| &p.definition)
-                            .or(prev_parent_def.as_ref());
-                        match patch_base_def {
-                            Some(base_def) => {
-                                compute_override_patch_lenient(base_def, &pv.definition)
-                            }
-                            None => (PolicyOverridePatch::default(), Vec::new()),
-                        }
-                    }
-                    None => (PolicyOverridePatch::default(), Vec::new()),
-                }
-            } else {
-                (PolicyOverridePatch::default(), Vec::new())
-            };
-
-            let mut merged = resolve_child_definition(
-                &target_parent_pv.definition,
-                &current_patch,
-                prev_parent_def.as_ref(),
-                child.environment,
-            );
-            if !pre_conflicts.is_empty() {
-                let mut combined_conflicts = pre_conflicts;
-                combined_conflicts.append(&mut merged.conflicts);
-                merged.conflicts = combined_conflicts;
-            }
-
-            // Enforce all policy and lower-env guardrails on the effective merged child definition.
-            guard.validate_policy_definition(
-                child.connection_id,
-                child.environment,
-                &merged.definition,
-            )?;
-            normalize_policy_definition_output_names(&mut merged.definition);
-            let definition_hash = hash_policy_definition(&merged.definition)?;
-            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
-            let response_definition = merged.definition.clone();
-
-            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
-                policy_id,
-                actor.id(),
-                merged.definition,
-                response_definition,
-                definition_hash,
-                target_index,
-                Some(target_parent_ver),
-                Some(merged.cleaned_patch),
-            )?;
-
-            guard.sync_policy_preset_index(policy_id);
-            let updated_policy = guard
-                .policies
-                .get(&policy_id)
-                .map(|p| guard.enrich_policy(p))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.sync_parent".to_owned(),
-                resource_kind: "policy".to_owned(),
-                resource_id: policy_id.to_string(),
-                metadata: json!({
-                    "name": updated_policy.name,
-                    "parent_policy_id": parent_id,
-                    "from_parent_version": from_parent_version,
-                    "to_parent_version": target_parent_ver,
-                    "new_child_version": enriched_pv.version,
-                    "added_parent_rules": merged.added_parent_rules,
-                    "updated_parent_rules": merged.updated_parent_rules,
-                    "kept_overrides": merged.kept_overrides,
-                    "conflict_count": merged.conflicts.len(),
-                }),
-                ..Default::default()
-            };
-
-            Ok((
-                SyncPolicyWithParentResponse {
-                    policy: updated_policy,
-                    version: enriched_pv,
-                    from_parent_version,
-                    to_parent_version: target_parent_ver,
-                    added_parent_rules: merged.added_parent_rules,
-                    updated_parent_rules: merged.updated_parent_rules,
-                    kept_overrides: merged.kept_overrides,
-                    conflicts: merged.conflicts,
-                },
-                audit_event,
-            ))
-        })
-        .await
+        self.sync_policy_with_parent_inner(actor, policy_id, req, || async {})
+            .await
     }
 
     async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
@@ -77818,6 +78253,460 @@ mod tests {
             .expect("clone_policy succeeded");
         assert_eq!(cloned.name, "clone-offload-copy");
         assert_eq!(cloned.latest_version, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_policy_with_parent_offloads_merge_validation_and_hashing_from_store_lock() {
+        let store = Arc::new(InMemoryStore::new());
+        let (_op, steward, approver, parent_policy, leased_part, run_id) =
+            setup_policy_offload_worker_fixture(&store, "sync-parent-offload").await;
+
+        let child_policy = store
+            .clone_policy(
+                &steward,
+                parent_policy.id,
+                ClonePolicyRequest {
+                    name: "sync-parent-offload-child".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: None,
+                    target_mode: None,
+                    copy_rules: true,
+                    source_version: None,
+                    inheritance_mode: PolicyInheritanceMode::LinkedChild,
+                },
+            )
+            .await
+            .expect("clone linked child");
+
+        let parent_v2 = store
+            .create_policy_version(
+                &steward,
+                parent_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "visits")]),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create parent v2");
+        store
+            .submit_policy_version(&steward, parent_policy.id, parent_v2.version)
+            .await
+            .expect("submit parent v2");
+        store
+            .approve_policy_version(
+                &approver,
+                parent_policy.id,
+                parent_v2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve parent v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve parent v2");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_sync_policy_with_parent_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let steward_for_task = steward.clone();
+        let child_id = child_policy.id;
+        let handle = tokio::spawn(async move {
+            store_for_task
+                .sync_policy_with_parent(
+                    &steward_for_task,
+                    child_id,
+                    SyncPolicyWithParentRequest {
+                        parent_version: None,
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for sync_policy_with_parent gate");
+
+        assert_concurrent_reads_and_worker_ops_succeed(
+            &store,
+            leased_part.id,
+            "sync-parent-offload-hb-worker",
+            "sync-parent-offload-lease-worker",
+            run_id,
+            "sync_policy_with_parent",
+        )
+        .await;
+
+        store.set_sync_policy_with_parent_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release sync_policy_with_parent gate");
+
+        let synced = handle
+            .await
+            .expect("join sync_policy_with_parent")
+            .expect("sync_policy_with_parent succeeded");
+        assert_eq!(synced.from_parent_version, Some(1));
+        assert_eq!(synced.to_parent_version, 2);
+        assert_eq!(synced.version.version, 2);
+        assert_eq!(synced.version.inherited_parent_version, Some(2));
+        assert!(synced.added_parent_rules >= 1);
+        let guard = store.read().expect("read store");
+        assert!(guard.policy_version_targets.contains_key(&synced.version.id));
+    }
+
+    #[tokio::test]
+    async fn sync_policy_with_parent_phase3_revalidates_stale_child_parent_and_lower_env_state() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "sp-conc-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "sp-conc-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "sp-conc-approver", vec![Role::Approver]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "sp-conc-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sp-conc-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/sp-conc".to_owned()),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let col_a_id = Uuid::new_v4();
+        let job1 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue discovery");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "sp-conc-w".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased discovery");
+        let snap1 = store
+            .complete_discovery_job(
+                &op,
+                job1.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "sp-conc-w".to_owned(),
+                    snapshot_key: "sp-conc-1.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_a_id, "col_a", None)],
+                    )],
+                    suggestions: vec![crate::models::ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "col_a".to_owned(),
+                        suggested_label: ClassificationLabel::Public,
+                        detector: "pattern".to_owned(),
+                        score: 0.95,
+                        match_rate: Some(1.0),
+                        masked_samples: vec![],
+                    }],
+                    table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete discovery")
+            .snapshot;
+
+        let sug_a = store
+            .list_classifications(snap1.id, false, ClassificationListParams::default())
+            .await
+            .expect("list classifications")
+            .items
+            .into_iter()
+            .find(|s| s.column_id == col_a_id)
+            .expect("sug_a");
+        store
+            .review_classification(
+                &steward,
+                sug_a.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("initial public".to_owned()),
+                },
+            )
+            .await
+            .expect("review col_a public");
+
+        let keep_col_a_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "col_a".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let mut parent_v2_def = keep_col_a_def.clone();
+        parent_v2_def.tables.push(PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "order_id".to_owned(),
+                output_name: None,
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+                locked_for_children: false,
+            }],
+            rows: Vec::new(),
+        });
+
+        let parent = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "sp-conc-parent".to_owned(),
+                    description: "parent".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("parent policy");
+        let pv1 = store
+            .create_policy_version(
+                &steward,
+                parent.id,
+                CreatePolicyVersionRequest {
+                    definition: keep_col_a_def.clone(),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("parent v1");
+        store
+            .submit_policy_version(&steward, parent.id, pv1.version)
+            .await
+            .expect("submit parent v1");
+        store
+            .approve_policy_version(
+                &approver,
+                parent.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve parent v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve parent v1");
+
+        let child = store
+            .clone_policy(
+                &steward,
+                parent.id,
+                ClonePolicyRequest {
+                    name: "sp-conc-child-lower".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: Some(PolicyEnvironment::LowerEnv),
+                    target_mode: None,
+                    copy_rules: true,
+                    source_version: None,
+                    inheritance_mode: PolicyInheritanceMode::LinkedChild,
+                },
+            )
+            .await
+            .expect("clone child");
+
+        // 1. Concurrent approval of a newer parent version when `parent_version` is None ->
+        // Phase 3 detects staleness, retries, and syncs to parent v2 (including `dbo.orders`).
+        let synced_v2 = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: None,
+                },
+                || async {
+                    let pv2 = store
+                        .create_policy_version(
+                            &steward,
+                            parent.id,
+                            CreatePolicyVersionRequest {
+                                definition: parent_v2_def.clone(),
+                                override_patch: None,
+                            },
+                        )
+                        .await
+                        .expect("concurrent parent v2");
+                    store
+                        .submit_policy_version(&steward, parent.id, pv2.version)
+                        .await
+                        .expect("submit concurrent parent v2");
+                    store
+                        .approve_policy_version(
+                            &approver,
+                            parent.id,
+                            pv2.version,
+                            ApprovalDecisionRequest {
+                                comment: "concurrent approve parent v2".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("approve concurrent parent v2");
+                },
+            )
+            .await
+            .expect("sync retries and picks up newly approved parent v2");
+        assert_eq!(synced_v2.to_parent_version, 2);
+        assert_eq!(synced_v2.version.version, 2);
+        assert!(
+            synced_v2
+                .version
+                .definition
+                .tables
+                .iter()
+                .any(|t| t.table_name == "orders"),
+            "retried sync must include dbo.orders from parent v2"
+        );
+
+        // 2. Concurrent child version creation during Phase 2 -> retries and commits monotonically.
+        let synced_after_child_edit = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .create_policy_version(
+                            &steward,
+                            child.id,
+                            CreatePolicyVersionRequest {
+                                definition: parent_v2_def.clone(),
+                                override_patch: None,
+                            },
+                        )
+                        .await
+                        .expect("concurrent child v3");
+                },
+            )
+            .await
+            .expect("sync retries after concurrent child version");
+        assert_eq!(synced_after_child_edit.version.version, 4);
+
+        // 3. Concurrent LowerEnv classification review to PhiDirect during Phase 2 -> retries
+        // and rejects keeping col_a in LowerEnv.
+        let lower_env_err = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_a.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::PhiDirect),
+                                rationale: Some("reclassified phi direct".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("reclassify col_a phi direct");
+                },
+            )
+            .await
+            .expect_err("retried sync must reject LowerEnv keep on PhiDirect column");
+        assert!(
+            matches!(lower_env_err, ServerError::Validation(_)),
+            "expected Validation error for LowerEnv reclassification, got {lower_env_err:?}"
+        );
+
+        // Restore col_a classification to Public so Phase 1/2 succeeds for the detach test.
+        store
+            .review_classification(
+                &steward,
+                sug_a.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("restore public".to_owned()),
+                },
+            )
+            .await
+            .expect("restore col_a public");
+
+        // 4. Concurrent detach during Phase 2 -> retries and rejects cleanly.
+        let detach_err = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .detach_policy(&steward, child.id)
+                        .await
+                        .expect("concurrent detach");
+                },
+            )
+            .await
+            .expect_err("retried sync must reject detached child");
+        assert!(
+            matches!(detach_err, ServerError::Validation(_)),
+            "expected Validation error for detached policy, got {detach_err:?}"
+        );
     }
 
     #[tokio::test]

@@ -6333,7 +6333,7 @@ describe('TransformPresetDrawer', () => {
 
       const drawer = screen.getByTestId('transform-preset-drawer');
       expect(drawer).toHaveClass('max-w-[560px]');
-      expect(within(drawer).getByTestId('template-editor-section')).toBeInTheDocument();
+      expect(await within(drawer).findByTestId('template-editor-section')).toBeInTheDocument();
       // Generic bottom preview card is hidden so there is no duplicate preview
       expect(within(drawer).queryByTestId('transform-preset-live-preview')).not.toBeInTheDocument();
 
@@ -6447,7 +6447,9 @@ describe('TransformPresetDrawer', () => {
       });
 
       const drawer = screen.getByTestId('transform-preset-drawer');
-      const exprInput = within(drawer).getByRole('combobox', { name: /template expression/i });
+      const exprInput = await within(drawer).findByRole('combobox', {
+        name: /template expression/i,
+      });
       const applyBtn = within(drawer).getByTestId('apply-override-button');
       expect(applyBtn).toBeEnabled();
 
@@ -6495,7 +6497,7 @@ describe('TransformPresetDrawer', () => {
       expect(predicateInput).toHaveValue("account_type = 'staff'");
 
       await user.selectOptions(actionSelect, 'template');
-      expect(within(drawer).getByTestId('template-editor-section')).toBeInTheDocument();
+      expect(await within(drawer).findByTestId('template-editor-section')).toBeInTheDocument();
       expect(predicateInput).toHaveValue("account_type = 'staff'");
 
       // Must start empty rather than silently seeding REDACTED
@@ -6900,7 +6902,7 @@ describe('TransformPresetDrawer', () => {
 
       await user.selectOptions(actionSelect, 'algebraic');
 
-      const exprInput = within(dialog).getByLabelText('Arithmetic formula');
+      const exprInput = await within(dialog).findByLabelText('Arithmetic formula');
       expect(exprInput).toHaveValue('0');
       expect(within(dialog).getByLabelText('On NULL sibling')).toBeInTheDocument();
       expect(within(dialog).getByLabelText('On divide by zero')).toBeInTheDocument();
@@ -6984,7 +6986,7 @@ describe('TransformPresetDrawer', () => {
       );
 
       const dialog = screen.getByRole('dialog');
-      const exprInput = within(dialog).getByLabelText('Arithmetic formula');
+      const exprInput = await within(dialog).findByLabelText('Arithmetic formula');
       await user.clear(exprInput);
       await user.type(exprInput, 'total + 1');
 
@@ -7989,7 +7991,7 @@ describe('TransformPresetDrawer', () => {
     expect(onUpdateColumn).not.toHaveBeenCalled();
   });
 
-  it('launches Document View for json_mask columns and seeds new path rules from discovered JSON schema', () => {
+  it('launches Document View for json_mask columns and seeds new path rules from discovered JSON schema', async () => {
     const queryClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
@@ -8101,6 +8103,6 @@ describe('TransformPresetDrawer', () => {
 
     // Launch Document View modal
     fireEvent.click(within(drawer).getByTestId('open-document-view-button'));
-    expect(screen.getByTestId('doc-view-tree')).toBeInTheDocument();
+    expect(await screen.findByTestId('doc-view-tree')).toBeInTheDocument();
   });
 });

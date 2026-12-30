@@ -1,6 +1,7 @@
 import {
   Fragment,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -57,8 +58,21 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import { ActionGuardrailField } from './ActionGuardrailField';
-import { ArrayMapEditorSection, ArrayMapPreviewList } from './ArrayMapEditorSection';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { LazyInlineSection } from './LazyInlineSection';
+import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { StatusIndicator } from './StatusIndicator';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
+import {
+  buildNumericTransformParams,
+  buildParentCatalogColumnsMap,
+  discoverParentJoinOptions,
+  formatNumericTableKey,
+  getChildNumericColumns,
+  resolveEffectiveChildColumn,
+  type NumericRuleDraftValues,
+  type NumericRuleMode,
+} from '../lib/numericRuleHelpers';
 import { diffPathRules } from '../lib/policyDiff';
 import {
   formatLowerEnvBlockedHint,
@@ -141,26 +155,49 @@ import {
   type LinkGroupSiblingInfo,
 } from './LinkGroupField';
 import { LoadingStatus } from './LiveStatusRegion';
-import {
-  buildNumericTransformParams,
-  buildParentCatalogColumnsMap,
-  discoverParentJoinOptions,
-  formatNumericTableKey,
-  getChildNumericColumns,
-  NumericRuleEditorSection,
-  resolveEffectiveChildColumn,
-  type NumericRuleDraftValues,
-  type NumericRuleMode,
-} from './NumericRuleEditorSection';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
-import { TemplateEditorSection } from './TemplateEditorSection';
-import { JsonDocumentViewModal } from './JsonDocumentViewModal';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 import type { TablePreviewStatus } from './useTablePreview';
+
+const TemplateEditorSection = lazyWithRetry(
+  () =>
+    import('./TemplateEditorSection').then((m) => ({
+      default: m.TemplateEditorSection,
+    })),
+  { id: 'template-editor-section' },
+);
+const NumericRuleEditorSection = lazyWithRetry(
+  () =>
+    import('./NumericRuleEditorSection').then((m) => ({
+      default: m.NumericRuleEditorSection,
+    })),
+  { id: 'numeric-rule-editor-section' },
+);
+const ArrayMapEditorSection = lazyWithRetry(
+  () =>
+    import('./ArrayMapEditorSection').then((m) => ({
+      default: m.ArrayMapEditorSection,
+    })),
+  { id: 'array-map-editor-section' },
+);
+const ArrayMapPreviewList = lazyWithRetry(
+  () =>
+    import('./ArrayMapEditorSection').then((m) => ({
+      default: m.ArrayMapPreviewList,
+    })),
+  { id: 'array-map-preview-list' },
+);
+const JsonDocumentViewModal = lazyWithRetry(
+  () =>
+    import('./JsonDocumentViewModal').then((m) => ({
+      default: m.JsonDocumentViewModal,
+    })),
+  { id: 'json-document-view-modal' },
+);
 
 export interface ConditionalOverrideDrawerConfig {
   /** 0-based index into `tableRule.rows` being edited. */
@@ -474,6 +511,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       onUpdateColumn(patch);
     }
   };
+
+  useEffect(() => {
+    if (effectiveRule.action !== 'json_mask') {
+      JsonDocumentViewModal.resetIfFailed();
+    }
+    return () => {
+      JsonDocumentViewModal.resetIfFailed();
+    };
+  }, [effectiveRule.action]);
 
   const availableTableColumns = useMemo<TableColumnOption[]>(() => {
     const byName = new Map<string, TableColumnOption>();
@@ -2412,10 +2458,16 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     );
                   })()
                 ) : isArrayMap ? (
-                  <ArrayMapPreviewList
-                    samples={previewColumnResult.samples}
-                    warnings={previewColumnResult.warnings}
-                  />
+                  <LazyInlineSection
+                    loader={ArrayMapPreviewList}
+                    title="Unable to load array map preview"
+                    loadingLabel="Loading array map preview…"
+                  >
+                    <ArrayMapPreviewList
+                      samples={previewColumnResult.samples}
+                      warnings={previewColumnResult.warnings}
+                    />
+                  </LazyInlineSection>
                 ) : (
                   <div className="space-y-1.5">
                     {previewColumnResult.samples.slice(0, 3).map((pair, idx) => (
@@ -3066,92 +3118,110 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
       {/* Action-specific parameters (shared leaf parameter editor) */}
       {isTemplateAction && templateValidation && (
-        <TemplateEditorSection
-          policyId={policyId}
-          snapshotId={snapshotId}
-          environment={environment}
-          tableRule={tableRule}
-          columnRule={effectiveRule}
-          catalogClassifications={catalogClassifications}
-          editable={editable}
-          canPreview={canPreview}
-          templateExpr={templateExpr}
-          preserveNulls={templatePreserveNulls}
-          onNullRef={templateOnNullRef}
-          validation={templateValidation}
-          onTemplateExprChange={(nextExpr) =>
-            updateParams({
-              template: nextExpr,
-              preserve_nulls: templatePreserveNulls,
-              on_null_reference: templateOnNullRef,
-            })
-          }
-          onPreserveNullsChange={(nextPreserveNulls) =>
-            updateParams({
-              template: templateExpr,
-              preserve_nulls: nextPreserveNulls,
-              on_null_reference: templateOnNullRef,
-            })
-          }
-          onOnNullRefChange={(nextOnNullRef) =>
-            updateParams({
-              template: templateExpr,
-              preserve_nulls: templatePreserveNulls,
-              on_null_reference: nextOnNullRef,
-            })
-          }
-          conditionalOverridePreview={
-            conditionalOverride
-              ? {
-                  rowRuleIndex: conditionalOverride.rowRuleIndex,
-                  predicate: draftPredicate,
-                }
-              : undefined
-          }
-        />
+        <LazyInlineSection
+          loader={TemplateEditorSection}
+          title="Unable to load template editor"
+          loadingLabel="Loading template editor…"
+        >
+          <TemplateEditorSection
+            policyId={policyId}
+            snapshotId={snapshotId}
+            environment={environment}
+            tableRule={tableRule}
+            columnRule={effectiveRule}
+            catalogClassifications={catalogClassifications}
+            editable={editable}
+            canPreview={canPreview}
+            templateExpr={templateExpr}
+            preserveNulls={templatePreserveNulls}
+            onNullRef={templateOnNullRef}
+            validation={templateValidation}
+            onTemplateExprChange={(nextExpr) =>
+              updateParams({
+                template: nextExpr,
+                preserve_nulls: templatePreserveNulls,
+                on_null_reference: templateOnNullRef,
+              })
+            }
+            onPreserveNullsChange={(nextPreserveNulls) =>
+              updateParams({
+                template: templateExpr,
+                preserve_nulls: nextPreserveNulls,
+                on_null_reference: templateOnNullRef,
+              })
+            }
+            onOnNullRefChange={(nextOnNullRef) =>
+              updateParams({
+                template: templateExpr,
+                preserve_nulls: templatePreserveNulls,
+                on_null_reference: nextOnNullRef,
+              })
+            }
+            conditionalOverridePreview={
+              conditionalOverride
+                ? {
+                    rowRuleIndex: conditionalOverride.rowRuleIndex,
+                    predicate: draftPredicate,
+                  }
+                : undefined
+            }
+          />
+        </LazyInlineSection>
       )}
       {isNumericAction && (
-        <NumericRuleEditorSection
-          policyId={policyId}
-          snapshotId={snapshotId}
-          environment={environment}
-          tableRule={tableRule}
-          columnRule={effectiveRule}
-          mode={numericMode}
-          values={numericDraftValues}
-          joinOptions={numericJoinOptions}
-          childNumericColumns={numericChildColumns}
-          parentCatalogColumns={numericParentCatalogColumns}
-          algebraicValidation={algebraicValidation}
-          crossTableValidation={crossTableValidation}
-          editable={editable}
-          canPreview={canPreview}
-          showLivePreview={!docked}
-          conditionalOverridePreview={
-            conditionalOverride
-              ? {
-                  rowRuleIndex: conditionalOverride.rowRuleIndex,
-                  predicate: draftPredicate,
-                }
-              : undefined
-          }
-          onChangeValues={handleNumericValuesChange}
-          onSelectChildTable={handleNumericSelectChildTable}
-          onSelectJoin={handleNumericSelectJoin}
-        />
+        <LazyInlineSection
+          loader={NumericRuleEditorSection}
+          title="Unable to load numeric rule editor"
+          loadingLabel="Loading numeric rule editor…"
+        >
+          <NumericRuleEditorSection
+            policyId={policyId}
+            snapshotId={snapshotId}
+            environment={environment}
+            tableRule={tableRule}
+            columnRule={effectiveRule}
+            mode={numericMode}
+            values={numericDraftValues}
+            joinOptions={numericJoinOptions}
+            childNumericColumns={numericChildColumns}
+            parentCatalogColumns={numericParentCatalogColumns}
+            algebraicValidation={algebraicValidation}
+            crossTableValidation={crossTableValidation}
+            editable={editable}
+            canPreview={canPreview}
+            showLivePreview={!docked}
+            conditionalOverridePreview={
+              conditionalOverride
+                ? {
+                    rowRuleIndex: conditionalOverride.rowRuleIndex,
+                    predicate: draftPredicate,
+                  }
+                : undefined
+            }
+            onChangeValues={handleNumericValuesChange}
+            onSelectChildTable={handleNumericSelectChildTable}
+            onSelectJoin={handleNumericSelectJoin}
+          />
+        </LazyInlineSection>
       )}
       {isArrayMap && (
-        <ArrayMapEditorSection
-          params={params}
-          editable={editable}
-          environment={environment}
-          classification={effectiveRule.classification}
-          maxKeepLast={maxKeepLast}
-          isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-          draftSourceKey={draftSourceKey}
-          availableKeys={tokenizationKeys}
-          onChange={updateParams}
-        />
+        <LazyInlineSection
+          loader={ArrayMapEditorSection}
+          title="Unable to load array map editor"
+          loadingLabel="Loading array map editor…"
+        >
+          <ArrayMapEditorSection
+            params={params}
+            editable={editable}
+            environment={environment}
+            classification={effectiveRule.classification}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            draftSourceKey={draftSourceKey}
+            availableKeys={tokenizationKeys}
+            onChange={updateParams}
+          />
+        </LazyInlineSection>
       )}
       {!isSemiStructured &&
         !isRegexMask &&
@@ -4229,28 +4299,56 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         </p>
       )}
       {isDocumentViewOpen && effectiveRule.action === 'json_mask' && (
-        <JsonDocumentViewModal
-          open={isDocumentViewOpen}
-          onClose={() => setIsDocumentViewOpen(false)}
+        <DialogErrorBoundary
+          title="Unable to open Document View"
+          description="Something went wrong while opening Document View. Your unsaved policy edits are still intact."
+          chunkDescription="Document View could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
           returnFocusRef={openDocumentViewButtonRef}
-          tableRef={`${tableRule.schema_name}.${tableRule.table_name}`}
-          columnName={effectiveRule.column}
-          jsonSchema={jsonColumnSchema}
-          pathRules={currentPathRules}
-          environment={environment}
-          classification={effectiveRule.classification}
-          editable={editable}
-          maxKeepLast={maxKeepLast}
-          isLowerEnvPhiDirect={isLowerEnvPhiDirect}
-          tokenizationKeys={tokenizationKeys}
-          canReadKeys={canReadKeys}
-          keysQueryStatus={keysQueryStatus}
-          draftSourceKey={`${columnIdentityKey}:json-doc`}
-          onApplyRules={(nextRules) => {
-            updateSemiStructuredParams(nextRules);
+          onReset={() => {
+            JsonDocumentViewModal.reset();
+          }}
+          onDismiss={() => {
+            JsonDocumentViewModal.resetIfFailed();
             setIsDocumentViewOpen(false);
           }}
-        />
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading Document View…"
+                returnFocusRef={openDocumentViewButtonRef}
+                onClose={() => {
+                  JsonDocumentViewModal.resetIfFailed();
+                  setIsDocumentViewOpen(false);
+                }}
+              />
+            }
+          >
+            <JsonDocumentViewModal
+              open={isDocumentViewOpen}
+              onClose={() => setIsDocumentViewOpen(false)}
+              returnFocusRef={openDocumentViewButtonRef}
+              tableRef={`${tableRule.schema_name}.${tableRule.table_name}`}
+              columnName={effectiveRule.column}
+              jsonSchema={jsonColumnSchema}
+              pathRules={currentPathRules}
+              environment={environment}
+              classification={effectiveRule.classification}
+              editable={editable}
+              maxKeepLast={maxKeepLast}
+              isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+              tokenizationKeys={tokenizationKeys}
+              canReadKeys={canReadKeys}
+              keysQueryStatus={keysQueryStatus}
+              draftSourceKey={`${columnIdentityKey}:json-doc`}
+              onApplyRules={(nextRules) => {
+                updateSemiStructuredParams(nextRules);
+                setIsDocumentViewOpen(false);
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
     </>,
   );

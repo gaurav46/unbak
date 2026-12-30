@@ -1134,7 +1134,9 @@ describe('TablePreviewPanel', () => {
     await user.click(screen.getByTestId('table-preview-col-header-grand_total'));
     const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
     expect(dockedDrawer.tagName).toBe('ASIDE');
-    expect(within(dockedDrawer).getByTestId('numeric-rule-editor-section')).toBeInTheDocument();
+    expect(
+      await within(dockedDrawer).findByTestId('numeric-rule-editor-section'),
+    ).toBeInTheDocument();
     expect(within(dockedDrawer).queryByTestId('numeric-rule-live-preview')).not.toBeInTheDocument();
 
     const exprInput = within(dockedDrawer).getByLabelText('Arithmetic formula');
@@ -1196,6 +1198,7 @@ describe('TablePreviewPanel', () => {
     await screen.findByTestId('table-preview-grid');
     await user.click(screen.getByTestId('table-preview-col-header-display_label'));
     const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
+    await within(dockedDrawer).findByTestId('template-editor-section');
 
     const validationRegion = dockedDrawer.querySelector<HTMLElement>(
       '[id$="-validation-error"][aria-live="polite"][aria-atomic="true"]',

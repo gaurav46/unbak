@@ -1,6 +1,7 @@
 //! Concurrent read (`list_policies`) and worker-polling (`heartbeat_partition`) tail latency
 //! benchmark during large policy mutations (`create_policy_version`,
-//! `apply_schema_changes_to_draft`, `clone_policy`, `approve_policy_version`).
+//! `apply_schema_changes_to_draft`, `clone_policy`, `approve_policy_version`,
+//! `sync_policy_with_parent`).
 //!
 //! Run with:
 //! `cargo bench -p unbak-server --bench policy_mutation_contention`
@@ -22,7 +23,8 @@ use unbak_server::models::{
     ClonePolicyRequest, ColumnAction, CompleteDiscoveryJobRequest, CreateConnectionRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateSinkRequest, HeartbeatRequest,
     LeaseDiscoveryJobRequest, LeasePartitionRequest, PolicyColumnRule, PolicyDefinition,
-    PolicyEnvironment, PolicyTableRule, Role, StartRunRequest, TableMode, TargetMode,
+    PolicyEnvironment, PolicyInheritanceMode, PolicyTableRule, Role, StartRunRequest,
+    SyncPolicyWithParentRequest, TableMode, TargetMode,
 };
 use unbak_server::store::{MAX_SCHEMA_CHANGES_PAGE_LIMIT, SchemaChangeListParams};
 use unbak_server::{
@@ -489,6 +491,71 @@ async fn run_benchmark() {
                     )
                     .await
                     .expect("apply_schema_changes_to_draft");
+            }
+        },
+    )
+    .await;
+
+    // 5. sync_policy_with_parent under contention
+    let child_policy = store
+        .clone_policy(
+            &steward,
+            policy.id,
+            ClonePolicyRequest {
+                name: "contention-linked-child".to_owned(),
+                description: None,
+                sink_id: None,
+                environment: None,
+                target_mode: None,
+                copy_rules: true,
+                source_version: None,
+                inheritance_mode: PolicyInheritanceMode::LinkedChild,
+            },
+        )
+        .await
+        .expect("clone linked child");
+
+    #[cfg(feature = "test-support")]
+    {
+        let mut hold_ns_samples = Vec::with_capacity(ITERATIONS);
+        for _ in 0..ITERATIONS {
+            store.reset_inner_write_lock_hold_ns();
+            store
+                .sync_policy_with_parent(
+                    &steward,
+                    child_policy.id,
+                    SyncPolicyWithParentRequest {
+                        parent_version: None,
+                    },
+                )
+                .await
+                .expect("sync_policy_with_parent hold measurement");
+            hold_ns_samples.push(store.inner_write_lock_hold_ns());
+        }
+        hold_ns_samples.sort_unstable();
+        let median_ms = hold_ns_samples[hold_ns_samples.len() / 2] as f64 / 1_000_000.0;
+        let max_hold_ms = *hold_ns_samples.last().unwrap_or(&0) as f64 / 1_000_000.0;
+        println!(
+            "policy_mutation_contention [sync_policy_with_parent write_lock_hold]: median={median_ms:.3}ms max={max_hold_ms:.3}ms"
+        );
+    }
+
+    measure_under_contention(
+        "sync_policy_with_parent",
+        &store,
+        leased_partition_id,
+        || async {
+            for _ in 0..ITERATIONS {
+                store
+                    .sync_policy_with_parent(
+                        &steward,
+                        child_policy.id,
+                        SyncPolicyWithParentRequest {
+                            parent_version: None,
+                        },
+                    )
+                    .await
+                    .expect("sync_policy_with_parent");
             }
         },
     )
