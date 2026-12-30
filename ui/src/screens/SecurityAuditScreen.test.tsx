@@ -3375,4 +3375,27 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       );
     });
   });
+
+  it('exposes aliased actor UUID via sr-only text without hover-only title attributes or nested buttons', async () => {
+    renderAppAs('casey.admin', 'security');
+
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+
+    const auditList = screen.getByRole('region', { name: /post-quantum signed audit log/i });
+    const rowButtons = within(auditList)
+      .getAllByRole('button')
+      .filter((btn) => btn.hasAttribute('aria-pressed'));
+    expect(rowButtons.length).toBeGreaterThan(0);
+
+    for (const rowBtn of rowButtons) {
+      expect(rowBtn.querySelectorAll('button')).toHaveLength(0);
+      expect(rowBtn.querySelectorAll('span[title]')).toHaveLength(0);
+    }
+
+    const aliasedActorNotes = within(auditList).getAllByText(/\(Actor ID: [^)]+\)/);
+    expect(aliasedActorNotes.length).toBeGreaterThan(0);
+    for (const note of aliasedActorNotes) {
+      expect(note).toHaveClass('sr-only');
+    }
+  });
 });

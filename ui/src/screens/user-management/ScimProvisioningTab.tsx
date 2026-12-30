@@ -1,15 +1,5 @@
 import { useState } from 'react';
-import {
-  Check,
-  Copy,
-  KeyRound,
-  LinkHorizontal,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash,
-  Users,
-} from 'lucide-react';
+import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateScimToken,
@@ -21,6 +11,7 @@ import {
   useUpdateScimGroupMapping,
 } from '../../api/hooks';
 import type { CreateScimTokenResponse, ScimGroupSummary, ScimTokenSummary } from '../../api/types';
+import { CopyButton } from '../../components/CopyButton';
 import {
   ActionButton,
   FormField,
@@ -29,7 +20,7 @@ import {
   Select,
   TextInput,
 } from '../../components/FormControls';
-import { LoadingStatus } from '../../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
@@ -63,12 +54,11 @@ export function ScimProvisioningTab() {
   const revokeToken = useRevokeScimToken();
   const updateMapping = useUpdateScimGroupMapping();
 
-  const [copiedBaseUrl, setCopiedBaseUrl] = useState(false);
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [tokenName, setTokenName] = useState('');
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateScimTokenResponse | null>(null);
-  const [copiedSecret, setCopiedSecret] = useState(false);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [mappingError, setMappingError] = useState<string | null>(null);
   const [updatingGroupId, setUpdatingGroupId] = useState<string | null>(null);
@@ -79,26 +69,6 @@ export function ScimProvisioningTab() {
   const roles = rolesQuery.data ?? [];
   const activity = activityQuery.data ?? [];
   const activeTokenCount = tokens.filter((t) => t.active).length;
-
-  const handleCopyBaseUrl = async () => {
-    try {
-      await navigator.clipboard.writeText(baseUrl);
-      setCopiedBaseUrl(true);
-      setTimeout(() => setCopiedBaseUrl(false), 2000);
-    } catch {
-      // Clipboard API may be unavailable in restricted contexts.
-    }
-  };
-
-  const handleCopyRevealedToken = async (secret: string) => {
-    try {
-      await navigator.clipboard.writeText(secret);
-      setCopiedSecret(true);
-      setTimeout(() => setCopiedSecret(false), 2000);
-    } catch {
-      // Clipboard API may be unavailable in restricted contexts.
-    }
-  };
 
   const handleCreateToken = (e: React.FormEvent) => {
     e.preventDefault();
@@ -149,6 +119,7 @@ export function ScimProvisioningTab() {
 
   return (
     <div className="space-y-6" data-testid="scim-provisioning-tab">
+      <LiveStatusRegion message={copyError} tone="error" className="sr-only" />
       {/* 1. SCIM 2.0 Endpoint */}
       <section
         aria-label="SCIM 2.0 Endpoint"
@@ -189,24 +160,17 @@ export function ScimProvisioningTab() {
               className="w-full rounded-lg bg-slate-50 px-3 py-2 font-mono text-xs text-slate-900"
             />
           </div>
-          <OutlinedButton
-            type="button"
+          <CopyButton
+            value={baseUrl}
+            itemLabel="SCIM base URL"
+            variant="outlined"
             size="sm"
-            onClick={() => void handleCopyBaseUrl()}
-            className="inline-flex items-center gap-1.5 shrink-0 h-9"
-          >
-            {copiedBaseUrl ? (
-              <>
-                <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                Copied
-              </>
-            ) : (
-              <>
-                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                Copy URL
-              </>
-            )}
-          </OutlinedButton>
+            showIcon
+            resetMs={2000}
+            onCopySuccess={() => setCopyError(null)}
+            onCopyError={setCopyError}
+            className="shrink-0 h-9"
+          />
         </div>
 
         <p className="text-xs text-slate-500">
@@ -332,25 +296,17 @@ export function ScimProvisioningTab() {
               <code className="flex-1 rounded-lg border border-emerald-200 bg-white px-3 py-2 font-mono text-xs text-slate-900 break-all">
                 {revealedToken.bearer_token}
               </code>
-              <ActionButton
-                type="button"
-                tone="primary"
+              <CopyButton
+                value={revealedToken.bearer_token}
+                itemLabel="SCIM bearer token"
+                variant="primary"
                 size="sm"
-                onClick={() => void handleCopyRevealedToken(revealedToken.bearer_token)}
-                className="inline-flex items-center gap-1.5 shrink-0"
-              >
-                {copiedSecret ? (
-                  <>
-                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                    Copied
-                  </>
-                ) : (
-                  <>
-                    <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                    Copy Token
-                  </>
-                )}
-              </ActionButton>
+                showIcon
+                resetMs={2000}
+                onCopySuccess={() => setCopyError(null)}
+                onCopyError={setCopyError}
+                className="shrink-0"
+              />
             </div>
           </div>
         )}

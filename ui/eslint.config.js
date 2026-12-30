@@ -372,6 +372,89 @@ const NO_BADGE_SPAN_TITLE_RULES = [
   },
 ];
 
+const NO_NON_INTERACTIVE_TITLE_MESSAGE =
+  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, or <p> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
+
+const NO_NON_INTERACTIVE_TITLE_RULES = [
+  {
+    selector:
+      'JSXOpeningElement[name.name=/^(span|div|code|p)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|group|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
+    message: NO_NON_INTERACTIVE_TITLE_MESSAGE,
+  },
+];
+
+const NO_DIRECT_CLIPBOARD_WRITE_RULE = {
+  selector:
+    'MemberExpression[property.name="writeText"][object.type="MemberExpression"][object.property.name="clipboard"]',
+  message:
+    'Do not call navigator.clipboard.writeText directly; use <CopyButton> from src/components/CopyButton.tsx or useCopyFeedback from src/lib/useCopyFeedback.ts so clipboard actions provide non-HTTPS fallback and live-region announcements (WCAG 2.2 SC 4.1.3).',
+};
+
+// Pre-existing legacy files with hover-only `title` attributes on non-interactive elements.
+// They continue to enforce `NO_BADGE_SPAN_TITLE_RULES`; migrate off this list over time and
+// never add new files here.
+const LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS = [
+  'src/screens/CatalogSchemaSidebar.tsx',
+  'src/screens/DataUsageScreen.tsx',
+  'src/screens/PolicyColumnGrid.tsx',
+  'src/components/ActionGuardrailField.tsx',
+  'src/components/AppShell.tsx',
+  'src/components/ColumnPreviewDrawer.tsx',
+  'src/components/ConnectorFormFields.tsx',
+  'src/components/PartitionControls.tsx',
+  'src/components/PipelineSyncStatusPanel.tsx',
+  'src/components/PolicyVersionHistoryDrawer.tsx',
+  'src/components/RunTimelinePanel.tsx',
+  'src/components/SimilarColumnsPopover.tsx',
+  'src/components/SubsetCascadeGraph.tsx',
+  'src/components/TablePreviewGrid.tsx',
+  'src/components/TransformPresetDrawer.tsx',
+];
+
+// Pre-existing legacy files outside the five target screens that call
+// `navigator.clipboard.writeText` directly. New code must use CopyButton or useCopyFeedback.
+const LEGACY_CLIPBOARD_WRITE_EXEMPTIONS = [
+  'src/screens/user-management/InvitationsSection.tsx',
+  'src/screens/AccountScreen.tsx',
+];
+
+function buildRestrictedSyntaxRules({
+  includeRawOverflowXAuto = true,
+  includeRawPrimaryButton = true,
+  includeUnconditionalAriaControls = true,
+  includeAriaExpandedWithoutControls = true,
+  includeConditionalLoadingStatus = true,
+  includeLoadingStatusWithoutActive = true,
+  includeButtonInsideRoleStatus = true,
+  broadenNonInteractiveTitle = false,
+  forbidDirectClipboardWrite = false,
+} = {}) {
+  return [
+    'error',
+    ...(includeRawOverflowXAuto ? NO_RAW_OVERFLOW_X_AUTO_RULES : []),
+    ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+    ...NO_DARK_REMAPPED_PALETTE_RULES,
+    ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+    ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+    ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+    NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
+    ...(includeRawPrimaryButton ? NO_RAW_PRIMARY_BUTTON_RULES : []),
+    ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
+    ...NO_CONDITIONAL_ROLE_STATUS_RULES,
+    ...(broadenNonInteractiveTitle ? NO_NON_INTERACTIVE_TITLE_RULES : NO_BADGE_SPAN_TITLE_RULES),
+    ...(includeConditionalLoadingStatus ? NO_CONDITIONAL_LOADING_STATUS_RULES : []),
+    ...(includeButtonInsideRoleStatus ? [NO_BUTTON_INSIDE_ROLE_STATUS_RULE] : []),
+    ...(includeLoadingStatusWithoutActive ? [NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE] : []),
+    NO_LABEL_ARIA_LABEL_RULE,
+    ...(includeUnconditionalAriaControls ? [NO_UNCONDITIONAL_ARIA_CONTROLS_RULE] : []),
+    ...(includeAriaExpandedWithoutControls ? [NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE] : []),
+    NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+    NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+    NO_LEGACY_CONTEXT_PROVIDER_RULE,
+    ...(forbidDirectClipboardWrite ? [NO_DIRECT_CLIPBOARD_WRITE_RULE] : []),
+  ];
+}
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -423,6 +506,28 @@ export default defineConfig(
   {
     files: ['**/*.{ts,tsx}'],
     ignores: [
+      'src/screens/**/*.{ts,tsx}',
+      'src/components/**/*.{ts,tsx}',
+      'src/lib/useCopyFeedback.ts',
+      '**/*.test.{ts,tsx}',
+    ],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    files: ['src/lib/useCopyFeedback.ts', '**/*.test.{ts,tsx}'],
+    ignores: ['src/components/LiveStatusRegion.test.tsx'],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules(),
+    },
+  },
+  {
+    files: ['src/screens/**/*.{ts,tsx}', 'src/components/**/*.{ts,tsx}'],
+    ignores: [
+      '**/*.test.{ts,tsx}',
       'src/components/FormControls.tsx',
       'src/components/ScrollableRegion.tsx',
       'src/components/RecommendedRulesDrawer.tsx',
@@ -431,139 +536,83 @@ export default defineConfig(
       'src/components/Skeleton.tsx',
       'src/components/LazyModalLoadingFallback.tsx',
       'src/screens/OidcCallbackScreen.tsx',
-      'src/components/LiveStatusRegion.test.tsx',
+      ...LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
+      ...LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
     ],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_RAW_PRIMARY_BUTTON_RULES,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
-        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
-        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
-        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    files: LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS,
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        broadenNonInteractiveTitle: false,
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    files: LEGACY_CLIPBOARD_WRITE_EXEMPTIONS,
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: false,
+      }),
     },
   },
   {
     files: ['src/components/FormControls.tsx'],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
-        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
-        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
-        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeRawPrimaryButton: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
     },
   },
   {
     files: ['src/components/ScrollableRegion.tsx'],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_RAW_PRIMARY_BUTTON_RULES,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
-        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
-        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
-        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeRawOverflowXAuto: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
     },
   },
   {
-    files: ['src/components/RecommendedRulesDrawer.tsx', 'src/components/Tabs.tsx'],
+    files: ['src/components/RecommendedRulesDrawer.tsx'],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_RAW_PRIMARY_BUTTON_RULES,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
-        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
-        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeUnconditionalAriaControls: false,
+        broadenNonInteractiveTitle: false,
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    files: ['src/components/Tabs.tsx'],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeUnconditionalAriaControls: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
     },
   },
   {
     files: ['src/components/DestinationNamingSection.tsx'],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_RAW_PRIMARY_BUTTON_RULES,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        ...NO_CONDITIONAL_LOADING_STATUS_RULES,
-        NO_LOADING_STATUS_WITHOUT_ACTIVE_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeButtonInsideRoleStatus: false,
+        includeAriaExpandedWithoutControls: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
     },
   },
   {
@@ -571,29 +620,25 @@ export default defineConfig(
       'src/components/Skeleton.tsx',
       'src/components/LazyModalLoadingFallback.tsx',
       'src/screens/OidcCallbackScreen.tsx',
-      'src/components/LiveStatusRegion.test.tsx',
     ],
     rules: {
-      'no-restricted-syntax': [
-        'error',
-        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
-        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
-        ...NO_DARK_REMAPPED_PALETTE_RULES,
-        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
-        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
-        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
-        NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
-        ...NO_RAW_PRIMARY_BUTTON_RULES,
-        ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
-        ...NO_CONDITIONAL_ROLE_STATUS_RULES,
-        ...NO_BADGE_SPAN_TITLE_RULES,
-        NO_BUTTON_INSIDE_ROLE_STATUS_RULE,
-        NO_LABEL_ARIA_LABEL_RULE,
-        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
-        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
-        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
-        NO_LEGACY_CONTEXT_PROVIDER_RULE,
-      ],
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeConditionalLoadingStatus: false,
+        includeLoadingStatusWithoutActive: false,
+        includeAriaExpandedWithoutControls: false,
+        broadenNonInteractiveTitle: true,
+        forbidDirectClipboardWrite: true,
+      }),
+    },
+  },
+  {
+    files: ['src/components/LiveStatusRegion.test.tsx'],
+    rules: {
+      'no-restricted-syntax': buildRestrictedSyntaxRules({
+        includeConditionalLoadingStatus: false,
+        includeLoadingStatusWithoutActive: false,
+        includeAriaExpandedWithoutControls: false,
+      }),
     },
   },
   {

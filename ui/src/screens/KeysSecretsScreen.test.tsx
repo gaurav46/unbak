@@ -466,9 +466,25 @@ describe('KeysSecretsScreen', () => {
     });
     expect(copyRowBtn).toBeInTheDocument();
     const row = copyRowBtn.closest('tr')!;
-    const truncatedCode = within(row).getByTitle(/^[0-9a-f-]{36}$/i);
-    const fullRowId = truncatedCode.getAttribute('title')!;
-    expect(truncatedCode).toHaveTextContent(`${fullRowId.slice(0, 8)}…${fullRowId.slice(-4)}`);
+    const secretIdTrigger = within(row).getAllByRole('button')[1]!;
+    expect(secretIdTrigger).not.toHaveAttribute('title');
+    expect(secretIdTrigger).toHaveClass('focus-ring-visible');
+    secretIdTrigger.focus();
+    await user.keyboard('{Enter}');
+    const secretIdDialog = screen.getByRole('dialog', {
+      name: /^secret id for pg-claims-readonly-cred$/i,
+    });
+    const fullRowId =
+      secretIdDialog.textContent?.match(
+        /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+      )?.[0] ?? '';
+    expect(fullRowId).toMatch(/^[0-9a-f-]{36}$/i);
+    expect(secretIdTrigger).toHaveTextContent(`${fullRowId.slice(0, 8)}…${fullRowId.slice(-4)}`);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /^secret id for pg-claims-readonly-cred$/i }),
+    ).not.toBeInTheDocument();
+    expect(secretIdTrigger).toHaveFocus();
 
     await user.click(copyRowBtn);
     expect(writeText).toHaveBeenCalledWith(fullRowId);
@@ -639,9 +655,16 @@ describe('KeysSecretsScreen', () => {
         name: /^copy id for secret pg-claims-readonly-cred$/i,
       });
       const row = copyRowBtn.closest('tr')!;
-      const fullRowId = within(row)
-        .getByTitle(/^[0-9a-f-]{36}$/i)
-        .getAttribute('title')!;
+      const secretIdTrigger = within(row).getAllByRole('button')[1]!;
+      await user.click(secretIdTrigger);
+      const secretIdDialog = screen.getByRole('dialog', {
+        name: /^secret id for pg-claims-readonly-cred$/i,
+      });
+      const fullRowId =
+        secretIdDialog.textContent?.match(
+          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+        )?.[0] ?? '';
+      await user.keyboard('{Escape}');
 
       await user.click(copyRowBtn);
       expect(execCommand).toHaveBeenCalledWith('copy');
@@ -733,9 +756,16 @@ describe('KeysSecretsScreen', () => {
         name: /^copy id for secret pg-claims-readonly-cred$/i,
       });
       const row = copyRowBtn.closest('tr')!;
-      const fullRowId = within(row)
-        .getByTitle(/^[0-9a-f-]{36}$/i)
-        .getAttribute('title')!;
+      const secretIdTrigger = within(row).getAllByRole('button')[1]!;
+      await user.click(secretIdTrigger);
+      const secretIdDialog = screen.getByRole('dialog', {
+        name: /^secret id for pg-claims-readonly-cred$/i,
+      });
+      const fullRowId =
+        secretIdDialog.textContent?.match(
+          /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i,
+        )?.[0] ?? '';
+      await user.keyboard('{Escape}');
 
       await user.click(copyRowBtn);
       expect(execCommand).toHaveBeenCalledWith('copy');

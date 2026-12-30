@@ -1,9 +1,26 @@
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { renderAppAs } from '../../test/renderApp';
 
 describe('SCIM 2.0 Provisioning UI', () => {
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+  const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+
+  afterEach(() => {
+    if (originalClipboard) {
+      Object.defineProperty(navigator, 'clipboard', originalClipboard);
+    } else {
+      Reflect.deleteProperty(navigator, 'clipboard');
+    }
+    if (originalExecCommand) {
+      Object.defineProperty(document, 'execCommand', originalExecCommand);
+    } else {
+      Reflect.deleteProperty(document, 'execCommand');
+    }
+    vi.restoreAllMocks();
+  });
+
   it('hides the SCIM Provisioning tab from users without users:manage', async () => {
     renderAppAs('pat.viewer', 'users');
 
@@ -34,9 +51,20 @@ describe('SCIM 2.0 Provisioning UI', () => {
     const scimTab = await screen.findByRole('tab', { name: /scim provisioning/i });
     await user.click(scimTab);
 
-    // 1. SCIM Base URL
-    const baseUrlInput = await screen.findByLabelText(/scim base url/i);
+    // 1. SCIM Base URL + accessible CopyButton
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    const baseUrlInput = await screen.findByLabelText(/^scim base url$/i);
     expect(baseUrlInput).toHaveValue(`${window.location.origin}/scim/v2`);
+
+    const announcer = screen.getByTestId('live-announcer');
+    const copyUrlBtn = screen.getByRole('button', { name: 'Copy SCIM base URL' });
+    await user.click(copyUrlBtn);
+    expect(writeText).toHaveBeenCalledWith(`${window.location.origin}/scim/v2`);
+    expect(announcer).toHaveTextContent(/copied scim base url to clipboard\./i);
 
     // 2. Seeded tokens, groups, and activity render
     expect(await screen.findByText('IdP Production')).toBeInTheDocument();
@@ -52,6 +80,23 @@ describe('SCIM 2.0 Provisioning UI', () => {
     const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
     expect(revealBanner).toHaveTextContent(/scim_live_/);
     expect(revealBanner).toHaveTextContent(/will not be shown again/i);
+
+    const copyTokenBtn = within(revealBanner).getByRole('button', {
+      name: 'Copy SCIM bearer token',
+    });
+    await user.click(copyTokenBtn);
+    expect(announcer).toHaveTextContent(/copied scim bearer token to clipboard\./i);
+
+    // Clipboard error announces via role="alert"
+    writeText.mockRejectedValue(new Error('Clipboard unavailable'));
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: vi.fn().mockReturnValue(false),
+    });
+    await user.click(within(revealBanner).getByRole('button', { name: /scim bearer token/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(/failed to copy scim bearer token/i);
+    });
 
     // 4. Revoke the newly created token
     const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
