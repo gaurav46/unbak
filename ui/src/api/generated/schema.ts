@@ -5699,6 +5699,7 @@ export interface components {
             allowed_domains: string[];
             default_role: string;
             enabled: boolean;
+            readonly overridden_by_sso: boolean;
             /** Format: date-time */
             updated_at?: string | null;
         };

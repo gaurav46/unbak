@@ -76,6 +76,7 @@ import {
   sameStringSet,
   type RegisterDirtyGuard,
   type RequestNavigation,
+  type WorkspaceDirtyGuard,
 } from '../../lib/dirtyGuard';
 import { formatRowActionLabel, formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
@@ -168,9 +169,83 @@ export function UsersTab({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: UsersTabProps) {
+  const signupDirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
+  const userEditDirtyGuardRef = useRef<WorkspaceDirtyGuard | null>(null);
+
+  const syncDirtyGuard = useCallback(() => {
+    if (!onRegisterDirtyGuard) return;
+    const signupGuard = signupDirtyGuardRef.current;
+    const userEditGuard = userEditDirtyGuardRef.current;
+    if (signupGuard && userEditGuard) {
+      const canSave = (signupGuard.canSave ?? true) && (userEditGuard.canSave ?? true);
+      const reasons = [
+        signupGuard.canSave === false ? signupGuard.saveDisabledReason : undefined,
+        userEditGuard.canSave === false ? userEditGuard.saveDisabledReason : undefined,
+      ].filter((reason): reason is string => Boolean(reason));
+      onRegisterDirtyGuard({
+        title: 'Unsaved Users & Access changes',
+        description:
+          'You have unsaved changes in both Self-service registration policy and User access edits. Save all changes, discard them, or stay on this page?',
+        saveLabel: 'Save all & continue',
+        discardLabel: 'Discard all changes',
+        canSave,
+        saveDisabledReason: reasons.length > 0 ? reasons.join(' ') : undefined,
+        discard: () => {
+          signupGuard.discard();
+          userEditGuard.discard();
+        },
+        save: async () => {
+          await signupGuard.save();
+          await userEditGuard.save();
+        },
+      });
+      return;
+    }
+    onRegisterDirtyGuard(userEditGuard ?? signupGuard ?? null);
+  }, [onRegisterDirtyGuard]);
+
+  const registerSignupDirtyGuard = useCallback(
+    (guard: WorkspaceDirtyGuard | null) => {
+      signupDirtyGuardRef.current = guard;
+      syncDirtyGuard();
+    },
+    [syncDirtyGuard],
+  );
+
+  const registerUserEditDirtyGuard = useCallback(
+    (guard: WorkspaceDirtyGuard | null) => {
+      userEditDirtyGuardRef.current = guard;
+      syncDirtyGuard();
+    },
+    [syncDirtyGuard],
+  );
+
+  useEffect(() => {
+    return () => {
+      signupDirtyGuardRef.current = null;
+      userEditDirtyGuardRef.current = null;
+      onRegisterDirtyGuard?.(null);
+    };
+  }, [onRegisterDirtyGuard]);
+
   const guardAction = (action: () => void) => {
-    if (onRequestNavigation) {
-      onRequestNavigation(action);
+    if (userEditDirtyGuardRef.current && onRequestNavigation) {
+      if (signupDirtyGuardRef.current) {
+        onRegisterDirtyGuard?.(userEditDirtyGuardRef.current);
+        onRequestNavigation(
+          () => {
+            action();
+            syncDirtyGuard();
+          },
+          {
+            onCancel: () => {
+              syncDirtyGuard();
+            },
+          },
+        );
+      } else {
+        onRequestNavigation(action);
+      }
     } else {
       action();
     }
@@ -441,7 +516,7 @@ export function UsersTab({
     setEditingUserId(null);
     setIsEditingDirty(false);
     setLastEditingUser(null);
-    onRegisterDirtyGuard?.(null);
+    registerUserEditDirtyGuard(null);
   };
 
   const activeCount = users.filter((u) => u.active).length;
@@ -882,6 +957,7 @@ export function UsersTab({
           rolesLoading={rolesQuery.isLoading}
           rolesError={rolesQuery.error}
           permissions={permissions}
+          onRegisterDirtyGuard={registerSignupDirtyGuard}
         />
 
         {/* Users List */}
@@ -1183,7 +1259,7 @@ export function UsersTab({
                                 setIsEditingDirty(false);
                               });
                             }}
-                            onRegisterDirtyGuard={onRegisterDirtyGuard}
+                            onRegisterDirtyGuard={registerUserEditDirtyGuard}
                           />
                         </div>
                       )}

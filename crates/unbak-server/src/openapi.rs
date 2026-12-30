@@ -3482,12 +3482,13 @@ fn build_schemas() -> Value {
         "WorkspaceSignupSettings",
         json!({
             "type": "object",
-            "required": ["enabled", "allowed_domains", "default_role"],
+            "required": ["enabled", "allowed_domains", "default_role", "overridden_by_sso"],
             "properties": {
                 "enabled": { "type": "boolean" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "default_role": { "type": "string" },
-                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "overridden_by_sso": { "type": "boolean", "readOnly": true }
             }
         }),
     );

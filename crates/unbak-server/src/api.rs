@@ -7801,7 +7801,12 @@ async fn get_workspace_signup_settings(
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
     user.require_permission(Permission::UsersManage)?;
-    Ok(Json(state.store.get_signup_settings().await?))
+    let mut settings = state.store.get_signup_settings().await?;
+    settings.overridden_by_sso = state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth);
+    Ok(Json(settings))
 }
 
 async fn update_workspace_signup_settings(
@@ -7810,7 +7815,11 @@ async fn update_workspace_signup_settings(
     ApiJson(req): ApiJson<UpdateWorkspaceSignupSettingsRequest>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
     user.require_permission(Permission::UsersManage)?;
-    let updated = state.store.update_signup_settings(&user, req).await?;
+    let mut updated = state.store.update_signup_settings(&user, req).await?;
+    updated.overridden_by_sso = state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth);
     Ok(Json(updated))
 }
 

@@ -13218,6 +13218,10 @@
           "enabled": {
             "type": "boolean"
           },
+          "overridden_by_sso": {
+            "readOnly": true,
+            "type": "boolean"
+          },
           "updated_at": {
             "format": "date-time",
             "type": [
@@ -13229,7 +13233,8 @@
         "required": [
           "enabled",
           "allowed_domains",
-          "default_role"
+          "default_role",
+          "overridden_by_sso"
         ],
         "type": "object"
       },
