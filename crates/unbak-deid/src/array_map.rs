@@ -981,4 +981,292 @@ mod tests {
             "valid element in other row must still be masked"
         );
     }
+
+    fn make_json_array_map_rule(fallback: ParseErrorFallback) -> ColumnRule {
+        ColumnRule::ArrayMap {
+            element_rule: Box::new(ColumnRule::JsonMask {
+                path_rules: vec![PathMaskRule {
+                    path: "$.mrn".to_owned(),
+                    rule: Box::new(ColumnRule::Redact {
+                        mask_char: '*',
+                        keep_last: 0,
+                    }),
+                }],
+                on_parse_error: ParseErrorFallback::FailRun,
+            }),
+            preserve_null_elements: true,
+            on_element_error: fallback,
+        }
+    }
+
+    async fn run_array_map_rule_in_env(
+        rule: ColumnRule,
+        rows: &[Option<Vec<Option<&str>>>],
+        environment: EnvironmentTag,
+    ) -> unbak_core::Result<Vec<Option<Vec<Option<String>>>>> {
+        let table_id = TableId::new("public", "contacts");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int8"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "tags".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("text[]"),
+                    logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("tags".to_owned(), ClassificationLabel::PhiDirect);
+        let policy = PolicySpec {
+            id: "pol-bisect-test".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment,
+            tables: vec![TablePolicy {
+                table: table_id.clone(),
+                mode: TableMode::default(),
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                    ColumnPolicy::new("tags", rule),
+                ],
+                row_rules: vec![],
+                incremental: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        let mut kek_map = BTreeMap::new();
+        kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
+        let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
+        let keys = EnvelopeKeyProvider::new(kek);
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("transform");
+        let ids: Vec<i64> = (1..=rows.len())
+            .map(|i| i64::try_from(i).unwrap())
+            .collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Int64, false),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(Int64Array::from(ids)), make_string_list(rows)],
+        )
+        .unwrap();
+        let out = transform.apply(batch)?;
+        Ok(extract_string_lists(out.column(1).as_ref()))
+    }
+
+    #[tokio::test]
+    async fn array_map_bisect_handles_single_element_and_single_error() {
+        // total_elems == 1: skips re-execution and returns fallback directly.
+        let single_row = vec![Some(vec![Some("bad-json")])];
+        let nulled = run_array_map_rule(
+            make_json_array_map_rule(ParseErrorFallback::Null),
+            &single_row,
+        )
+        .await;
+        assert_eq!(nulled, vec![Some(vec![None])]);
+
+        let redacted = run_array_map_rule(
+            make_json_array_map_rule(ParseErrorFallback::Redact),
+            &single_row,
+        )
+        .await;
+        assert_eq!(redacted, vec![Some(vec![Some("***-****".to_owned())])]);
+
+        let kept = run_array_map_rule_in_env(
+            make_json_array_map_rule(ParseErrorFallback::Keep),
+            &single_row,
+            EnvironmentTag::ProdAnalytics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept, vec![Some(vec![Some("bad-json".to_owned())])]);
+
+        // Single failing element inside a larger multi-row batch.
+        let rows = vec![
+            Some(vec![
+                Some(r#"{"mrn":"MRN-0001"}"#),
+                Some(r#"{"mrn":"MRN-0002"}"#),
+                Some(r#"{"mrn":"MRN-0003"}"#),
+            ]),
+            Some(vec![
+                Some(r#"{"mrn":"MRN-0004"}"#),
+                Some("corrupt-entry"),
+                Some(r#"{"mrn":"MRN-0006"}"#),
+            ]),
+            Some(vec![
+                Some(r#"{"mrn":"MRN-0007"}"#),
+                None,
+                Some(r#"{"mrn":"MRN-0009"}"#),
+            ]),
+        ];
+        let out =
+            run_array_map_rule(make_json_array_map_rule(ParseErrorFallback::Null), &rows).await;
+        assert_eq!(out[1].as_ref().unwrap()[1], None);
+        assert_eq!(out[2].as_ref().unwrap()[1], None);
+        for (r_idx, row) in out.iter().enumerate() {
+            for (c_idx, elem) in row.as_ref().unwrap().iter().enumerate() {
+                if (r_idx, c_idx) == (1, 1) || (r_idx, c_idx) == (2, 1) {
+                    assert!(elem.is_none());
+                } else {
+                    let s = elem.as_deref().unwrap();
+                    assert!(!s.contains("MRN-"), "row {r_idx} col {c_idx} leaked: {s}");
+                    assert!(
+                        s.contains("***-****"),
+                        "row {r_idx} col {c_idx} not masked: {s}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn array_map_bisect_handles_scattered_and_adjacent_errors() {
+        let rows = vec![
+            // Adjacent errors at the start
+            Some(vec![
+                Some("bad-0"),
+                Some("bad-1"),
+                Some(r#"{"mrn":"MRN-0002"}"#),
+                None,
+            ]),
+            // Empty and null rows interleaved
+            Some(vec![]),
+            None,
+            // Scattered + triple adjacent errors in the middle
+            Some(vec![
+                Some(r#"{"mrn":"MRN-0004"}"#),
+                Some("bad-5"),
+                Some("bad-6"),
+                Some("bad-7"),
+                Some(r#"{"mrn":"MRN-0008"}"#),
+            ]),
+            // Adjacent errors at the end
+            Some(vec![
+                Some(r#"{"mrn":"MRN-0009"}"#),
+                Some("bad-10"),
+                Some("bad-11"),
+            ]),
+        ];
+
+        let nulled =
+            run_array_map_rule(make_json_array_map_rule(ParseErrorFallback::Null), &rows).await;
+        assert_eq!(nulled[1], Some(vec![]));
+        assert_eq!(nulled[2], None);
+        let n0 = nulled[0].as_ref().unwrap();
+        assert_eq!(n0[0], None);
+        assert_eq!(n0[1], None);
+        assert!(!n0[2].as_deref().unwrap().contains("MRN-0002"));
+        assert_eq!(n0[3], None);
+        let n3 = nulled[3].as_ref().unwrap();
+        assert!(!n3[0].as_deref().unwrap().contains("MRN-0004"));
+        assert_eq!(&n3[1..4], &[None, None, None]);
+        assert!(!n3[4].as_deref().unwrap().contains("MRN-0008"));
+        let n4 = nulled[4].as_ref().unwrap();
+        assert!(!n4[0].as_deref().unwrap().contains("MRN-0009"));
+        assert_eq!(&n4[1..3], &[None, None]);
+
+        let kept = run_array_map_rule_in_env(
+            make_json_array_map_rule(ParseErrorFallback::Keep),
+            &rows,
+            EnvironmentTag::ProdAnalytics,
+        )
+        .await
+        .unwrap();
+        assert_eq!(kept[0].as_ref().unwrap()[0].as_deref(), Some("bad-0"));
+        assert_eq!(kept[0].as_ref().unwrap()[1].as_deref(), Some("bad-1"));
+        assert!(
+            !kept[0].as_ref().unwrap()[2]
+                .as_deref()
+                .unwrap()
+                .contains("MRN-0002")
+        );
+        assert_eq!(kept[3].as_ref().unwrap()[1].as_deref(), Some("bad-5"));
+        assert_eq!(kept[3].as_ref().unwrap()[2].as_deref(), Some("bad-6"));
+        assert_eq!(kept[3].as_ref().unwrap()[3].as_deref(), Some("bad-7"));
+        assert_eq!(kept[4].as_ref().unwrap()[1].as_deref(), Some("bad-10"));
+        assert_eq!(kept[4].as_ref().unwrap()[2].as_deref(), Some("bad-11"));
+    }
+
+    #[tokio::test]
+    async fn array_map_bisect_handles_all_failing_elements_and_fail_run() {
+        let rows = vec![
+            Some(vec![Some("bad-a"), Some("bad-b"), Some("bad-c")]),
+            Some(vec![Some("bad-d"), None, Some("bad-e")]),
+            Some(vec![Some("bad-f")]),
+        ];
+
+        let nulled =
+            run_array_map_rule(make_json_array_map_rule(ParseErrorFallback::Null), &rows).await;
+        assert_eq!(
+            nulled,
+            vec![
+                Some(vec![None, None, None]),
+                Some(vec![None, None, None]),
+                Some(vec![None]),
+            ]
+        );
+
+        let redacted =
+            run_array_map_rule(make_json_array_map_rule(ParseErrorFallback::Redact), &rows).await;
+        assert_eq!(
+            redacted,
+            vec![
+                Some(vec![
+                    Some("***-*".to_owned()),
+                    Some("***-*".to_owned()),
+                    Some("***-*".to_owned()),
+                ]),
+                Some(vec![
+                    Some("***-*".to_owned()),
+                    None,
+                    Some("***-*".to_owned()),
+                ]),
+                Some(vec![Some("***-*".to_owned())]),
+            ]
+        );
+
+        let err = run_array_map_rule_in_env(
+            make_json_array_map_rule(ParseErrorFallback::FailRun),
+            &rows,
+            EnvironmentTag::LowerEnv,
+        )
+        .await
+        .expect_err("FailRun must propagate recoverable element error");
+        assert!(
+            err.to_string().contains("parse"),
+            "expected parse error, got {err:?}"
+        );
+    }
 }

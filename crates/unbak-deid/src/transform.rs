@@ -2914,73 +2914,41 @@ impl DeidTransform {
                         {
                             return Err(err);
                         }
-                        // Recover per-element so a single failing element never leaks raw
-                        // un-transformed values for other elements/rows in the batch and always
-                        // produces arrays matching `out_item_dt`.
-                        let total_elems = flattened.flat_values.len();
-                        let mut per_elem: Vec<ArrayRef> = Vec::with_capacity(total_elems);
-                        for elem_idx in 0..total_elems {
-                            let single_val = flattened.flat_values.slice(elem_idx, 1);
-                            let single_helper = helper_batch.batch.slice(elem_idx, 1);
-                            let mut single_ctx = BatchDeidContext::new(&single_helper, 0);
-                            let out_elem = match self.apply_column_rule(
-                                &elem_col_plan,
-                                &single_val,
-                                element_rule,
-                                compiled_semi,
-                                compiled_regex,
-                                compiled_find_and_replace,
-                                compiled_custom_categorical,
-                                compiled_constant,
-                                compiled_tokenize,
-                                compiled_column_hmac,
-                                compiled_sequential_counter,
-                                compiled_template,
-                                compiled_algebraic,
-                                entity_type,
-                                entity_key_column,
-                                consistency_key_column,
-                                None,
-                                &mut single_ctx,
-                            ) {
-                                Ok(arr) => arr,
-                                Err(elem_err) => {
-                                    if !is_recoverable_array_element_error(&elem_err) {
-                                        return Err(elem_err);
-                                    }
-                                    match on_element_error {
-                                        ParseErrorFallback::FailRun => return Err(elem_err),
-                                        ParseErrorFallback::Null => new_null_array(&out_item_dt, 1),
-                                        ParseErrorFallback::Keep => {
-                                            if single_val.data_type() == &out_item_dt {
-                                                single_val
-                                            } else {
-                                                new_null_array(&out_item_dt, 1)
-                                            }
-                                        }
-                                        ParseErrorFallback::Redact => {
-                                            match redact_array(
-                                                &col_plan.name,
-                                                single_val.as_ref(),
-                                                '*',
-                                                0,
-                                            ) {
-                                                Ok(redacted)
-                                                    if redacted.data_type() == &out_item_dt =>
-                                                {
-                                                    redacted
-                                                }
-                                                _ => new_null_array(&out_item_dt, 1),
-                                            }
-                                        }
-                                    }
-                                }
-                            };
-                            per_elem.push(out_elem);
-                        }
-                        let refs: Vec<&dyn Array> = per_elem.iter().map(ArrayRef::as_ref).collect();
-                        arrow_select::concat::concat(&refs)
-                            .map_err(|e| DeidError::arrow("array_map_error_recovery", &e))?
+                        // Recover via iterative binary range bisection so contiguous valid spans
+                        // still execute vectorized, a single failing element never leaks raw
+                        // un-transformed values for other elements/rows, and outputs always match
+                        // `out_item_dt`.
+                        bisect_array_map_error_recovery(
+                            &col_plan.name,
+                            &flattened.flat_values,
+                            &helper_batch.batch,
+                            &out_item_dt,
+                            *on_element_error,
+                            err,
+                            |slice_vals, slice_helper| {
+                                let mut slice_ctx = BatchDeidContext::new(slice_helper, 0);
+                                self.apply_column_rule(
+                                    &elem_col_plan,
+                                    slice_vals,
+                                    element_rule,
+                                    compiled_semi,
+                                    compiled_regex,
+                                    compiled_find_and_replace,
+                                    compiled_custom_categorical,
+                                    compiled_constant,
+                                    compiled_tokenize,
+                                    compiled_column_hmac,
+                                    compiled_sequential_counter,
+                                    compiled_template,
+                                    compiled_algebraic,
+                                    entity_type,
+                                    entity_key_column,
+                                    consistency_key_column,
+                                    None,
+                                    &mut slice_ctx,
+                                )
+                            },
+                        )?
                     }
                 };
 
@@ -4166,6 +4134,104 @@ fn compile_conditional_rules(
         conditional_template,
         conditional_algebraic,
     ))
+}
+
+fn fallback_single_array_element(
+    col_name: &str,
+    single_val: ArrayRef,
+    out_item_dt: &arrow_schema::DataType,
+    on_element_error: ParseErrorFallback,
+    err: DeidError,
+) -> Result<ArrayRef> {
+    match on_element_error {
+        ParseErrorFallback::FailRun => Err(err),
+        ParseErrorFallback::Null => Ok(new_null_array(out_item_dt, 1)),
+        ParseErrorFallback::Keep => {
+            if single_val.data_type() == out_item_dt {
+                Ok(single_val)
+            } else {
+                Ok(new_null_array(out_item_dt, 1))
+            }
+        }
+        ParseErrorFallback::Redact => match redact_array(col_name, single_val.as_ref(), '*', 0) {
+            Ok(redacted) if redacted.data_type() == out_item_dt => Ok(redacted),
+            _ => Ok(new_null_array(out_item_dt, 1)),
+        },
+    }
+}
+
+/// Isolates failing flattened `ArrayMap` elements using iterative binary range bisection.
+///
+/// Assumes the caller already executed the rule across `0..flat_values.len()` and received
+/// `initial_err`, which is recoverable under `on_element_error` (`Null`, `Keep`, or `Redact`).
+/// Contiguous valid spans execute vectorized; only failing single elements receive fallback
+/// values. Any non-recoverable error in a subrange aborts recovery immediately.
+fn bisect_array_map_error_recovery<F>(
+    col_name: &str,
+    flat_values: &ArrayRef,
+    helper_batch: &RecordBatch,
+    out_item_dt: &arrow_schema::DataType,
+    on_element_error: ParseErrorFallback,
+    initial_err: DeidError,
+    mut apply_slice: F,
+) -> Result<ArrayRef>
+where
+    F: FnMut(&ArrayRef, &RecordBatch) -> Result<ArrayRef>,
+{
+    let total_elems = flat_values.len();
+    if total_elems == 0 {
+        return Ok(new_empty_array(out_item_dt));
+    }
+    if total_elems == 1 {
+        return fallback_single_array_element(
+            col_name,
+            Arc::clone(flat_values),
+            out_item_dt,
+            on_element_error,
+            initial_err,
+        );
+    }
+
+    let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mid = total_elems / 2;
+    // Push right half before left half so popped spans are visited strictly left-to-right.
+    stack.push((mid, total_elems));
+    stack.push((0, mid));
+
+    let mut chunks: Vec<ArrayRef> = Vec::new();
+    while let Some((start, end)) = stack.pop() {
+        let len = end - start;
+        let slice_vals = flat_values.slice(start, len);
+        let slice_helper = helper_batch.slice(start, len);
+        match apply_slice(&slice_vals, &slice_helper) {
+            Ok(arr) => chunks.push(arr),
+            Err(err) => {
+                if !is_recoverable_array_element_error(&err) {
+                    return Err(err);
+                }
+                if len == 1 {
+                    chunks.push(fallback_single_array_element(
+                        col_name,
+                        slice_vals,
+                        out_item_dt,
+                        on_element_error,
+                        err,
+                    )?);
+                } else {
+                    let sub_mid = start + len / 2;
+                    stack.push((sub_mid, end));
+                    stack.push((start, sub_mid));
+                }
+            }
+        }
+    }
+
+    if chunks.len() == 1 {
+        return Ok(chunks.swap_remove(0));
+    }
+    let refs: Vec<&dyn Array> = chunks.iter().map(ArrayRef::as_ref).collect();
+    arrow_select::concat::concat(&refs)
+        .map_err(|e| DeidError::arrow("array_map_error_recovery", &e))
 }
 
 /// Returns `true` when an inner `ArrayMap` error represents a per-element data error that may be
@@ -11418,5 +11484,175 @@ email_domain: None,
         assert!(out_lats.value(18) <= dense_bounds.lat_max);
         assert!(out_lons.value(18) >= dense_bounds.lon_min);
         assert!(out_lons.value(18) <= dense_bounds.lon_max);
+    }
+
+    #[test]
+    fn bisect_array_map_skips_reexecution_for_single_element() {
+        let flat: ArrayRef = Arc::new(StringArray::from(vec!["bad"]));
+        let helper = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![1_i64]))],
+        )
+        .unwrap();
+        let mut calls = 0_usize;
+        let out = bisect_array_map_error_recovery(
+            "tags",
+            &flat,
+            &helper,
+            &DataType::Utf8,
+            ParseErrorFallback::Redact,
+            DeidError::ParseError {
+                column: "tags".to_owned(),
+                format: "json",
+                row_index: 0,
+            },
+            |_vals, _helper| {
+                calls += 1;
+                Ok(Arc::clone(&flat))
+            },
+        )
+        .expect("single-element fallback");
+        assert_eq!(calls, 0, "single element must not be re-executed");
+        let arr = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(arr.value(0), "***");
+    }
+
+    #[test]
+    fn bisect_array_map_isolates_single_error_logarithmically_and_bounds_all_failing() {
+        let n = 64_usize;
+        let vals: Vec<String> = (0..n)
+            .map(|i| {
+                if i == 41 {
+                    "BAD".to_owned()
+                } else {
+                    format!("ok-{i}")
+                }
+            })
+            .collect();
+        let flat: ArrayRef = Arc::new(StringArray::from(vals));
+        let helper = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(
+                (0..i64::try_from(n).unwrap()).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+
+        let mut calls = 0_usize;
+        let out = bisect_array_map_error_recovery(
+            "tags",
+            &flat,
+            &helper,
+            &DataType::Utf8,
+            ParseErrorFallback::Null,
+            DeidError::ParseError {
+                column: "tags".to_owned(),
+                format: "json",
+                row_index: 41,
+            },
+            |slice_vals, _slice_helper| {
+                calls += 1;
+                let s = slice_vals.as_any().downcast_ref::<StringArray>().unwrap();
+                if let Some(pos) = (0..s.len()).position(|i| s.value(i) == "BAD") {
+                    return Err(DeidError::ParseError {
+                        column: "tags".to_owned(),
+                        format: "json",
+                        row_index: pos,
+                    });
+                }
+                Ok(Arc::clone(slice_vals))
+            },
+        )
+        .expect("single-error bisection");
+        assert_eq!(
+            calls, 12,
+            "64 elements with 1 error visits 2*log2(64)=12 subranges"
+        );
+        let arr = out.as_any().downcast_ref::<StringArray>().unwrap();
+        assert_eq!(arr.len(), n);
+        for i in 0..n {
+            if i == 41 {
+                assert!(arr.is_null(i));
+            } else {
+                assert_eq!(arr.value(i), format!("ok-{i}"));
+            }
+        }
+
+        // All-failing elements: visits exactly 2*M - 2 subranges.
+        let m = 16_usize;
+        let all_bad: ArrayRef = Arc::new(StringArray::from(vec!["BAD"; m]));
+        let helper_m = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(
+                (0..i64::try_from(m).unwrap()).collect::<Vec<_>>(),
+            ))],
+        )
+        .unwrap();
+        let mut bad_calls = 0_usize;
+        let all_out = bisect_array_map_error_recovery(
+            "tags",
+            &all_bad,
+            &helper_m,
+            &DataType::Utf8,
+            ParseErrorFallback::Null,
+            DeidError::ParseError {
+                column: "tags".to_owned(),
+                format: "json",
+                row_index: 0,
+            },
+            |_slice_vals, _slice_helper| {
+                bad_calls += 1;
+                Err(DeidError::ParseError {
+                    column: "tags".to_owned(),
+                    format: "json",
+                    row_index: 0,
+                })
+            },
+        )
+        .expect("all-failing bisection");
+        assert_eq!(bad_calls, 2 * m - 2);
+        assert_eq!(all_out.len(), m);
+        assert_eq!(all_out.null_count(), m);
+    }
+
+    #[test]
+    fn bisect_array_map_propagates_fatal_error_in_subrange() {
+        let flat: ArrayRef = Arc::new(StringArray::from(vec!["ok-0", "ok-1", "FATAL", "ok-3"]));
+        let helper = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)])),
+            vec![Arc::new(Int64Array::from(vec![0_i64, 1, 2, 3]))],
+        )
+        .unwrap();
+
+        let err = bisect_array_map_error_recovery(
+            "tags",
+            &flat,
+            &helper,
+            &DataType::Utf8,
+            ParseErrorFallback::Null,
+            DeidError::ParseError {
+                column: "tags".to_owned(),
+                format: "json",
+                row_index: 2,
+            },
+            |slice_vals, _slice_helper| {
+                let s = slice_vals.as_any().downcast_ref::<StringArray>().unwrap();
+                if (0..s.len()).any(|i| s.value(i) == "FATAL") {
+                    return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+                        requested: 1024,
+                        capacity: 512,
+                    }));
+                }
+                Ok(Arc::clone(slice_vals))
+            },
+        )
+        .expect_err("fatal BudgetExceeded must abort bisection");
+        assert!(
+            matches!(
+                err,
+                DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+            ),
+            "expected BudgetExceeded, got {err:?}"
+        );
     }
 }
