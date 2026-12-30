@@ -34,14 +34,17 @@ use tokio_rustls::TlsConnector;
 use tokio_util::sync::CancellationToken;
 use unbak_core::SecretBytes;
 use unbak_keys::{EnvelopeCipher, ExternalSecretStoreRegistry, KekProvider, WrappedSecret};
+#[cfg(feature = "test-support")]
+use unbak_server::models::ConnectionTestResponse;
 use unbak_server::models::{
-    CompleteProbeJobRequest, ConnectionTestResponse, ExternalSecretLeaseRef, FailProbeJobRequest,
-    LeasedProbeJob, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
+    CompleteProbeJobRequest, ExternalSecretLeaseRef, FailProbeJobRequest, LeasedProbeJob,
+    ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
 };
+#[cfg(feature = "test-support")]
+use unbak_server::probes::finalize_response_with_meta;
 use unbak_server::probes::{
-    ProbePolicy, finalize_response_with_meta, parse_http_host_port, ssrf_rejection_hint,
-    validate_probe_hostname_classified, validate_probe_ip_classified,
-    validate_tunneled_target_host_classified,
+    ProbePolicy, parse_http_host_port, ssrf_rejection_hint, validate_probe_hostname_classified,
+    validate_probe_ip_classified, validate_tunneled_target_host_classified,
 };
 use unbak_server::store::{
     ParsedAzureUri, ParsedSshTunnelConfig, connector_supports_ssh_tunnel,
@@ -52,7 +55,9 @@ use unbak_server::store::{
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::client::{HttpLeaseClient, ProbeLeaseClient};
+#[cfg(feature = "test-support")]
+use crate::client::HttpLeaseClient;
+use crate::client::ProbeLeaseClient;
 use crate::error::{Result, WorkerError};
 use crate::local_path::{LocalPathError, LocalPathTarget, confine_local_path};
 use crate::ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelSession};
@@ -790,6 +795,9 @@ pub(crate) async fn execute_leased_probe<C: ProbeLeaseClient>(
 
 /// Execute a leased probe job directly and return the full [`ConnectionTestResponse`]
 /// (including pre-flight steps and worker-executed authenticated stages).
+///
+/// Exposed only when the `test-support` feature is enabled.
+#[cfg(feature = "test-support")]
 pub async fn execute_probe_job(
     worker_id: &str,
     lease: &LeasedProbeJob,

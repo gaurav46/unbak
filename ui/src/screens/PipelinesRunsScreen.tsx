@@ -72,6 +72,7 @@ import {
   PipelineRunSparkline,
 } from '../components/PipelineRunSparkline';
 import { DetailPopover } from '../components/DetailPopover';
+import { StatusIndicator } from '../components/StatusIndicator';
 import {
   type HealthQueryState,
   HealthStatusFilterChips,
@@ -2547,10 +2548,7 @@ const PipelineCard = memo(function PipelineCard({
                           data-testid={`pipeline-checking-schema-${pipe.id}`}
                           className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
                         >
-                          <RefreshCw
-                            className="h-3 w-3 animate-spin text-amber-600"
-                            aria-hidden="true"
-                          />
+                          <StatusIndicator tone="warning" visual="scan" size="sm" />
                           Checking schema…
                         </span>
                       )}

@@ -1318,13 +1318,13 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           )}
         </div>
 
-        <div className="border-t border-outline-variant pt-4">
+        <div className="border-t border-outline-variant pt-2.5">
           <button
             type="button"
             aria-expanded={permissionsExpanded}
             aria-controls={permissionsExpanded ? permissionsListId : undefined}
             onClick={() => setPermissionsExpanded((open) => !open)}
-            className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
+            className="w-full min-h-6 flex items-center justify-between gap-2 rounded-md py-1.5 text-left text-xs font-medium text-on-surface-variant hover:text-on-surface transition-colors"
           >
             <span>
               Personal API tokens can be scoped to any subset of your {permCount} effective{' '}
