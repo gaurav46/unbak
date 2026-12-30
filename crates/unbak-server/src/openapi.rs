@@ -3288,10 +3288,17 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "AuthSource",
+        json!({
+            "type": "string",
+            "enum": ["local", "oidc"]
+        }),
+    );
+    add(
         "UserProfile",
         json!({
             "type": "object",
-            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "created_at"],
+            "required": ["id", "username", "display_name", "roles", "permissions", "permission_overrides", "active", "active_sessions", "auth_source", "created_at"],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
                 "username": { "type": "string" },
@@ -3302,6 +3309,8 @@ fn build_schemas() -> Value {
                 "permission_overrides": { "type": "array", "items": ref_schema("PermissionOverride") },
                 "active": { "type": "boolean" },
                 "active_sessions": { "type": "integer", "minimum": 0 },
+                "auth_source": ref_schema("AuthSource"),
+                "sso_issuer": { "type": ["string", "null"] },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),
@@ -3482,12 +3491,13 @@ fn build_schemas() -> Value {
         "WorkspaceSignupSettings",
         json!({
             "type": "object",
-            "required": ["enabled", "allowed_domains", "default_role"],
+            "required": ["enabled", "allowed_domains", "default_role", "overridden_by_sso"],
             "properties": {
                 "enabled": { "type": "boolean" },
                 "allowed_domains": { "type": "array", "items": { "type": "string" } },
                 "default_role": { "type": "string" },
-                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+                "updated_at": { "type": ["string", "null"], "format": "date-time" },
+                "overridden_by_sso": { "type": "boolean", "readOnly": true }
             }
         }),
     );
@@ -4829,7 +4839,9 @@ fn build_schemas() -> Value {
                 "uuid",
                 "state",
                 "zip",
-                "country"
+                "country",
+                "iban",
+                "sin"
             ]
         }),
     );

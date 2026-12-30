@@ -7993,4 +7993,108 @@ describe('TransformPresetDrawer', () => {
     fireEvent.click(within(drawer).getByTestId('open-document-view-button'));
     expect(screen.getByTestId('doc-view-tree')).toBeInTheDocument();
   });
+
+  it('hides geo when pair editing is unavailable and invokes onRequestGeoEditor when supported', async () => {
+    const user = userEvent.setup();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const onUpdateColumn = vi.fn();
+
+    // 1. Without onRequestGeoEditor, geo is omitted from the Action dropdown.
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const noHandoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const noHandoffSelect = within(noHandoffDialog).getByLabelText(/^Action$/i);
+    expect(within(noHandoffSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    unmount();
+
+    // 2. In conditional row-override mode, geo is omitted even when onRequestGeoEditor is provided.
+    const onRequestGeoInOverride = vi.fn();
+    const { unmount: unmountOverride } = render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onRequestGeoEditor={onRequestGeoInOverride}
+              onClose={vi.fn()}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "state = 'CA'",
+                override: { action: 'redact', transform_params: null },
+                onApply: vi.fn(),
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const overrideDialog = screen.getByRole('dialog', { name: /conditional override/i });
+    const overrideSelect = within(overrideDialog).getByLabelText(/^Action$/i);
+    expect(within(overrideSelect).queryByRole('option', { name: /^Geo$/i })).toBeNull();
+    unmountOverride();
+
+    // 3. When onRequestGeoEditor is provided in normal column mode, selecting geo invokes the handoff callback without mutating the column.
+    const onRequestGeoEditor = vi.fn();
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={SAMPLE_COLUMN_RULE}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={onUpdateColumn}
+              onRequestGeoEditor={onRequestGeoEditor}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const handoffDialog = screen.getByRole('dialog', { name: /transform & preset/i });
+    const handoffSelect = within(handoffDialog).getByLabelText(/^Action$/i);
+    expect(within(handoffSelect).getByRole('option', { name: /^Geo$/i })).toBeInTheDocument();
+
+    await user.selectOptions(handoffSelect, 'geo');
+    expect(onRequestGeoEditor).toHaveBeenCalledTimes(1);
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+  });
 });

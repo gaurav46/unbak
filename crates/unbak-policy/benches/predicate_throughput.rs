@@ -37,7 +37,7 @@ fn build_wide_batch(rows: usize, nullable: bool) -> RecordBatch {
     fields.push(Field::new("age", DataType::Int16, nullable));
     if nullable {
         let vals: Vec<Option<i16>> = (0..rows)
-            .map(|r| (r % 16 != 0).then_some((r % 100) as i16))
+            .map(|r| (!r.is_multiple_of(16)).then_some((r % 100) as i16))
             .collect();
         arrays.push(Arc::new(Int16Array::from(vals)));
     } else {
@@ -48,7 +48,7 @@ fn build_wide_batch(rows: usize, nullable: bool) -> RecordBatch {
     fields.push(Field::new("score", DataType::Int64, nullable));
     if nullable {
         let vals: Vec<Option<i64>> = (0..rows)
-            .map(|r| (r % 20 != 0).then_some((r % 1000) as i64))
+            .map(|r| (!r.is_multiple_of(20)).then_some((r % 1000) as i64))
             .collect();
         arrays.push(Arc::new(Int64Array::from(vals)));
     } else {
@@ -60,7 +60,7 @@ fn build_wide_batch(rows: usize, nullable: bool) -> RecordBatch {
     if nullable {
         let vals: Vec<Option<&str>> = (0..rows)
             .map(|r| {
-                (r % 25 != 0).then_some(match r % 4 {
+                (!r.is_multiple_of(25)).then_some(match r % 4 {
                     0 => "us",
                     1 => "eu",
                     2 => "apac",
@@ -83,7 +83,7 @@ fn build_wide_batch(rows: usize, nullable: bool) -> RecordBatch {
 
     fields.push(Field::new("status", DataType::Utf8, false));
     let status_vals: Vec<&str> = (0..rows)
-        .map(|r| if r % 50 == 0 { "VIP" } else { "STD" })
+        .map(|r| if r.is_multiple_of(50) { "VIP" } else { "STD" })
         .collect();
     arrays.push(Arc::new(StringArray::from(status_vals)));
 

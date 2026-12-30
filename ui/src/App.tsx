@@ -160,14 +160,14 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const [hasSignedOutOrSwitched, setHasSignedOutOrSwitched] = useState<boolean>(false);
   const [expiredSession, setExpiredSession] = useState<{
     userId: string;
-    screen: ScreenId;
+    route: AppRoute;
   } | null>(null);
   if (trackedUserId !== nextUserId) {
     const leavingSignedInSession = trackedUserId !== null;
     setTrackedUserId(nextUserId);
     if (leavingSignedInSession && nextUserId === null && sessionEndKind === 'involuntary') {
       setHasSignedOutOrSwitched(false);
-      setExpiredSession({ userId: trackedUserId, screen: activeScreen });
+      setExpiredSession({ userId: trackedUserId, route: activeRoute });
       setPublicRoute(null);
       setPreservePublicRouteOnSignOut(false);
     } else if (leavingSignedInSession) {
@@ -337,7 +337,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     if (publicRoute?.kind === 'oidc-callback') {
       return (
         <ErrorBoundary
-          key={`oidc-callback:${publicRoute.code ?? ''}:${publicRoute.error ?? ''}`}
+          key={`oidc-callback:${publicRoute.code ?? ''}:${publicRoute.errorCode ?? ''}:${publicRoute.error ?? ''}`}
           fullScreen
           title="Unable to complete Single Sign-On."
           description="This screen could not be loaded. Click Try again to retry."
@@ -349,6 +349,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
             <OidcCallbackScreen
               code={publicRoute.code}
               returnTo={publicRoute.returnTo}
+              errorCode={publicRoute.errorCode}
               error={publicRoute.error}
               onBackToSignIn={handleBackToSignIn}
               onExchanged={handleInviteActivated}
@@ -369,8 +370,8 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       >
         <Suspense fallback={<ScreenLoadingFallback />}>
           <LoginScreen
-            preservedScreen={
-              sessionEndKind === 'involuntary' ? (expiredSession?.screen ?? null) : null
+            preservedRoute={
+              sessionEndKind === 'involuntary' ? (expiredSession?.route ?? null) : null
             }
             focusHeadingOnMount={focusSignInHeading}
           />

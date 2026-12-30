@@ -132,12 +132,15 @@ class FuzzWorkflowContractTest(unittest.TestCase):
             (REPO_ROOT / ".github" / "workflows" / "nightly.yml").read_text(encoding="utf-8")
         )
 
-        for name, doc in (("ci.yml", ci_doc), ("nightly.yml", nightly_doc)):
+        for name, doc, expected_script in (
+            ("ci.yml", ci_doc, "python3 .github/scripts/detect_changed_scopes.py"),
+            ("nightly.yml", nightly_doc, "python3 .github/scripts/detect_fuzz_targets.py"),
+        ):
             detect_step = next(
                 step for step in doc["jobs"]["detect"]["steps"] if step.get("id") == "d"
             )
             run_cmd = str(detect_step.get("run", ""))
-            self.assertIn("python3 .github/scripts/detect_fuzz_targets.py", run_cmd, msg=name)
+            self.assertIn(expected_script, run_cmd, msg=name)
             self.assertNotIn("tomllib", run_cmd, msg=name)
 
         ci_fuzz = ci_doc["jobs"]["fuzz-smoke-target"]

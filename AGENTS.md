@@ -115,6 +115,13 @@ python3 deploy/helm/verify_render.py
 
 ### Workflows (`workflows` job, requires PyYAML)
 
+Pull requests in `.github/workflows/ci.yml` and `.github/workflows/codeql.yml` use
+`.github/scripts/detect_changed_scopes.py` to run only scopes affected by changed paths (skipping
+`select_runner.py` when `rust` is `false`, keeping required checks green via `rust-gate`,
+`deny-gate`, `docs-gate`, `fuzz-smoke`, and `ui` pass-through aggregators, and leaving `dco` and
+`internal-terms` unfiltered), while `push` to `main`, `merge_group`, `schedule`, and
+`workflow_dispatch` enable all present scopes.
+
 `check_toolchain_sync.py` checks `.github/workflows/*.yml` and `.github/actions/*/action.yml`,
 rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (currently in
 `.github/actions/run-fuzz-target/action.yml`, shared by `ci.yml` and `nightly.yml`; do not add
@@ -122,6 +129,7 @@ rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (c
 requiring exact `X.Y.Z` pins on `mlugg/setup-zig` and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps.
 
 ```bash
+python3 .github/scripts/detect_changed_scopes.py --event-name pull_request --base-sha main --head-sha HEAD
 python3 .github/scripts/check_workflow_timeouts.py
 python3 .github/scripts/check_workflow_pins.py
 python3 .github/scripts/check_container_pins.py

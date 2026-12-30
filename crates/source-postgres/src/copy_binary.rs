@@ -1242,7 +1242,7 @@ fn decode_pg_numeric_with_max(
             let shift = usize::try_from(-exp10)
                 .map_err(|_| field_err("numeric fractional shift failed".to_owned()))?;
             let divisor = POW10_U16[shift];
-            if digit % divisor != 0 {
+            if !digit.is_multiple_of(divisor) {
                 return Err(field_err(format!(
                     "numeric value has non-zero fractional digits beyond target scale ({scale})"
                 )));
@@ -3599,7 +3599,7 @@ mod tests {
         // pre-sized builders must grow smoothly when payload widths increase.
         let labels: Vec<Option<String>> = (0..row_count)
             .map(|i| {
-                if i % 11 == 0 {
+                if i.is_multiple_of(11) {
                     None
                 } else if i < 60 {
                     Some(format!("s{i:02}"))
@@ -3610,7 +3610,7 @@ mod tests {
             .collect();
         let blobs: Vec<Option<Vec<u8>>> = (0..row_count)
             .map(|i| {
-                if i % 13 == 0 {
+                if i.is_multiple_of(13) {
                     None
                 } else if i < 60 {
                     Some(vec![u8::try_from(i % 251).expect("u8"); 8])
@@ -3874,7 +3874,9 @@ mod tests {
             Arc::clone(&schema),
             vec![
                 Arc::new(BooleanArray::from(
-                    (0..n).map(|i| Some(i % 2 == 0)).collect::<Vec<_>>(),
+                    (0..n)
+                        .map(|i| Some(i.is_multiple_of(2)))
+                        .collect::<Vec<_>>(),
                 )),
                 Arc::new(Int8Array::from(
                     (0..n)
@@ -4250,11 +4252,11 @@ mod tests {
         let row_count = 12usize;
         let ids: Vec<i64> = (0..i64::try_from(row_count).expect("i64")).collect();
         let opt_nums: Vec<Option<i32>> = (0..row_count)
-            .map(|i| (i % 3 != 0).then(|| i32::try_from(i * 100).expect("i32")))
+            .map(|i| (!i.is_multiple_of(3)).then(|| i32::try_from(i * 100).expect("i32")))
             .collect();
         let labels: Vec<String> = (0..row_count)
             .map(|i| {
-                if i % 4 == 0 {
+                if i.is_multiple_of(4) {
                     String::new()
                 } else {
                     format!("row-label-{i:03}")
@@ -4262,7 +4264,7 @@ mod tests {
             })
             .collect();
         let opt_texts: Vec<Option<String>> = (0..row_count)
-            .map(|i| (i % 2 == 0).then(|| format!("optional-{i:02}")))
+            .map(|i| i.is_multiple_of(2).then(|| format!("optional-{i:02}")))
             .collect();
         let flags: Vec<bool> = (0..row_count).map(|i| i % 2 == 1).collect();
 

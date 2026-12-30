@@ -54,8 +54,10 @@ import {
   CREATABLE_SECRET_PURPOSES,
   formatSecretBackendLabel,
   formatSecretPurposeLabel,
+  formatSecretUpdatedStatusMessage,
   formatUsageChipLabel,
   getSecretBackendBadgeClass,
+  getSecretDeleteWarningCopy,
   getSecretPurposeBadgeClass,
   isExternalStorageBackend,
   truncateExternalRef,
@@ -1120,7 +1122,7 @@ export function KeysSecretsScreen({
           <CreateSecretDialog
             open={createOpen}
             defaultPurpose={createDefaultPurpose}
-            title="Create Envelope-Encrypted Key or Secret"
+            title="Create Key or Secret"
             onClose={() => setCreateOpen(false)}
             onCreated={(created) => {
               setCreateOpen(false);
@@ -1141,11 +1143,7 @@ export function KeysSecretsScreen({
               setActiveModal(null);
               setCreatedSecretBanner(null);
               setStatusTone('success');
-              setStatusMessage(
-                valueUpdated
-                  ? `Updated "${updated.name}" to v${updated.version} with a newly encrypted secret value.`
-                  : `Updated "${updated.name}" metadata.`,
-              );
+              setStatusMessage(formatSecretUpdatedStatusMessage(updated, valueUpdated));
             }}
           />
 
@@ -1461,9 +1459,8 @@ export function KeysSecretsScreen({
                     <div className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900">
                       <p className="font-semibold">Confirm permanent deletion</p>
                       <p className="mt-1">
-                        This secret is not referenced by any connection, sink, alert channel, or
-                        policy. Deleting it removes its envelope-encrypted material and records a
-                        signed <code className="font-mono">key.delete</code> audit entry.
+                        {getSecretDeleteWarningCopy(deletingSecret.storage_backend)}{' '}
+                        <code className="font-mono">key.delete</code> audit entry.
                       </p>
                     </div>
                   )}

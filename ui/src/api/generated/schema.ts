@@ -2810,6 +2810,8 @@ export interface components {
             pqc_signatures_valid: boolean;
             signed_entries: number;
         };
+        /** @enum {string} */
+        AuthSource: "local" | "oidc";
         BulkPipelineScheduleError: {
             code: string;
             message: string;
@@ -3534,7 +3536,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "unique_email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "unique_email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "url" | "hostname" | "mac_address" | "uuid" | "state" | "zip" | "country" | "iban" | "sin";
         /** @enum {string} */
         FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
@@ -5639,6 +5641,7 @@ export interface components {
         UserProfile: {
             active: boolean;
             active_sessions: number;
+            auth_source: components["schemas"]["AuthSource"];
             /** Format: date-time */
             created_at: string;
             display_name: string;
@@ -5649,6 +5652,7 @@ export interface components {
             permission_overrides: components["schemas"]["PermissionOverride"][];
             permissions: components["schemas"]["Permission"][];
             roles: string[];
+            sso_issuer?: string | null;
             username: string;
         };
         ValidateExternalSecretRefRequest: {
@@ -5725,6 +5729,7 @@ export interface components {
             allowed_domains: string[];
             default_role: string;
             enabled: boolean;
+            readonly overridden_by_sso: boolean;
             /** Format: date-time */
             updated_at?: string | null;
         };
