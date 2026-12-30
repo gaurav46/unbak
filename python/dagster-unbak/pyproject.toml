@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dagster-unbak"
+version = "0.1.0"
+description = "Dagster integration for discovering and materializing unbak pipelines as software-defined assets."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.10"
+dependencies = [
+    "dagster>=1.9.0",
+    "unbak-sdk>=0.1.0,<1.0.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/gaurav46/unbak"
+Repository = "https://github.com/gaurav46/unbak"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["dagster_unbak*"]

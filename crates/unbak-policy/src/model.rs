@@ -930,6 +930,10 @@ const fn default_step_one() -> i64 {
     1
 }
 
+fn default_percent_true() -> FiniteF64 {
+    FiniteF64::new(50.0).unwrap_or_else(|| unreachable!())
+}
+
 #[expect(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
@@ -1349,6 +1353,30 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
         /// Preserve existing `NULL` values when `true` (default: `true`); generate bounded values
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic output when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+    },
+    /// Data-free random boolean generator emitting `true` with probability `percent_true / 100.0`
+    /// and `false` otherwise for `LogicalType::Boolean` columns and semi-structured scalar leaves.
+    ///
+    /// Permitted on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`.
+    RandomBoolean {
+        /// Percentage probability (`0.0..=100.0`, default: `50.0`) of emitting `true`.
+        #[serde(default = "default_percent_true")]
+        percent_true: FiniteF64,
+        /// Derive deterministic values via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); generate boolean values
         /// for `NULL` rows when `false`.
         #[serde(default = "default_true")]
         preserve_nulls: bool,
