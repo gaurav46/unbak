@@ -108,6 +108,7 @@ export function GroupsTab({
   };
 
   const [showCreate, setShowCreate] = useState(false);
+  const [removingMemberId, setRemovingMemberId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
   const [isEditorDirty, setIsEditorDirty] = useState(false);
   const feedbackRef = useRef<HTMLDivElement | null>(null);
@@ -323,7 +324,7 @@ export function GroupsTab({
                   saving={updateGroup.isPending || setGroupRoles.isPending}
                   deleting={deleteGroup.isPending}
                   addingMember={addGroupMember.isPending}
-                  removingMember={removeGroupMember.isPending}
+                  removingMemberId={removingMemberId}
                   groupsHeadingRef={groupsHeadingRef}
                   onDirtyChange={setIsEditorDirty}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
@@ -367,6 +368,7 @@ export function GroupsTab({
                     }
                   }}
                   onRemoveMember={async (userId, displayName) => {
+                    setRemovingMemberId(userId);
                     try {
                       await removeGroupMember.mutateAsync({
                         groupId: selectedGroup.id,
@@ -379,6 +381,8 @@ export function GroupsTab({
                     } catch (err) {
                       setFeedback({ kind: 'err', text: errorMessage(err) });
                       throw err;
+                    } finally {
+                      setRemovingMemberId((prev) => (prev === userId ? null : prev));
                     }
                   }}
                   onDelete={async () => {
@@ -611,7 +615,7 @@ interface GroupDetailEditorProps {
   saving: boolean;
   deleting: boolean;
   addingMember: boolean;
-  removingMember: boolean;
+  removingMemberId: string | null;
   groupsHeadingRef: RefObject<HTMLHeadingElement | null>;
   onDirtyChange: (dirty: boolean) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
@@ -638,7 +642,7 @@ function GroupDetailEditor({
   saving,
   deleting,
   addingMember,
-  removingMember,
+  removingMemberId,
   groupsHeadingRef,
   onDirtyChange,
   onRegisterDirtyGuard,
@@ -1037,45 +1041,49 @@ function GroupDetailEditor({
           </div>
         ) : (
           <ul className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-            {group.members.map((member, index) => (
-              <li
-                key={member.user_id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
-              >
-                <div className="flex min-w-0 flex-wrap items-center gap-2">
-                  <span className="font-medium text-slate-900">{member.display_name}</span>
-                  <span className="font-mono text-xs text-slate-500">@{member.username}</span>
-                  {member.source === 'oidc' && (
-                    <span className="rounded-full bg-primary-container/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-on-primary-container">
-                      OIDC
-                    </span>
+            {group.members.map((member, index) => {
+              const isRemovingMember = removingMemberId === member.user_id;
+              return (
+                <li
+                  key={member.user_id}
+                  className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-sm"
+                >
+                  <div className="flex min-w-0 flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-900">{member.display_name}</span>
+                    <span className="font-mono text-xs text-slate-500">@{member.username}</span>
+                    {member.source === 'oidc' && (
+                      <span className="rounded-full bg-primary-container/40 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-on-primary-container">
+                        OIDC
+                      </span>
+                    )}
+                    {!member.active && (
+                      <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                        Inactive
+                      </span>
+                    )}
+                  </div>
+                  {canManageUsers && (
+                    <SoftDisabledButton
+                      ref={getMemberRemoveRef(index)}
+                      type="button"
+                      pending={isRemovingMember}
+                      aria-label={`Remove ${member.display_name}`}
+                      pendingAriaLabel={`Removing ${member.display_name}…`}
+                      onClick={() => {
+                        if (removingMemberId !== null) return;
+                        armMemberRemovalFocus(index);
+                        void onRemoveMember(member.user_id, member.display_name).catch(() => {
+                          cancelMemberRemovalFocus();
+                        });
+                      }}
+                      className="focus-ring-visible rounded px-2 py-1 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700"
+                    >
+                      Remove
+                    </SoftDisabledButton>
                   )}
-                  {!member.active && (
-                    <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                      Inactive
-                    </span>
-                  )}
-                </div>
-                {canManageUsers && (
-                  <SoftDisabledButton
-                    ref={getMemberRemoveRef(index)}
-                    type="button"
-                    pending={removingMember}
-                    aria-label={`Remove ${member.display_name}`}
-                    pendingAriaLabel={`Removing ${member.display_name}…`}
-                    onClick={() => {
-                      armMemberRemovalFocus(index);
-                      void onRemoveMember(member.user_id, member.display_name).catch(() => {
-                        cancelMemberRemovalFocus();
-                      });
-                    }}
-                    className="focus-ring-visible rounded px-2 py-1 text-xs font-medium text-slate-600 hover:bg-rose-50 hover:text-rose-700"
-                  >
-                    Remove
-                  </SoftDisabledButton>
-                )}
-              </li>
-            ))}
+                </li>
+              );
+            })}
           </ul>
         )}
       </section>

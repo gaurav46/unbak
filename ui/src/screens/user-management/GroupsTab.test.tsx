@@ -137,7 +137,7 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     // Removing the first member moves focus to the surviving second member's Remove button
     await user.click(firstRemoveBtn);
     await waitFor(() => {
-      expect(within(membersSection).getAllByRole('button', { name: /^Remove /i })).toHaveLength(1);
+      expect(within(membersSection).getAllByRole('listitem')).toHaveLength(1);
     });
     const remainingRemoveBtn = within(membersSection).getByRole('button', { name: secondLabel });
     expect(remainingRemoveBtn).toHaveFocus();
@@ -145,9 +145,60 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     // Removing the last member moves focus to the Add member disclosure trigger
     await user.click(remainingRemoveBtn);
     await waitFor(() => {
-      expect(within(membersSection).queryByRole('button', { name: /^Remove /i })).toBeNull();
+      expect(within(membersSection).queryAllByRole('listitem')).toHaveLength(0);
     });
     expect(within(membersSection).getByRole('button', { name: /Add member/i })).toHaveFocus();
+  });
+
+  it('scopes pending aria-busy and Removing label only to the member row being removed', async () => {
+    const user = userEvent.setup();
+    await openGroupsTab(user);
+
+    const groupList = screen.getByRole('group', { name: 'User group list' });
+    await user.click(within(groupList).getByRole('button', { name: /Compliance Auditors/i }));
+
+    let resolveRemoval: (() => void) | undefined;
+    const removalGate = new Promise<void>((resolve) => {
+      resolveRemoval = resolve;
+    });
+
+    server.use(
+      http.delete('/api/groups/:groupId/members/:userId', async () => {
+        await removalGate;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    const membersSection = screen.getByRole('region', { name: 'Group members' });
+    const removeButtons = within(membersSection).getAllByRole('button', { name: /^Remove /i });
+    expect(removeButtons).toHaveLength(2);
+    const [firstRemoveBtn, secondRemoveBtn] = removeButtons;
+    if (!firstRemoveBtn || !secondRemoveBtn) {
+      throw new Error('Expected two member remove buttons');
+    }
+    const firstMemberName = firstRemoveBtn.getAttribute('aria-label')!.replace(/^Remove /, '');
+    const secondLabel = secondRemoveBtn.getAttribute('aria-label')!;
+
+    await user.click(firstRemoveBtn);
+
+    await waitFor(() => {
+      expect(firstRemoveBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(firstRemoveBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(firstRemoveBtn).toHaveAccessibleName(`Removing ${firstMemberName}…`);
+    expect(firstRemoveBtn).not.toBeDisabled();
+
+    // Sibling row must NOT appear busy or announce "Removing <sibling>…"
+    expect(secondRemoveBtn).not.toHaveAttribute('aria-busy');
+    expect(secondRemoveBtn).not.toHaveAttribute('aria-disabled');
+    expect(secondRemoveBtn).toHaveAccessibleName(secondLabel);
+
+    resolveRemoval?.();
+
+    await waitFor(() => {
+      expect(firstRemoveBtn).not.toHaveAttribute('aria-busy');
+    });
+    expect(firstRemoveBtn).toHaveAccessibleName(`Remove ${firstMemberName}`);
   });
 
   it('cancels armed member removal focus when removal fails', async () => {
