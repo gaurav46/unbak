@@ -236,6 +236,7 @@ enum SealedAggregate {
         count: u64,
         _path: PathBuf,
         fence_index: Option<Vec<KeyDigest>>,
+        #[cfg(any(test, feature = "test-support"))]
         page_reads: AtomicU64,
     },
 }
@@ -256,6 +257,7 @@ impl Default for AggregateBucketState {
 }
 
 struct AggregateStoreInner {
+    #[cfg(any(test, feature = "test-support"))]
     spill_count: u64,
     active_spills: usize,
     buckets: BTreeMap<AggregateId, AggregateBucketState>,
@@ -275,12 +277,14 @@ pub struct AggregateStore {
 
 impl fmt::Debug for AggregateStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AggregateStore")
+        let mut debug = f.debug_struct("AggregateStore");
+        debug
             .field("base_mac", &"<redacted>")
             .field("spill_dir", &self.spill_dir)
-            .field("budget", &self.budget)
-            .field("spill_count", &self.spill_count())
-            .finish()
+            .field("budget", &self.budget);
+        #[cfg(any(test, feature = "test-support"))]
+        debug.field("spill_count", &self.spill_count());
+        debug.finish()
     }
 }
 
@@ -346,6 +350,7 @@ impl AggregateStore {
             budget,
             spill_seq: AtomicU64::new(0),
             inner: Mutex::new(AggregateStoreInner {
+                #[cfg(any(test, feature = "test-support"))]
                 spill_count: 0,
                 active_spills: 0,
                 buckets: BTreeMap::new(),
@@ -364,6 +369,7 @@ impl AggregateStore {
     }
 
     /// Total number of sorted aggregate spill files written to disk during this run.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn spill_count(&self) -> u64 {
         self.inner.lock().map_or(0, |guard| guard.spill_count)
@@ -372,6 +378,7 @@ impl AggregateStore {
     /// Total number of coalesced 4 KiB spill page reads issued for a sealed spilled aggregate.
     ///
     /// Returns `0` if `agg_id` is absent, still mutable, in memory, or unindexed.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn spilled_page_reads(&self, agg_id: &AggregateId) -> u64 {
         let Ok(guard) = self.inner.lock() else {
@@ -543,7 +550,10 @@ impl AggregateStore {
                         std::mem::take(&mut victim.in_memory).into_iter().collect();
                     let permit = victim.permit.take();
                     victim.spill_files.push(spill_path.clone());
-                    guard.spill_count = guard.spill_count.saturating_add(1);
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        guard.spill_count = guard.spill_count.saturating_add(1);
+                    }
                     guard.active_spills = guard.active_spills.saturating_add(1);
                     AggregateSpillAction::Mutable {
                         path: spill_path,
@@ -576,7 +586,10 @@ impl AggregateStore {
                         return Err(Error::bug("aggregate bucket unexpectedly sealed"));
                     };
                     bucket.spill_files.push(spill_path.clone());
-                    guard.spill_count = guard.spill_count.saturating_add(1);
+                    #[cfg(any(test, feature = "test-support"))]
+                    {
+                        guard.spill_count = guard.spill_count.saturating_add(1);
+                    }
                     cursor += take;
                     AggregateSpillAction::Direct {
                         path: spill_path,
@@ -779,13 +792,17 @@ impl AggregateStore {
                         count,
                         _path: spill_path,
                         fence_index,
+                        #[cfg(any(test, feature = "test-support"))]
                         page_reads: AtomicU64::new(0),
                     });
                     old_sealed = Some(std::mem::replace(sealed, replacement));
                     *permit = fence_permit;
                     *spilling = false;
                 }
-                guard.spill_count = guard.spill_count.saturating_add(1);
+                #[cfg(any(test, feature = "test-support"))]
+                {
+                    guard.spill_count = guard.spill_count.saturating_add(1);
+                }
                 drop(old_sealed);
                 drop(sealed_ref);
                 drop(old_permit);
@@ -965,6 +982,7 @@ impl AggregateStore {
                     count,
                     _path: final_path,
                     fence_index,
+                    #[cfg(any(test, feature = "test-support"))]
                     page_reads: AtomicU64::new(0),
                 }),
                 fence_permit,
@@ -1029,6 +1047,7 @@ impl AggregateStore {
                 file,
                 count,
                 fence_index,
+                #[cfg(any(test, feature = "test-support"))]
                 page_reads,
                 ..
             } => {
@@ -1049,6 +1068,7 @@ impl AggregateStore {
                     let view = SpilledAggregateView {
                         file,
                         count: *count,
+                        #[cfg(any(test, feature = "test-support"))]
                         page_reads,
                     };
                     let mut page_buf = [0_u8; SPILL_PAGE_BYTES];
@@ -1347,6 +1367,7 @@ fn merge_sorted_spill_files(
 struct SpilledAggregateView<'a> {
     file: &'a PositionalFile,
     count: u64,
+    #[cfg(any(test, feature = "test-support"))]
     page_reads: &'a AtomicU64,
 }
 
@@ -1452,6 +1473,7 @@ fn read_and_search_aggregate_page(
         )
     })?;
     view.file.read_exact_at(byte_offset, page_slice)?;
+    #[cfg(any(test, feature = "test-support"))]
     view.page_reads.fetch_add(1, Ordering::Relaxed);
 
     let mut page_lo = 0usize;

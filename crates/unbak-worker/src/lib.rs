@@ -43,9 +43,10 @@ pub use post_job::{
     PostJobExecutionSummary, PostJobFailurePolicy, PostJobScriptOutcome, PostJobScriptSpec,
     PostJobScriptStatus, execute_post_job_scripts,
 };
+#[cfg(feature = "test-support")]
+pub use probes::execute_probe_job;
 pub use probes::{
-    DEFAULT_MAX_CONCURRENT_PROBES, WORKER_PROBE_TIMEOUT, WorkerProbeRuntime, execute_probe_job,
-    poll_probe_once,
+    DEFAULT_MAX_CONCURRENT_PROBES, WORKER_PROBE_TIMEOUT, WorkerProbeRuntime, poll_probe_once,
 };
 pub use runner::{
     DEFAULT_BYTE_BUDGET, DEFAULT_CANCEL_GRACE_PERIOD, DEFAULT_CHANNEL_CAPACITY, WorkerConfig,

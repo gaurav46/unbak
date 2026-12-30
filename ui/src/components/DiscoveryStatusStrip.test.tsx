@@ -155,6 +155,7 @@ describe('DiscoveryStatusStrip', () => {
     );
     expect(within(strip).getByText('7s ago')).toBeInTheDocument();
     expect(within(strip).queryByTestId('discovery-trigger-source')).not.toBeInTheDocument();
+    expect(strip.querySelector('.animate-spin')).toBeNull();
 
     await user.click(within(strip).getByRole('button', { name: /cancel scan/i }));
     expect(onCancel).toHaveBeenCalledTimes(1);

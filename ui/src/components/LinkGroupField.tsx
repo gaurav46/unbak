@@ -1,8 +1,33 @@
 import { type ReactNode } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
-import { MAX_LINK_GROUP_LEN, type ContinuousLinkGroupMismatchField } from '../lib/transformParams';
+import {
+  MAX_LINK_GROUP_LEN,
+  validateLinkGroupName,
+  type ContinuousLinkGroupMismatchField,
+} from '../lib/transformParams';
 import { ClearableTextInput, FormField } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
+
+interface LinkGroupInputHandlers {
+  onCommit: (nextLinkGroup: string | undefined) => void;
+  onInvalid: (rawValue: string) => void;
+}
+
+export function applyLinkGroupInputChange(
+  raw: string,
+  { onCommit, onInvalid }: LinkGroupInputHandlers,
+): void {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    onCommit(undefined);
+    return;
+  }
+  if (validateLinkGroupName(trimmed) === null) {
+    onCommit(trimmed);
+  } else {
+    onInvalid(raw);
+  }
+}
 
 export interface LinkGroupSiblingInfo {
   column: string;

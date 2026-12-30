@@ -16322,6 +16322,24 @@ function mockTransformSamples(
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
       }
+      case 'random_boolean': {
+        const pct = params?.percent_true ?? 50;
+        if (!Number.isFinite(pct) || pct < 0 || pct > 100) {
+          return { input, output: null };
+        }
+        if (pct <= 0) {
+          return { input, output: 'false' };
+        }
+        if (pct >= 100) {
+          return { input, output: 'true' };
+        }
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 8), 16) / 0x100000000;
+        return { input, output: u < pct / 100 ? 'true' : 'false' };
+      }
       case 'random_timestamp': {
         const startLit = parseTemporalLiteral(params?.start_timestamp ?? '');
         const endLit = parseTemporalLiteral(params?.end_timestamp ?? '');
