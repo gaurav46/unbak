@@ -86,6 +86,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('all');
   const [revealed, setRevealed] = useState<RevealedCredentials | null>(null);
+  const [copyError, setCopyError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
 
   // Create / Edit modal state
@@ -268,6 +269,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           scopes: formScopes,
           token_ttl_minutes: parsedTtl,
         });
+        setCopyError(null);
         setRevealed({
           mode: 'created',
           name: res.application.name,
@@ -312,6 +314,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
         id: rotatingApp.id,
         body: { overlap_minutes: overlapMinutes },
       });
+      setCopyError(null);
       setRevealed({
         mode: 'rotated',
         name: res.application.name,
@@ -340,6 +343,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       const res = await revokeApp.mutateAsync(revokingApp.id);
       revokeRestoreFocusRef.current = false;
       if (revealed && revealed.clientId === res.client_id) {
+        setCopyError(null);
         setRevealed(null);
       }
       setFeedback({
@@ -436,6 +440,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               aria-label="Dismiss credential banner"
               onClick={() => {
                 armBannerDismissFocus();
+                setCopyError(null);
                 setRevealed(null);
               }}
               className="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
@@ -443,6 +448,14 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+
+          <LiveStatusRegion
+            message={copyError}
+            tone="error"
+            variant="compact"
+            onDismiss={() => setCopyError(null)}
+            alertTestId="oauth-credential-copy-alert"
+          />
 
           {revealed.previousSecretExpiresAt && (
             <p className="text-xs text-emerald-900">
@@ -463,8 +476,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               <CopyButton
                 value={revealed.clientId}
                 itemLabel="Client ID"
-                onCopySuccess={() => setFeedback(null)}
-                onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
+                onCopySuccess={() => {
+                  setCopyError(null);
+                  setFeedback(null);
+                }}
+                onCopyError={(message) => setCopyError(message)}
                 className="shrink-0"
               />
             </div>
@@ -479,8 +495,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               <CopyButton
                 value={revealed.clientSecret}
                 itemLabel="Client Secret"
-                onCopySuccess={() => setFeedback(null)}
-                onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
+                onCopySuccess={() => {
+                  setCopyError(null);
+                  setFeedback(null);
+                }}
+                onCopyError={(message) => setCopyError(message)}
                 className="shrink-0"
               />
             </div>
@@ -500,8 +519,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
             <CopyButton
               value={curlCommand}
               itemLabel="curl command"
-              onCopySuccess={() => setFeedback(null)}
-              onCopyError={(message) => setFeedback({ kind: 'err', text: message })}
+              onCopySuccess={() => {
+                setCopyError(null);
+                setFeedback(null);
+              }}
+              onCopyError={(message) => setCopyError(message)}
               className="mt-1 shrink-0"
             />
           </div>

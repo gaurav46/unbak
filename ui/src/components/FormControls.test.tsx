@@ -1,8 +1,8 @@
 import { createRef, useState } from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Play, Search } from 'lucide-react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { useListReorderFocus } from '../lib/useDismissFocusRestore';
 import {
@@ -1936,5 +1936,91 @@ describe('FormControls', () => {
       expect(onCopySuccess).toHaveBeenCalledWith('Copied SCIM bearer token to clipboard.');
     });
     expect(screen.getByTestId('live-announcer')).toHaveTextContent('Copied SCIM bearer token');
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('falls back to document.execCommand when Clipboard API rejects', async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const originalExecCommand = Object.getOwnPropertyDescriptor(document, 'execCommand');
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: vi.fn().mockRejectedValue(new Error('Not HTTPS')) },
+      configurable: true,
+    });
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(document, 'execCommand', {
+      value: execCommand,
+      configurable: true,
+    });
+
+    try {
+      render(
+        <LiveAnnouncerProvider>
+          <CopyButton value="secret-token-value" itemLabel="Client Secret" variant="primary" />
+        </LiveAnnouncerProvider>,
+      );
+
+      const button = screen.getByRole('button', { name: 'Copy Client Secret' });
+      await user.click(button);
+
+      await waitFor(() => {
+        expect(button).toHaveAccessibleName('Copied Client Secret');
+      });
+      expect(execCommand).toHaveBeenCalledWith('copy');
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent('Copied Client Secret');
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+      if (originalExecCommand) {
+        Object.defineProperty(document, 'execCommand', originalExecCommand);
+      } else {
+        Reflect.deleteProperty(document, 'execCommand');
+      }
+    }
+  });
+
+  it('resets copied label and aria-label back to idle after resetMs', async () => {
+    vi.useFakeTimers();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      render(
+        <LiveAnnouncerProvider>
+          <CopyButton value="abc" itemLabel="SCIM Base URL" label="Copy URL" resetMs={500} />
+        </LiveAnnouncerProvider>,
+      );
+
+      const button = screen.getByRole('button', { name: 'Copy SCIM Base URL' });
+      expect(button).toHaveTextContent('Copy URL');
+
+      await act(async () => {
+        button.click();
+        await Promise.resolve();
+      });
+      expect(button).toHaveAccessibleName('Copied SCIM Base URL');
+
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(button).toHaveAccessibleName('Copy SCIM Base URL');
+      expect(button).toHaveTextContent('Copy URL');
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
   });
 });

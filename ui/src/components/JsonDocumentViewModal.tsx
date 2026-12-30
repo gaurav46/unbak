@@ -29,8 +29,8 @@ import type {
 import {
   buildHybridSchemaTree,
   buildSingleDocumentTree,
+  compileJsonPathRuleMatcher,
   evaluateJsonMaskPreview,
-  jsonPathRuleMatchesNormalizedPath,
   type HybridSchemaTreeNode,
   type SingleDocumentTreeNode,
 } from '../lib/jsonDocumentPreview';
@@ -89,6 +89,116 @@ function primaryValueTypeLabel(node: JsonSchemaNode): string {
 }
 
 const SEARCH_ANNOUNCE_DEBOUNCE_MS = 250;
+const EMPTY_HIGHLIGHTED_PATHS: ReadonlySet<string> = new Set<string>();
+
+interface TreeFilterState {
+  visiblePaths: ReadonlySet<string>;
+  matchingLeafCount: number;
+}
+
+const EMPTY_TREE_FILTER_STATE: TreeFilterState = {
+  visiblePaths: EMPTY_HIGHLIGHTED_PATHS,
+  matchingLeafCount: 0,
+};
+
+function computeHybridFilterState(
+  roots: readonly HybridSchemaTreeNode[],
+  query: string,
+  filter: FieldFilter,
+  matchedRuleByPath: ReadonlyMap<string, PathRuleParam>,
+): TreeFilterState {
+  const visiblePaths = new Set<string>();
+  let matchingLeafCount = 0;
+
+  const visit = (treeNode: HybridSchemaTreeNode): boolean => {
+    const { node, children } = treeNode;
+    let isMatch = false;
+    if (node.is_leaf) {
+      const matchesQuery =
+        !query || node.path.toLowerCase().includes(query) || node.key.toLowerCase().includes(query);
+      if (matchesQuery) {
+        if (filter === 'masked') {
+          isMatch = matchedRuleByPath.has(node.path);
+        } else if (filter === 'sensitive') {
+          isMatch = Boolean(node.sensitivity_hint);
+        } else {
+          isMatch = true;
+        }
+      }
+    }
+    if (isMatch) {
+      matchingLeafCount += 1;
+    }
+
+    let hasVisibleDescendant = false;
+    for (const child of children) {
+      if (visit(child)) {
+        hasVisibleDescendant = true;
+      }
+    }
+
+    if (isMatch || hasVisibleDescendant) {
+      visiblePaths.add(node.path);
+      return true;
+    }
+    return false;
+  };
+
+  for (const root of roots) {
+    visit(root);
+  }
+  return { visiblePaths, matchingLeafCount };
+}
+
+function computeSingleFilterState(
+  root: SingleDocumentTreeNode | null,
+  query: string,
+  filter: FieldFilter,
+  matchedRuleByPath: ReadonlyMap<string, PathRuleParam>,
+  nodesByPath: ReadonlyMap<string, JsonSchemaNode>,
+): TreeFilterState {
+  if (!root) return EMPTY_TREE_FILTER_STATE;
+  const visiblePaths = new Set<string>();
+  let matchingLeafCount = 0;
+
+  const visit = (treeNode: SingleDocumentTreeNode): boolean => {
+    let isMatch = false;
+    if (treeNode.isLeaf) {
+      const matchesQuery =
+        !query ||
+        treeNode.normalizedPath.toLowerCase().includes(query) ||
+        treeNode.key.toLowerCase().includes(query);
+      if (matchesQuery) {
+        if (filter === 'masked') {
+          isMatch = matchedRuleByPath.has(treeNode.normalizedPath);
+        } else if (filter === 'sensitive') {
+          isMatch = Boolean(nodesByPath.get(treeNode.normalizedPath)?.sensitivity_hint);
+        } else {
+          isMatch = true;
+        }
+      }
+    }
+    if (isMatch) {
+      matchingLeafCount += 1;
+    }
+
+    let hasVisibleDescendant = false;
+    for (const child of treeNode.children) {
+      if (visit(child)) {
+        hasVisibleDescendant = true;
+      }
+    }
+
+    if (isMatch || hasVisibleDescendant) {
+      visiblePaths.add(treeNode.instancePath);
+      return true;
+    }
+    return false;
+  };
+
+  visit(root);
+  return { visiblePaths, matchingLeafCount };
+}
 
 function encodeTreeNodeIdSegment(path: string): string {
   return encodeURIComponent(path).replace(
@@ -228,6 +338,7 @@ export function JsonDocumentViewModal({
   const hybridTabRef = useRef<HTMLButtonElement | null>(null);
   const singleTabRef = useRef<HTMLButtonElement | null>(null);
   const searchAnnounceTimerRef = useRef<number | null>(null);
+  const latestMatchingLeafCountRef = useRef<number>(0);
 
   const columnContext = useMemo<PolicyColumnContext>(
     () => ({
@@ -323,25 +434,48 @@ export function JsonDocumentViewModal({
   const findRuleIndexForPath = (targetPath: string): number =>
     draftRules.findIndex((r) => r.path.trim() === targetPath);
 
-  const findMatchingRuleForPath = (targetPath: string): PathRuleParam | undefined => {
-    const exact = draftRules.find((r) => r.path.trim() === targetPath);
-    if (exact) return exact;
-    return draftRules.find((r) => jsonPathRuleMatchesNormalizedPath(r.path, targetPath));
-  };
+  const compiledRuleMatcher = useMemo(() => compileJsonPathRuleMatcher(draftRules), [draftRules]);
+
+  const matchedRuleByPath = useMemo(() => {
+    const map = new Map<string, PathRuleParam>();
+    const visited = new Set<string>();
+    const resolvePath = (path: string) => {
+      if (visited.has(path)) return;
+      visited.add(path);
+      const matched = compiledRuleMatcher.findMatchingRule(path);
+      if (matched) {
+        map.set(path, matched);
+      }
+    };
+
+    for (const node of jsonSchema?.nodes ?? []) {
+      resolvePath(node.path);
+    }
+
+    if (singleDocRoot) {
+      const stack: SingleDocumentTreeNode[] = [singleDocRoot];
+      while (stack.length > 0) {
+        const current = stack.pop()!;
+        resolvePath(current.normalizedPath);
+        for (const child of current.children) {
+          stack.push(child);
+        }
+      }
+    }
+
+    return map;
+  }, [compiledRuleMatcher, jsonSchema?.nodes, singleDocRoot]);
 
   const maskedFieldCount = useMemo(() => {
     if (!hasDiscoveredSchema) return draftRules.length;
     let count = 0;
     for (const node of jsonSchema?.nodes ?? []) {
-      if (
-        node.is_leaf &&
-        draftRules.some((r) => jsonPathRuleMatchesNormalizedPath(r.path, node.path))
-      ) {
+      if (node.is_leaf && matchedRuleByPath.has(node.path)) {
         count += 1;
       }
     }
     return count;
-  }, [hasDiscoveredSchema, jsonSchema?.nodes, draftRules]);
+  }, [hasDiscoveredSchema, jsonSchema?.nodes, draftRules.length, matchedRuleByPath]);
 
   const customRules = useMemo(
     () =>
@@ -354,94 +488,36 @@ export function JsonDocumentViewModal({
   const normalizedQuery = searchQuery.trim().toLowerCase();
   const hasActiveFilter = normalizedQuery.length > 0 || fieldFilter !== 'all';
 
-  const matchesHybridFilter = (
-    node: JsonSchemaNode,
-    query = normalizedQuery,
-    filter: FieldFilter = fieldFilter,
-  ): boolean => {
-    if (!node.is_leaf) return false;
-    if (
-      query &&
-      !node.path.toLowerCase().includes(query) &&
-      !node.key.toLowerCase().includes(query)
-    ) {
-      return false;
-    }
-    if (filter === 'masked') {
-      return Boolean(findMatchingRuleForPath(node.path));
-    }
-    if (filter === 'sensitive') {
-      return Boolean(node.sensitivity_hint);
-    }
-    return true;
-  };
+  const hybridFilterState = useMemo(
+    () =>
+      hasDiscoveredSchema && viewMode === 'hybrid'
+        ? computeHybridFilterState(hybridRoots, normalizedQuery, fieldFilter, matchedRuleByPath)
+        : EMPTY_TREE_FILTER_STATE,
+    [hasDiscoveredSchema, viewMode, hybridRoots, normalizedQuery, fieldFilter, matchedRuleByPath],
+  );
 
-  const hybridSubtreeHasMatch = (treeNode: HybridSchemaTreeNode): boolean => {
-    if (matchesHybridFilter(treeNode.node)) return true;
-    return treeNode.children.some(hybridSubtreeHasMatch);
-  };
+  const singleFilterState = useMemo(
+    () =>
+      singleDocRoot && viewMode === 'single'
+        ? computeSingleFilterState(
+            singleDocRoot,
+            normalizedQuery,
+            fieldFilter,
+            matchedRuleByPath,
+            nodesByPath,
+          )
+        : EMPTY_TREE_FILTER_STATE,
+    [singleDocRoot, viewMode, normalizedQuery, fieldFilter, matchedRuleByPath, nodesByPath],
+  );
 
-  const countHybridMatches = (
-    treeNode: HybridSchemaTreeNode,
-    query: string,
-    filter: FieldFilter,
-  ): number => {
-    let total = matchesHybridFilter(treeNode.node, query, filter) ? 1 : 0;
-    for (const child of treeNode.children) {
-      total += countHybridMatches(child, query, filter);
-    }
-    return total;
-  };
+  const matchingLeafCount =
+    viewMode === 'hybrid'
+      ? hybridFilterState.matchingLeafCount
+      : singleFilterState.matchingLeafCount;
 
-  const matchesSingleFilter = (
-    treeNode: SingleDocumentTreeNode,
-    query = normalizedQuery,
-    filter: FieldFilter = fieldFilter,
-  ): boolean => {
-    if (!treeNode.isLeaf) return false;
-    if (
-      query &&
-      !treeNode.normalizedPath.toLowerCase().includes(query) &&
-      !treeNode.key.toLowerCase().includes(query)
-    ) {
-      return false;
-    }
-    if (filter === 'masked') {
-      return Boolean(findMatchingRuleForPath(treeNode.normalizedPath));
-    }
-    if (filter === 'sensitive') {
-      return Boolean(nodesByPath.get(treeNode.normalizedPath)?.sensitivity_hint);
-    }
-    return true;
-  };
-
-  const singleSubtreeHasMatch = (treeNode: SingleDocumentTreeNode): boolean => {
-    if (matchesSingleFilter(treeNode)) return true;
-    return treeNode.children.some(singleSubtreeHasMatch);
-  };
-
-  const countSingleMatches = (
-    treeNode: SingleDocumentTreeNode,
-    query: string,
-    filter: FieldFilter,
-  ): number => {
-    let total = matchesSingleFilter(treeNode, query, filter) ? 1 : 0;
-    for (const child of treeNode.children) {
-      total += countSingleMatches(child, query, filter);
-    }
-    return total;
-  };
-
-  const countMatchingLeaves = (query: string, filter: FieldFilter, mode: ViewMode): number => {
-    if (mode === 'hybrid') {
-      if (!hasDiscoveredSchema) return 0;
-      return hybridRoots.reduce((sum, root) => sum + countHybridMatches(root, query, filter), 0);
-    }
-    if (!singleDocRoot) return 0;
-    return countSingleMatches(singleDocRoot, query, filter);
-  };
-
-  const matchingLeafCount = countMatchingLeaves(normalizedQuery, fieldFilter, viewMode);
+  useEffect(() => {
+    latestMatchingLeafCountRef.current = matchingLeafCount;
+  }, [matchingLeafCount]);
 
   const handleViewModeChange = (nextMode: ViewMode) => {
     clearPendingSearchAnnouncement();
@@ -451,18 +527,30 @@ export function JsonDocumentViewModal({
   const handleSearchQueryChange = (nextQuery: string) => {
     setSearchQuery(nextQuery);
     clearPendingSearchAnnouncement();
-    const nextNormalizedQuery = nextQuery.trim().toLowerCase();
     searchAnnounceTimerRef.current = window.setTimeout(() => {
       searchAnnounceTimerRef.current = null;
-      const nextCount = countMatchingLeaves(nextNormalizedQuery, fieldFilter, viewMode);
-      announceStatus(formatFilterResultStatus(nextCount));
+      announceStatus(formatFilterResultStatus(latestMatchingLeafCountRef.current));
     }, SEARCH_ANNOUNCE_DEBOUNCE_MS);
   };
 
   const handleFieldFilterChange = (nextFilter: FieldFilter) => {
     clearPendingSearchAnnouncement();
     setFieldFilter(nextFilter);
-    const nextCount = countMatchingLeaves(normalizedQuery, nextFilter, viewMode);
+    const nextCount =
+      nextFilter === fieldFilter
+        ? matchingLeafCount
+        : viewMode === 'hybrid'
+          ? hasDiscoveredSchema
+            ? computeHybridFilterState(hybridRoots, normalizedQuery, nextFilter, matchedRuleByPath)
+                .matchingLeafCount
+            : 0
+          : computeSingleFilterState(
+              singleDocRoot,
+              normalizedQuery,
+              nextFilter,
+              matchedRuleByPath,
+              nodesByPath,
+            ).matchingLeafCount;
     announceStatus(formatFilterResultStatus(nextCount));
   };
 
@@ -620,6 +708,24 @@ export function JsonDocumentViewModal({
     return evaluateJsonMaskPreview(activeSampleDoc, draftRules);
   }, [livePreview, activeSampleDoc, draftRules]);
 
+  const hasPreviewResult = previewResult !== null;
+  const previewOriginal = previewResult?.original;
+  const formattedOriginalPreview = useMemo(
+    () =>
+      hasPreviewResult
+        ? renderFormattedJsonValue(previewOriginal, '$', EMPTY_HIGHLIGHTED_PATHS)
+        : null,
+    [hasPreviewResult, previewOriginal],
+  );
+
+  const formattedTransformedPreview = useMemo(
+    () =>
+      previewResult
+        ? renderFormattedJsonValue(previewResult.transformed, '$', previewResult.transformedPaths)
+        : null,
+    [previewResult],
+  );
+
   const stepRow = (delta: -1 | 1) => {
     if (sampleDocuments.length === 0) return;
     clearPendingSearchAnnouncement();
@@ -629,11 +735,11 @@ export function JsonDocumentViewModal({
   };
 
   const renderHybridNode = (treeNode: HybridSchemaTreeNode): ReactNode => {
-    if (!hybridSubtreeHasMatch(treeNode)) return null;
+    if (!hybridFilterState.visiblePaths.has(treeNode.node.path)) return null;
     const { node, children } = treeNode;
     const isContainer = children.length > 0;
     const isCollapsed = collapsedPaths.has(node.path);
-    const matchingRule = findMatchingRuleForPath(node.path);
+    const matchingRule = matchedRuleByPath.get(node.path);
     const isSelected = selectedManualRuleIndex === null && selectedPath === node.path;
     const childrenId = `${treeNodeIdPrefix}-hybrid-${encodeTreeNodeIdSegment(node.path)}`;
 
@@ -712,10 +818,10 @@ export function JsonDocumentViewModal({
   };
 
   const renderSingleNode = (treeNode: SingleDocumentTreeNode): ReactNode => {
-    if (!singleSubtreeHasMatch(treeNode)) return null;
+    if (!singleFilterState.visiblePaths.has(treeNode.instancePath)) return null;
     const isContainer = treeNode.children.length > 0;
     const isCollapsed = collapsedPaths.has(treeNode.instancePath);
-    const matchingRule = findMatchingRuleForPath(treeNode.normalizedPath);
+    const matchingRule = matchedRuleByPath.get(treeNode.normalizedPath);
     const isSelected = selectedManualRuleIndex === null && selectedPath === treeNode.normalizedPath;
     const childrenId = `${treeNodeIdPrefix}-single-${encodeTreeNodeIdSegment(treeNode.instancePath)}`;
 
@@ -1414,7 +1520,7 @@ export function JsonDocumentViewModal({
                       data-testid="preview-original-json"
                       className="whitespace-pre font-mono text-xs leading-5 text-slate-800"
                     >
-                      {renderFormattedJsonValue(previewResult.original, '$', new Set<string>())}
+                      {formattedOriginalPreview}
                     </pre>
                   </ScrollableRegion>
                 </div>
@@ -1430,11 +1536,7 @@ export function JsonDocumentViewModal({
                       data-testid="preview-transformed-json"
                       className="whitespace-pre font-mono text-xs leading-5 text-slate-800"
                     >
-                      {renderFormattedJsonValue(
-                        previewResult.transformed,
-                        '$',
-                        previewResult.transformedPaths,
-                      )}
+                      {formattedTransformedPreview}
                     </pre>
                   </ScrollableRegion>
                 </div>

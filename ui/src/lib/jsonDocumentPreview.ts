@@ -261,26 +261,50 @@ export function parseJsonPathSegments(expr: string): ParsedSegment[] {
   return out;
 }
 
-/**
- * Determine whether a `PathRuleParam` matches a normalized JSONPath (such as `$.patient.ssn` or
- * `$.items[*].code`).
- */
-export function jsonPathRuleMatchesNormalizedPath(
-  rulePath: string,
-  normalizedTargetPath: string,
+const CANONICAL_EXACT_JSONPATH_RE = /^\$(?:\.[A-Za-z0-9_-]+)+$/;
+
+interface CompiledPatternRule {
+  rule: PathRuleParam;
+  segments: readonly ParsedSegment[];
+  hasRecursive: boolean;
+}
+
+function hasRecursiveSegment(segments: readonly ParsedSegment[]): boolean {
+  for (const seg of segments) {
+    if (seg.kind === 'recursive_field' || seg.kind === 'recursive_wildcard') {
+      return true;
+    }
+  }
+  return false;
+}
+
+function matchJsonPathSegments(
+  ruleSegs: readonly ParsedSegment[],
+  targetSegs: readonly ParsedSegment[],
+  hasRecursive = hasRecursiveSegment(ruleSegs),
 ): boolean {
-  const trimmedRule = rulePath.trim();
-  if (!trimmedRule) return false;
-  if (trimmedRule === normalizedTargetPath) return true;
-  const ruleSegs = parseJsonPathSegments(trimmedRule);
-  const targetSegs = parseJsonPathSegments(normalizedTargetPath);
   if (ruleSegs.length === 0 || targetSegs.length === 0) return false;
 
-  const memo = new Map<string, boolean>();
+  if (!hasRecursive) {
+    if (ruleSegs.length !== targetSegs.length) return false;
+    for (let i = 0; i < ruleSegs.length; i += 1) {
+      const r = ruleSegs[i]!;
+      const t = targetSegs[i]!;
+      if (r.kind === 'wildcard') continue;
+      if (r.kind === 'index' && (t.kind === 'wildcard' || t.kind === 'index')) continue;
+      if (r.kind === 'field' && t.kind === 'field' && r.value === t.value) continue;
+      return false;
+    }
+    return true;
+  }
+
+  const stride = targetSegs.length + 1;
+  // 0 = unvisited, 1 = false, 2 = true
+  const memo = new Uint8Array((ruleSegs.length + 1) * stride);
   const matchFrom = (ri: number, ti: number): boolean => {
-    const cacheKey = `${ri}:${ti}`;
-    const cached = memo.get(cacheKey);
-    if (cached !== undefined) return cached;
+    const idx = ri * stride + ti;
+    const cached = memo[idx]!;
+    if (cached !== 0) return cached === 2;
     let result = false;
     if (ri === ruleSegs.length) {
       result = ti === targetSegs.length;
@@ -312,10 +336,73 @@ export function jsonPathRuleMatchesNormalizedPath(
         }
       }
     }
-    memo.set(cacheKey, result);
+    memo[idx] = result ? 2 : 1;
     return result;
   };
   return matchFrom(0, 0);
+}
+
+/**
+ * Pre-compile ordered `PathRuleParam` entries into an exact-path map plus pre-parsed pattern rules.
+ * Exact trimmed path matches take precedence over ordered wildcard or recursive-descent matches.
+ */
+export function compileJsonPathRuleMatcher(rules: readonly PathRuleParam[]): {
+  findMatchingRule: (normalizedTargetPath: string) => PathRuleParam | undefined;
+} {
+  const exactByPath = new Map<string, PathRuleParam>();
+  const patternRules: CompiledPatternRule[] = [];
+
+  for (const rule of rules) {
+    const trimmed = rule.path.trim();
+    if (!trimmed) continue;
+    if (!exactByPath.has(trimmed)) {
+      exactByPath.set(trimmed, rule);
+    }
+    if (trimmed === '$' || CANONICAL_EXACT_JSONPATH_RE.test(trimmed)) {
+      continue;
+    }
+    const segments = parseJsonPathSegments(trimmed);
+    if (segments.length === 0) continue;
+    patternRules.push({
+      rule,
+      segments,
+      hasRecursive: hasRecursiveSegment(segments),
+    });
+  }
+
+  return {
+    findMatchingRule(normalizedTargetPath: string): PathRuleParam | undefined {
+      const exact = exactByPath.get(normalizedTargetPath);
+      if (exact) return exact;
+      if (patternRules.length === 0) return undefined;
+      const targetSegs = parseJsonPathSegments(normalizedTargetPath);
+      if (targetSegs.length === 0) return undefined;
+      for (const compiled of patternRules) {
+        if (matchJsonPathSegments(compiled.segments, targetSegs, compiled.hasRecursive)) {
+          return compiled.rule;
+        }
+      }
+      return undefined;
+    },
+  };
+}
+
+/**
+ * Determine whether a `PathRuleParam` matches a normalized JSONPath (such as `$.patient.ssn` or
+ * `$.items[*].code`).
+ *
+ * @testOnly
+ */
+export function jsonPathRuleMatchesNormalizedPath(
+  rulePath: string,
+  normalizedTargetPath: string,
+): boolean {
+  const trimmedRule = rulePath.trim();
+  if (!trimmedRule) return false;
+  if (trimmedRule === normalizedTargetPath) return true;
+  const ruleSegs = parseJsonPathSegments(trimmedRule);
+  const targetSegs = parseJsonPathSegments(normalizedTargetPath);
+  return matchJsonPathSegments(ruleSegs, targetSegs);
 }
 
 function stableHashHex(seed: string): string {
