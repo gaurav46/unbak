@@ -15,6 +15,8 @@
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly steps in `.github/workflows/*.yml` and `.github/actions/*` match `rust-toolchain.toml` while nightly steps and `cargo +nightly-YYYY-MM-DD` invocations across `.github/workflows/*.yml` and `.github/actions/*` share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps, exact `<tool>@X.Y.Z` pins on `taiki-e/install-action` steps, and all `migrations/*.up.sql` files mounted in Compose), `.github/scripts/check_toolchain_sync.py` enforces both `jobs.rust` guardrails in `.github/workflows/ci.yml` (verifying that `Prepend rustup shims to PATH` and `Verify active rustc version` exist and stay ordered before and after `dtolnay/rust-toolchain`, respectively), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks and non-ignored `#[test]`/`#[tokio::test]` functions do not embed benchmark names or wall-clock p95/speedup/relative-timing assertions (benchmarks belong in `crates/<crate>/benches/` as `[[bench]]` targets with `harness = false`), and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
+| `ci.yml` · **python-sdk** | same | Runs unfiltered on `ubuntu-latest` (`15`-minute timeout): creates a virtualenv, installs `python/unbak-sdk`, `python/apache-airflow-providers-unbak`, and `python/dagster-unbak` editable with `pytest`, `pytest-asyncio`, and `ruff`, then runs `pytest -v` (SDK, orchestrator, and OpenAPI contract tests) and `ruff check .` under `python/` | Yes |
+| `ci.yml` · **terraform-and-openapi** | same | Runs on `ubuntu-latest` (`25`-minute timeout) when `needs.detect.outputs.rust == 'true'`: builds `unbak` and `unbak-server` (`cargo build --locked --bin unbak --bin unbak-server`), verifies zero OpenAPI drift (`diff -u` against `docs/api/openapi.json` and `ui/src/api/openapi.json`), runs `go vet ./...` and `go test -v -count=1 ./...` in `terraform-provider-unbak/`, and executes live `unbak` CLI (`auth login`, `auth token create`, `system status`) and Terraform provider acceptance tests (`go test -v -count=1 -run TestAcc ./internal/provider/...`) against a local `unbak-server` | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -77,8 +79,9 @@ run `.github/scripts/detect_changed_scopes.py` (Python 3 stdlib only, reusing
   `.github/scripts/detect_changed_scopes.py`, or `.github/scripts/detect_fuzz_targets.py` fall back
   conservatively to all present scopes.
 - Required branch-protection checks stay green on skipped PR runs through `if: always() && !cancelled()`
-  pass-through aggregators (`rust-gate`, `deny-gate`, `docs-gate`, `fuzz-smoke`, `ui`). `dco` and
-  `internal-terms` remain unfiltered on all pull requests.
+  pass-through aggregators (`rust-gate`, `deny-gate`, `docs-gate`, `fuzz-smoke`, `ui`). `python-sdk`,
+  `dco`, and `internal-terms` remain unfiltered on all pull requests, while `terraform-and-openapi`
+  runs when `needs.detect.outputs.rust == 'true'`.
 - Verify the classifier locally against a branch diff:
 
   ```bash
@@ -100,10 +103,11 @@ CI never hangs waiting for an unavailable runner.
   behind `ui` or lightweight checks and avoids mutating host Python packages.
 - **Always `ubuntu-latest`**: `detect` (performs scope detection and runner selection), `rust-gate`,
   `deny-gate`, `docs-gate`, `ui-checks`, `ui-unit`, `ui-e2e`, `ui`, `helm`, `workflows`,
-  `deploy-scripts`, `dco`, `internal-terms`, `docs` (`lycheeverse/lychee-action` downloads a Linux
-  binary and uses GNU `install` flags), `deny` (`EmbarkStudios/cargo-deny-action` is a Linux-only
-  Docker container action), `fuzz-smoke-target` (`--target x86_64-unknown-linux-gnu`),
-  `fuzz-smoke`, `integration-smoke`, `compose`, and `containers` (Docker-backed jobs).
+  `deploy-scripts`, `python-sdk`, `terraform-and-openapi`, `dco`, `internal-terms`, `docs`
+  (`lycheeverse/lychee-action` downloads a Linux binary and uses GNU `install` flags), `deny`
+  (`EmbarkStudios/cargo-deny-action` is a Linux-only Docker container action), `fuzz-smoke-target`
+  (`--target x86_64-unknown-linux-gnu`), `fuzz-smoke`, `integration-smoke`, `compose`, and
+  `containers` (Docker-backed jobs).
 - **Rust and BuildKit cache behavior**: `integration-smoke` starts in parallel with `rust`
   immediately after `detect` (`needs: detect`). CI writes Rust (`rust`, `integration-smoke`,
   `fuzz-smoke-target`) and BuildKit (`containers`) caches only on `push` events to
@@ -243,6 +247,64 @@ docker compose -f deploy/docker-compose.yml down -v
 
 ```bash
 python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
+```
+
+### Python SDK and orchestrators (`python-sdk` job)
+
+```bash
+python3 -m venv .venv-python-sdk
+.venv-python-sdk/bin/pip install --upgrade pip
+.venv-python-sdk/bin/pip install \
+  -e python/unbak-sdk \
+  -e python/apache-airflow-providers-unbak \
+  -e python/dagster-unbak \
+  pytest pytest-asyncio ruff
+(cd python && ../.venv-python-sdk/bin/pytest -v && ../.venv-python-sdk/bin/ruff check .)
+```
+
+### OpenAPI contract, CLI, and Terraform provider (`terraform-and-openapi` job)
+
+```bash
+cargo build --locked --bin unbak --bin unbak-server
+
+# Verify zero OpenAPI drift against committed specs
+./target/debug/unbak openapi --output /tmp/openapi.generated.json
+diff -u docs/api/openapi.json /tmp/openapi.generated.json
+diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
+
+# Go vet and unit/contract tests
+(cd terraform-provider-unbak && go vet ./... && go test -v -count=1 ./...)
+```
+
+To run the live CLI and Terraform provider acceptance tests against a local `unbak-server` (mirroring the `terraform-and-openapi` job):
+
+```bash
+# Start a local unbak-server with throwaway admin and approver password files
+./target/debug/unbak-server \
+  --bind 127.0.0.1:18089 \
+  --bootstrap-admin-user ci_admin \
+  --bootstrap-admin-password-file /tmp/admin.pw \
+  --bootstrap-approver-user ci_approver \
+  --bootstrap-approver-password-file /tmp/approver.pw
+
+# In another terminal, mint admin and approver PATs via unbak CLI and run TestAcc
+./target/debug/unbak --config /tmp/admin.toml auth login \
+  --server http://127.0.0.1:18089 --username ci_admin --password-file /tmp/admin.pw
+./target/debug/unbak --config /tmp/admin.toml --json auth token create \
+  --name ci-tf-admin --output-file /tmp/admin.pat
+./target/debug/unbak --config /tmp/approver.toml auth login \
+  --server http://127.0.0.1:18089 --username ci_approver --password-file /tmp/approver.pw
+./target/debug/unbak --config /tmp/approver.toml auth token create \
+  --name ci-tf-approver --output-file /tmp/approver.pat
+
+UNBAK_SERVER_URL="http://127.0.0.1:18089" UNBAK_TOKEN="$(tr -d '\r\n' < /tmp/admin.pat)" \
+  ./target/debug/unbak --json system status
+
+(cd terraform-provider-unbak && \
+  UNBAK_ACC_SERVER_URL="http://127.0.0.1:18089" \
+  UNBAK_ACC_TOKEN="$(tr -d '\r\n' < /tmp/admin.pat)" \
+  UNBAK_ACC_APPROVER_TOKEN="$(tr -d '\r\n' < /tmp/approver.pat)" \
+  go test -v -count=1 -run TestAcc ./internal/provider/...)
 ```
 
 ### Docs and deck (`docs` job)
