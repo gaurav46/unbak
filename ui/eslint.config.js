@@ -320,7 +320,7 @@ const NO_CONDITIONAL_ROLE_STATUS_RULES = [
 
 const NO_BUTTON_INSIDE_ROLE_STATUS_RULE = {
   selector:
-    'JSXElement:has(JSXOpeningElement > JSXAttribute[name.name="role"][value.value="status"]):not(:has(JSXElement * JSXOpeningElement > JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
+    'JSXElement:has(> JSXOpeningElement:has(> JSXAttribute[name.name="role"][value.value="status"])) JSXOpeningElement[name.name=/^(button|OutlinedButton|ActionButton)$/]',
   message:
     'Do not nest interactive buttons (<button>, <OutlinedButton>, <ActionButton>) inside a role="status" live region; aria-atomic="true" concatenates button labels into screen reader announcements (WCAG 2.2 SC 4.1.3). Render action controls outside role="status" (e.g. via LiveStatusRegion action/actionSlot).',
 };

@@ -360,8 +360,10 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
           <div role="status">
             <span>Saved.</span>
             <button type="button">Copy</button>
-            <OutlinedButton size="sm">Retry</OutlinedButton>
-            <ActionButton size="sm">Undo</ActionButton>
+            <div>
+              <OutlinedButton size="sm">Retry</OutlinedButton>
+              <ActionButton size="sm">Undo</ActionButton>
+            </div>
           </div>
         );
       }
@@ -371,6 +373,25 @@ describe('ESLint live status and LoadingStatus guardrails', () => {
     for (const v of violations) {
       expect(v.message).toContain('outside role="status"');
     }
+  });
+
+  it('allows sibling buttons adjacent to a role="status" element inside a shared container', async () => {
+    const violations = await lintLiveRegionRules(`
+      import { ActionButton, OutlinedButton } from './FormControls';
+
+      export function GoodSiblingLayout() {
+        return (
+          <section>
+            <p role="status">Saved</p>
+            <button type="button">Close</button>
+            <OutlinedButton size="sm">Retry</OutlinedButton>
+            <ActionButton size="sm">Undo</ActionButton>
+          </section>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
   });
 
   it('rejects <LoadingStatus> without an active prop outside fallback wrappers', async () => {

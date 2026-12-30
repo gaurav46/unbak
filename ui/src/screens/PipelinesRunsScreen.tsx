@@ -10840,7 +10840,7 @@ function RunDetail({
   );
 
   if (runQuery.isLoading) {
-    return runLoadingStatusNode;
+    return <>{runLoadingStatusNode}</>;
   }
   if (runQuery.error || !run) {
     return (

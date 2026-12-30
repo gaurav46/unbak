@@ -43,33 +43,6 @@ export function PrivacyHubSummaryStrip({
   canAuthor,
 }: PrivacyHubSummaryStripProps) {
   const isInitialLoading = !error && isLoading && !summary;
-
-  if (error) {
-    return (
-      <>
-        <LoadingStatus active={false} className="text-xs text-slate-600">
-          Computing protection coverage…
-        </LoadingStatus>
-        <QueryErrorBanner
-          error={error}
-          title="Unable to load Privacy Hub protection coverage."
-          fallback="Could not compute protection coverage for this policy."
-          onRetry={onRetry}
-          isRetrying={isFetching}
-          testId="privacy-hub-error"
-        />
-      </>
-    );
-  }
-
-  if (!isInitialLoading && !summary) {
-    return (
-      <LoadingStatus active={false} className="text-xs text-slate-600">
-        Computing protection coverage…
-      </LoadingStatus>
-    );
-  }
-
   const atRiskPct = summary ? Math.round(summary.at_risk_pct) : 0;
   const protectedPct = summary ? Math.round(summary.protected_pct) : 0;
   const notSensitivePct = summary ? Math.round(summary.not_sensitive_pct) : 0;
@@ -84,21 +57,29 @@ export function PrivacyHubSummaryStrip({
       : undefined;
 
   return (
-    <section
-      aria-label="Protection Coverage"
-      aria-busy={isInitialLoading || isSyncing}
-      data-testid="privacy-hub-strip"
-      className={
-        isInitialLoading
-          ? 'rounded-xl border border-slate-200 bg-white p-4 shadow-xs'
-          : 'rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3'
-      }
-    >
-      <LoadingStatus active={isInitialLoading} className="text-xs text-slate-600">
+    <>
+      <LoadingStatus
+        active={isInitialLoading}
+        className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs text-xs text-slate-600"
+      >
         Computing protection coverage…
       </LoadingStatus>
-      {summary && (
-        <>
+      {error ? (
+        <QueryErrorBanner
+          error={error}
+          title="Unable to load Privacy Hub protection coverage."
+          fallback="Could not compute protection coverage for this policy."
+          onRetry={onRetry}
+          isRetrying={isFetching}
+          testId="privacy-hub-error"
+        />
+      ) : summary ? (
+        <section
+          aria-label="Protection Coverage"
+          aria-busy={isSyncing}
+          data-testid="privacy-hub-strip"
+          className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs space-y-3"
+        >
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-x-5 gap-y-2">
               <div className="flex items-center gap-2.5">
@@ -273,8 +254,8 @@ export function PrivacyHubSummaryStrip({
               </span>
             </div>
           )}
-        </>
-      )}
-    </section>
+        </section>
+      ) : null}
+    </>
   );
 }
