@@ -115,7 +115,7 @@ describe('WorkspacesTab accessibility', () => {
     expect(within(reopenedDialog).queryByRole('alert')).not.toBeInTheDocument();
   });
 
-  it('exposes aria-pressed on workspace selector buttons and uses border-outline on unselected cards and all four selects', async () => {
+  it('exposes aria-pressed on workspace selector buttons and uses border-outline on unselected cards, picker selects, and role chips', async () => {
     const user = userEvent.setup();
     const tabpanel = await openWorkspacesTab(user);
 
@@ -135,15 +135,24 @@ describe('WorkspacesTab accessibility', () => {
     expect(defaultBtn.className).toContain('border-outline');
 
     const memberUserSelect = document.getElementById('ws-member-user');
-    const memberRoleSelect = document.getElementById('ws-member-role');
     const groupSelect = document.getElementById('ws-group-select');
-    const groupRoleSelect = document.getElementById('ws-group-role');
 
-    for (const select of [memberUserSelect, memberRoleSelect, groupSelect, groupRoleSelect]) {
+    for (const select of [memberUserSelect, groupSelect]) {
       expect(select).not.toBeNull();
       expect(select!.className).toContain('border-outline');
       expect(select!.className).not.toContain('border-outline-variant');
     }
+
+    const memberRolesGroup = await screen.findByRole('group', { name: 'Member workspace roles' });
+    const groupRolesGroup = await screen.findByRole('group', { name: 'Group workspace roles' });
+    const uncheckedMemberCheckbox = within(memberRolesGroup).getByRole('checkbox', {
+      name: 'Viewer',
+    });
+    const uncheckedGroupCheckbox = within(groupRolesGroup).getByRole('checkbox', {
+      name: 'Operator',
+    });
+    expect(uncheckedMemberCheckbox.closest('label')?.className).toContain('border-outline');
+    expect(uncheckedGroupCheckbox.closest('label')?.className).toContain('border-outline');
   });
 
   it('moves focus to #edit-ws-name on Edit, restores focus to Edit on Cancel/Save, and does not hijack focus when switching workspaces', async () => {
@@ -495,7 +504,7 @@ describe('WorkspacesTab accessibility', () => {
       ),
     );
 
-    const assignBtn = within(membersSection).getByRole('button', { name: /^Assign$/i });
+    const assignBtn = within(membersSection).getByRole('button', { name: /^Update roles$/i });
     await user.click(assignBtn);
     await waitFor(() => {
       expect(assignBtn).toHaveAttribute('aria-disabled', 'true');
@@ -506,7 +515,10 @@ describe('WorkspacesTab accessibility', () => {
 
     resolveAssign?.();
     await waitFor(() => {
-      expect(assignBtn).not.toHaveAttribute('aria-busy', 'true');
+      expect(within(membersSection).getByRole('button', { name: /^Assign$/i })).not.toHaveAttribute(
+        'aria-busy',
+        'true',
+      );
     });
 
     // 5. Group Bind pending state
@@ -679,5 +691,356 @@ describe('WorkspacesTab accessibility', () => {
         /Archived Finance Analytics\. Switched active workspace to Default Workspace\./i,
       ),
     ).toBeInTheDocument();
+  });
+
+  it('clears modal createError when modifying display name or slug and renders the alert above footer actions', async () => {
+    const user = userEvent.setup();
+    await openWorkspacesTab(user);
+
+    server.use(
+      http.post(`${API_BASE}/workspaces`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'conflict',
+              message: 'Workspace slug "finance-analytics" already exists.',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    await user.click(screen.getByRole('button', { name: /New workspace/i }));
+    const dialog = await screen.findByRole('dialog', { name: /New workspace/i });
+
+    const nameInput = within(dialog).getByLabelText('Display name');
+    const slugInput = within(dialog).getByLabelText('Slug');
+    const submitBtn = within(dialog).getByRole('button', { name: /Create workspace/i });
+
+    await user.type(nameInput, 'Finance Analytics');
+    await user.click(submitBtn);
+
+    const modalAlert = await within(dialog).findByRole('alert');
+    expect(modalAlert).toHaveTextContent(/Workspace slug "finance-analytics" already exists\./i);
+    // Alert sits inside the dialog before the footer Cancel / Create workspace buttons
+    expect(
+      modalAlert.compareDocumentPosition(submitBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // Editing slug clears the inline error banner
+    await user.type(slugInput, '-v2');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Trigger conflict again and verify editing display name also clears createError
+    await user.click(submitBtn);
+    await within(dialog).findByRole('alert');
+    await user.type(nameInput, ' Copy');
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('renders LoadingStatus and retryable QueryErrorBanner for detailQuery without showing empty-state binding copy', async () => {
+    const user = userEvent.setup();
+    let resolveDetail: (() => void) | undefined;
+    let heldFirstRequest = false;
+    let shouldFail = true;
+
+    server.use(
+      http.get(`${API_BASE}/workspaces/:id`, async () => {
+        if (shouldFail) {
+          if (!heldFirstRequest) {
+            heldFirstRequest = true;
+            await new Promise<void>((resolve) => {
+              resolveDetail = resolve;
+            });
+          }
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Workspace detail temporarily unavailable.' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json({
+          workspace: {
+            id: '00000000-0000-0000-0000-000000000001',
+            slug: 'default',
+            display_name: 'Default Workspace',
+            description: 'Primary clinical & production data pipelines',
+            status: 'active',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            archived_at: null,
+            roles: ['admin'],
+            primary_role: 'admin',
+            member_count: 1,
+            connection_count: 0,
+            pipeline_count: 0,
+          },
+          members: [
+            {
+              user_id: '00000000-0000-0000-0000-000000000001',
+              username: 'casey.admin',
+              display_name: 'Casey Admin',
+              roles: ['admin'],
+              added_at: '2026-01-01T00:00:00Z',
+            },
+          ],
+          group_bindings: [],
+        });
+      }),
+    );
+
+    await openWorkspacesTab(user);
+
+    const membersSection = screen.getByRole('region', { name: 'Direct workspace members' });
+    const groupsSection = screen.getByRole('region', { name: 'Workspace group bindings' });
+
+    // Pending state: LoadingStatus shown, empty-state copy never shown
+    expect(within(membersSection).getByText(/Loading direct member bindings/i)).toBeInTheDocument();
+    expect(within(groupsSection).getByText(/Loading group role bindings/i)).toBeInTheDocument();
+    expect(
+      within(membersSection).queryByText(/No direct user bindings in this workspace\./i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(groupsSection).queryByText(/No group role bindings configured for this workspace\./i),
+    ).not.toBeInTheDocument();
+
+    // Reject detail query -> QueryErrorBanner shown in both sections, still no empty-state copy
+    resolveDetail?.();
+    const memberAlert = await within(membersSection).findByRole('alert');
+    expect(memberAlert).toHaveTextContent(/Unable to load direct member bindings\./i);
+    const groupAlert = await within(groupsSection).findByRole('alert');
+    expect(groupAlert).toHaveTextContent(/Unable to load group role bindings\./i);
+    expect(
+      within(membersSection).queryByText(/No direct user bindings in this workspace\./i),
+    ).not.toBeInTheDocument();
+    expect(
+      within(groupsSection).queryByText(/No group role bindings configured for this workspace\./i),
+    ).not.toBeInTheDocument();
+
+    // Click Retry -> recovers and renders real bindings / genuine empty state
+    shouldFail = false;
+    await user.click(within(membersSection).getByRole('button', { name: /^Retry$/i }));
+    await waitFor(() => {
+      expect(within(membersSection).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(within(membersSection).getByText('Casey Admin')).toBeInTheDocument();
+    expect(
+      within(groupsSection).getByText(/No group role bindings configured for this workspace\./i),
+    ).toBeInTheDocument();
+  });
+
+  it('disables pickers and shows inline retry controls when usersQuery, groupsQuery, or rolesQuery fail', async () => {
+    const user = userEvent.setup();
+    let failUsers = true;
+    let failGroups = true;
+    let failRoles = true;
+
+    server.use(
+      http.get(`${API_BASE}/users`, ({ request }) => {
+        if (!failUsers) return undefined;
+        void request;
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'User directory offline.' } },
+          { status: 503 },
+        );
+      }),
+      http.get(`${API_BASE}/groups`, ({ request }) => {
+        if (!failGroups) return undefined;
+        void request;
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'Group directory offline.' } },
+          { status: 503 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, ({ request }) => {
+        if (!failRoles) return undefined;
+        void request;
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'Role catalog offline.' } },
+          { status: 503 },
+        );
+      }),
+    );
+
+    await openWorkspacesTab(user);
+
+    const membersSection = screen.getByRole('region', { name: 'Direct workspace members' });
+    const groupsSection = screen.getByRole('region', { name: 'Workspace group bindings' });
+
+    // Users picker disabled + inline Retry banner
+    const userSelect = within(membersSection).getByLabelText('User');
+    await waitFor(() => {
+      expect(userSelect).toBeDisabled();
+    });
+    expect(await within(membersSection).findByText(/Unable to load users\./i)).toBeInTheDocument();
+    expect(
+      await within(membersSection).findByText(/Unable to load workspace roles\./i),
+    ).toBeInTheDocument();
+
+    // Groups picker disabled + inline Retry banner
+    const groupSelect = within(groupsSection).getByLabelText('Group');
+    await waitFor(() => {
+      expect(groupSelect).toBeDisabled();
+    });
+    expect(await within(groupsSection).findByText(/Unable to load groups\./i)).toBeInTheDocument();
+    expect(
+      await within(groupsSection).findByText(/Unable to load workspace roles\./i),
+    ).toBeInTheDocument();
+
+    // Recover usersQuery via its Retry button
+    failUsers = false;
+    const usersAlert = within(membersSection)
+      .getByText(/Unable to load users\./i)
+      .closest('[role="alert"]') as HTMLElement;
+    await user.click(within(usersAlert).getByRole('button', { name: /^Retry$/i }));
+    await waitFor(() => {
+      expect(userSelect).not.toBeDisabled();
+    });
+
+    // Recover groupsQuery via its Retry button
+    failGroups = false;
+    const groupsAlert = within(groupsSection)
+      .getByText(/Unable to load groups\./i)
+      .closest('[role="alert"]') as HTMLElement;
+    await user.click(within(groupsAlert).getByRole('button', { name: /^Retry$/i }));
+    await waitFor(() => {
+      expect(groupSelect).not.toBeDisabled();
+    });
+
+    // Recover rolesQuery via its Retry button
+    failRoles = false;
+    const rolesAlert = within(membersSection)
+      .getByText(/Unable to load workspace roles\./i)
+      .closest('[role="alert"]') as HTMLElement;
+    await user.click(within(rolesAlert).getByRole('button', { name: /^Retry$/i }));
+    await within(membersSection).findByRole('group', { name: 'Member workspace roles' });
+    await within(groupsSection).findByRole('group', { name: 'Group workspace roles' });
+  });
+
+  it('pre-populates existing member roles on select or inline Edit, preserves roles on multi-role submit, and disables submit when zero roles are checked', async () => {
+    const user = userEvent.setup();
+    const submittedPayloads: Array<{ userId: string; roles: string[] }> = [];
+
+    server.use(
+      http.put(
+        `${API_BASE}/workspaces/:workspaceId/members/:userId`,
+        async ({ params, request }) => {
+          const body = (await request.clone().json()) as { roles: string[] };
+          submittedPayloads.push({
+            userId: String(params.userId ?? ''),
+            roles: body.roles,
+          });
+          return undefined;
+        },
+      ),
+    );
+
+    await openWorkspacesTab(user);
+
+    // Finance Analytics seeds MOCK_USERS[1] (riley.operator or alex.steward) with ["operator"]
+    await user.click(screen.getByRole('button', { name: /Finance Analytics/i }));
+    const membersSection = screen.getByRole('region', { name: 'Direct workspace members' });
+
+    // Wait for member rows and role chips to load
+    const editButtons = await within(membersSection).findAllByRole('button', {
+      name: /^Edit roles for /i,
+    });
+    expect(editButtons.length).toBeGreaterThanOrEqual(2);
+
+    // Find the seeded member who holds ["operator"]
+    const operatorEditBtn = editButtons[1]!;
+    await user.click(operatorEditBtn);
+
+    const rolesGroup = await within(membersSection).findByRole('group', {
+      name: 'Member workspace roles',
+    });
+    const operatorCheckbox = within(rolesGroup).getByRole('checkbox', { name: 'Operator' });
+    const approverCheckbox = within(rolesGroup).getByRole('checkbox', { name: 'Approver' });
+    const viewerCheckbox = within(rolesGroup).getByRole('checkbox', { name: 'Viewer' });
+
+    expect(operatorCheckbox).toBeChecked();
+    expect(approverCheckbox).not.toBeChecked();
+    expect(viewerCheckbox).not.toBeChecked();
+
+    // Unchecking the only checked role disables Update roles
+    await user.click(operatorCheckbox);
+    expect(operatorCheckbox).not.toBeChecked();
+    const updateBtn = within(membersSection).getByRole('button', { name: /^Update roles$/i });
+    expect(updateBtn).toBeDisabled();
+
+    // Re-check operator and also check approver -> submits both roles together
+    await user.click(operatorCheckbox);
+    await user.click(approverCheckbox);
+    expect(updateBtn).not.toBeDisabled();
+
+    await user.click(updateBtn);
+    await waitFor(() => {
+      expect(submittedPayloads).toHaveLength(1);
+    });
+    expect(submittedPayloads[0]!.roles).toEqual(['operator', 'approver']);
+
+    // Selecting the same member again from the dropdown pre-checks both persisted roles
+    const memberSelect = within(membersSection).getByLabelText('User');
+    await user.selectOptions(memberSelect, submittedPayloads[0]!.userId);
+    expect(within(rolesGroup).getByRole('checkbox', { name: 'Operator' })).toBeChecked();
+    expect(within(rolesGroup).getByRole('checkbox', { name: 'Approver' })).toBeChecked();
+    expect(within(rolesGroup).getByRole('checkbox', { name: 'Viewer' })).not.toBeChecked();
+  });
+
+  it('supports multi-role group binding creation and inline Edit without overwriting existing roles', async () => {
+    const user = userEvent.setup();
+    const submittedGroupPayloads: Array<{ groupId: string; roles: string[] }> = [];
+
+    server.use(
+      http.put(
+        `${API_BASE}/workspaces/:workspaceId/groups/:groupId`,
+        async ({ params, request }) => {
+          const body = (await request.clone().json()) as { roles: string[] };
+          submittedGroupPayloads.push({
+            groupId: String(params.groupId ?? ''),
+            roles: body.roles,
+          });
+          return undefined;
+        },
+      ),
+    );
+
+    await openWorkspacesTab(user);
+    await user.click(screen.getByRole('button', { name: /Sandbox/i }));
+
+    const groupsSection = screen.getByRole('region', { name: 'Workspace group bindings' });
+    const groupSelect = within(groupsSection).getByLabelText('Group');
+    await waitFor(() => {
+      expect(within(groupSelect).getAllByRole('option').length).toBeGreaterThan(1);
+    });
+    const firstGroupId = within(groupSelect).getAllByRole<HTMLOptionElement>('option')[1]!.value;
+
+    // Bind group with default Viewer role
+    await user.selectOptions(groupSelect, firstGroupId);
+    const groupRolesGroup = await within(groupsSection).findByRole('group', {
+      name: 'Group workspace roles',
+    });
+    expect(within(groupRolesGroup).getByRole('checkbox', { name: 'Viewer' })).toBeChecked();
+
+    await user.click(within(groupsSection).getByRole('button', { name: /^Bind group$/i }));
+    await waitFor(() => {
+      expect(submittedGroupPayloads).toHaveLength(1);
+    });
+    expect(submittedGroupPayloads[0]!.roles).toEqual(['viewer']);
+
+    // Click inline Edit on the newly bound group row, add Approver, and submit both roles
+    const editGroupBtn = await within(groupsSection).findByRole('button', {
+      name: /^Edit roles for group /i,
+    });
+    await user.click(editGroupBtn);
+    expect(within(groupRolesGroup).getByRole('checkbox', { name: 'Viewer' })).toBeChecked();
+    await user.click(within(groupRolesGroup).getByRole('checkbox', { name: 'Approver' }));
+
+    const updateGroupBtn = within(groupsSection).getByRole('button', { name: /^Update roles$/i });
+    await user.click(updateGroupBtn);
+    await waitFor(() => {
+      expect(submittedGroupPayloads).toHaveLength(2);
+    });
+    expect(submittedGroupPayloads[1]!.roles).toEqual(['viewer', 'approver']);
   });
 });
