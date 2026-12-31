@@ -1,12 +1,37 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { App } from '../../App';
+import { API_BASE } from '../../api/client';
+import type { Permission, UpdateOAuthApplicationRequest } from '../../api/types';
+import { issueMockSession } from '../../mocks/handlers';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
 
 async function openApplicationsTab(user: ReturnType<typeof userEvent.setup>) {
   renderAppAs('casey.admin', 'users');
+  const tab = await screen.findByRole('tab', { name: /^applications$/i });
+  await user.click(tab);
+  await screen.findByRole('heading', { name: /workspace oauth2 applications/i });
+}
+
+async function openApplicationsTabWithPermissions(
+  user: ReturnType<typeof userEvent.setup>,
+  permissions: readonly Permission[],
+) {
+  const session = issueMockSession('casey.admin');
+  const customProfile = { ...session.user, permissions: [...permissions] };
+  server.use(http.get(`*${API_BASE}/auth/me`, () => HttpResponse.json(customProfile)));
+  render(
+    <App
+      initialScreen="users"
+      initialSession={{
+        ...session,
+        user: customProfile,
+      }}
+    />,
+  );
   const tab = await screen.findByRole('tab', { name: /^applications$/i });
   await user.click(tab);
   await screen.findByRole('heading', { name: /workspace oauth2 applications/i });
@@ -443,5 +468,235 @@ describe('ApplicationsTab in Users & Access', () => {
         Reflect.deleteProperty(document, 'execCommand');
       }
     }
+  });
+
+  it('displays /api/auth/oauth/token in the Access token TTL hint', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    await user.click(screen.getByRole('button', { name: /create application/i }));
+    const dialog = await screen.findByRole('dialog', { name: /create oauth2 application/i });
+
+    const ttlInput = within(dialog).getByLabelText(/access token ttl/i);
+    expect(ttlInput).toHaveAccessibleDescription(
+      /short-lived ml-dsa-65 bearer tokens minted by \/api\/auth\/oauth\/token \(5–60 minutes\)\./i,
+    );
+    expect(within(dialog).queryByText(/minted by \/oauth\/token/i)).not.toBeInTheDocument();
+  });
+
+  it('omits scopes on metadata-only PATCH and locks scope checkboxes with read-only badges for unheld scopes', async () => {
+    const capturedBodies: Record<string, unknown>[] = [];
+    server.use(
+      http.patch(`*${API_BASE}/auth/applications/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedBodies.push(body);
+        return HttpResponse.json({
+          id: String(params.id),
+          name: typeof body.name === 'string' ? body.name : 'github-actions-deploy',
+          description: typeof body.description === 'string' ? body.description : '',
+          client_id: 'unbak_app_9f4a2b7c1e8d',
+          scopes: ['runs:execute', 'pipelines:dry_run'],
+          token_ttl_minutes:
+            typeof body.token_ttl_minutes === 'number' ? body.token_ttl_minutes : 15,
+          status: 'active',
+          created_by: 'u-admin',
+          created_by_username: 'casey.admin',
+          created_at: '2026-03-01T10:00:00Z',
+          updated_at: '2026-03-02T10:00:00Z',
+          last_used_at: null,
+          revoked_at: null,
+          previous_secret_expires_at: null,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    // Delegated admin holds users:manage and pipelines:dry_run, but lacks runs:execute.
+    await openApplicationsTabWithPermissions(user, ['users:manage', 'pipelines:dry_run']);
+
+    await user.click(screen.getByRole('button', { name: /edit.*github-actions-deploy/i }));
+    const editDialog = await screen.findByRole('dialog', {
+      name: /edit github-actions-deploy/i,
+    });
+
+    const scopesFieldset = within(editDialog).getByRole('group', {
+      name: /permission scopes \(2 selected\)/i,
+    });
+    expect(
+      within(scopesFieldset).getByText(/scopes outside your permissions \(read-only\)/i),
+    ).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('runs:execute')).toBeInTheDocument();
+    expect(
+      within(scopesFieldset).getByText(
+        /scope edits are locked because this application includes permissions you do not hold/i,
+      ),
+    ).toBeInTheDocument();
+
+    const pipelinesDryRunCheckbox = within(scopesFieldset).getByRole('checkbox', {
+      name: /pipelines:dry_run/i,
+    });
+    expect(pipelinesDryRunCheckbox).toBeChecked();
+    expect(pipelinesDryRunCheckbox).toBeDisabled();
+
+    const nameInput = within(editDialog).getByLabelText(/application name/i);
+    const descriptionInput = within(editDialog).getByLabelText(/description/i);
+    const ttlInput = within(editDialog).getByLabelText(/access token ttl/i);
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'github-actions-deploy-renamed');
+    await user.clear(descriptionInput);
+    await user.type(descriptionInput, 'Updated deployment description');
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '25');
+
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /edit github-actions-deploy/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]).toEqual({
+      name: 'github-actions-deploy-renamed',
+      description: 'Updated deployment description',
+      token_ttl_minutes: 25,
+    });
+    expect('scopes' in capturedBodies[0]!).toBe(false);
+  });
+
+  it('omits scopes when unchanged and sends updated scopes when modified by an admin holding all scopes', async () => {
+    const capturedBodies: UpdateOAuthApplicationRequest[] = [];
+    let currentScopes: Permission[] = ['runs:execute', 'pipelines:dry_run'];
+
+    server.use(
+      http.patch(`*${API_BASE}/auth/applications/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as UpdateOAuthApplicationRequest;
+        capturedBodies.push(body);
+        if (body.scopes) {
+          currentScopes = [...body.scopes];
+        }
+        return HttpResponse.json({
+          id: String(params.id),
+          name: body.name ?? 'github-actions-deploy',
+          description: body.description ?? 'CI/CD runner',
+          client_id: 'unbak_app_9f4a2b7c1e8d',
+          scopes: currentScopes,
+          token_ttl_minutes: body.token_ttl_minutes ?? 15,
+          status: 'active',
+          created_by: 'u-admin',
+          created_by_username: 'casey.admin',
+          created_at: '2026-03-01T10:00:00Z',
+          updated_at: '2026-03-02T10:00:00Z',
+          last_used_at: null,
+          revoked_at: null,
+          previous_secret_expires_at: null,
+        });
+      }),
+    );
+
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    // 1. Metadata-only edit omits scopes even when caller holds all scopes.
+    await user.click(screen.getByRole('button', { name: /edit.*github-actions-deploy/i }));
+    let editDialog = await screen.findByRole('dialog', {
+      name: /edit github-actions-deploy/i,
+    });
+    const ttlInput = within(editDialog).getByLabelText(/access token ttl/i);
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '20');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /edit github-actions-deploy/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(capturedBodies).toHaveLength(1);
+    expect('scopes' in capturedBodies[0]!).toBe(false);
+
+    // 2. Scope edit includes the updated scopes array.
+    await user.click(screen.getByRole('button', { name: /edit.*github-actions-deploy/i }));
+    editDialog = await screen.findByRole('dialog', {
+      name: /edit github-actions-deploy/i,
+    });
+    await user.click(within(editDialog).getByLabelText(/catalog:read/i));
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /edit github-actions-deploy/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[1]!.scopes).toEqual(
+      expect.arrayContaining(['runs:execute', 'pipelines:dry_run', 'catalog:read']),
+    );
+  });
+
+  it('shows an empty-state notice and disables Create Application when the caller has no delegable permissions', async () => {
+    const postSpy = vi.fn();
+    server.use(
+      http.post(`*${API_BASE}/auth/applications`, () => {
+        postSpy();
+        return HttpResponse.json({}, { status: 201 });
+      }),
+    );
+
+    const user = userEvent.setup();
+    // Admin holds only forbidden OAuth2 scopes.
+    await openApplicationsTabWithPermissions(user, [
+      'users:manage',
+      'roles:manage',
+      'samples:unmask',
+    ]);
+
+    await user.click(screen.getByRole('button', { name: /create application/i }));
+    const createDialog = await screen.findByRole('dialog', {
+      name: /create oauth2 application/i,
+    });
+
+    const scopesFieldset = within(createDialog).getByRole('group', {
+      name: /permission scopes \(0 selected\)/i,
+    });
+    expect(
+      within(scopesFieldset).getByText(/no delegable permissions available/i),
+    ).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('users:manage')).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('roles:manage')).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('samples:unmask')).toBeInTheDocument();
+    expect(
+      within(createDialog).queryByRole('region', { name: /permission scopes/i }),
+    ).not.toBeInTheDocument();
+
+    const submitButton = within(createDialog).getByRole('button', {
+      name: /^create application$/i,
+    });
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
+
+    await user.type(within(createDialog).getByLabelText(/application name/i), 'blocked-app');
+    await user.click(submitButton);
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(
+      within(createDialog).queryByText(/select at least one permission scope\./i),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(createDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // In edit mode, the same admin can still view all unheld scopes as read-only badges and save metadata.
+    await user.click(screen.getByRole('button', { name: /edit.*github-actions-deploy/i }));
+    const editDialog = await screen.findByRole('dialog', {
+      name: /edit github-actions-deploy/i,
+    });
+    expect(within(editDialog).getByText('pipelines:dry_run')).toBeInTheDocument();
+    expect(within(editDialog).getByText('runs:execute')).toBeInTheDocument();
+    expect(
+      within(editDialog).queryByRole('region', { name: /permission scopes/i }),
+    ).not.toBeInTheDocument();
+    const saveButton = within(editDialog).getByRole('button', { name: /save changes/i });
+    expect(saveButton).not.toHaveAttribute('aria-disabled', 'true');
+    expect(saveButton).not.toBeDisabled();
   });
 });

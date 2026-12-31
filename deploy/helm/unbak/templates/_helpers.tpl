@@ -476,6 +476,163 @@ Compute cloud workload identity annotations for the worker ServiceAccount.
 {{- end }}
 
 {{/*
+Return "true" when any optional externalSecretStores.* backend is enabled.
+*/}}
+{{- define "unbak.externalSecretStores.anyEnabled" -}}
+{{- with .Values.externalSecretStores -}}
+{{- if or (and .awsSecretsManager .awsSecretsManager.enabled) (and .gcpSecretManager .gcpSecretManager.enabled) (and .azureKeyVault .azureKeyVault.enabled) (and .hashicorpVault .hashicorpVault.enabled) -}}
+true
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate an http:// or https:// URL value (host or [ipv6], optional :port in 1..=65535,
+optional path without whitespace, backslash, query, or fragment).
+Expects a dict with:
+  - key: values path shown in the error message
+  - value: configured URL value
+*/}}
+{{- define "unbak.validateHttpUrl" -}}
+{{- $key := .key -}}
+{{- $val := .value -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "Invalid %s (%v): must be a string http:// or https:// URL" $key $val) -}}
+{{- end -}}
+{{- if not (trim $val) -}}
+{{- fail (printf "Invalid %s: must not be whitespace-only" $key) -}}
+{{- end -}}
+{{- if not (regexMatch "^https?://(\\[[0-9A-Fa-f:.]+\\]|[A-Za-z0-9.-]+)(:[0-9]{1,5})?(/[^\\s\\\\?#]*)?$" $val) -}}
+{{- fail (printf "Invalid %s (%q): expected a valid http:// or https:// URL" $key $val) -}}
+{{- end -}}
+{{- $withoutScheme := regexReplaceAll "^https?://" $val "" -}}
+{{- $authority := first (splitList "/" $withoutScheme) -}}
+{{- if regexMatch ":[0-9]{1,5}$" $authority -}}
+{{- $port := int64 (trimPrefix ":" (regexFind ":[0-9]{1,5}$" $authority)) -}}
+{{- if or (lt $port (int64 1)) (gt $port (int64 65535)) -}}
+{{- fail (printf "Invalid %s (%q): port must be between 1 and 65535" $key $val) -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate an absolute file path without a trailing slash.
+Expects a dict with:
+  - key: values path shown in the error message
+  - value: configured path value
+*/}}
+{{- define "unbak.validateAbsoluteFilePath" -}}
+{{- $key := .key -}}
+{{- $val := .value -}}
+{{- if not (kindIs "string" $val) -}}
+{{- fail (printf "Invalid %s (%v): must be an absolute file path without a trailing slash" $key $val) -}}
+{{- end -}}
+{{- if or (not (trim $val)) (not (hasPrefix "/" $val)) (hasSuffix "/" $val) (eq (clean $val) "/") -}}
+{{- fail (printf "Invalid %s (%s): must be an absolute file path without a trailing slash" $key $val) -}}
+{{- end -}}
+{{- end }}
+
+{{/*
+Validate enabled externalSecretStores.* backend settings at render time so
+misconfigured AWS, GCP, Azure, or HashiCorp Vault stores fail closed instead of
+silently skipping or failing at pod startup.
+*/}}
+{{- define "unbak.validateExternalSecretStores" -}}
+{{- $root := . -}}
+{{- with .Values.externalSecretStores -}}
+{{- if and .awsSecretsManager .awsSecretsManager.enabled -}}
+  {{- $region := "" -}}
+  {{- if .awsSecretsManager.region -}}
+    {{- if not (kindIs "string" .awsSecretsManager.region) -}}
+      {{- fail (printf "Invalid externalSecretStores.awsSecretsManager.region (%v): must be a non-empty string" .awsSecretsManager.region) -}}
+    {{- end -}}
+    {{- $region = trim .awsSecretsManager.region -}}
+  {{- end -}}
+  {{- $roleArn := "" -}}
+  {{- if .awsSecretsManager.awsRoleArn -}}
+    {{- if not (kindIs "string" .awsSecretsManager.awsRoleArn) -}}
+      {{- fail (printf "Invalid externalSecretStores.awsSecretsManager.awsRoleArn (%v): must be a string" .awsSecretsManager.awsRoleArn) -}}
+    {{- end -}}
+    {{- $roleArn = trim .awsSecretsManager.awsRoleArn -}}
+  {{- end -}}
+  {{- if and (not $region) (not $roleArn) -}}
+    {{- fail "externalSecretStores.awsSecretsManager.region is required when externalSecretStores.awsSecretsManager.enabled is true (or set externalSecretStores.awsSecretsManager.awsRoleArn for EKS IRSA)" -}}
+  {{- end -}}
+  {{- if .awsSecretsManager.endpoint -}}
+    {{- include "unbak.validateHttpUrl" (dict "key" "externalSecretStores.awsSecretsManager.endpoint" "value" .awsSecretsManager.endpoint) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .gcpSecretManager .gcpSecretManager.enabled -}}
+  {{- if .gcpSecretManager.endpoint -}}
+    {{- include "unbak.validateHttpUrl" (dict "key" "externalSecretStores.gcpSecretManager.endpoint" "value" .gcpSecretManager.endpoint) -}}
+  {{- end -}}
+  {{- if .gcpSecretManager.tokenFile -}}
+    {{- include "unbak.validateAbsoluteFilePath" (dict "key" "externalSecretStores.gcpSecretManager.tokenFile" "value" .gcpSecretManager.tokenFile) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .azureKeyVault .azureKeyVault.enabled -}}
+  {{- if .azureKeyVault.vaultUrl -}}
+    {{- include "unbak.validateHttpUrl" (dict "key" "externalSecretStores.azureKeyVault.vaultUrl" "value" .azureKeyVault.vaultUrl) -}}
+  {{- end -}}
+  {{- if .azureKeyVault.tokenFile -}}
+    {{- include "unbak.validateAbsoluteFilePath" (dict "key" "externalSecretStores.azureKeyVault.tokenFile" "value" .azureKeyVault.tokenFile) -}}
+  {{- end -}}
+{{- end -}}
+{{- if and .hashicorpVault .hashicorpVault.enabled -}}
+  {{- if not .hashicorpVault.addr -}}
+    {{- fail "externalSecretStores.hashicorpVault.addr is required when externalSecretStores.hashicorpVault.enabled is true" -}}
+  {{- end -}}
+  {{- include "unbak.validateHttpUrl" (dict "key" "externalSecretStores.hashicorpVault.addr" "value" .hashicorpVault.addr) -}}
+  {{- $kv := printf "%v" .hashicorpVault.kvVersion -}}
+  {{- if and (ne $kv "1") (ne $kv "2") -}}
+    {{- fail (printf "Invalid externalSecretStores.hashicorpVault.kvVersion (%v): must be 1 or 2" .hashicorpVault.kvVersion) -}}
+  {{- end -}}
+  {{- $k8sRole := "" -}}
+  {{- if .hashicorpVault.kubernetesRole -}}
+    {{- if not (kindIs "string" .hashicorpVault.kubernetesRole) -}}
+      {{- fail (printf "Invalid externalSecretStores.hashicorpVault.kubernetesRole (%v): must be a string" .hashicorpVault.kubernetesRole) -}}
+    {{- end -}}
+    {{- $k8sRole = trim .hashicorpVault.kubernetesRole -}}
+    {{- if not $k8sRole -}}
+      {{- fail "externalSecretStores.hashicorpVault.kubernetesRole must not be whitespace-only" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- $tokenSecret := "" -}}
+  {{- if .hashicorpVault.existingTokenSecretName -}}
+    {{- if not (kindIs "string" .hashicorpVault.existingTokenSecretName) -}}
+      {{- fail (printf "Invalid externalSecretStores.hashicorpVault.existingTokenSecretName (%v): must be a string" .hashicorpVault.existingTokenSecretName) -}}
+    {{- end -}}
+    {{- $tokenSecret = trim .hashicorpVault.existingTokenSecretName -}}
+    {{- if not $tokenSecret -}}
+      {{- fail "externalSecretStores.hashicorpVault.existingTokenSecretName must not be whitespace-only" -}}
+    {{- end -}}
+  {{- end -}}
+  {{- if and (not $k8sRole) (not $tokenSecret) -}}
+    {{- fail "externalSecretStores.hashicorpVault requires either kubernetesRole or existingTokenSecretName when enabled" -}}
+  {{- end -}}
+  {{- if and $k8sRole $tokenSecret -}}
+    {{- fail "externalSecretStores.hashicorpVault.kubernetesRole and externalSecretStores.hashicorpVault.existingTokenSecretName are mutually exclusive (set only one auth method)" -}}
+  {{- end -}}
+  {{- if $k8sRole -}}
+    {{- $k8sMount := "" -}}
+    {{- if .hashicorpVault.kubernetesMount -}}
+      {{- if not (kindIs "string" .hashicorpVault.kubernetesMount) -}}
+        {{- fail (printf "Invalid externalSecretStores.hashicorpVault.kubernetesMount (%v): must be a string" .hashicorpVault.kubernetesMount) -}}
+      {{- end -}}
+      {{- $k8sMount = trim .hashicorpVault.kubernetesMount -}}
+    {{- end -}}
+    {{- if not $k8sMount -}}
+      {{- fail "externalSecretStores.hashicorpVault.kubernetesMount must not be empty when externalSecretStores.hashicorpVault.kubernetesRole is set" -}}
+    {{- end -}}
+    {{- if not (and $root.Values.server.serviceAccount.automountServiceAccountToken $root.Values.worker.serviceAccount.automountServiceAccountToken) -}}
+      {{- fail "externalSecretStores.hashicorpVault.kubernetesRole requires both server.serviceAccount.automountServiceAccountToken=true and worker.serviceAccount.automountServiceAccountToken=true so projected ServiceAccount JWTs are mounted" -}}
+    {{- end -}}
+  {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 Environment variables for optional external secret store backends.
 */}}
 {{- define "unbak.externalSecretStores.env" -}}

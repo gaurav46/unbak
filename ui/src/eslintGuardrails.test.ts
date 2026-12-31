@@ -831,6 +831,88 @@ describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
   });
 });
 
+describe('ESLint deprecated React FormEvent guardrails', () => {
+  async function lintFormEventGuardrails(
+    code: string,
+    relativePath = 'src/screens/user-management/ApplicationsTab.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter(
+        (msg) => msg.ruleId === 'no-restricted-imports' || msg.ruleId === 'no-restricted-syntax',
+      ),
+    );
+  }
+
+  it('rejects deprecated FormEvent imports from react', async () => {
+    const inlineTypeImportViolations = await lintFormEventGuardrails(`
+      import { useState, type FormEvent } from 'react';
+
+      export function InlineTypeForm() {
+        const [value] = useState('');
+        const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+          event.preventDefault();
+        };
+        return <form onSubmit={handleSubmit}>{value}</form>;
+      }
+    `);
+
+    expect(inlineTypeImportViolations).toHaveLength(1);
+    expect(inlineTypeImportViolations[0]?.ruleId).toBe('no-restricted-imports');
+    expect(inlineTypeImportViolations[0]?.message).toContain('SubmitEvent<HTMLFormElement>');
+
+    const typeOnlyImportViolations = await lintFormEventGuardrails(`
+      import type { FormEvent } from 'react';
+
+      export function handleSubmit(event: FormEvent) {
+        event.preventDefault();
+      }
+    `);
+
+    expect(typeOnlyImportViolations).toHaveLength(1);
+    expect(typeOnlyImportViolations[0]?.ruleId).toBe('no-restricted-imports');
+    expect(typeOnlyImportViolations[0]?.message).toContain('SubmitEvent<HTMLFormElement>');
+  });
+
+  it('rejects deprecated React.FormEvent type annotations with or without type arguments', async () => {
+    const violations = await lintFormEventGuardrails(
+      `
+      export function handleBare(e: React.FormEvent) {
+        e.preventDefault();
+      }
+
+      export function handleGeneric(e: React.FormEvent<HTMLFormElement>) {
+        e.preventDefault();
+      }
+    `,
+      'src/screens/user-management/ScimProvisioningTab.tsx',
+    );
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.ruleId).toBe('no-restricted-syntax');
+      expect(v.message).toContain('SubmitEvent<HTMLFormElement>');
+    }
+  });
+
+  it('allows SubmitEvent<HTMLFormElement> from react', async () => {
+    const violations = await lintFormEventGuardrails(`
+      import { type SubmitEvent } from 'react';
+
+      export function ModernForm() {
+        const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+          event.preventDefault();
+        };
+        return <form onSubmit={handleSubmit} />;
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});
+
 describe('ESLint accessible table name guardrails', () => {
   async function lintTableGuardrails(
     code: string,

@@ -1,6 +1,27 @@
 {{- if .Values.networkPolicy.enabled }}
+{{- $extSecretStoresEnabled := include "unbak.externalSecretStores.anyEnabled" . }}
+{{- $extSecretStorePorts := list }}
+{{- $extSecretStorePeers := "" }}
+{{- if $extSecretStoresEnabled }}
+{{- $extSecretStoresNp := default (dict) .Values.networkPolicy.externalSecretStores }}
+{{- $extSecretStorePorts = $extSecretStoresNp.ports }}
+{{- if or (not $extSecretStorePorts) (not (kindIs "slice" $extSecretStorePorts)) }}
+{{- fail "networkPolicy.externalSecretStores.ports must not be empty when networkPolicy.enabled is true and an externalSecretStores backend is enabled" }}
+{{- end }}
+{{- range $p := $extSecretStorePorts }}
+{{- if not (regexMatch "^[0-9]{1,5}$" (printf "%v" $p)) }}
+{{- fail (printf "Invalid networkPolicy.externalSecretStores.ports entry (%v): port must be an integer between 1 and 65535" $p) }}
+{{- end }}
+{{- $portNum := int64 $p }}
+{{- if or (lt $portNum (int64 1)) (gt $portNum (int64 65535)) }}
+{{- fail (printf "Invalid networkPolicy.externalSecretStores.ports entry (%v): port must be between 1 and 65535" $p) }}
+{{- end }}
+{{- end }}
+{{- $extSecretStorePeers = include "unbak.networkPolicy.requirePeers" (dict "config" $extSecretStoresNp "path" "networkPolicy.externalSecretStores" "hint" "required when any externalSecretStores.* backend is enabled") }}
+{{- end }}
 # 1. Worker NetworkPolicy: default-deny ALL ingress; explicit egress to DNS,
-#    unbak-server, Postgres (optional), ClickHouse, and object storage.
+#    unbak-server, Postgres (optional), ClickHouse, object storage, and
+#    optional external secret stores.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -72,13 +93,23 @@ spec:
       to:
         {{- $objPeers | nindent 8 }}
     {{- end }}
+    {{- if $extSecretStoresEnabled }}
+    # External secret store egress (AWS Secrets Manager / GCP Secret Manager / Azure Key Vault / HashiCorp Vault)
+    - ports:
+        {{- range $extSecretStorePorts }}
+        - protocol: TCP
+          port: {{ int64 . }}
+        {{- end }}
+      to:
+        {{- $extSecretStorePeers | nindent 8 }}
+    {{- end }}
     {{- with .Values.networkPolicy.worker.extraEgress }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
 ---
 # 2. Server NetworkPolicy: allow ingress ONLY on port 8080 from workers,
 #    configured UI/Ingress peers, and optional Prometheus scrapers; explicit
-#    egress to DNS, Postgres, and optional OIDC IdP.
+#    egress to DNS, Postgres, optional OIDC IdP, and optional external secret stores.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -141,6 +172,16 @@ spec:
           port: {{ .Values.networkPolicy.server.oidcEgress.port }}
       to:
         {{- $oidcPeers | nindent 8 }}
+    {{- end }}
+    {{- if $extSecretStoresEnabled }}
+    # External secret store egress (AWS Secrets Manager / GCP Secret Manager / Azure Key Vault / HashiCorp Vault)
+    - ports:
+        {{- range $extSecretStorePorts }}
+        - protocol: TCP
+          port: {{ int64 . }}
+        {{- end }}
+      to:
+        {{- $extSecretStorePeers | nindent 8 }}
     {{- end }}
     {{- with .Values.networkPolicy.server.extraEgress }}
     {{- toYaml . | nindent 4 }}

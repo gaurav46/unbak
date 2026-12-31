@@ -537,28 +537,6 @@ impl GeoCoordBuilder {
     }
 }
 
-fn reserve_budget_bytes(
-    budget: &ByteBudget,
-    permit: &mut Option<BudgetPermit>,
-    bytes: usize,
-) -> Result<()> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    let Some(new_permit) = budget.try_acquire(bytes)? else {
-        return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
-            requested: bytes,
-            capacity: budget.capacity(),
-        }));
-    };
-    if let Some(existing) = permit.as_mut() {
-        existing.merge(new_permit)?;
-    } else {
-        *permit = Some(new_permit);
-    }
-    Ok(())
-}
-
 /// Resolution metadata returned by [`GeoProfile::resolve_point`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GeoCellResolution {
@@ -662,7 +640,11 @@ impl GeoProfiler {
             if let Some(count) = self.counts.get_mut(&key) {
                 *count = count.saturating_add(1);
             } else {
-                reserve_budget_bytes(&self.budget, &mut self.permit, ESTIMATED_CELL_ENTRY_BYTES)?;
+                crate::reserve_budget_bytes(
+                    &self.budget,
+                    &mut self.permit,
+                    ESTIMATED_CELL_ENTRY_BYTES,
+                )?;
                 self.counts.insert(key, 1);
             }
         }

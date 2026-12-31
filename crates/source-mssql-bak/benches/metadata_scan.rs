@@ -290,7 +290,7 @@ fn build_large_v2_container(
         prefix.extend_from_slice(p);
     }
 
-    let prefix_aligned = prefix.len().div_ceil(CHUNK_64K) * CHUNK_64K;
+    let prefix_aligned = prefix.len().next_multiple_of(CHUNK_64K);
     let extra_zeros_in_prefix = prefix_aligned - prefix.len();
     prefix.resize(prefix_aligned, 0);
 
@@ -303,7 +303,7 @@ fn build_large_v2_container(
 
     let mut tail = vec![0u8; tail_zero_bytes];
     let after_spad = tail.len() + 22;
-    let tail_aligned = after_spad.div_ceil(CHUNK_64K) * CHUNK_64K;
+    let tail_aligned = after_spad.next_multiple_of(CHUNK_64K);
     let spad_len = u64::try_from(tail_aligned - after_spad).expect("u64");
     let mut spad2 = [0u8; 22];
     spad2[0..4].copy_from_slice(b"SPAD");
@@ -356,7 +356,7 @@ fn build_large_v2_container(
 
     push_uncomp_chunks(&mut bak, &tail);
     bak.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
-    let aligned = bak.len().div_ceil(4096) * 4096;
+    let aligned = bak.len().next_multiple_of(4096);
     bak.resize(aligned, 0);
     bak
 }

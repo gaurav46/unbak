@@ -788,6 +788,160 @@ def verify_fail_closed_guards() -> None:
         ],
         "Secret mount path collision",
     )
+    # External secret store fail-closed validation guards (AWS, GCP, Azure, Vault)
+    render_chart_expect_failure(
+        ["externalSecretStores.awsSecretsManager.enabled=true"],
+        "externalSecretStores.awsSecretsManager.region is required",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=   ",
+        ],
+        "externalSecretStores.awsSecretsManager.region is required",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=us-east-1",
+            "externalSecretStores.awsSecretsManager.endpoint=ftp://secrets.example.com",
+        ],
+        "Invalid externalSecretStores.awsSecretsManager.endpoint",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=us-east-1",
+            "externalSecretStores.awsSecretsManager.endpoint=https://secrets.example.com:70000",
+        ],
+        "port must be between 1 and 65535",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.gcpSecretManager.enabled=true",
+            "externalSecretStores.gcpSecretManager.endpoint=secretmanager.googleapis.com",
+        ],
+        "Invalid externalSecretStores.gcpSecretManager.endpoint",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.gcpSecretManager.enabled=true",
+            "externalSecretStores.gcpSecretManager.tokenFile=var/run/secrets/gcp/token",
+        ],
+        "Invalid externalSecretStores.gcpSecretManager.tokenFile",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.gcpSecretManager.enabled=true",
+            "externalSecretStores.gcpSecretManager.tokenFile=/var/run/secrets/gcp/token/",
+        ],
+        "Invalid externalSecretStores.gcpSecretManager.tokenFile",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.azureKeyVault.enabled=true",
+            "externalSecretStores.azureKeyVault.vaultUrl=my-vault.vault.azure.net",
+        ],
+        "Invalid externalSecretStores.azureKeyVault.vaultUrl",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.azureKeyVault.enabled=true",
+            "externalSecretStores.azureKeyVault.tokenFile=run/secrets/azure/token",
+        ],
+        "Invalid externalSecretStores.azureKeyVault.tokenFile",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.azureKeyVault.enabled=true",
+            "externalSecretStores.azureKeyVault.tokenFile=/run/secrets/azure/",
+        ],
+        "Invalid externalSecretStores.azureKeyVault.tokenFile",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-vault-token",
+        ],
+        "externalSecretStores.hashicorpVault.addr is required",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=unbak-vault-token",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.addr",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.kvVersion=3",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.kvVersion",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.kvVersion=v2",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.kvVersion",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+        ],
+        "externalSecretStores.hashicorpVault requires either kubernetesRole or existingTokenSecretName",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "server.serviceAccount.automountServiceAccountToken=true",
+            "worker.serviceAccount.automountServiceAccountToken=true",
+        ],
+        "mutually exclusive",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "externalSecretStores.hashicorpVault.kubernetesMount=",
+            "server.serviceAccount.automountServiceAccountToken=true",
+            "worker.serviceAccount.automountServiceAccountToken=true",
+        ],
+        "externalSecretStores.hashicorpVault.kubernetesMount must not be empty",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+        ],
+        "automountServiceAccountToken=true",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "server.serviceAccount.automountServiceAccountToken=true",
+            "worker.serviceAccount.automountServiceAccountToken=false",
+        ],
+        "automountServiceAccountToken=true",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "server.serviceAccount.automountServiceAccountToken=false",
+            "worker.serviceAccount.automountServiceAccountToken=true",
+        ],
+        "automountServiceAccountToken=true",
+    )
 
 
 def verify_oidc_and_vault_render() -> None:
@@ -881,7 +1035,8 @@ def verify_oidc_and_vault_render() -> None:
     assert "--token-file" in sso_token_worker_args
     assert not any(a.startswith("--username") for a in sso_token_worker_args)
 
-    # Vault Kubernetes Auth (empty existingTokenSecretName) must skip tokenMountPath validation.
+    # Vault Kubernetes Auth (empty existingTokenSecretName) must skip tokenMountPath validation
+    # and require automountServiceAccountToken=true on both server and worker.
     k8s_auth_docs = render_chart(
         [
             "externalSecretStores.hashicorpVault.enabled=true",
@@ -889,14 +1044,65 @@ def verify_oidc_and_vault_render() -> None:
             "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
             "externalSecretStores.hashicorpVault.existingTokenSecretName=",
             "externalSecretStores.hashicorpVault.tokenMountPath=",
+            "server.serviceAccount.automountServiceAccountToken=true",
+            "worker.serviceAccount.automountServiceAccountToken=true",
         ]
     )
     k8s_server = find_deployment(k8s_auth_docs, "-server")
+    assert k8s_server["spec"]["template"]["spec"]["automountServiceAccountToken"] is True
     k8s_server_container = k8s_server["spec"]["template"]["spec"]["containers"][0]
     k8s_server_env = {e["name"]: e.get("value") for e in k8s_server_container.get("env", [])}
     assert k8s_server_env["UNBAK_VAULT_K8S_ROLE"] == "unbak-role"
     assert "UNBAK_VAULT_TOKEN_FILE" not in k8s_server_env
     assert "vault-token" not in {m["name"] for m in k8s_server_container["volumeMounts"]}
+    k8s_worker = find_deployment(k8s_auth_docs, "-worker")
+    assert k8s_worker["spec"]["template"]["spec"]["automountServiceAccountToken"] is True
+
+    # Valid GCP Secret Manager, Azure Key Vault, and Vault KV v1 configs render cleanly.
+    cloud_docs = render_chart(
+        [
+            "externalSecretStores.gcpSecretManager.enabled=true",
+            "externalSecretStores.gcpSecretManager.endpoint=https://secretmanager.googleapis.com",
+            "externalSecretStores.gcpSecretManager.tokenFile=/var/run/secrets/gcp/token",
+            "externalSecretStores.azureKeyVault.enabled=true",
+            "externalSecretStores.azureKeyVault.vaultUrl=https://my-vault.vault.azure.net",
+            "externalSecretStores.azureKeyVault.tokenFile=/var/run/secrets/azure/token",
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.kvVersion=1",
+        ]
+    )
+    cloud_server_env = {
+        e["name"]: e.get("value")
+        for e in find_deployment(cloud_docs, "-server")["spec"]["template"]["spec"]["containers"][
+            0
+        ].get("env", [])
+    }
+    assert cloud_server_env["UNBAK_GCP_SECRETS_ENABLED"] == "true"
+    assert cloud_server_env["UNBAK_GCP_SECRETS_ENDPOINT"] == "https://secretmanager.googleapis.com"
+    assert cloud_server_env["UNBAK_GCP_SECRETS_TOKEN_FILE"] == "/var/run/secrets/gcp/token"
+    assert cloud_server_env["UNBAK_AZURE_KEYVAULT_ENABLED"] == "true"
+    assert cloud_server_env["UNBAK_AZURE_KEYVAULT_VAULT_URL"] == "https://my-vault.vault.azure.net"
+    assert cloud_server_env["UNBAK_AZURE_KEYVAULT_TOKEN_FILE"] == "/var/run/secrets/azure/token"
+    assert cloud_server_env["UNBAK_VAULT_KV_VERSION"] == "1"
+
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=   ",
+        ],
+        "externalSecretStores.hashicorpVault.existingTokenSecretName must not be whitespace-only",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=   ",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=vault-token",
+        ],
+        "externalSecretStores.hashicorpVault.kubernetesRole must not be whitespace-only",
+    )
 
 
 def verify_network_policy_render() -> None:
@@ -1107,6 +1313,34 @@ def verify_network_policy_render() -> None:
         expected_server_extra,
     ], f"unexpected optional server egress: {opt_server_spec['egress']}"
 
+    # External secret store egress rules emitted on both server and worker NetworkPolicies.
+    ext_store_docs = render_chart_with_default_network_policy(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            *VAULT_TOKEN_VALID_SETS,
+            "networkPolicy.externalSecretStores.ports[0]=8200",
+            "networkPolicy.externalSecretStores.namespaceSelector.matchLabels.tier=security",
+            "networkPolicy.externalSecretStores.podSelector.matchLabels.app=vault",
+        ]
+    )
+    expected_ext_store_rule = {
+        "ports": [{"protocol": "TCP", "port": 8200}],
+        "to": [
+            {
+                "namespaceSelector": {"matchLabels": {"tier": "security"}},
+                "podSelector": {"matchLabels": {"app": "vault"}},
+            }
+        ],
+    }
+    ext_worker_egress = find_network_policy(ext_store_docs, "-worker")["spec"]["egress"]
+    assert expected_ext_store_rule in ext_worker_egress, (
+        f"missing externalSecretStores egress rule in worker NetworkPolicy: {ext_worker_egress}"
+    )
+    ext_server_egress = find_network_policy(ext_store_docs, "-server")["spec"]["egress"]
+    assert expected_ext_store_rule in ext_server_egress, (
+        f"missing externalSecretStores egress rule in server NetworkPolicy: {ext_server_egress}"
+    )
+
 
 def verify_network_policy_fail_closed_guards() -> None:
     # 1. Worker Postgres requirePeers (networkpolicy.yaml:L46)
@@ -1161,6 +1395,37 @@ def verify_network_policy_fail_closed_guards() -> None:
             "networkPolicy.worker.clickhouse.enabled=false",
         ],
         "networkPolicy peer ipBlock.cidr must not be empty",
+    )
+    # 7. Enabled external secret store without networkPolicy.externalSecretStores peers
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.region=us-west-2",
+        ],
+        "networkPolicy.externalSecretStores must configure at least one peer "
+        "(`cidrs`, `namespaceSelector`, or `podSelector`) when networkPolicy.enabled is true "
+        "(required when any externalSecretStores.* backend is enabled)",
+    )
+    # 8. Enabled external secret store with empty networkPolicy.externalSecretStores.ports
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            *VAULT_TOKEN_VALID_SETS,
+            "networkPolicy.externalSecretStores.ports=null",
+            "networkPolicy.externalSecretStores.cidrs[0].cidr=10.20.16.0/24",
+        ],
+        "networkPolicy.externalSecretStores.ports must not be empty",
+    )
+    # 9. Enabled external secret store with out-of-range port
+    render_chart_with_default_network_policy_expect_failure(
+        [
+            *DEFAULT_NETWORK_POLICY_PEER_SETS,
+            *VAULT_TOKEN_VALID_SETS,
+            "networkPolicy.externalSecretStores.ports[0]=70000",
+            "networkPolicy.externalSecretStores.cidrs[0].cidr=10.20.16.0/24",
+        ],
+        "Invalid networkPolicy.externalSecretStores.ports entry",
     )
 
 
@@ -1313,10 +1578,13 @@ def verify_aws_secrets_manager_render() -> None:
         }
         return server_env, worker_env
 
-    # EKS IRSA mode: enabled=true with empty region relies on AWS_REGION fallback gated on
-    # UNBAK_AWS_SECRETS_ENABLED="true".
+    # EKS IRSA mode: enabled=true with awsRoleArn and empty region relies on AWS_REGION
+    # fallback gated on UNBAK_AWS_SECRETS_ENABLED="true".
     irsa_server_env, irsa_worker_env = render_envs(
-        ["externalSecretStores.awsSecretsManager.enabled=true"]
+        [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.awsRoleArn=arn:aws:iam::123456789012:role/unbak-secrets",
+        ]
     )
     for role, env in (("server", irsa_server_env), ("worker", irsa_worker_env)):
         assert env.get("UNBAK_AWS_SECRETS_ENABLED") == "true", (
@@ -1373,8 +1641,14 @@ def verify_helm_lint() -> None:
     run_helm_lint(BASE_VALID_SETS)
     # Private-network probes opt-in lint check
     run_helm_lint(BASE_VALID_SETS + ["probes.allowPrivateNetworks=true"])
-    # AWS Secrets Manager opt-in lint check (IRSA with empty region)
-    run_helm_lint(BASE_VALID_SETS + ["externalSecretStores.awsSecretsManager.enabled=true"])
+    # AWS Secrets Manager opt-in lint check (IRSA with awsRoleArn and empty region)
+    run_helm_lint(
+        BASE_VALID_SETS
+        + [
+            "externalSecretStores.awsSecretsManager.enabled=true",
+            "externalSecretStores.awsSecretsManager.awsRoleArn=arn:aws:iam::123456789012:role/unbak-secrets",
+        ]
+    )
     # Dedicated operator worker account lint check
     run_helm_lint(
         BASE_VALID_SETS + ["server.bootstrap.worker.existingSecretName=unbak-bootstrap-worker"]
@@ -1392,6 +1666,16 @@ def verify_helm_lint() -> None:
     )
     # Default-enabled NetworkPolicy lint check (relies on values.yaml default networkPolicy.enabled=true)
     run_helm_lint(BASE_SECRET_SETS + DEFAULT_NETWORK_POLICY_PEER_SETS)
+    # Default-enabled NetworkPolicy + external secret store egress lint check
+    run_helm_lint(
+        BASE_SECRET_SETS
+        + DEFAULT_NETWORK_POLICY_PEER_SETS
+        + VAULT_TOKEN_VALID_SETS
+        + [
+            "networkPolicy.externalSecretStores.ports[0]=8200",
+            "networkPolicy.externalSecretStores.cidrs[0].cidr=10.20.16.0/24",
+        ]
+    )
 
 
 def main() -> int:

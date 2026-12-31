@@ -1,10 +1,14 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
-import { API_BASE } from '../../api/client';
+import { App } from '../../App';
+import { API_BASE, setBearerToken } from '../../api/client';
+import { issueMockSession } from '../../mocks/handlers';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
+import { ScimProvisioningTab } from './ScimProvisioningTab';
 
 function createDeferred() {
   let resolve: () => void = () => undefined;
@@ -363,6 +367,147 @@ describe('SCIM 2.0 Provisioning UI', () => {
       } else {
         Reflect.deleteProperty(document, 'execCommand');
       }
+    }
+  });
+
+  it('soft-disables SCIM token controls with roles:manage reasons and shows a notice for users:manage-only admins while keeping group mapping active', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const usersOnlySession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((perm) => perm !== 'roles:manage'),
+      },
+    };
+
+    render(<App initialScreen="users" initialSession={usersOnlySession} />);
+
+    const scimTab = await screen.findByRole('tab', { name: /scim provisioning/i });
+    await user.click(scimTab);
+    await screen.findByLabelText(/scim base url/i);
+    await screen.findByText('IdP Production');
+
+    const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+
+    // Permission notice explains roles:manage requirement
+    const notice = within(tokensSection).getByTestId('scim-tokens-permission-notice');
+    expect(notice).toHaveTextContent(/roles:manage/i);
+
+    // Generate Token button is soft-disabled with roles:manage reason and does not open form
+    const generateBtn = within(tokensSection).getByRole('button', { name: /generate token/i });
+    expect(generateBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(generateBtn).not.toBeDisabled();
+    const generateDescribedBy = generateBtn.getAttribute('aria-describedby');
+    expect(generateDescribedBy).toBeTruthy();
+    expect(document.getElementById(generateDescribedBy!)).toHaveTextContent(/roles:manage/i);
+
+    await user.click(generateBtn);
+    expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+
+    // Active token Revoke button is soft-disabled with roles:manage reason and does not open confirm
+    const prodRow = within(tokensSection)
+      .getByText('IdP Production')
+      .closest('tr') as HTMLTableRowElement;
+    const revokeBtn = within(prodRow).getByRole('button', { name: /^revoke for idp production$/i });
+    expect(revokeBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(revokeBtn).not.toBeDisabled();
+    const revokeDescribedBy = revokeBtn.getAttribute('aria-describedby');
+    expect(revokeDescribedBy).toBeTruthy();
+    expect(document.getElementById(revokeDescribedBy!)).toHaveTextContent(/roles:manage/i);
+
+    await user.click(revokeBtn);
+    expect(
+      within(prodRow).queryByRole('group', { name: /confirm revoke token idp production/i }),
+    ).not.toBeInTheDocument();
+
+    // IdP group role mapping still works for users:manage-only admins
+    const viewersSelect = screen.getByLabelText(/mapped unbak role for unbak-viewers/i);
+    await user.selectOptions(viewersSelect, 'viewer');
+    await waitFor(() => {
+      expect(viewersSelect).toHaveValue('viewer');
+    });
+  });
+
+  it('routes HTTP 403 token creation errors to FormErrorSummary without marking Token name invalid and preserves empty-name validation', async () => {
+    const user = userEvent.setup();
+    await openScimTab(user);
+
+    await user.click(screen.getByRole('button', { name: /generate token/i }));
+
+    // 1. Empty-name validation stays attached to the Token name field
+    let postCount = 0;
+    server.use(
+      http.post(`${API_BASE}/scim/tokens`, () => {
+        postCount += 1;
+        return HttpResponse.json(
+          {
+            error: {
+              code: 'FORBIDDEN',
+              message: 'Missing required permission: roles:manage',
+            },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
+    const tokenNameInput = screen.getByLabelText(/token name/i);
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+    expect(postCount).toBe(0);
+    expect(tokenNameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByText(/enter a descriptive name for this scim token\./i)).toBeInTheDocument();
+    expect(document.getElementById('scim-create-token-error')).toBeNull();
+
+    // 2. Non-validation HTTP 403 API error renders in FormErrorSummary without invalidating Token name
+    await user.type(tokenNameInput, 'Okta Staging');
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+    await waitFor(() => {
+      expect(postCount).toBe(1);
+    });
+    const formError = await waitFor(() => {
+      const el = document.getElementById('scim-create-token-error');
+      expect(el).not.toBeNull();
+      return el!;
+    });
+    expect(formError).toHaveAttribute('role', 'alert');
+    expect(formError).toHaveTextContent(/missing required permission: roles:manage/i);
+    expect(tokenNameInput).not.toHaveAttribute('aria-invalid', 'true');
+  });
+
+  it('closes the open token creation form if roles:manage is revoked while open', async () => {
+    const user = userEvent.setup();
+    const session = issueMockSession('casey.admin');
+    setBearerToken(session.accessToken);
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <ScimProvisioningTab canManageRoles={true} />
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText('IdP Production');
+      await user.click(screen.getByRole('button', { name: /generate token/i }));
+      expect(screen.getByLabelText(/token name/i)).toBeInTheDocument();
+
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ScimProvisioningTab canManageRoles={false} />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+      expect(screen.getByTestId('scim-tokens-permission-notice')).toHaveTextContent(
+        /roles:manage/i,
+      );
+    } finally {
+      setBearerToken(null);
     }
   });
 });

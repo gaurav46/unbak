@@ -1,7 +1,9 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   CircleCheck,
+  Info,
   KeyRound,
+  Lock,
   Plus,
   RefreshCw,
   Search,
@@ -16,7 +18,12 @@ import {
   useRotateOAuthApplicationSecret,
   useUpdateOAuthApplication,
 } from '../../api/hooks';
-import type { OAuthApplicationSummary, Permission, PermissionInfo } from '../../api/types';
+import type {
+  OAuthApplicationSummary,
+  Permission,
+  PermissionInfo,
+  UpdateOAuthApplicationRequest,
+} from '../../api/types';
 import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
 import {
@@ -61,6 +68,16 @@ interface RevealedCredentials {
 export interface ApplicationsTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
+}
+
+function areScopeSetsEqual(a: readonly Permission[], b: readonly Permission[]): boolean {
+  const setA = new Set(a);
+  const setB = new Set(b);
+  if (setA.size !== setB.size) return false;
+  for (const scope of setA) {
+    if (!setB.has(scope)) return false;
+  }
+  return true;
 }
 
 function buildTokenEndpointUrl(): string {
@@ -126,6 +143,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const searchInputId = useId();
   const tablePopoverResetKey = `${search}|${statusFilter}`;
   const scopesErrorId = useId();
+  const scopesNoticeId = useId();
 
   const armBannerDismissFocus = useDismissFocusRestore({
     isVisible: Boolean(revealed),
@@ -144,10 +162,23 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     [permissions, callerPermSet],
   );
 
+  const delegablePermSet = useMemo(
+    () => new Set<Permission>(delegablePermissions.map((p) => p.permission)),
+    [delegablePermissions],
+  );
+
   const groupedDelegablePermissions = useMemo(
     () => groupPermissions(delegablePermissions),
     [delegablePermissions],
   );
+
+  const unheldEditingScopes = useMemo(() => {
+    if (editorMode !== 'edit' || !editingApp) return [];
+    return editingApp.scopes.filter((scope) => !delegablePermSet.has(scope));
+  }, [editorMode, editingApp, delegablePermSet]);
+
+  const hasUnheldEditingScopes = unheldEditingScopes.length > 0;
+  const isCreateBlocked = editorMode === 'create' && delegablePermissions.length === 0;
 
   const apps = useMemo(() => appsQuery.data ?? [], [appsQuery.data]);
 
@@ -218,15 +249,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   };
 
   const toggleScope = (perm: Permission) => {
+    if (hasUnheldEditingScopes) return;
     setFieldErrors((prev) => (prev.scopes ? { ...prev, scopes: undefined } : prev));
     setFormScopes((prev) =>
       prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
     );
   };
 
-  const handleSubmitEditor = async (event: FormEvent) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isEditorPending) return;
+    if (isEditorPending || isCreateBlocked) return;
     setFormError(null);
 
     const nextFieldErrors: { name?: string; ttl?: string; scopes?: string } = {};
@@ -283,14 +315,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           text: `Created OAuth2 application ${res.application.name}.`,
         });
       } else if (editorMode === 'edit' && editingApp) {
+        const scopesChanged = !areScopeSetsEqual(formScopes, editingApp.scopes);
+        const body: UpdateOAuthApplicationRequest = {
+          name: trimmedName,
+          description: formDescription.trim(),
+          token_ttl_minutes: parsedTtl,
+          ...(scopesChanged ? { scopes: formScopes } : {}),
+        };
         const updated = await updateApp.mutateAsync({
           id: editingApp.id,
-          body: {
-            name: trimmedName,
-            description: formDescription.trim(),
-            scopes: formScopes,
-            token_ttl_minutes: parsedTtl,
-          },
+          body,
         });
         setFeedback({
           kind: 'ok',
@@ -305,7 +339,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     }
   };
 
-  const handleConfirmRotate = async (event: FormEvent) => {
+  const handleConfirmRotate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);
@@ -764,6 +798,12 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
             </OutlinedButton>
             <ActionButton
               type="submit"
+              disabled={isCreateBlocked}
+              disabledReason={
+                isCreateBlocked
+                  ? 'You hold no delegable permissions to grant to an OAuth2 application.'
+                  : undefined
+              }
               pending={isEditorPending}
               pendingAriaLabel={
                 editorMode === 'create'
@@ -816,7 +856,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
         <FormField
           label="Access token TTL (minutes)"
           id="oauth-app-ttl"
-          hint="Short-lived ML-DSA-65 bearer tokens minted by /oauth/token (5–60 minutes)."
+          hint={`Short-lived ML-DSA-65 bearer tokens minted by ${API_BASE}/auth/oauth/token (5–60 minutes).`}
           error={fieldErrors.ttl}
         >
           {(controlProps) => (
@@ -845,48 +885,115 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           legendClassName="px-1 text-xs font-semibold text-slate-800"
           error={fieldErrors.scopes}
           errorId={scopesErrorId}
+          aria-describedby={isCreateBlocked || hasUnheldEditingScopes ? scopesNoticeId : undefined}
           className={`space-y-3 rounded-lg border p-3 ${
             fieldErrors.scopes ? 'border-rose-600' : 'border-slate-200'
           }`}
         >
-          <ScrollableRegion
-            axis="y"
-            ariaLabel="Permission scopes"
-            className="max-h-56 space-y-3 pr-1"
-          >
-            {groupedDelegablePermissions.map(([groupName, groupPerms]) => (
-              <div key={groupName} className="space-y-1.5">
-                <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
-                  {groupName}
-                </div>
-                <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
-                  {groupPerms.map((info) => {
-                    const checkboxId = `oauth-scope-${info.permission.replace(/[^a-z0-9]/gi, '-')}`;
-                    return (
-                      <div
-                        key={info.permission}
-                        className="flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs hover:bg-slate-50"
-                      >
-                        <Checkbox
-                          id={checkboxId}
-                          checked={formScopes.includes(info.permission)}
-                          onChange={() => toggleScope(info.permission)}
-                        />
-                        <label htmlFor={checkboxId} className="min-w-0 flex-1 cursor-pointer">
-                          <span className="block font-mono text-[11px] font-medium text-slate-900">
-                            {info.permission}
-                          </span>
-                          <span className="block text-[11px] text-slate-500">
-                            {info.description}
-                          </span>
-                        </label>
-                      </div>
-                    );
-                  })}
-                </div>
+          {isCreateBlocked ? (
+            <div
+              id={scopesNoticeId}
+              role="note"
+              className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+            >
+              <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+              <div className="space-y-1">
+                <p className="font-semibold">No delegable permissions available</p>
+                <p>
+                  You hold no delegable permissions to grant to an OAuth2 application.{' '}
+                  <code className="font-mono">users:manage</code>,{' '}
+                  <code className="font-mono">roles:manage</code>, and{' '}
+                  <code className="font-mono">samples:unmask</code> cannot be delegated to OAuth2
+                  applications.
+                </p>
               </div>
-            ))}
-          </ScrollableRegion>
+            </div>
+          ) : (
+            <>
+              {hasUnheldEditingScopes && (
+                <div className="space-y-2">
+                  <div className="space-y-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                    <div className="text-[11px] font-semibold tracking-wider text-slate-600 uppercase">
+                      Scopes outside your permissions (read-only)
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {unheldEditingScopes.map((scope) => (
+                        <span
+                          key={scope}
+                          className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-950"
+                        >
+                          <Lock className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />
+                          <span>{scope}</span>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                  <div
+                    id={scopesNoticeId}
+                    role="note"
+                    className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+                  >
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                    <p>
+                      Scope edits are locked because this application includes permissions you do
+                      not hold. Updating scopes requires holding every scope on the application,
+                      while name, description, and access token TTL can still be updated.
+                    </p>
+                  </div>
+                </div>
+              )}
+              {groupedDelegablePermissions.length > 0 && (
+                <ScrollableRegion
+                  axis="y"
+                  ariaLabel="Permission scopes"
+                  className="max-h-56 space-y-3 pr-1"
+                >
+                  {groupedDelegablePermissions.map(([groupName, groupPerms]) => (
+                    <div key={groupName} className="space-y-1.5">
+                      <div className="text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
+                        {groupName}
+                      </div>
+                      <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
+                        {groupPerms.map((info) => {
+                          const checkboxId = `oauth-scope-${info.permission.replace(/[^a-z0-9]/gi, '-')}`;
+                          return (
+                            <div
+                              key={info.permission}
+                              className={`flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs ${
+                                hasUnheldEditingScopes
+                                  ? 'bg-slate-50/70 opacity-75'
+                                  : 'hover:bg-slate-50'
+                              }`}
+                            >
+                              <Checkbox
+                                id={checkboxId}
+                                checked={formScopes.includes(info.permission)}
+                                disabled={hasUnheldEditingScopes}
+                                onChange={() => toggleScope(info.permission)}
+                              />
+                              <label
+                                htmlFor={checkboxId}
+                                className={`min-w-0 flex-1 ${
+                                  hasUnheldEditingScopes ? 'cursor-not-allowed' : 'cursor-pointer'
+                                }`}
+                              >
+                                <span className="block font-mono text-[11px] font-medium text-slate-900">
+                                  {info.permission}
+                                </span>
+                                <span className="block text-[11px] text-slate-500">
+                                  {info.description}
+                                </span>
+                              </label>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ))}
+                </ScrollableRegion>
+              )}
+            </>
+          )}
         </CheckboxGroup>
       </ModalDialog>
 
