@@ -38,6 +38,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   html_mask: 'HTML Mask',
   csv_mask: 'CSV Mask',
   character_scramble: 'Character Scramble',
+  character_substitution: 'Character Substitution',
   regex_mask: 'Regex Mask',
   find_and_replace: 'Find and Replace',
   noise: 'Noise',
@@ -59,6 +60,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {
   de_identify: 'De-identify',
+  full_refresh_append: 'Full refresh append',
   truncate: 'Truncate (0 rows)',
   preserve_destination: 'Preserve destination',
   incremental: 'Incremental',

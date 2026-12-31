@@ -214,6 +214,26 @@ class ClassifyPathsTest(unittest.TestCase):
             {"docs"},
         )
 
+    def test_openapi_spec_edits_enable_openapi_without_rust_or_fallback(self) -> None:
+        cases = (
+            (["docs/api/openapi.json"], {"docs", "openapi", "python_sdk"}),
+            (["ui/src/api/openapi.json"], {"ui", "openapi"}),
+            (
+                ["docs/api/openapi.json", "ui/src/api/openapi.json"],
+                {"ui", "docs", "openapi", "python_sdk"},
+            ),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+                    paths,
+                    ALL_PRESENT,
+                )
+                self.assertFalse(is_fallback)
+                self.assertIsNone(fallback_path)
+                self.assertFalse(scopes["rust"])
+                self.assertEqual({k for k, v in scopes.items() if v}, expected)
+
     def test_helm_compose_deploy_scripts_and_workflows_scopes(self) -> None:
         helm_scopes, _, _ = detect_changed_scopes.classify_paths(
             ["deploy/helm/unbak/templates/deployment.yaml"], ALL_PRESENT
@@ -235,12 +255,87 @@ class ClassifyPathsTest(unittest.TestCase):
         deploy_scopes, _, _ = detect_changed_scopes.classify_paths(
             ["deploy/dev/bootstrap.py"], ALL_PRESENT
         )
-        self.assertEqual({k for k, v in deploy_scopes.items() if v}, {"deploy_scripts"})
+        self.assertEqual(
+            {k for k, v in deploy_scopes.items() if v}, {"deploy_scripts", "python"}
+        )
 
         wf_scopes, _, _ = detect_changed_scopes.classify_paths(
             [".github/workflows/release.yml"], ALL_PRESENT
         )
         self.assertEqual({k for k, v in wf_scopes.items() if v}, {"workflows", "actions"})
+
+    def test_python_version_files_enable_workflows_scope_without_fallback(self) -> None:
+        python_version_paths = (
+            "python/unbak-sdk/pyproject.toml",
+            "python/unbak-sdk/src/unbak_sdk/__init__.py",
+            "python/apache-airflow-providers-unbak/pyproject.toml",
+            "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py",
+            "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py",
+            "python/dagster-unbak/pyproject.toml",
+            "python/dagster-unbak/src/dagster_unbak/__init__.py",
+        )
+        for path in python_version_paths:
+            with self.subTest(path=path):
+                scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+                    [path],
+                    ALL_PRESENT,
+                )
+                self.assertFalse(is_fallback)
+                self.assertIsNone(fallback_path)
+                self.assertEqual(
+                    {k for k, v in scopes.items() if v},
+                    {"workflows", "python", "python_sdk"},
+                )
+
+    def test_python_and_go_scopes_classify_known_paths_only(self) -> None:
+        python_sdk_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+            ["python/unbak-sdk/src/unbak_sdk/client.py"], ALL_PRESENT
+        )
+        self.assertFalse(is_fallback)
+        self.assertEqual({k for k, v in python_sdk_scopes.items() if v}, {"python", "python_sdk"})
+
+        python_manifest_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+            ["python/requirements-ci.txt"], ALL_PRESENT
+        )
+        self.assertFalse(is_fallback)
+        self.assertEqual(
+            {k for k, v in python_manifest_scopes.items() if v}, {"python", "python_sdk"}
+        )
+
+        openapi_scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+            ["docs/api/openapi.json"],
+            ALL_PRESENT,
+        )
+        self.assertFalse(is_fallback)
+        self.assertIsNone(fallback_path)
+        self.assertEqual(
+            {k for k, v in openapi_scopes.items() if v}, {"docs", "openapi", "python_sdk"}
+        )
+
+        known_py_cases = (
+            (".github/scripts/check_workflow_pins.py", {"workflows", "python"}),
+            ("deploy/helm/verify_render.py", {"helm", "python"}),
+            ("deploy/dev/stage_worker_secrets.py", {"deploy_scripts", "python"}),
+            ("docs/deck/build.py", {"docs", "python"}),
+            ("testdata/factory/generate.py", {"rust", "containers", "python"}),
+        )
+        for path, expected in known_py_cases:
+            with self.subTest(path=path):
+                scopes, is_fallback, _ = detect_changed_scopes.classify_paths([path], ALL_PRESENT)
+                self.assertFalse(is_fallback)
+                self.assertEqual({k for k, v in scopes.items() if v}, expected)
+
+        go_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+            ["terraform-provider-unbak/internal/provider/provider.go"], ALL_PRESENT
+        )
+        self.assertFalse(is_fallback)
+        self.assertEqual({k for k, v in go_scopes.items() if v}, {"go"})
+
+        go_mod_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+            ["terraform-provider-unbak/go.mod"], ALL_PRESENT
+        )
+        self.assertFalse(is_fallback)
+        self.assertEqual({k for k, v in go_mod_scopes.items() if v}, {"go"})
 
     def test_shared_workflow_or_classifier_edits_fall_back_to_all_present(self) -> None:
         for trigger_path in (
@@ -308,6 +403,43 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(result.mode, "full")
             self.assertEqual({k for k, v in result.scopes.items() if v}, {"docs"})
             self.assertEqual(result.fuzz_targets, [])
+
+    def test_openapi_manifest_presence_requires_rust_and_spec_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "api").mkdir(parents=True)
+            (root / "docs" / "api" / "openapi.json").write_text("{}\n", encoding="utf-8")
+            present_without_rust, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertFalse(present_without_rust["rust"])
+            self.assertFalse(present_without_rust["openapi"])
+
+            (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            present_with_rust, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertTrue(present_with_rust["rust"])
+            self.assertTrue(present_with_rust["openapi"])
+
+    def test_detect_present_scopes_python_and_go_manifests(self) -> None:
+        for rel_dir in ("python", ".github/scripts", "deploy/dev"):
+            with self.subTest(python_root=rel_dir):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    (root / rel_dir).mkdir(parents=True)
+                    present, _ = detect_changed_scopes.detect_present_scopes(root)
+                    self.assertTrue(present["python"])
+                    self.assertFalse(present["go"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tf_dir = root / "terraform-provider-unbak"
+            tf_dir.mkdir(parents=True)
+            present_without_mod, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertFalse(present_without_mod["go"])
+            self.assertFalse(present_without_mod["python"])
+
+            (tf_dir / "go.mod").write_text("module example.com/tf\n\ngo 1.26.12\n", encoding="utf-8")
+            present_with_mod, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertTrue(present_with_mod["go"])
+            self.assertFalse(present_with_mod["python"])
 
     def test_pr_missing_base_or_head_sha_falls_back_to_all_present(self) -> None:
         for base_sha, head_sha in (("", "abc"), ("abc", ""), ("", "")):
@@ -428,7 +560,11 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(json.loads(outputs["fuzz_targets"]), [])
             self.assertEqual(outputs["containers"], "false")
             self.assertEqual(outputs["docs"], "false")
+            self.assertEqual(outputs["openapi"], "false")
+            self.assertEqual(outputs["python_sdk"], "false")
             self.assertEqual(outputs["actions"], "false")
+            self.assertEqual(outputs["python"], "false")
+            self.assertEqual(outputs["go"], "false")
 
 
 class WorkflowWiringContractTest(unittest.TestCase):
@@ -450,6 +586,9 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect_step["env"]["GITHUB_EVENT_NAME"], "${{ github.event_name }}")
         self.assertEqual(detect_step["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
         self.assertEqual(detect_step["env"]["HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(detect["outputs"]["openapi"], "${{ steps.d.outputs.openapi }}")
+        self.assertEqual(detect["outputs"]["python_sdk"], "${{ steps.d.outputs.python_sdk }}")
+        self.assertEqual(detect["outputs"]["python"], "${{ steps.d.outputs.python }}")
 
         runner_step = next(s for s in detect["steps"] if s.get("id") == "runner")
         self.assertEqual(runner_step["env"]["RUST_ENABLED"], "${{ steps.d.outputs.rust }}")
@@ -458,15 +597,62 @@ class WorkflowWiringContractTest(unittest.TestCase):
 
         # Worker job ID 'rust' stays intact for check_toolchain_sync.py and test_select_runner.py,
         # and runs check_ignored_tests.py so Rust-only PRs cannot bypass test/benchmark hygiene.
-        self.assertEqual(jobs["rust"]["name"], "Rust · build and test")
-        self.assertEqual(jobs["rust"]["if"], "needs.detect.outputs.rust == 'true'")
-        rust_runs = [
-            step.get("run", "") for step in jobs["rust"]["steps"] if isinstance(step, dict)
-        ]
-        self.assertTrue(
-            any("python3 .github/scripts/check_ignored_tests.py" in r for r in rust_runs),
-            msg="jobs.rust must run check_ignored_tests.py",
+        rust_or_fuzz_if = (
+            "needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'"
         )
+        self.assertEqual(jobs["rust"]["name"], "Rust · build and test")
+        self.assertEqual(jobs["rust"]["if"], rust_or_fuzz_if)
+        rust_steps = [step for step in jobs["rust"]["steps"] if isinstance(step, dict)]
+        expected_root_rust_runs = (
+            "cargo fmt --all --check",
+            "cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker",
+            "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+            "python3 .github/scripts/check_ignored_tests.py",
+            "cargo test --workspace --all-features --locked",
+            "cargo doc --workspace --all-features --no-deps --locked",
+        )
+        for cmd in expected_root_rust_runs:
+            matching = [step for step in rust_steps if cmd in step.get("run", "")]
+            self.assertEqual(len(matching), 1, msg=f"expected one jobs.rust step for {cmd!r}")
+            self.assertEqual(
+                matching[0].get("if"),
+                "needs.detect.outputs.rust == 'true'",
+                msg=f"jobs.rust step {cmd!r} must be gated on rust == 'true'",
+            )
+        expected_fuzz_rust_runs = (
+            "cargo fmt --manifest-path fuzz/Cargo.toml --all --check",
+            "cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings",
+        )
+        for cmd in expected_fuzz_rust_runs:
+            matching = [step for step in rust_steps if cmd in step.get("run", "")]
+            self.assertEqual(len(matching), 1, msg=f"expected one jobs.rust step for {cmd!r}")
+            self.assertEqual(
+                matching[0].get("if"),
+                "needs.detect.outputs.fuzz == 'true'",
+                msg=f"jobs.rust step {cmd!r} must be gated on fuzz == 'true'",
+            )
+
+        self.assertEqual(jobs["deny"]["needs"], "detect")
+        self.assertEqual(jobs["deny"]["if"], rust_or_fuzz_if)
+        deny_action_steps = [
+            step
+            for step in jobs["deny"]["steps"]
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("EmbarkStudios/cargo-deny-action@")
+        ]
+        self.assertEqual(len(deny_action_steps), 2)
+        root_deny_steps = [
+            step for step in deny_action_steps if "manifest-path" not in step.get("with", {})
+        ]
+        fuzz_deny_steps = [
+            step
+            for step in deny_action_steps
+            if step.get("with", {}).get("manifest-path") == "fuzz/Cargo.toml"
+        ]
+        self.assertEqual(len(root_deny_steps), 1)
+        self.assertEqual(root_deny_steps[0].get("if"), "needs.detect.outputs.rust == 'true'")
+        self.assertEqual(len(fuzz_deny_steps), 1)
+        self.assertEqual(fuzz_deny_steps[0].get("if"), "needs.detect.outputs.fuzz == 'true'")
 
         # Required check pass-through aggregators.
         expected_gates = {
@@ -483,6 +669,24 @@ class WorkflowWiringContractTest(unittest.TestCase):
             self.assertIsInstance(gate["timeout-minutes"], int)
             self.assertGreater(gate["timeout-minutes"], 0)
 
+        for gate_id in ("rust-gate", "deny-gate"):
+            gate_step = jobs[gate_id]["steps"][0]
+            self.assertEqual(
+                gate_step["env"]["RUST_ENABLED"],
+                "${{ needs.detect.outputs.rust }}",
+                msg=gate_id,
+            )
+            self.assertEqual(
+                gate_step["env"]["FUZZ_ENABLED"],
+                "${{ needs.detect.outputs.fuzz }}",
+                msg=gate_id,
+            )
+            self.assertIn(
+                'if [ "$RUST_ENABLED" != "true" ] && [ "$FUZZ_ENABLED" != "true" ]',
+                gate_step["run"],
+                msg=gate_id,
+            )
+
         # Gated optional jobs.
         expected_gated = {
             "docs": "needs.detect.outputs.docs == 'true'",
@@ -490,15 +694,229 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "workflows": "needs.detect.outputs.workflows == 'true'",
             "compose": "needs.detect.outputs.compose == 'true'",
             "deploy-scripts": "needs.detect.outputs.deploy_scripts == 'true'",
+            "python-sdk": "needs.detect.outputs.python_sdk == 'true'",
             "containers": "needs.detect.outputs.containers == 'true'",
+            "terraform-and-openapi": (
+                "needs.detect.outputs.rust == 'true' "
+                "|| needs.detect.outputs.openapi == 'true' "
+                "|| needs.detect.outputs.go == 'true'"
+            ),
         }
+        self.assertEqual(detect["outputs"]["go"], "${{ steps.d.outputs.go }}")
         for job_id, expected_if in expected_gated.items():
             self.assertEqual(jobs[job_id]["needs"], "detect", msg=job_id)
             self.assertEqual(jobs[job_id]["if"], expected_if, msg=job_id)
 
+        # python-sdk caches pip dependencies keyed on python/requirements-ci.txt.
+        setup_python_step = next(
+            s
+            for s in jobs["python-sdk"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/setup-python@")
+        )
+        self.assertEqual(setup_python_step["with"]["cache"], "pip")
+        self.assertEqual(
+            setup_python_step["with"]["cache-dependency-path"],
+            "python/requirements-ci.txt",
+        )
+
         # Unfiltered compliance jobs.
         self.assertNotIn("needs", jobs["dco"])
         self.assertNotIn("needs", jobs["internal-terms"])
+
+    def test_ci_required_gate_exists_and_covers_every_path_filtered_job(self) -> None:
+        ci_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        jobs = ci_doc["jobs"]
+
+        self.assertIn("ci-required", jobs)
+        gate = jobs["ci-required"]
+        self.assertEqual(gate["name"], "CI · required")
+        self.assertEqual(gate["if"], "always() && !cancelled()")
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate["timeout-minutes"], 5)
+
+        expected_needs = [
+            "detect",
+            "rust-gate",
+            "deny-gate",
+            "fuzz-smoke",
+            "ui",
+            "docs-gate",
+            "integration-smoke",
+            "helm",
+            "workflows",
+            "compose",
+            "deploy-scripts",
+            "python-sdk",
+            "terraform-and-openapi",
+            "containers",
+        ]
+        self.assertEqual(gate["needs"], expected_needs)
+        self.assertNotIn("dco", gate["needs"])
+        self.assertNotIn("internal-terms", gate["needs"])
+
+        # Keep ci-required lightweight (no checkout or external actions) and avoid expression
+        # interpolation directly inside shell scripts.
+        steps = gate["steps"]
+        self.assertGreater(len(steps), 0)
+        for step in steps:
+            self.assertNotIn("uses", step)
+            self.assertNotIn("${{", step.get("run", ""))
+
+        # Every path-filtered job (referencing needs.detect.outputs.*) must be covered either
+        # directly or transitively by ci-required.needs.
+        def normalize_needs(job_def: dict[str, object]) -> list[str]:
+            raw = job_def.get("needs", [])
+            if isinstance(raw, str):
+                return [raw]
+            if isinstance(raw, list):
+                return [str(item) for item in raw]
+            return []
+
+        reachable: set[str] = set()
+        stack = list(normalize_needs(gate))
+        while stack:
+            current = stack.pop()
+            if current in reachable:
+                continue
+            reachable.add(current)
+            if current in jobs:
+                stack.extend(normalize_needs(jobs[current]))
+
+        path_filtered_jobs = {
+            job_id
+            for job_id, job_def in jobs.items()
+            if isinstance(job_def, dict)
+            and "needs.detect.outputs." in str(job_def.get("if", ""))
+        }
+        self.assertGreater(len(path_filtered_jobs), 0)
+        missing = sorted(path_filtered_jobs - reachable)
+        self.assertEqual(
+            missing,
+            [],
+            msg=f"ci-required is missing path-filtered job(s): {missing}",
+        )
+
+        # Every dependency result and scope flag must be passed via env.
+        step_env = steps[0]["env"]
+        for dep in expected_needs:
+            expected_expr = f"${{{{ needs.{dep}.result }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"ci-required env must pass {expected_expr}",
+            )
+        for scope_output in (
+            "rust",
+            "helm",
+            "workflows",
+            "compose",
+            "deploy_scripts",
+            "containers",
+        ):
+            expected_expr = f"${{{{ needs.detect.outputs.{scope_output} }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"ci-required env must pass {expected_expr}",
+            )
+
+    def test_ci_required_script_passes_on_valid_runs_and_fails_on_errors(self) -> None:
+        ci_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        step_run = ci_doc["jobs"]["ci-required"]["steps"][0]["run"]
+
+        base_passing_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "DETECT_RESULT": "success",
+            "RUST_GATE_RESULT": "success",
+            "DENY_GATE_RESULT": "success",
+            "FUZZ_SMOKE_RESULT": "success",
+            "UI_RESULT": "success",
+            "DOCS_GATE_RESULT": "success",
+            "PYTHON_SDK_RESULT": "success",
+            "INTEGRATION_SMOKE_RESULT": "skipped",
+            "HELM_RESULT": "skipped",
+            "WORKFLOWS_RESULT": "skipped",
+            "COMPOSE_RESULT": "skipped",
+            "DEPLOY_SCRIPTS_RESULT": "skipped",
+            "TERRAFORM_AND_OPENAPI_RESULT": "skipped",
+            "CONTAINERS_RESULT": "skipped",
+            "RUST_ENABLED": "false",
+            "HELM_ENABLED": "false",
+            "WORKFLOWS_ENABLED": "false",
+            "COMPOSE_ENABLED": "false",
+            "DEPLOY_SCRIPTS_ENABLED": "false",
+            "CONTAINERS_ENABLED": "false",
+        }
+
+        def run_gate(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            env = {**base_passing_env, **overrides}
+            return subprocess.run(
+                ["bash", "-c", step_run],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Unrelated PR (all optional scopes disabled and skipped) passes.
+        proc = run_gate({})
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        # Full run (all scopes enabled and succeeding) passes.
+        proc_full = run_gate(
+            {
+                "RUST_ENABLED": "true",
+                "HELM_ENABLED": "true",
+                "WORKFLOWS_ENABLED": "true",
+                "COMPOSE_ENABLED": "true",
+                "DEPLOY_SCRIPTS_ENABLED": "true",
+                "CONTAINERS_ENABLED": "true",
+                "INTEGRATION_SMOKE_RESULT": "success",
+                "HELM_RESULT": "success",
+                "WORKFLOWS_RESULT": "success",
+                "COMPOSE_RESULT": "success",
+                "DEPLOY_SCRIPTS_RESULT": "success",
+                "TERRAFORM_AND_OPENAPI_RESULT": "success",
+                "CONTAINERS_RESULT": "success",
+            }
+        )
+        self.assertEqual(proc_full.returncode, 0, msg=proc_full.stdout + proc_full.stderr)
+
+        # Failure / cancellation / unexpected skip cases all fail and name the offending job.
+        failure_cases = (
+            ("detect failed", {"DETECT_RESULT": "failure"}, "detect: failure"),
+            ("gate failed", {"RUST_GATE_RESULT": "failure"}, "rust-gate: failure"),
+            ("python-sdk cancelled", {"PYTHON_SDK_RESULT": "cancelled"}, "python-sdk: cancelled"),
+            (
+                "enabled helm failed",
+                {"HELM_ENABLED": "true", "HELM_RESULT": "failure"},
+                "helm: failure",
+            ),
+            (
+                "enabled integration-smoke cancelled",
+                {"RUST_ENABLED": "true", "INTEGRATION_SMOKE_RESULT": "cancelled", "TERRAFORM_AND_OPENAPI_RESULT": "success"},
+                "integration-smoke: cancelled",
+            ),
+            (
+                "enabled terraform-and-openapi unexpectedly skipped",
+                {"RUST_ENABLED": "true", "INTEGRATION_SMOKE_RESULT": "success", "TERRAFORM_AND_OPENAPI_RESULT": "skipped"},
+                "terraform-and-openapi: skipped",
+            ),
+            (
+                "disabled containers failed",
+                {"CONTAINERS_ENABLED": "false", "CONTAINERS_RESULT": "failure"},
+                "containers: failure",
+            ),
+        )
+        for label, overrides, expected_text in failure_cases:
+            with self.subTest(case=label):
+                res = run_gate(overrides)
+                self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn(expected_text, res.stdout)
 
     def test_codeql_workflow_wires_scope_classifier_and_gates_languages(self) -> None:
         codeql_doc = yaml.safe_load(
@@ -518,6 +936,8 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect["outputs"]["rust"], "${{ steps.d.outputs.rust }}")
         self.assertEqual(detect["outputs"]["fuzz"], "${{ steps.d.outputs.fuzz }}")
         self.assertEqual(detect["outputs"]["ui"], "${{ steps.d.outputs.ui }}")
+        self.assertEqual(detect["outputs"]["python"], "${{ steps.d.outputs.python }}")
+        self.assertEqual(detect["outputs"]["go"], "${{ steps.d.outputs.go }}")
 
         self.assertEqual(jobs["actions"]["if"], "needs.detect.outputs.actions == 'true'")
         self.assertEqual(
@@ -525,6 +945,50 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'",
         )
         self.assertEqual(jobs["typescript"]["if"], "needs.detect.outputs.ui == 'true'")
+
+        python_job = jobs["python"]
+        self.assertEqual(python_job["needs"], "detect")
+        self.assertEqual(python_job["if"], "needs.detect.outputs.python == 'true'")
+        self.assertEqual(python_job["timeout-minutes"], 20)
+        self.assertEqual(
+            python_job["permissions"],
+            {"contents": "read", "security-events": "write"},
+        )
+        python_init = next(
+            s for s in python_job["steps"] if str(s.get("uses", "")).startswith("github/codeql-action/init@")
+        )
+        self.assertEqual(python_init["with"]["languages"], "python")
+        self.assertEqual(python_init["with"]["build-mode"], "none")
+        python_analyze = next(
+            s for s in python_job["steps"] if str(s.get("uses", "")).startswith("github/codeql-action/analyze@")
+        )
+        self.assertEqual(python_analyze["with"]["category"], "/language:python")
+
+        go_job = jobs["go"]
+        self.assertEqual(go_job["needs"], "detect")
+        self.assertEqual(go_job["if"], "needs.detect.outputs.go == 'true'")
+        self.assertEqual(go_job["timeout-minutes"], 20)
+        self.assertEqual(
+            go_job["permissions"],
+            {"contents": "read", "security-events": "write"},
+        )
+        setup_go = next(
+            s for s in go_job["steps"] if str(s.get("uses", "")).startswith("actions/setup-go@")
+        )
+        self.assertEqual(setup_go["with"]["go-version-file"], "terraform-provider-unbak/go.mod")
+        go_init = next(
+            s for s in go_job["steps"] if str(s.get("uses", "")).startswith("github/codeql-action/init@")
+        )
+        self.assertEqual(go_init["with"]["languages"], "go")
+        self.assertEqual(go_init["with"]["build-mode"], "manual")
+        go_build = next(
+            s for s in go_job["steps"] if s.get("working-directory") == "terraform-provider-unbak"
+        )
+        self.assertEqual(go_build["run"], "go build ./...")
+        go_analyze = next(
+            s for s in go_job["steps"] if str(s.get("uses", "")).startswith("github/codeql-action/analyze@")
+        )
+        self.assertEqual(go_analyze["with"]["category"], "/language:go")
 
 
 if __name__ == "__main__":

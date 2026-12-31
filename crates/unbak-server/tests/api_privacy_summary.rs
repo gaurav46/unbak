@@ -759,6 +759,7 @@ async fn load_policy_privacy_summary_context_filters_rejected_suggestions_and_st
                 entity_key_column: None,
                 columns: vec![],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -899,6 +900,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
             entity_key_column: None,
             columns: rule_cols,
             rows: vec![],
+            where_filter: None,
         });
     }
 
@@ -1626,6 +1628,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             PolicyTableRule {
                 schema_name: "dbo".to_owned(),
@@ -1684,6 +1687,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
         ],
         subsetting: None,

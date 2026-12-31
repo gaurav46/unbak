@@ -169,6 +169,32 @@ impl PartitionCheckpoint {
     }
 }
 
+/// Monotonic snapshot of data-plane progress and buffered sink state for stall detection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProgressSnapshot {
+    /// Cumulative rows read from the source during this partition attempt.
+    pub rows_read: u64,
+    /// Cumulative Arrow array bytes read from the source during this partition attempt.
+    pub bytes_read: u64,
+    /// Cumulative rows durably flushed by the sink during this partition attempt.
+    pub rows_flushed: u64,
+    /// Cumulative bytes durably flushed by the sink during this partition attempt.
+    pub bytes_flushed: u64,
+    /// Number of batches handed to the sink that have not yet been durably flushed.
+    pub pending_sink_batches: usize,
+}
+
+impl ProgressSnapshot {
+    /// Returns `true` if any monotonic read or flush counter advanced since `previous`.
+    #[must_use]
+    pub const fn has_advanced_since(self, previous: Self) -> bool {
+        self.rows_read > previous.rows_read
+            || self.bytes_read > previous.bytes_read
+            || self.rows_flushed > previous.rows_flushed
+            || self.bytes_flushed > previous.bytes_flushed
+    }
+}
+
 #[derive(Debug, Clone)]
 struct SequencedFlush {
     rows: u64,
@@ -193,6 +219,23 @@ struct TrackerState {
     sink_batches: VecDeque<(u64, Option<CheckpointCursor>)>,
     /// Cumulative output rows handed to the sink so far in this attempt.
     sink_rows_enqueued: u64,
+    /// Cumulative output rows forwarded to the sink in the current epoch (including
+    /// non-checkpointing sources), reset on fallback.
+    sink_rows_forwarded: u64,
+    /// Cumulative rows durably flushed by the sink in the current epoch (including out-of-order
+    /// sequenced flushes), reset on fallback.
+    epoch_rows_flushed: u64,
+    /// Monotonic rows read from the source during this attempt (preserved across fallback resets).
+    attempt_rows_read: u64,
+    /// Monotonic Arrow array bytes read from the source during this attempt (preserved across
+    /// fallback resets).
+    attempt_bytes_read: u64,
+    /// Monotonic rows durably flushed by the sink during this attempt (including out-of-order
+    /// sequenced flushes; preserved across fallback resets).
+    progress_rows_flushed: u64,
+    /// Monotonic bytes durably flushed by the sink during this attempt (including out-of-order
+    /// sequenced flushes; preserved across fallback resets).
+    progress_bytes_flushed: u64,
     /// Cumulative rows durably flushed by the sink in this attempt.
     attempt_rows_flushed: u64,
     /// Cumulative rows durably flushed across prior + current attempts.
@@ -281,17 +324,26 @@ impl CheckpointTracker {
         }
     }
 
+    /// Record data-plane read progress when a batch arrives from the source.
+    pub fn record_source_batch_read(&self, rows: u64, bytes: u64) {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.attempt_rows_read = guard.attempt_rows_read.saturating_add(rows);
+            guard.attempt_bytes_read = guard.attempt_bytes_read.saturating_add(bytes);
+        }
+    }
+
     /// Bind the next source batch cursor to a batch of `rows_out` rows forwarded to the sink.
     ///
-    /// If the source did not emit a cursor entry for this batch (for example, a non-checkpointing
-    /// source), this is a no-op.
+    /// Always updates forwarded row progress for stall-origin classification even for
+    /// non-checkpointing sources that do not emit cursor entries.
     pub fn commit_source_batch_to_sink(&self, rows_out: u64) {
-        if let Ok(mut guard) = self.state.lock()
-            && let Some(cursor_opt) = guard.source_cursors.pop_front()
-        {
-            guard.sink_rows_enqueued = guard.sink_rows_enqueued.saturating_add(rows_out);
-            let watermark = guard.sink_rows_enqueued;
-            guard.sink_batches.push_back((watermark, cursor_opt));
+        if let Ok(mut guard) = self.state.lock() {
+            guard.sink_rows_forwarded = guard.sink_rows_forwarded.saturating_add(rows_out);
+            if let Some(cursor_opt) = guard.source_cursors.pop_front() {
+                guard.sink_rows_enqueued = guard.sink_rows_enqueued.saturating_add(rows_out);
+                let watermark = guard.sink_rows_enqueued;
+                guard.sink_batches.push_back((watermark, cursor_opt));
+            }
         }
     }
 
@@ -301,6 +353,10 @@ impl CheckpointTracker {
     /// covered by the cumulative flushed row count.
     pub fn record_sink_flush(&self, flushed_rows: u64, flushed_bytes: u64, artifact_id: String) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.epoch_rows_flushed = guard.epoch_rows_flushed.saturating_add(flushed_rows);
+            guard.progress_rows_flushed = guard.progress_rows_flushed.saturating_add(flushed_rows);
+            guard.progress_bytes_flushed =
+                guard.progress_bytes_flushed.saturating_add(flushed_bytes);
             apply_contiguous_flush(&mut guard, flushed_rows, flushed_bytes, artifact_id);
         }
     }
@@ -318,6 +374,10 @@ impl CheckpointTracker {
         artifact_id: String,
     ) {
         if let Ok(mut guard) = self.state.lock() {
+            guard.epoch_rows_flushed = guard.epoch_rows_flushed.saturating_add(flushed_rows);
+            guard.progress_rows_flushed = guard.progress_rows_flushed.saturating_add(flushed_rows);
+            guard.progress_bytes_flushed =
+                guard.progress_bytes_flushed.saturating_add(flushed_bytes);
             guard.pending_flushes.insert(
                 flush_seq,
                 SequencedFlush {
@@ -350,8 +410,16 @@ impl CheckpointTracker {
                     }
                 }
             }
+            let attempt_rows_read = guard.attempt_rows_read;
+            let attempt_bytes_read = guard.attempt_bytes_read;
+            let progress_rows_flushed = guard.progress_rows_flushed;
+            let progress_bytes_flushed = guard.progress_bytes_flushed;
             *guard = TrackerState {
                 fallback_artifacts: prior_artifacts,
+                attempt_rows_read,
+                attempt_bytes_read,
+                progress_rows_flushed,
+                progress_bytes_flushed,
                 ..TrackerState::default()
             };
         }
@@ -361,6 +429,32 @@ impl CheckpointTracker {
     #[must_use]
     pub fn was_fallback_reset(&self) -> bool {
         self.fallback_reset.load(Ordering::SeqCst)
+    }
+
+    /// Return a lightweight monotonic snapshot of data-plane read/flush progress and buffered sink
+    /// batch count for heartbeat stall detection.
+    #[must_use]
+    pub fn progress_snapshot(&self) -> ProgressSnapshot {
+        self.state
+            .lock()
+            .ok()
+            .map(|guard| {
+                let pending_sink_batches = if !guard.sink_batches.is_empty() {
+                    guard.sink_batches.len()
+                } else if guard.sink_rows_forwarded > guard.epoch_rows_flushed {
+                    1
+                } else {
+                    0
+                };
+                ProgressSnapshot {
+                    rows_read: guard.attempt_rows_read,
+                    bytes_read: guard.attempt_bytes_read,
+                    rows_flushed: guard.progress_rows_flushed,
+                    bytes_flushed: guard.progress_bytes_flushed,
+                    pending_sink_batches,
+                }
+            })
+            .unwrap_or_default()
     }
 
     /// Return a snapshot of the latest durably flushed [`PartitionCheckpoint`], if any.
@@ -610,5 +704,53 @@ mod tests {
             .latest_checkpoint()
             .expect("wal checkpoint published");
         assert_eq!(cp.cursor, CheckpointCursor::PgWalLsn { lsn: 0x100 });
+    }
+
+    #[test]
+    fn progress_snapshot_tracks_reads_flushes_pending_batches_and_fallback_monotonicity() {
+        let tracker = CheckpointTracker::new(None);
+        let initial = tracker.progress_snapshot();
+        assert_eq!(initial, ProgressSnapshot::default());
+        assert!(!initial.has_advanced_since(initial));
+
+        // Non-checkpointing source read and forward to sink.
+        tracker.record_source_batch_read(25, 1024);
+        let after_read = tracker.progress_snapshot();
+        assert!(after_read.has_advanced_since(initial));
+        assert_eq!(after_read.rows_read, 25);
+        assert_eq!(after_read.bytes_read, 1024);
+        assert_eq!(after_read.pending_sink_batches, 0);
+
+        tracker.commit_source_batch_to_sink(25);
+        let after_forward = tracker.progress_snapshot();
+        assert_eq!(after_forward.pending_sink_batches, 1);
+
+        // Out-of-order sequenced sink flush still advances flush progress immediately.
+        tracker.record_sequenced_sink_flush(1, 25, 512, "art-1".to_owned());
+        let after_flush = tracker.progress_snapshot();
+        assert!(after_flush.has_advanced_since(after_read));
+        assert_eq!(after_flush.rows_flushed, 25);
+        assert_eq!(after_flush.bytes_flushed, 512);
+        assert_eq!(after_flush.pending_sink_batches, 0);
+
+        // Checkpointed source batches track exact pending batch count.
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 10 });
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 20 });
+        tracker.commit_source_batch_to_sink(10);
+        tracker.commit_source_batch_to_sink(10);
+        assert_eq!(tracker.progress_snapshot().pending_sink_batches, 2);
+
+        // Fallback reset preserves monotonic read/flush counters while clearing pending batches.
+        tracker.mark_fallback_reset();
+        let after_reset = tracker.progress_snapshot();
+        assert_eq!(after_reset.rows_read, 25);
+        assert_eq!(after_reset.bytes_read, 1024);
+        assert_eq!(after_reset.rows_flushed, 25);
+        assert_eq!(after_reset.bytes_flushed, 512);
+        assert_eq!(after_reset.pending_sink_batches, 0);
+
+        // New batch after fallback reset marks pending sink work accurately.
+        tracker.commit_source_batch_to_sink(5);
+        assert_eq!(tracker.progress_snapshot().pending_sink_batches, 1);
     }
 }

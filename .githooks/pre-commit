@@ -19,9 +19,12 @@ require_cmd() {
 check_rust=0
 check_fuzz=0
 check_ui=0
+check_python=0
+check_terraform=0
 check_deck=0
 check_deploy_dev=0
 check_doc_sync=0
+staged_tf_go=()
 staged_md=()
 
 while IFS= read -r -d '' path; do
@@ -41,6 +44,16 @@ while IFS= read -r -d '' path; do
     case "$path" in
         ui/*)
             check_ui=1
+            ;;
+        python/*)
+            check_python=1
+            ;;
+        terraform-provider-unbak/*.go)
+            check_terraform=1
+            staged_tf_go+=("$path")
+            ;;
+        terraform-provider-unbak/*)
+            check_terraform=1
             ;;
         docs/deck/source/*|docs/deck/build.py|docs/deck/unbak-plan.html)
             check_deck=1
@@ -128,6 +141,38 @@ if [ "$check_ui" -eq 1 ]; then
     if ! (cd ui && npm run lint); then
         echo "pre-commit: UI lint check failed." >&2
         echo "Fix lint errors and warnings and re-verify with: (cd ui && npm run lint)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_python" -eq 1 ] && [ -d python ]; then
+    ruff_bin=""
+    if [ -x "$repo_root/.venv-python-sdk/bin/ruff" ]; then
+        ruff_bin="$repo_root/.venv-python-sdk/bin/ruff"
+    else
+        require_cmd ruff "Install Python SDK tooling (see python/README.md and docs/ci.md) so ruff is on PATH or in .venv-python-sdk/bin/ruff."
+        ruff_bin="$(command -v ruff)"
+    fi
+    echo "pre-commit: linting Python packages with ruff..."
+    if ! (cd python && "$ruff_bin" check .); then
+        echo "pre-commit: Python ruff check failed." >&2
+        echo "Fix lint errors and re-run: (cd python && ruff check .)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_terraform" -eq 1 ] && [ "${#staged_tf_go[@]}" -gt 0 ]; then
+    require_cmd gofmt "Install Go (see docs/ci.md and terraform-provider-unbak/go.mod) and ensure gofmt is on PATH."
+    echo "pre-commit: checking Terraform provider Go formatting..."
+    if ! unformatted_go="$(gofmt -l "${staged_tf_go[@]}")"; then
+        echo "pre-commit: Terraform provider Go formatting check failed." >&2
+        echo "Fix Go syntax/formatting errors and re-run: gofmt -l ${staged_tf_go[*]}" >&2
+        exit 1
+    fi
+    if [ -n "$unformatted_go" ]; then
+        echo "pre-commit: unformatted Go file(s) in terraform-provider-unbak:" >&2
+        printf '%s\n' "$unformatted_go" >&2
+        echo "Fix with: gofmt -w ${staged_tf_go[*]}" >&2
         exit 1
     fi
 fi

@@ -16,6 +16,7 @@ import type {
   ClassificationSuggestion,
   ColumnAction,
   ComplianceReport,
+  RunPrivacyReport,
   Connection,
   DiscoveryJob,
   GroupMembershipSource,
@@ -1623,6 +1624,7 @@ export interface MockState {
     }
   >;
   reports: ComplianceReport[];
+  privacyReports: RunPrivacyReport[];
   lineage: LineageEdge[];
   notificationChannels: NotificationChannel[];
   notificationDeliveries: NotificationDelivery[];
@@ -2029,8 +2031,12 @@ export function validateTransformParams(
   if (hasCsvMask && action !== 'csv_mask') {
     return `${context}: csv_mask parameters (\`delimiter\`, \`quote_char\`, \`preserve_quotes\`, \`index_rules\`, \`default_rule\`) are only valid for action \`csv_mask\`, not \`${action}\``;
   }
-  if (hasCharScrambleOnly && action !== 'character_scramble') {
-    return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
+  if (
+    hasCharScrambleOnly &&
+    action !== 'character_scramble' &&
+    action !== 'character_substitution'
+  ) {
+    return `${context}: \`preserve_case\` parameter is only valid for \`character_scramble\` or \`character_substitution\`, not \`${action}\``;
   }
   if (
     hasConsistent &&
@@ -2702,6 +2708,12 @@ export function validatePolicyDefinition(
         } else {
           linkGroups.set(group, { firstCol: col.column, keyName: effKey, entityType: effEntity });
         }
+      }
+    }
+    if (table.where_filter && table.where_filter.trim().length > 0) {
+      const mode = table.mode ?? 'de_identify';
+      if (mode === 'truncate' || mode === 'preserve_destination') {
+        return `table \`${key}\` cannot set \`where_filter\` when mode is \`${mode}\``;
       }
     }
     for (const rule of table.rows ?? []) {
@@ -3975,6 +3987,7 @@ export function createInitialMockState(): MockState {
     runLogs: new Map(),
     diagnosticRunLogs: new Map(),
     reports: [],
+    privacyReports: [],
     lineage: [],
     notificationChannels,
     notificationDeliveries,

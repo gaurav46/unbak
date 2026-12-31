@@ -103,6 +103,7 @@ pub async fn setup_bench_pipeline(
             locked_for_children: false,
         }],
         rows: vec![],
+        where_filter: None,
     }];
     let pv = store
         .create_policy_version(
@@ -159,6 +160,7 @@ pub async fn setup_bench_pipeline(
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,

@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>unbak — API Explorer</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%230f766e'%3E%3Cpath d='M12 2 4 5v6.09c0 5.05 3.41 9.76 8 10.91 4.59-1.15 8-5.86 8-10.91V5l-8-3z'/%3E%3C/svg%3E"
+    />
+    <link rel="stylesheet" href="/api/docs/explorer.css" />
+  </head>
+  <body>
+    <div class="explorer-shell">
+      <header class="explorer-header">
+        <div class="brand-group">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" />
+            </svg>
+          </div>
+          <div class="title-stack">
+            <h1>API Explorer</h1>
+            <p class="subtitle">
+              <span id="api-title">unbak Control Plane API</span>
+              <span aria-hidden="true">·</span>
+              <span id="api-version">OpenAPI 3.1.0</span>
+              <span aria-hidden="true">·</span>
+              <a class="spec-link" href="/api/openapi.json" target="_blank" rel="noopener noreferrer">/api/openapi.json</a>
+            </p>
+          </div>
+        </div>
+
+        <div class="header-controls">
+          <label class="search-field" for="endpoint-filter">
+            <svg class="search-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="8" />
+              <path d="m21 21-4.3-4.3" />
+            </svg>
+            <input
+              id="endpoint-filter"
+              type="search"
+              placeholder="Filter endpoints..."
+              autocomplete="off"
+              aria-label="Filter API endpoints"
+            />
+          </label>
+
+          <button id="authorize-btn" class="authorize-btn" type="button" aria-haspopup="dialog">
+            <svg class="lock-icon" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+              <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+            </svg>
+            <span id="authorize-btn-label">Authorize</span>
+            <span class="auth-scheme-label">bearerAuth (ML-DSA-65)</span>
+          </button>
+        </div>
+      </header>
+
+      <div class="explorer-body">
+        <aside class="tag-sidebar" aria-label="API tags">
+          <div class="tag-sidebar-header">
+            <span class="tag-sidebar-title">Tags</span>
+            <span id="endpoint-total-badge" class="count-pill">0</span>
+          </div>
+          <nav id="tag-nav" class="tag-nav"></nav>
+          <div class="sidebar-footer">
+            <span class="policy-note">
+              <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect width="18" height="11" x="3" y="11" rx="2" ry="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <span>Self-hosted · Offline ready</span>
+            </span>
+          </div>
+        </aside>
+
+        <main id="main-content" class="explorer-main" tabindex="-1">
+          <div id="status-banner" class="status-banner" role="status" aria-live="polite">
+            Loading OpenAPI specification from <code>/api/openapi.json</code>…
+          </div>
+          <div id="endpoints-root" class="endpoints-root"></div>
+        </main>
+      </div>
+    </div>
+
+    <div id="auth-modal-backdrop" class="modal-backdrop hidden" role="presentation">
+      <div
+        id="auth-modal"
+        class="modal-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="auth-modal-title"
+      >
+        <div class="modal-header">
+          <div>
+            <h2 id="auth-modal-title">Authorize bearerAuth</h2>
+            <p class="modal-subtitle">ML-DSA-65 signed bearer token (<code>unbak_pqt_…</code>)</p>
+          </div>
+          <button id="auth-modal-close" class="icon-btn" type="button" aria-label="Close authorization dialog">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M18 6 6 18" />
+              <path d="m6 6 12 12" />
+            </svg>
+          </button>
+        </div>
+
+        <form id="auth-form" class="modal-body">
+          <p class="auth-help">
+            Enter a personal API token or session bearer token issued by
+            <code>POST /api/auth/login</code> or <code>POST /api/auth/tokens</code>.
+            Tokens are kept in memory for this browser tab only and sent via the
+            <code>Authorization: Bearer</code> header on executed requests.
+            Server-side RBAC and four-eyes approval rules remain strictly enforced.
+          </p>
+
+          <label class="field-label" for="bearer-token-input">Bearer token</label>
+          <input
+            id="bearer-token-input"
+            class="text-input mono-input"
+            type="password"
+            placeholder="unbak_pqt_..."
+            autocomplete="off"
+            spellcheck="false"
+          />
+
+          <div id="auth-state-pill" class="auth-state-pill hidden"></div>
+
+          <div class="modal-actions">
+            <button id="auth-clear-btn" class="btn-secondary hidden" type="button">Logout / Clear</button>
+            <div class="modal-actions-right">
+              <button id="auth-cancel-btn" class="btn-secondary" type="button">Cancel</button>
+              <button id="auth-save-btn" class="btn-primary" type="submit">Authorize</button>
+            </div>
+          </div>
+        </form>
+      </div>
+    </div>
+
+    <script src="/api/docs/explorer.js" defer></script>
+  </body>
+</html>

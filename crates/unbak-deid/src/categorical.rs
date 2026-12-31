@@ -1866,6 +1866,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };

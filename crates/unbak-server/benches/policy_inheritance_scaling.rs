@@ -114,6 +114,7 @@ fn build_fixture() -> (PolicyDefinition, PolicyDefinition, PolicyOverridePatch) 
                 col("ssn", ColumnAction::Redact, true),
             ],
             rows: p_rows,
+            where_filter: None,
         });
 
         let mut c_cols = vec![
@@ -154,6 +155,7 @@ fn build_fixture() -> (PolicyDefinition, PolicyDefinition, PolicyOverridePatch) 
             entity_key_column: None,
             columns: c_cols,
             rows: c_rows,
+            where_filter: None,
         });
     }
 
@@ -199,6 +201,7 @@ fn build_fixture() -> (PolicyDefinition, PolicyDefinition, PolicyOverridePatch) 
             entity_key_column: None,
             columns: c_cols,
             rows,
+            where_filter: None,
         });
     }
 

@@ -298,6 +298,7 @@ async fn run_benchmark() {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             })
             .collect(),
         subsetting: None,
@@ -362,6 +363,7 @@ async fn run_benchmark() {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -446,6 +448,7 @@ async fn run_benchmark() {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -520,6 +523,7 @@ async fn run_benchmark() {
                             max_concurrent_partitions: None,
                             run_timeout_secs: None,
                             partition_timeout_secs: None,
+                            stall_timeout_secs: None,
                             memory_limit_bytes: None,
                         },
                     )
