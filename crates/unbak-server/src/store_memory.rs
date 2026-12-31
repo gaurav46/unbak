@@ -18557,18 +18557,12 @@ impl InMemoryStore {
                     let fresh_ready = precompute_sync_policy_with_parent(fresh_snapshot)?;
                     let (resp, audit_event) =
                         commit_sync_policy_with_parent(guard, actor, policy_id, fresh_ready)?;
-                    return Ok((
-                        OptimisticCommitOutcome::Committed(resp),
-                        Some(audit_event),
-                    ));
+                    return Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)));
                 }
 
                 let (resp, audit_event) =
                     commit_sync_policy_with_parent(guard, actor, policy_id, ready)?;
-                Ok((
-                    OptimisticCommitOutcome::Committed(resp),
-                    Some(audit_event),
-                ))
+                Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)))
             },
         )
         .await
@@ -78357,7 +78351,11 @@ mod tests {
         assert_eq!(synced.version.inherited_parent_version, Some(2));
         assert!(synced.added_parent_rules >= 1);
         let guard = store.read().expect("read store");
-        assert!(guard.policy_version_targets.contains_key(&synced.version.id));
+        assert!(
+            guard
+                .policy_version_targets
+                .contains_key(&synced.version.id)
+        );
     }
 
     #[tokio::test]
