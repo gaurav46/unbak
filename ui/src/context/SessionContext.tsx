@@ -63,6 +63,8 @@ interface SessionContextValue {
   isSwitchingWorkspace: boolean;
   /** Switch the active workspace, clearing cached queries and reloading effective permissions. */
   switchWorkspace: (workspaceId: string) => Promise<void>;
+  /** True when the signed-in user is an instance-level platform administrator. */
+  isPlatformAdmin: boolean;
   /** True when the signed-in user holds any of the given role slugs (the server still enforces it). */
   hasAnyRole: (...roles: string[]) => boolean;
   /** True when the signed-in user's server-resolved effective permissions include `permission`. */
@@ -320,6 +322,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     [activeWorkspaceId, queryClient, user],
   );
 
+  const isPlatformAdmin = Boolean(user?.is_platform_admin);
+
   const hasAnyRole = useCallback(
     (...roles: string[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
     [user],
@@ -344,6 +348,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       workspaceVersion,
       isSwitchingWorkspace,
       switchWorkspace,
+      isPlatformAdmin,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,
@@ -366,6 +371,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       workspaceVersion,
       isSwitchingWorkspace,
       switchWorkspace,
+      isPlatformAdmin,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,

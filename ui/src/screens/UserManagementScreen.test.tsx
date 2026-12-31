@@ -9,6 +9,7 @@ import type { RoleRecord, UserInvitation, UserProfile } from '../api/types';
 import { App } from '../App';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { createInitialMockState, PERMISSION_CATALOG, toProfile } from '../mocks/data';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { RolesTab } from './user-management/RolesTab';
@@ -3956,5 +3957,95 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const optionValues = Array.from(overrideSelect.querySelectorAll('option')).map((o) => o.value);
     expect(optionValues).not.toContain('worker:execute');
     expect(optionValues).toContain('runs:execute');
+  });
+
+  it('omits Workspaces tab and redirects direct ?tab=workspaces links for workspace-scoped admins while preserving it for platform admins', async () => {
+    const user = userEvent.setup();
+    const patSession = issueMockSession('pat.viewer');
+    const adminSession = issueMockSession('casey.admin');
+    const workspaceScopedAdminSession = {
+      ...patSession,
+      user: {
+        ...patSession.user,
+        roles: ['admin'],
+        permissions: adminSession.user.permissions,
+        is_platform_admin: false,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+
+    try {
+      // 1. Direct URL to /users?tab=workspaces&openCreate=true for a workspace-scoped admin
+      //    omits the Workspaces tab, falls back to Users, and never renders WorkspacesTab or the create modal.
+      window.history.replaceState(null, '', '/users?tab=workspaces&openCreate=true');
+      const wsAdminRender = render(<App initialSession={workspaceScopedAdminSession} />);
+
+      const tabs = await screen.findAllByRole('tab');
+      expect(tabs.map((t) => t.textContent)).toEqual([
+        'Users',
+        'Groups',
+        'Roles & Permissions',
+        'Applications',
+        'SCIM Provisioning',
+      ]);
+      expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('tab', { name: /^users$/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.location.search).toBe('?tab=users');
+      });
+      wsAdminRender.unmount();
+
+      // 2. Direct URL to /users?tab=workspaces for a user without admin permissions shows PermissionGateNotice.
+      window.history.replaceState(null, '', '/users?tab=workspaces');
+      const viewerRender = render(<App initialSession={patSession} />);
+      expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+      expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      viewerRender.unmount();
+
+      // 3. Platform admin (is_platform_admin: true) retains full access to the Workspaces tab.
+      window.history.replaceState(null, '', '/users?tab=workspaces');
+      renderAppAs('casey.admin');
+      const workspacesTab = await screen.findByRole('tab', { name: /^workspaces$/i });
+      expect(workspacesTab).toHaveAttribute('aria-selected', 'true');
+      expect(await screen.findByRole('heading', { name: /^workspaces$/i })).toBeInTheDocument();
+
+      // Verify MSW /auth/me scopes workspace-admin roles without setting is_platform_admin,
+      // and rejects workspace creation with 403 Forbidden.
+      const meRes = await fetch(`${API_BASE}/auth/me`, {
+        headers: {
+          authorization: `Bearer ${patSession.accessToken}`,
+          'x-unbak-workspace': '00000000-0000-0000-0000-000000000002',
+        },
+      });
+      expect(meRes.status).toBe(200);
+      const scopedProfile = (await meRes.json()) as UserProfile;
+      expect(scopedProfile.is_platform_admin).toBe(false);
+      expect(scopedProfile.roles).toContain('admin');
+      expect(scopedProfile.permissions).toContain('users:manage');
+
+      const createWsRes = await fetch(`${API_BASE}/workspaces`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          authorization: `Bearer ${patSession.accessToken}`,
+          'x-unbak-workspace': '00000000-0000-0000-0000-000000000002',
+        },
+        body: JSON.stringify({ slug: 'blocked-ws', display_name: 'Blocked Workspace' }),
+      });
+      expect(createWsRes.status).toBe(403);
+
+      // Platform admin can still switch away and back to Workspaces tab.
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      await user.click(workspacesTab);
+      expect(workspacesTab).toHaveAttribute('aria-selected', 'true');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
   });
 });

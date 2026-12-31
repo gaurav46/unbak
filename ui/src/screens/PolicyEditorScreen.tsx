@@ -552,10 +552,10 @@ function policySidebarButtonToneClass({
   archived: boolean;
 }): string {
   if (selected) {
-    return 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200';
+    return 'bg-indigo-50 text-indigo-950 ring-1 ring-primary';
   }
   if (archived) {
-    return 'bg-slate-50/60 text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100/70';
+    return 'bg-slate-50/60 text-slate-600 ring-1 ring-inset ring-outline hover:bg-slate-100/70';
   }
   return 'hover:bg-slate-50 text-slate-800';
 }

@@ -451,6 +451,7 @@ export interface MockUser {
   display_name: string;
   email: string | null;
   roles: string[];
+  is_platform_admin?: boolean;
   permission_overrides: PermissionOverride[];
   active: boolean;
   auth_source?: AuthSource;
@@ -610,6 +611,7 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     display_name: u.display_name,
     email: u.email,
     roles: [...u.roles],
+    is_platform_admin: u.is_platform_admin ?? u.roles.includes('admin'),
     groups: userGroups,
     permissions: resolveEffectivePermissions(combinedRoles, u.permission_overrides, roles),
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),

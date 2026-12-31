@@ -533,7 +533,7 @@ export function CreateSecretDialog({
           <div
             role="group"
             aria-label="Storage backend mode"
-            className="mt-1 grid grid-cols-2 gap-1 rounded-lg border border-slate-200 bg-slate-100 p-1"
+            className="mt-1 grid grid-cols-2 gap-1 rounded-lg border border-outline bg-slate-100 p-1"
           >
             <button
               type="button"

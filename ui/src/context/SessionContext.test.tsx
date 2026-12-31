@@ -4,7 +4,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { apiCall, getBearerToken, setBearerToken } from '../api/client';
 import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
-import { MOCK_PASSWORD, MOCK_USERS } from '../mocks/data';
+import { MOCK_PASSWORD, MOCK_USERS, toProfile } from '../mocks/data';
 import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
 
 function SessionConsumer() {
@@ -13,6 +13,7 @@ function SessionConsumer() {
     tokenVersion,
     activeWorkspaceId,
     workspaceVersion,
+    isPlatformAdmin,
     hasAnyRole,
     login,
     changePassword,
@@ -30,6 +31,7 @@ function SessionConsumer() {
       <span data-testid="token-version">{tokenVersion}</span>
       <span data-testid="active-workspace">{activeWorkspaceId ?? ''}</span>
       <span data-testid="workspace-version">{workspaceVersion}</span>
+      <span data-testid="is-platform-admin">{String(isPlatformAdmin)}</span>
       <span data-testid="can-approve">{String(hasAnyRole('approver'))}</span>
       <span data-testid="reason">{sessionEndedReason ?? ''}</span>
       <span data-testid="end-kind">{sessionEndKind ?? ''}</span>
@@ -252,5 +254,45 @@ describe('SessionContext', () => {
     expect(Number(screen.getByTestId('workspace-version').textContent)).toBe(
       initialWorkspaceVersion,
     );
+  });
+
+  it('derives isPlatformAdmin strictly from user.is_platform_admin and ignores workspace admin role', () => {
+    const adminSeed = MOCK_USERS.find((u) => u.username === 'casey.admin')!;
+    const platformAdminProfile = toProfile(adminSeed);
+    const workspaceAdminProfile = {
+      ...platformAdminProfile,
+      is_platform_admin: false,
+      roles: ['admin'],
+    };
+
+    // Signed out -> false
+    const { unmount } = renderWithProvider();
+    expect(screen.getByTestId('is-platform-admin')).toHaveTextContent('false');
+    unmount();
+
+    // Workspace-scoped admin (roles: ['admin'], is_platform_admin: false) -> false
+    const wsRender = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <SessionProvider
+          initialSession={{ accessToken: 'ws-admin-token', user: workspaceAdminProfile }}
+        >
+          <SessionConsumer />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    expect(wsRender.getByTestId('is-platform-admin')).toHaveTextContent('false');
+    wsRender.unmount();
+
+    // Platform admin (is_platform_admin: true) -> true
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <SessionProvider
+          initialSession={{ accessToken: 'platform-admin-token', user: platformAdminProfile }}
+        >
+          <SessionConsumer />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+    expect(screen.getByTestId('is-platform-admin')).toHaveTextContent('true');
   });
 });

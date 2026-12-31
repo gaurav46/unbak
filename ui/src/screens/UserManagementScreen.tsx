@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { usePermissions } from '../api/hooks';
 import { LazyInlineSection } from '../components/LazyInlineSection';
 import { LoadingStatus } from '../components/LiveStatusRegion';
@@ -88,11 +88,10 @@ export function UserManagementScreen({
   onRequestWorkspaceSwitch,
 }: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
-  const { hasPermission, hasAnyRole } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
 
   const canManageUsers = hasPermission('users:manage');
   const canManageRoles = hasPermission('roles:manage');
-  const isPlatformAdmin = Boolean(currentUser.is_platform_admin || hasAnyRole('admin'));
 
   const permissionsQuery = usePermissions();
 
@@ -115,11 +114,35 @@ export function UserManagementScreen({
       : selectedUserId
         ? 'users'
         : null;
-  const selectedTab = onSelectTab ? (routeTab ?? inferredTab) : (localTab ?? inferredTab);
+  const selectedTab = onSelectTab
+    ? (routeTab ?? inferredTab)
+    : (localTab ?? routeTab ?? inferredTab);
   const activeTab: AccessTab | null =
     selectedTab && availableTabs.some((t) => t.id === selectedTab)
       ? selectedTab
       : (availableTabs[0]?.id ?? null);
+
+  useEffect(() => {
+    if (isPlatformAdmin) return;
+    if (routeTab === 'workspaces') {
+      if (activeTab && onSelectTab) {
+        onSelectTab(activeTab);
+      } else if (openCreateWorkspace) {
+        onConsumeOpenCreateWorkspace?.();
+      }
+      return;
+    }
+    if (openCreateWorkspace) {
+      onConsumeOpenCreateWorkspace?.();
+    }
+  }, [
+    isPlatformAdmin,
+    routeTab,
+    activeTab,
+    onSelectTab,
+    openCreateWorkspace,
+    onConsumeOpenCreateWorkspace,
+  ]);
 
   const handleTabChange = (tab: AccessTab) => {
     if (tab === activeTab) return;

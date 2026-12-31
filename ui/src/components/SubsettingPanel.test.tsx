@@ -3473,7 +3473,7 @@ describe('SubsettingPanel', () => {
 
     await waitFor(() => {
       expect(within(preview).getByTestId('subset-graph-node-dbo.ItemFirst')).toHaveClass(
-        'border-indigo-400',
+        'border-primary',
       );
       expect(scrollToSpy).toHaveBeenCalledWith({ left: 40, top: 90, behavior: 'smooth' });
     });

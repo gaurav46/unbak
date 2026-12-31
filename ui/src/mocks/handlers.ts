@@ -1601,6 +1601,20 @@ function authenticate(request: Request): UserProfile {
   const u = state.users.find((candidate) => candidate.id === userId);
   if (!u || !u.active) throw unauthorized('invalid or expired bearer token');
   const profile = toProfile(u, state);
+  const requestedWs = request.headers.get('x-unbak-workspace')?.trim();
+  if (requestedWs && !profile.is_platform_admin) {
+    const ws = state.workspaces.find((w) => w.id === requestedWs && w.status === 'active');
+    const wsRoles = ws?.members[u.id];
+    if (ws && wsRoles && wsRoles.length > 0) {
+      profile.roles = [...wsRoles];
+      profile.permissions = resolveEffectivePermissions(
+        wsRoles,
+        u.permission_overrides,
+        state.roles,
+      );
+      profile.active_workspace_id = ws.id;
+    }
+  }
   const personalTok = state.personalTokens.find((tok) => tok.raw_token === rawToken);
   if (personalTok) {
     const nowMs = Date.now();
@@ -4032,14 +4046,18 @@ export const handlers: HttpHandler[] = [
     if (!ws) {
       throw notFound('workspace', requestedWs);
     }
-    const isPlatformAdmin = caller.roles.includes('admin');
+    const isPlatformAdmin = Boolean(caller.is_platform_admin);
     const wsRoles = ws.members[caller.id] ?? (ws.id === DEFAULT_WORKSPACE_ID ? caller.roles : []);
     if (!isPlatformAdmin && wsRoles.length === 0) {
       throw forbidden('You are not a member of this workspace');
     }
+    const effectiveRoles = isPlatformAdmin ? caller.roles : wsRoles;
     return {
       ...caller,
-      roles: isPlatformAdmin ? caller.roles : wsRoles,
+      roles: effectiveRoles,
+      permissions: isPlatformAdmin
+        ? caller.permissions
+        : resolveEffectivePermissions(effectiveRoles, caller.permission_overrides, state.roles),
       active_workspace_id: ws.id,
       is_platform_admin: isPlatformAdmin,
     };
@@ -5991,7 +6009,7 @@ export const handlers: HttpHandler[] = [
   route('get', '/workspaces', ({ request, caller }) => {
     const url = new URL(request.url);
     const includeArchived = url.searchParams.get('include_archived') === 'true';
-    const isPlatformAdmin = caller.roles.includes('admin');
+    const isPlatformAdmin = Boolean(caller.is_platform_admin);
     const toSummary = (w: MockWorkspace): WorkspaceSummary => {
       const roles = w.members[caller.id] ?? (isPlatformAdmin ? ['admin'] : []);
       const isDefault = w.id === DEFAULT_WORKSPACE_ID;
@@ -6017,7 +6035,7 @@ export const handlers: HttpHandler[] = [
       .map(toSummary);
   }),
   route('post', '/workspaces', async ({ request, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const body = await jsonBody<CreateWorkspaceRequest>(request);
@@ -6058,7 +6076,7 @@ export const handlers: HttpHandler[] = [
   route('get', '/workspaces/{id}', ({ params, caller }) => {
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
     if (!w) throw notFound('workspace', params.id ?? '');
-    const isPlatformAdmin = caller.roles.includes('admin');
+    const isPlatformAdmin = Boolean(caller.is_platform_admin);
     if (!isPlatformAdmin && !w.members[caller.id]?.length) {
       throw forbidden('Not a member of this workspace');
     }
@@ -6105,7 +6123,7 @@ export const handlers: HttpHandler[] = [
     return detail;
   }),
   route('patch', '/workspaces/{id}', async ({ params, request, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
@@ -6137,7 +6155,7 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('put', '/workspaces/{id}/members/{user_id}', async ({ params, request, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
@@ -6188,7 +6206,7 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('delete', '/workspaces/{id}/members/{user_id}', ({ params, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
@@ -6198,7 +6216,7 @@ export const handlers: HttpHandler[] = [
     return { removed: true, principal_id: params.user_id ?? '', workspace_id: w.id };
   }),
   route('put', '/workspaces/{id}/groups/{group_id}', async ({ params, request, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
@@ -6249,7 +6267,7 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('delete', '/workspaces/{id}/groups/{group_id}', ({ params, caller }) => {
-    if (!caller.roles.includes('admin')) {
+    if (!caller.is_platform_admin) {
       throw forbidden('Platform administrator role required');
     }
     const w = state.workspaces.find((item) => item.id === (params.id ?? ''));

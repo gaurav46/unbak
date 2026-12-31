@@ -382,4 +382,71 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     });
     expect(trigger).not.toHaveTextContent('Default Workspace');
   });
+
+  it('hides New workspace and Manage workspaces for a workspace-scoped admin while still allowing workspace switching', async () => {
+    const user = userEvent.setup();
+    const patSession = issueMockSession('pat.viewer');
+    const adminSession = issueMockSession('casey.admin');
+    const workspaceScopedAdminSession = {
+      ...patSession,
+      user: {
+        ...patSession.user,
+        roles: ['admin'],
+        permissions: adminSession.user.permissions,
+        is_platform_admin: false,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+    const onManageWorkspaces = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={workspaceScopedAdminSession}>
+          <WorkspaceSwitcher onManageWorkspaces={onManageWorkspaces} />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Finance Analytics');
+    });
+
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+
+    // Assigned workspaces remain visible and switchable.
+    expect(
+      within(menu).getByRole('menuitemradio', { name: /finance analytics/i }),
+    ).toBeInTheDocument();
+    const sandboxItem = within(menu).getByRole('menuitemradio', { name: /sandbox/i });
+    expect(sandboxItem).toBeInTheDocument();
+
+    // Platform-admin-only workspace controls are hidden.
+    expect(
+      within(menu).queryByRole('menuitem', { name: /new workspace/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(menu).queryByRole('menuitem', { name: /manage workspaces/i }),
+    ).not.toBeInTheDocument();
+
+    // Switching to another assigned workspace succeeds and still hides platform-admin controls.
+    await user.click(sandboxItem);
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Sandbox');
+    });
+    expect(onManageWorkspaces).not.toHaveBeenCalled();
+
+    await user.click(trigger);
+    const reopenedMenu = await screen.findByRole('menu', { name: /workspaces/i });
+    expect(
+      within(reopenedMenu).queryByRole('menuitem', { name: /new workspace/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(reopenedMenu).queryByRole('menuitem', { name: /manage workspaces/i }),
+    ).not.toBeInTheDocument();
+  });
 });

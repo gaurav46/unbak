@@ -275,7 +275,7 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     const encountersOutgoingBtn = within(encountersOutgoing).getByRole('button', {
       name: /dbo\.Payments/i,
     });
-    expect(encountersOutgoingBtn).toHaveClass('border-violet-200');
+    expect(encountersOutgoingBtn).toHaveClass('border-violet-600');
     expect(encountersOutgoingBtn.querySelector('svg')).toHaveClass('text-violet-700');
     expect(within(encountersOutgoingBtn).getByText('Virtual')).toBeInTheDocument();
     expect(within(encountersOutgoingBtn).getByText('encounter_id → id')).toBeInTheDocument();
@@ -289,7 +289,7 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     const paymentsIncomingBtn = within(paymentsIncoming).getByRole('button', {
       name: /dbo\.Encounters/i,
     });
-    expect(paymentsIncomingBtn).toHaveClass('border-violet-200');
+    expect(paymentsIncomingBtn).toHaveClass('border-violet-600');
     expect(paymentsIncomingBtn.querySelector('svg')).toHaveClass('text-violet-700');
     expect(within(paymentsIncomingBtn).getByText('Virtual')).toBeInTheDocument();
     expect(within(paymentsIncomingBtn).getByText('encounter_id → id')).toBeInTheDocument();
@@ -445,13 +445,13 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     // dbo.Patients matches "dbo." by name but is excluded by activeRoleFilter="downstream".
     expect(patientsNode).toHaveAttribute('data-dimmed', 'true');
     expect(patientsNode).toHaveClass('border-dashed');
-    expect(patientsNode).not.toHaveClass('border-indigo-400');
+    expect(patientsNode).not.toHaveClass('border-primary');
 
     // Downstream nodes match both search and role filter and receive the search highlight border.
     expect(encountersNode).not.toHaveAttribute('data-dimmed');
-    expect(encountersNode).toHaveClass('border-2', 'border-indigo-400');
+    expect(encountersNode).toHaveClass('border-2', 'border-primary');
     expect(paymentsNode).not.toHaveAttribute('data-dimmed');
-    expect(paymentsNode).toHaveClass('border-2', 'border-indigo-400');
+    expect(paymentsNode).toHaveClass('border-2', 'border-primary');
   });
 
   it('auto-scrolls to the first filtered match and does not re-scroll when zoom changes', () => {

@@ -349,13 +349,16 @@ const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES = [
 ];
 
 const INTERACTIVE_CONTROL_CLASSNAME_SELECTOR =
-  ':matches(JSXOpeningElement[name.name=/^(input|select|textarea|button|TextInput|ClearableTextInput|Select|TextArea|OutlinedButton|SoftDisabledButton|ActionButton|CompactPillButton)$/] > JSXAttribute[name.name="className"], JSXOpeningElement[name.name="DetailPopover"] > JSXAttribute[name.name="triggerClassName"])';
+  ':matches(JSXOpeningElement[name.name=/^(a|input|select|textarea|button|TextInput|ClearableTextInput|Select|TextArea|OutlinedButton|SoftDisabledButton|ActionButton|CompactPillButton)$/] > JSXAttribute[name.name="className"], JSXOpeningElement[name.name="DetailPopover"] > JSXAttribute[name.name="triggerClassName"])';
+
+const PRESSED_BUTTON_WRAPPER_CLASSNAME_SELECTOR =
+  'JSXElement[openingElement.name.name="div"]:has(> .children[openingElement.name.name="button"]:has(> JSXOpeningElement:has(> JSXAttribute[name.name="aria-pressed"]))) > JSXOpeningElement > JSXAttribute[name.name="className"]';
 
 const LOW_CONTRAST_BORDER_REGEX =
-  '(?:^|\\s)!?border-(?:outline-variant|slate-[23]00|indigo-200|emerald-[23]00|amber-[23]00|rose-[23]00)!?(?=$|\\s)';
+  '(?:^|\\s)!?(?:border-(?:outline-variant|slate-[23]00|indigo-[234]00|emerald-[23]00|amber-[23]00|rose-[23]00|sky-[23]00|violet-200)|ring-(?:indigo|slate)-200)(?:\\x2f\\d+)?!?(?=$|\\s)';
 
 const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE =
-  'Do not use low-contrast border tokens (`border-slate-300`, `border-outline-variant`, `border-slate-200`, `border-indigo-200`, `border-emerald-200/300`, `border-amber-200/300`, `border-rose-200/300`, < 3:1) on interactive controls or shared wrappers; use shared FormControls primitives defaults, `border-outline` (--md-outline, >= 3:1), or compliant semantic borders (`border-primary`, `border-emerald-600`, `border-amber-600`, `border-rose-600`) instead (WCAG 2.2 SC 1.4.11).';
+  'Do not use low-contrast border or ring tokens (`border-slate-300`, `border-outline-variant`, `border-slate-200`, `border-indigo-200/300/400`, `border-sky-200/300`, `border-violet-200`, `border-emerald-200/300`, `border-amber-200/300`, `border-rose-200/300`, `ring-indigo-200`, `ring-slate-200`, < 3:1) on interactive controls or pressed-button wrappers; use shared FormControls primitives defaults, `border-outline` (--md-outline, >= 3:1), or compliant semantic tokens (`border-primary`, `border-sky-600`, `border-violet-600`, `border-emerald-600`, `border-amber-600`, `border-rose-600`, `ring-outline`, `ring-primary`) instead (WCAG 2.2 SC 1.4.11).';
 
 const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES = [
   {
@@ -364,6 +367,14 @@ const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES = [
   },
   {
     selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
+  },
+  {
+    selector: `${PRESSED_BUTTON_WRAPPER_CLASSNAME_SELECTOR} Literal[value=/${LOW_CONTRAST_BORDER_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
+  },
+  {
+    selector: `${PRESSED_BUTTON_WRAPPER_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_REGEX}/]`,
     message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
   },
 ];

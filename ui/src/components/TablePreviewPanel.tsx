@@ -415,7 +415,7 @@ export function TablePreviewPanel({
             <div
               role="group"
               aria-label="Preview value mode"
-              className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
+              className="inline-flex rounded-lg border border-outline bg-slate-100/90 p-0.5"
             >
               <button
                 type="button"
@@ -424,7 +424,7 @@ export function TablePreviewPanel({
                 onClick={() => setDisplayMode('source')}
                 className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
                   displayMode === 'source'
-                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
+                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-outline'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -437,7 +437,7 @@ export function TablePreviewPanel({
                 onClick={() => setDisplayMode('preview')}
                 className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors ${
                   displayMode === 'preview'
-                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-slate-200/80'
+                    ? 'bg-white text-indigo-700 shadow-xs ring-1 ring-outline'
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
@@ -453,7 +453,7 @@ export function TablePreviewPanel({
               onClick={() => setShowDiff((prev) => !prev)}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-50 ${
                 showDiff && displayMode === 'preview'
-                  ? 'border-indigo-300 bg-indigo-50 text-indigo-800'
+                  ? 'border-primary bg-indigo-50 text-indigo-800'
                   : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
               }`}
             >
@@ -640,8 +640,8 @@ export function TablePreviewPanel({
                   }}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
                     active
-                      ? 'border-indigo-400 bg-indigo-100 font-semibold text-indigo-900'
-                      : 'border-outline bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50'
+                      ? 'border-primary bg-indigo-100 font-semibold text-indigo-900'
+                      : 'border-outline bg-white text-slate-700 hover:border-primary hover:bg-indigo-50/50'
                   }`}
                 >
                   <span className="font-semibold text-indigo-700">{group.name}</span>
