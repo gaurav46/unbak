@@ -1204,6 +1204,10 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
             Permission::KeysManage,
             Permission::AuditRead,
         ]),
+        // Identity mutations are instance-wide platform-admin operations.
+        // Affected users still trigger silent server-side session revalidation via
+        // `affects_auth_state()` before this filter runs, so restricting event frame delivery to
+        // platform admins prevents leaking cross-tenant identity metadata and `affected_user_ids`.
         RealtimeEventKind::UserCreated
         | RealtimeEventKind::UserUpdated
         | RealtimeEventKind::UserDeleted
@@ -1214,11 +1218,14 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::RoleDeleted
         | RealtimeEventKind::GroupCreated
         | RealtimeEventKind::GroupUpdated
-        | RealtimeEventKind::GroupDeleted => user.has_any_permission(&[
-            Permission::UsersManage,
-            Permission::RolesManage,
-            Permission::AuditRead,
-        ]),
+        | RealtimeEventKind::GroupDeleted => {
+            user.is_platform_admin
+                && user.has_any_permission(&[
+                    Permission::UsersManage,
+                    Permission::RolesManage,
+                    Permission::AuditRead,
+                ])
+        }
         RealtimeEventKind::NotificationChannelCreated
         | RealtimeEventKind::NotificationChannelUpdated
         | RealtimeEventKind::NotificationChannelDeleted
@@ -2141,12 +2148,20 @@ mod tests {
             Permission::AuditRead,
             Permission::SamplesUnmask,
         ]);
-        let admin = user_with_permissions(vec![
+        let workspace_admin = user_with_permissions(vec![
+            Permission::CatalogRead,
+            Permission::UsersManage,
+            Permission::RolesManage,
+            Permission::AuditRead,
+        ]);
+        let mut admin = user_with_permissions(vec![
             Permission::CatalogRead,
             Permission::UsersManage,
             Permission::RolesManage,
             Permission::KeysManage,
         ]);
+        admin.is_platform_admin = true;
+        admin.profile.is_platform_admin = true;
 
         let policy_ev = hub.publish_in_workspace(
             Some(crate::models::DEFAULT_WORKSPACE_ID),
@@ -2182,7 +2197,8 @@ mod tests {
             severity: EventSeverity::Success,
         });
         assert!(!can_receive_event(&viewer, &user_ev));
-        assert!(can_receive_event(&approver, &user_ev));
+        assert!(!can_receive_event(&approver, &user_ev));
+        assert!(!can_receive_event(&workspace_admin, &user_ev));
         assert!(can_receive_event(&admin, &user_ev));
 
         let unmask_ev = hub.publish_in_workspace(
@@ -2324,6 +2340,75 @@ mod tests {
             assert!(
                 can_receive_event(&user_b, &global_ev),
                 "global {kind:?} must still reach authenticated subscribers"
+            );
+        }
+    }
+
+    #[test]
+    fn can_receive_event_requires_platform_admin_for_identity_events() {
+        let hub = EventHub::new();
+        let ws_admin = user_with_permissions(vec![
+            Permission::CatalogRead,
+            Permission::UsersManage,
+            Permission::RolesManage,
+            Permission::AuditRead,
+        ]);
+        let mut platform_admin = user_with_permissions(vec![
+            Permission::CatalogRead,
+            Permission::UsersManage,
+            Permission::RolesManage,
+            Permission::AuditRead,
+        ]);
+        platform_admin.is_platform_admin = true;
+        platform_admin.profile.is_platform_admin = true;
+
+        let mut platform_admin_without_identity_perms =
+            user_with_permissions(vec![Permission::CatalogRead]);
+        platform_admin_without_identity_perms.is_platform_admin = true;
+        platform_admin_without_identity_perms
+            .profile
+            .is_platform_admin = true;
+
+        let identity_kinds = [
+            RealtimeEventKind::UserCreated,
+            RealtimeEventKind::UserUpdated,
+            RealtimeEventKind::UserDeleted,
+            RealtimeEventKind::UserPasswordReset,
+            RealtimeEventKind::UserSessionsRevoked,
+            RealtimeEventKind::RoleCreated,
+            RealtimeEventKind::RoleUpdated,
+            RealtimeEventKind::RoleDeleted,
+            RealtimeEventKind::GroupCreated,
+            RealtimeEventKind::GroupUpdated,
+            RealtimeEventKind::GroupDeleted,
+        ];
+
+        for kind in identity_kinds {
+            assert!(kind.is_instance_wide(), "{kind:?} should be instance-wide");
+            let ev = hub.publish_global(RealtimeEventDraft {
+                kind,
+                actor_id: None,
+                actor_username: "casey.admin".to_owned(),
+                actor_role: "admin".to_owned(),
+                resource_kind: "identity".to_owned(),
+                resource_id: Uuid::new_v4().to_string(),
+                parent_id: None,
+                route_context: None,
+                summary: format!("identity event {kind:?}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            });
+            assert!(
+                !can_receive_event(&ws_admin, &ev),
+                "non-platform-admin workspace admin must not receive {kind:?}"
+            );
+            assert!(
+                !can_receive_event(&platform_admin_without_identity_perms, &ev),
+                "platform admin without identity/audit permissions must not receive {kind:?}"
+            );
+            assert!(
+                can_receive_event(&platform_admin, &ev),
+                "platform admin with identity/audit permissions should receive {kind:?}"
             );
         }
     }
