@@ -118,6 +118,13 @@ _WORKFLOWS_EXACT: frozenset[str] = frozenset(
         "deploy/helm/unbak/Chart.yaml",
         "ui/package.json",
         "ui/package-lock.json",
+        "python/unbak-sdk/pyproject.toml",
+        "python/unbak-sdk/src/unbak_sdk/__init__.py",
+        "python/apache-airflow-providers-unbak/pyproject.toml",
+        "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py",
+        "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py",
+        "python/dagster-unbak/pyproject.toml",
+        "python/dagster-unbak/src/dagster_unbak/__init__.py",
     }
 )
 

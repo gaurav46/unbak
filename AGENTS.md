@@ -51,8 +51,13 @@ and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes inc
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
 `(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` changes; `cd terraform-provider-unbak && go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
-`ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
-changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
+`ui/package.json`, `ui/package-lock.json`, the Python package version files
+(`python/unbak-sdk/pyproject.toml`, `python/unbak-sdk/src/unbak_sdk/__init__.py`,
+`python/apache-airflow-providers-unbak/pyproject.toml`,
+`python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py`,
+`python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py`,
+`python/dagster-unbak/pyproject.toml`, `python/dagster-unbak/src/dagster_unbak/__init__.py`),
+`.github/scripts/check_release_version.py`, or workflow changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes (verifying
 both stable Rust `1.100.1` parity, a single shared dated `nightly-YYYY-MM-DD` pin across fuzz
 workflows and `cargo +nightly-YYYY-MM-DD` invocations, and exact `X.Y.Z` pins on `mlugg/setup-zig`

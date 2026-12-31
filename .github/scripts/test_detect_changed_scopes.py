@@ -242,6 +242,26 @@ class ClassifyPathsTest(unittest.TestCase):
         )
         self.assertEqual({k for k, v in wf_scopes.items() if v}, {"workflows", "actions"})
 
+    def test_python_version_files_enable_workflows_scope_without_fallback(self) -> None:
+        python_version_paths = (
+            "python/unbak-sdk/pyproject.toml",
+            "python/unbak-sdk/src/unbak_sdk/__init__.py",
+            "python/apache-airflow-providers-unbak/pyproject.toml",
+            "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py",
+            "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py",
+            "python/dagster-unbak/pyproject.toml",
+            "python/dagster-unbak/src/dagster_unbak/__init__.py",
+        )
+        for path in python_version_paths:
+            with self.subTest(path=path):
+                scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+                    [path],
+                    ALL_PRESENT,
+                )
+                self.assertFalse(is_fallback)
+                self.assertIsNone(fallback_path)
+                self.assertEqual({k for k, v in scopes.items() if v}, {"workflows"})
+
     def test_shared_workflow_or_classifier_edits_fall_back_to_all_present(self) -> None:
         for trigger_path in (
             ".github/workflows/ci.yml",
