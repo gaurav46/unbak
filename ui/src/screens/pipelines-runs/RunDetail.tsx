@@ -2657,10 +2657,10 @@ export function RunDetail({
                     onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
                     className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors focus-ring-visible ${
                       remediationSummary.tone === 'rose'
-                        ? 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100/60'
+                        ? 'border-rose-600 bg-white text-rose-900 hover:bg-rose-100/60'
                         : remediationSummary.tone === 'sky'
                           ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
-                          : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
+                          : 'border-amber-600 bg-white text-amber-900 hover:bg-amber-100/60'
                     }`}
                   >
                     <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>

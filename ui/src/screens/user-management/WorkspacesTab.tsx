@@ -366,7 +366,7 @@ export function WorkspacesTab() {
                 className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                   isSelected
                     ? 'border-emerald-600/60 bg-emerald-50/60'
-                    : 'border-outline bg-white hover:bg-slate-50/60'
+                    : 'border-outline bg-white hover:border-primary hover:bg-slate-50/60'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">

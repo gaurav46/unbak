@@ -913,7 +913,7 @@ export function ApplicationsTab({
                                   setRevokeError(null);
                                 }}
                                 aria-label={formatRowActionLabel('Revoke', app.name)}
-                                className="rounded-full border border-rose-300 bg-white px-3 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50"
+                                className="rounded-full border border-rose-600 bg-white px-3 py-1 text-xs font-medium text-rose-700 transition-colors hover:bg-rose-50"
                               >
                                 Revoke
                               </button>
