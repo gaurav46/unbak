@@ -103,6 +103,7 @@ fn build_synthetic_catalog(
             columns: col_policies,
             row_rules: vec![],
             incremental: None,
+            where_filter: None,
         });
 
         classifications.insert(id, cls);
@@ -314,6 +315,7 @@ fn build_wide_high_edge_catalog(
             columns: col_policies,
             row_rules: vec![],
             incremental: None,
+            where_filter: None,
         });
         classifications.insert(id, cls);
     }

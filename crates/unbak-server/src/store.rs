@@ -5337,6 +5337,31 @@ pub(crate) fn validate_policy_definition_with_lookup(
             )));
         }
 
+        if let Some(raw_filter) = table.where_filter.as_deref() {
+            let trimmed = raw_filter.trim();
+            if matches!(
+                table.mode,
+                crate::models::TableMode::Truncate | crate::models::TableMode::PreserveDestination
+            ) {
+                if !trimmed.is_empty() {
+                    let mode_label = match table.mode {
+                        crate::models::TableMode::Truncate => "truncate",
+                        crate::models::TableMode::PreserveDestination => "preserve_destination",
+                        _ => "non-row-emitting",
+                    };
+                    return Err(ServerError::Validation(format!(
+                        "table `{table_key}` cannot set `where_filter` when mode is `{mode_label}`"
+                    )));
+                }
+            } else if !trimmed.is_empty() {
+                unbak_policy::RowPredicate::parse(trimmed).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "table `{table_key}` invalid `where_filter`: {err}"
+                    ))
+                })?;
+            }
+        }
+
         let mut seen_cols = BTreeSet::new();
         let mut seen_output_names = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
@@ -10968,6 +10993,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -11397,6 +11423,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                     PolicyTableRule {
                         schema_name: "dbo".to_owned(),
@@ -11419,6 +11446,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                 ],
                 subsetting: Some(PolicySubsettingConfig {
@@ -12211,6 +12239,7 @@ mod tests {
                         })
                         .collect(),
                     rows: Vec::new(),
+                    where_filter: None,
                 })
                 .collect(),
             virtual_foreign_keys: Vec::new(),
@@ -14076,6 +14105,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -14167,6 +14197,7 @@ mod tests {
                         )),
                     )]),
                 }],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -14816,6 +14847,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     schema_name: "dbo".to_owned(),
@@ -14838,6 +14870,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
         };
@@ -15248,6 +15281,100 @@ mod tests {
     }
 
     #[test]
+    fn validate_policy_definition_validates_where_filter_mode_and_syntax() {
+        let make_def =
+            |mode: crate::models::TableMode, where_filter: Option<&str>| PolicyDefinition {
+                tables: vec![PolicyTableRule {
+                    schema_name: "public".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        output_name: None,
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    }],
+                    rows: Vec::new(),
+                    incremental: if mode == crate::models::TableMode::Incremental {
+                        Some(crate::models::PolicyIncrementalConfig {
+                            replication_method:
+                                crate::models::IncrementalReplicationMethod::Watermark,
+                            watermark_column: "updated_at".to_owned(),
+                            write_strategy: crate::models::IncrementalWriteStrategy::Upsert,
+                            delete_mode: crate::models::WalDeleteMode::default(),
+                            lookback_seconds: None,
+                        })
+                    } else {
+                        None
+                    },
+                    where_filter: where_filter.map(str::to_owned),
+                }],
+                subsetting: None,
+                virtual_foreign_keys: Vec::new(),
+            };
+
+        // Valid where_filter on de_identify and incremental passes.
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::DeIdentify,
+                Some("created_at >= '2024-01-01' AND status != 'archived'"),
+            ),
+        )
+        .expect("valid where_filter on de_identify must pass");
+
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::Incremental,
+                Some("region IN ('us-east', 'us-west') AND deleted_at IS NULL"),
+            ),
+        )
+        .expect("valid where_filter on incremental must pass");
+
+        // Rejected on truncate and preserve_destination.
+        for (mode, label) in [
+            (crate::models::TableMode::Truncate, "truncate"),
+            (
+                crate::models::TableMode::PreserveDestination,
+                "preserve_destination",
+            ),
+        ] {
+            let err = validate_policy_definition(
+                PolicyEnvironment::LowerEnv,
+                &make_def(mode, Some("status = 'active'")),
+            )
+            .expect_err("where_filter on non-row-emitting mode must fail")
+            .to_string();
+            assert!(
+                err.contains("cannot set `where_filter`") && err.contains(label),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Rejected on invalid SQL / disallowed constructs (subquery / injection).
+        let err = validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::DeIdentify,
+                Some("id IN (SELECT id FROM other_table)"),
+            ),
+        )
+        .expect_err("subquery in where_filter must fail")
+        .to_string();
+        assert!(err.contains("invalid `where_filter`"), "{err}");
+    }
+
+    #[test]
     fn validate_policy_definition_validates_output_name_identifiers_and_uniqueness() {
         let make_col =
             |column: &str, action: ColumnAction, output_name: Option<&str>| PolicyColumnRule {
@@ -15273,6 +15400,7 @@ mod tests {
                 columns,
                 rows: Vec::new(),
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),

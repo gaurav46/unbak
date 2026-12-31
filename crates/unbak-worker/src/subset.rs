@@ -4713,6 +4713,7 @@ mod tests {
             conditional_rules: vec![],
             entity_binding: None,
             required_key_refs: std::collections::BTreeSet::new(),
+            where_filter: None,
         };
         let output_schema = table_plan.output_schema().expect("output_schema");
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(1024).expect("store"));
@@ -8237,6 +8238,7 @@ mod tests {
             primary_key: vec![columns[0].0.to_owned()],
             incremental: None,
             watermark_column_type: None,
+            where_filter: None,
         };
         let mut tables = BTreeMap::new();
         tables.insert(table.clone(), table_plan);

@@ -4910,6 +4910,7 @@ export interface components {
             rows?: components["schemas"]["PolicyRowRule"][];
             schema_name: string;
             table_name: string;
+            where_filter?: string | null;
         };
         PolicyVersion: {
             author_display_name?: string | null;

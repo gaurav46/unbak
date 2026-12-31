@@ -366,6 +366,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         state: PolicyState::Draft,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            where_filter: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![ColumnPolicy::new("zip_code", ColumnRule::Keep)],
@@ -388,6 +389,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            where_filter: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![ColumnPolicy::new("ssn", ColumnRule::Keep)],
@@ -417,6 +419,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
         environment: EnvironmentTag::LowerEnv,
         tables: vec![
             TablePolicy {
+                where_filter: None,
                 mode: unbak_policy::TableMode::DeIdentify,
                 table: patients_meta.id.clone(),
                 columns: vec![
@@ -522,6 +525,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                 incremental: None,
             },
             TablePolicy {
+                where_filter: None,
                 mode: unbak_policy::TableMode::DeIdentify,
                 table: encounters_meta.id.clone(),
                 columns: vec![
@@ -976,6 +980,7 @@ async fn predicate_pushdown_enforces_exclude_when_and_direct_filters_at_sql_laye
         state: PolicyState::Approved,
         environment: EnvironmentTag::ProdAnalytics,
         tables: vec![TablePolicy {
+            where_filter: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: patients_meta.id.clone(),
             columns: vec![

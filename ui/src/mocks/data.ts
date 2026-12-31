@@ -2710,6 +2710,12 @@ export function validatePolicyDefinition(
         }
       }
     }
+    if (table.where_filter && table.where_filter.trim().length > 0) {
+      const mode = table.mode ?? 'de_identify';
+      if (mode === 'truncate' || mode === 'preserve_destination') {
+        return `table \`${key}\` cannot set \`where_filter\` when mode is \`${mode}\``;
+      }
+    }
     for (const rule of table.rows ?? []) {
       for (const [colName, rawOverride] of Object.entries(rule.column_overrides ?? {})) {
         const ov = normalizeRowOverride(rawOverride);

@@ -374,6 +374,7 @@ async fn run_benchmark() {
                     })
                     .collect(),
                 rows: Vec::new(),
+                where_filter: None,
             })
             .collect(),
         subsetting: None,

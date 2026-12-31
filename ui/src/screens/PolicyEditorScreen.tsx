@@ -134,6 +134,7 @@ import {
   resolveIncrementalSourceConnection,
   type IncrementalSourceConnection,
 } from '../components/IncrementalTableModeConfig';
+import { TableFilterPanel } from '../components/TableFilterPanel';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
   LiveStatusRegion,
@@ -7666,6 +7667,9 @@ function TableRuleEditor({
                     } else {
                       const rest = { ...rule, mode: nextMode };
                       delete rest.incremental;
+                      if (nextMode === 'truncate' || nextMode === 'preserve_destination') {
+                        delete rest.where_filter;
+                      }
                       onChange(rest);
                     }
                   }}
@@ -7724,6 +7728,27 @@ function TableRuleEditor({
                     metadata columns for historical queries.
                   </p>
                 </div>
+              )}
+              {rule.mode !== 'truncate' && !isPreserved && (
+                <TableFilterPanel
+                  key={`where:${policyId}:${tableKey(rule)}`}
+                  tableName={tableKey(rule)}
+                  value={rule.where_filter}
+                  catalogColumnNames={
+                    catalog ? catalog.columns.map((c) => c.name) : rule.columns.map((c) => c.column)
+                  }
+                  sourceConnection={sourceConnection}
+                  editable={editable}
+                  onChange={(nextWhereFilter) => {
+                    if (nextWhereFilter === undefined) {
+                      const rest = { ...rule };
+                      delete rest.where_filter;
+                      onChange(rest);
+                    } else {
+                      onChange({ ...rule, where_filter: nextWhereFilter });
+                    }
+                  }}
+                />
               )}
               {rule.mode === 'truncate' && (
                 <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">

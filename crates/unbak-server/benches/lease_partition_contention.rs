@@ -287,6 +287,7 @@ async fn setup_capped_and_uncapped_pipelines(
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         })
         .collect();
     let pv = store

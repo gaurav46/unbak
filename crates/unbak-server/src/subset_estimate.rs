@@ -307,6 +307,7 @@ fn compile_subset_plan(
                 }],
                 row_rules: Vec::new(),
                 incremental: None,
+                where_filter: None,
             });
             continue;
         };
@@ -333,6 +334,7 @@ fn compile_subset_plan(
             }],
             row_rules: Vec::new(),
             incremental: None,
+            where_filter: None,
         });
     }
 
@@ -916,6 +918,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         }
     }
 

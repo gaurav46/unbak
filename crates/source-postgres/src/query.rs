@@ -258,6 +258,15 @@ pub enum ParsedPredicate {
     /// Conjunction of `NOT COALESCE((<exclude_pred>), FALSE)` clauses emitted by
     /// [`unbak_policy::PolicyCompiler`].
     ExcludeConjunction(Vec<RowPredicate>),
+    /// Mixed conjunction combining one or more direct inclusion predicates (such as
+    /// `TablePolicy::where_filter` and incremental watermarks) with one or more
+    /// `NOT COALESCE((<exclude_pred>), FALSE)` exclusion clauses.
+    Combined {
+        /// Direct inclusion predicates (row must evaluate to `TRUE` for all; `FALSE`/`NULL` dropped).
+        includes: Vec<RowPredicate>,
+        /// Exclusion predicates (row is dropped if any evaluates to `TRUE`; `NULL` is not excluded).
+        excludes: Vec<RowPredicate>,
+    },
 }
 
 impl ParsedPredicate {
@@ -280,8 +289,8 @@ impl ParsedPredicate {
 
         let valid_cols: BTreeSet<&str> = table.columns.iter().map(|c| c.name.as_str()).collect();
 
-        let parsed = if let Some(clauses) = try_parse_exclude_conjunction(trimmed, &table_name)? {
-            Self::ExcludeConjunction(clauses)
+        let parsed = if let Some(combined) = try_parse_exclude_or_combined(trimmed, &table_name)? {
+            combined
         } else {
             let pred =
                 RowPredicate::parse(trimmed).map_err(|_| PgSourceError::InvalidPredicate {
@@ -314,6 +323,11 @@ impl ParsedPredicate {
                     out.extend(p.referenced_columns());
                 }
             }
+            Self::Combined { includes, excludes } => {
+                for p in includes.iter().chain(excludes.iter()) {
+                    out.extend(p.referenced_columns());
+                }
+            }
         }
         out
     }
@@ -330,6 +344,18 @@ impl ParsedPredicate {
             Self::ExcludeConjunction(preds) => {
                 let mut rendered = Vec::with_capacity(preds.len());
                 for pred in preds {
+                    let inner = render_expr_sql(pred.expr(), &table_name)?;
+                    rendered.push(format!("NOT COALESCE(({inner}), FALSE)"));
+                }
+                Ok(rendered.join(" AND "))
+            }
+            Self::Combined { includes, excludes } => {
+                let mut rendered = Vec::with_capacity(includes.len() + excludes.len());
+                for pred in includes {
+                    let inner = render_expr_sql(pred.expr(), &table_name)?;
+                    rendered.push(format!("({inner})"));
+                }
+                for pred in excludes {
                     let inner = render_expr_sql(pred.expr(), &table_name)?;
                     rendered.push(format!("NOT COALESCE(({inner}), FALSE)"));
                 }
@@ -370,6 +396,32 @@ impl ParsedPredicate {
                 }
                 Ok(BoundParsedPredicate::ExcludeConjunction(bound))
             }
+            Self::Combined { includes, excludes } => {
+                let mut bound_includes = Vec::with_capacity(includes.len());
+                for pred in includes {
+                    bound_includes.push(pred.bind(schema).map_err(|_| {
+                        PgSourceError::InvalidPredicate {
+                            table: table_name.clone(),
+                            reason: "include predicate binding failed against Arrow schema"
+                                .to_owned(),
+                        }
+                    })?);
+                }
+                let mut bound_excludes = Vec::with_capacity(excludes.len());
+                for pred in excludes {
+                    bound_excludes.push(pred.bind(schema).map_err(|_| {
+                        PgSourceError::InvalidPredicate {
+                            table: table_name.clone(),
+                            reason: "exclude predicate binding failed against Arrow schema"
+                                .to_owned(),
+                        }
+                    })?);
+                }
+                Ok(BoundParsedPredicate::Combined {
+                    includes: bound_includes,
+                    excludes: bound_excludes,
+                })
+            }
         }
     }
 
@@ -381,6 +433,7 @@ impl ParsedPredicate {
         let kind = match self {
             Self::Include(pred) => PredicateRef::Include(pred),
             Self::ExcludeConjunction(preds) => PredicateRef::ExcludeConjunction(preds),
+            Self::Combined { includes, excludes } => PredicateRef::Combined { includes, excludes },
         };
         evaluate_predicate_mask(&kind, batch, table, RowPredicate::evaluate_mask)
     }
@@ -393,6 +446,13 @@ pub enum BoundParsedPredicate {
     Include(BoundPredicate),
     /// Bound exclusion conjunction (`keep` when none of the exclusion clauses match).
     ExcludeConjunction(Vec<BoundPredicate>),
+    /// Bound combined inclusion + exclusion conjunction.
+    Combined {
+        /// Bound inclusion predicates.
+        includes: Vec<BoundPredicate>,
+        /// Bound exclusion predicates.
+        excludes: Vec<BoundPredicate>,
+    },
 }
 
 impl BoundParsedPredicate {
@@ -405,6 +465,7 @@ impl BoundParsedPredicate {
         let kind = match self {
             Self::Include(pred) => PredicateRef::Include(pred),
             Self::ExcludeConjunction(preds) => PredicateRef::ExcludeConjunction(preds),
+            Self::Combined { includes, excludes } => PredicateRef::Combined { includes, excludes },
         };
         evaluate_predicate_mask(&kind, batch, table, BoundPredicate::evaluate_mask)
     }
@@ -413,6 +474,10 @@ impl BoundParsedPredicate {
 enum PredicateRef<'a, P> {
     Include(&'a P),
     ExcludeConjunction(&'a [P]),
+    Combined {
+        includes: &'a [P],
+        excludes: &'a [P],
+    },
 }
 
 fn evaluate_predicate_mask<P, E>(
@@ -435,6 +500,27 @@ fn evaluate_predicate_mask<P, E>(
             keep_builder.append_n(n, true);
             let mut keep = keep_builder.finish();
             for pred in *preds {
+                let excluded = eval(pred, batch).map_err(|_| PgSourceError::InvalidPredicate {
+                    table: table_name.clone(),
+                    reason: "exclude predicate evaluation failed on Arrow batch".to_owned(),
+                })?;
+                keep = &keep & &(!excluded.values());
+            }
+            Ok(BooleanArray::new(keep, None))
+        }
+        PredicateRef::Combined { includes, excludes } => {
+            let n = batch.num_rows();
+            let mut keep_builder = BooleanBufferBuilder::new(n);
+            keep_builder.append_n(n, true);
+            let mut keep = keep_builder.finish();
+            for pred in *includes {
+                let included = eval(pred, batch).map_err(|_| PgSourceError::InvalidPredicate {
+                    table: table_name.clone(),
+                    reason: "include predicate evaluation failed on Arrow batch".to_owned(),
+                })?;
+                keep = &keep & included.values();
+            }
+            for pred in *excludes {
                 let excluded = eval(pred, batch).map_err(|_| PgSourceError::InvalidPredicate {
                     table: table_name.clone(),
                     reason: "exclude predicate evaluation failed on Arrow batch".to_owned(),
@@ -578,32 +664,183 @@ pub fn build_copy_query_with_ctid(
     Ok((query, parsed_predicate))
 }
 
-fn try_parse_exclude_conjunction(
+fn try_parse_exclude_or_combined(
     trimmed: &str,
     table_name: &str,
-) -> PgResult<Option<Vec<RowPredicate>>> {
-    if !starts_with_ignore_ascii_case(trimmed, "NOT COALESCE(") {
+) -> PgResult<Option<ParsedPredicate>> {
+    if starts_with_ignore_ascii_case(trimmed, "NOT COALESCE(") {
+        let parts = split_top_level_and(trimmed);
+        let mut excludes = Vec::with_capacity(parts.len());
+        for part in parts {
+            let clause = part.trim();
+            let inner = unwrap_not_coalesce_false(clause).ok_or_else(|| {
+                PgSourceError::InvalidPredicate {
+                    table: table_name.to_owned(),
+                    reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
+                }
+            })?;
+            let pred = RowPredicate::parse(inner).map_err(|_| PgSourceError::InvalidPredicate {
+                table: table_name.to_owned(),
+                reason: "inner exclusion predicate failed safe AST parser validation".to_owned(),
+            })?;
+            excludes.push(pred);
+        }
+        return Ok(Some(ParsedPredicate::ExcludeConjunction(excludes)));
+    }
+
+    if !contains_not_coalesce_outside_strings(trimmed) {
         return Ok(None);
     }
 
-    let parts = split_top_level_and(trimmed);
-    let mut parsed = Vec::with_capacity(parts.len());
+    let mut clauses = Vec::new();
+    collect_conjunction_clauses(trimmed, table_name, &mut clauses, 0)?;
 
-    for part in parts {
-        let clause = part.trim();
-        let inner =
-            unwrap_not_coalesce_false(clause).ok_or_else(|| PgSourceError::InvalidPredicate {
-                table: table_name.to_owned(),
-                reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
+    let mut includes = Vec::new();
+    let mut excludes = Vec::new();
+
+    for raw_clause in clauses {
+        let clause = raw_clause.trim();
+        if starts_with_ignore_ascii_case(clause, "NOT COALESCE(") {
+            let inner = unwrap_not_coalesce_false(clause).ok_or_else(|| {
+                PgSourceError::InvalidPredicate {
+                    table: table_name.to_owned(),
+                    reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
+                }
             })?;
-        let pred = RowPredicate::parse(inner).map_err(|_| PgSourceError::InvalidPredicate {
-            table: table_name.to_owned(),
-            reason: "inner exclusion predicate failed safe AST parser validation".to_owned(),
-        })?;
-        parsed.push(pred);
+            let pred = RowPredicate::parse(inner).map_err(|_| PgSourceError::InvalidPredicate {
+                table: table_name.to_owned(),
+                reason: "inner exclusion predicate failed safe AST parser validation".to_owned(),
+            })?;
+            excludes.push(pred);
+        } else {
+            let pred =
+                RowPredicate::parse(clause).map_err(|_| PgSourceError::InvalidPredicate {
+                    table: table_name.to_owned(),
+                    reason: "inclusion predicate failed safe AST parser validation".to_owned(),
+                })?;
+            includes.push(pred);
+        }
     }
 
-    Ok(Some(parsed))
+    if excludes.is_empty() {
+        return Err(PgSourceError::InvalidPredicate {
+            table: table_name.to_owned(),
+            reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
+        });
+    }
+
+    if includes.is_empty() {
+        Ok(Some(ParsedPredicate::ExcludeConjunction(excludes)))
+    } else {
+        Ok(Some(ParsedPredicate::Combined { includes, excludes }))
+    }
+}
+
+fn contains_not_coalesce_outside_strings(s: &str) -> bool {
+    const NEEDLE: &str = "NOT COALESCE(";
+    let bytes = s.as_bytes();
+    let mut in_string = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if b == b'\'' {
+                if bytes.get(i + 1) == Some(&b'\'') {
+                    i += 2;
+                    continue;
+                }
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' {
+            in_string = true;
+            i += 1;
+            continue;
+        }
+        if s.get(i..i + NEEDLE.len())
+            .is_some_and(|slice| slice.eq_ignore_ascii_case(NEEDLE))
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn strip_balanced_outer_parens(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 2 || bytes[0] != b'(' || bytes[bytes.len() - 1] != b')' {
+            return trimmed;
+        }
+        let mut depth = 0usize;
+        let mut in_string = false;
+        let mut wraps_entire = true;
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_string {
+                if b == b'\'' {
+                    if bytes.get(i + 1) == Some(&b'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            match b {
+                b'\'' => in_string = true,
+                b'(' => depth += 1,
+                b')' => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 && i + 1 < bytes.len() {
+                        wraps_entire = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        if wraps_entire && depth == 0 && !in_string {
+            s = &trimmed[1..trimmed.len() - 1];
+        } else {
+            return trimmed;
+        }
+    }
+}
+
+fn collect_conjunction_clauses<'a>(
+    expr: &'a str,
+    table_name: &str,
+    out: &mut Vec<&'a str>,
+    depth: usize,
+) -> PgResult<()> {
+    if depth > 16 {
+        return Err(PgSourceError::InvalidPredicate {
+            table: table_name.to_owned(),
+            reason: "predicate conjunction nesting exceeds maximum depth".to_owned(),
+        });
+    }
+    let unwrapped = strip_balanced_outer_parens(expr.trim());
+    if !contains_not_coalesce_outside_strings(unwrapped) {
+        out.push(unwrapped);
+        return Ok(());
+    }
+    let parts = split_top_level_and(unwrapped);
+    if parts.len() == 1 {
+        out.push(unwrapped);
+        return Ok(());
+    }
+    for part in parts {
+        collect_conjunction_clauses(part, table_name, out, depth + 1)?;
+    }
+    Ok(())
 }
 
 fn starts_with_ignore_ascii_case(haystack: &str, prefix: &str) -> bool {
@@ -1404,5 +1641,95 @@ mod tests {
             "expected ORDER BY ctid ASC to take precedence over order_by: {}",
             q.sql()
         );
+    }
+
+    #[test]
+    fn combined_where_filter_exclude_when_and_watermark_pushdown_and_null_semantics() {
+        use arrow_array::StringArray;
+        use arrow_schema::Field;
+        use std::sync::Arc;
+
+        let table = sample_table();
+        let proj = Projection::new(vec![
+            "patient_id".to_owned(),
+            "zip_code".to_owned(),
+            "notes".to_owned(),
+        ])
+        .expect("proj");
+
+        let raw = "((zip_code = '10001' OR zip_code = '94105') AND NOT COALESCE((notes = 'drop'), FALSE)) AND (patient_id > 1)";
+        let sel = Selection::new(table.id.clone(), proj).with_row_predicate(raw);
+        let (query, parsed) =
+            build_copy_query_with_ctid(&table, &sel, None, None, false, None, None)
+                .expect("combined copy query");
+
+        let parsed = parsed.expect("parsed predicate");
+        assert!(matches!(
+            parsed,
+            ParsedPredicate::Combined { ref includes, ref excludes }
+                if includes.len() == 2 && excludes.len() == 1
+        ));
+
+        let sql = query.sql();
+        assert!(
+            sql.contains(r#"(("zip_code" = '10001') OR ("zip_code" = '94105'))"#)
+                || sql.contains(r#"("zip_code" = '10001' OR "zip_code" = '94105')"#),
+            "missing rendered where_filter in SQL: {sql}"
+        );
+        assert!(
+            sql.contains(r#"("patient_id" > 1)"#),
+            "missing rendered watermark in SQL: {sql}"
+        );
+        assert!(
+            sql.contains(r#"NOT COALESCE(("notes" = 'drop'), FALSE)"#),
+            "missing rendered ExcludeWhen in SQL: {sql}"
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Int64, false),
+            Field::new("zip_code", DataType::Utf8, true),
+            Field::new("notes", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 2, 2, 1])),
+                Arc::new(StringArray::from(vec![
+                    Some("10001"),
+                    None,
+                    Some("10001"),
+                    Some("10001"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    None,
+                    Some("ok"),
+                    Some("drop"),
+                    Some("ok"),
+                ])),
+            ],
+        )
+        .expect("batch");
+
+        let expected = BooleanArray::from(vec![true, false, false, false]);
+        assert_eq!(
+            parsed.evaluate_mask(&batch, &table.id).expect("eval"),
+            expected
+        );
+        let bound = parsed.bind(schema.as_ref(), &table.id).expect("bind");
+        assert_eq!(
+            bound.evaluate_mask(&batch, &table.id).expect("bound eval"),
+            expected
+        );
+
+        for hostile in [
+            "zip_code = '10001' OR NOT COALESCE((notes = 'drop'), FALSE)",
+            "(zip_code = '10001'; DROP TABLE patients) AND NOT COALESCE((notes = 'drop'), FALSE)",
+            "(zip_code = '10001') AND NOT COALESCE((notes = 'drop'), TRUE)",
+        ] {
+            assert!(
+                ParsedPredicate::parse(hostile, &table).is_err(),
+                "expected hostile combined predicate to fail: {hostile}"
+            );
+        }
     }
 }

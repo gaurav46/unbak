@@ -2107,6 +2107,10 @@ pub struct TablePolicy {
     /// Optional watermark-based incremental configuration (required iff `mode == Incremental`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental: Option<IncrementalTableConfig>,
+    /// Optional per-table SQL `WHERE` inclusion filter (`RowPredicate` syntax).
+    /// Allowed only on row-emitting table modes (`de_identify` and `incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_filter: Option<String>,
 }
 
 /// Versioned governance policy specification.
