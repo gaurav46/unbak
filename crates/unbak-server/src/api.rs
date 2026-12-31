@@ -11813,11 +11813,20 @@ mod draft_probe_mtls_binding_tests {
         // Key C emits: 0 remaining suppressions.
         assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), Some(0));
     }
+}
+
+#[cfg(test)]
+mod api_docs_tests {
+    use super::{AppState, build_router};
+    use crate::api_docs::API_DOCS_CSP;
+    use crate::store_memory::InMemoryStore;
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode, header};
+    use std::sync::Arc;
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn api_docs_serves_self_hosted_html_and_assets_without_external_cdns() {
-        use crate::api_docs::API_DOCS_CSP;
-
         let store = Arc::new(InMemoryStore::new());
         let app = build_router(AppState::new(store));
 

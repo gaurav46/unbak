@@ -136,8 +136,7 @@
     authorizeBtnLabel.textContent = isAuthed ? 'Authorized' : 'Authorize';
     authClearBtn.classList.toggle('hidden', !isAuthed);
     if (isAuthed) {
-      const prefix = bearerToken.slice(0, 12);
-      authStatePill.textContent = `Active bearerAuth token (${prefix}…)`;
+      authStatePill.textContent = 'Active bearerAuth token configured';
       authStatePill.classList.remove('hidden');
     } else {
       authStatePill.classList.add('hidden');
