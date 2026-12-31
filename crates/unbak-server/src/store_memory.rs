@@ -63684,7 +63684,7 @@ mod tests {
                         retry_backoff_multiplier: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
-                        destination_table_prefix: None,
+                        destination_table_prefix: Some(format!("parity_{idx}_")),
                         include_destination_metadata_columns: false,
                         dead_letter_policy: None,
                         tag_ids: Vec::new(),
@@ -64090,7 +64090,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("large_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -74303,7 +74303,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("ms_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -76376,7 +76376,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("claims_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -76611,6 +76611,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-default".to_owned(),
+                    destination_table_prefix: Some(Some("claims_default_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -76637,6 +76638,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-override".to_owned(),
+                    destination_table_prefix: Some(Some("claims_override_".to_owned())),
                     schedules: Some(vec![
                         PipelineScheduleEntryInput {
                             id: Some(weekly_id),
@@ -76678,6 +76680,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-active".to_owned(),
+                    destination_table_prefix: Some(Some("claims_active_".to_owned())),
                     schedule_enabled: Some(true),
                     schedules: Some(vec![
                         PipelineScheduleEntryInput {
@@ -80535,7 +80538,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("conc32_b_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
@@ -80738,7 +80741,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("cancel32_run_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
