@@ -346,8 +346,11 @@ describe('OIDC SSO frontend flows', () => {
     expect(within(ssoRegion).getByText('Admin')).toBeInTheDocument();
     expect(ssoRegion).toHaveTextContent('unbak-stewards');
     expect(within(ssoRegion).getByText('Data Steward')).toBeInTheDocument();
+    const mappingsRegion = within(ssoRegion).getByRole('region', {
+      name: 'Active group-to-role mappings',
+    });
     expect(
-      within(ssoRegion).getByRole('table', { name: 'Active group-to-role mappings' }),
+      within(mappingsRegion).getByRole('table', { name: 'Active group-to-role mappings' }),
     ).toBeInTheDocument();
     expect(ssoRegion).toHaveTextContent(/kubernetes secrets/i);
   });

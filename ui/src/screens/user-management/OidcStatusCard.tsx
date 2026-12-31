@@ -124,7 +124,7 @@ export function OidcStatusCard() {
             ) : (
               <ScrollableRegion
                 axis="x"
-                ariaLabel="Active OIDC group-to-role mappings"
+                ariaLabelledBy={mappingsHeadingId}
                 className="rounded-lg border border-slate-200"
               >
                 <table
