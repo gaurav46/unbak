@@ -144,7 +144,7 @@ function parseIntegerDraft(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^-?\d+$/.test(trimmed)) return null;
   const parsed = Number.parseInt(trimmed, 10);
-  return Number.isNaN(parsed) ? null : parsed;
+  return Number.isSafeInteger(parsed) ? parsed : null;
 }
 
 function parseFiniteNumberDraft(raw: string): number | null {

@@ -85459,6 +85459,7 @@ mod tests {
             drift_policy: None,
             pre_run_freshness_check_enabled: None,
             pre_run_freshness_limit_secs: None,
+            backfill_new_columns: false,
             schedule_cron: None,
             schedule_timezone: None,
             schedules: None,
@@ -85890,6 +85891,7 @@ mod tests {
         assert_eq!(separate_sink.sink_id, sink_b.id);
         assert_ne!(sink_a.id, sink_b.id);
         assert_ne!(pol_a.id, pol_b.id);
+    }
 
     fn mk_col_rule(
         column: &str,

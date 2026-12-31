@@ -305,6 +305,13 @@ pub enum SemiStructuredValidationError {
         /// Zero-based index into `path_rules`.
         index: usize,
     },
+    /// A path sub-rule attempted to use `integer_key` inside a semi-structured mask.
+    NestedIntegerKeyForbidden {
+        /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
     /// `lower-env` forbids the configured `on_parse_error` fallback for `label`.
     LowerEnvParseErrorFallbackForbidden {
         /// Sensitive classification label.
@@ -465,6 +472,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `array_map` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedIntegerKeyForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `integer_key` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -667,6 +684,12 @@ pub const fn validate_semi_structured_leaf_nesting(
     }
     if matches!(action, SemiStructuredLeafAction::ArrayMap) {
         return Err(SemiStructuredValidationError::NestedArrayMapForbidden {
+            outer_format: format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::IntegerKey) {
+        return Err(SemiStructuredValidationError::NestedIntegerKeyForbidden {
             outer_format: format,
             index,
         });

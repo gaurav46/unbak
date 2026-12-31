@@ -191,9 +191,7 @@ impl PropagatableGenerator {
     #[must_use]
     pub fn key_ref(&self) -> Option<&str> {
         match self {
-            Self::Tokenize { key_ref, .. } | Self::IntegerKey { key_ref, .. } => {
-                key_ref.as_deref()
-            }
+            Self::Tokenize { key_ref, .. } | Self::IntegerKey { key_ref, .. } => key_ref.as_deref(),
             Self::CharacterScramble { key_ref, .. }
             | Self::CharacterSubstitution { key_ref, .. } => Some(key_ref.as_str()),
         }
