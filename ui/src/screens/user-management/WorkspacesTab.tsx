@@ -337,19 +337,11 @@ export function WorkspacesTab({
     onWorkspaceActionNoticeChange?.(null);
     setIsArchiving(true);
     try {
-      if (shouldSwitch) {
-        if (!switchTarget) {
-          setArchiveError(
-            'Unable to switch to an active workspace before archiving. Reload and try again.',
-          );
-          return;
-        }
-        const switched = onRequestWorkspaceSwitch
-          ? await onRequestWorkspaceSwitch(switchTarget.id)
-          : (await switchWorkspace(switchTarget.id), true);
-        if (!switched) {
-          return;
-        }
+      if (shouldSwitch && !switchTarget) {
+        setArchiveError(
+          'Unable to switch to an active workspace before archiving. Reload and try again.',
+        );
+        return;
       }
       await updateWorkspace.mutateAsync({
         id: target.id,
@@ -361,9 +353,18 @@ export function WorkspacesTab({
         setSelectedWorkspaceId(switchTarget?.id ?? null);
       }
       if (shouldSwitch && switchTarget) {
-        publishSuccessNotice(
-          `Archived ${target.display_name}. Switched active workspace to ${switchTarget.display_name}.`,
-        );
+        const switched = onRequestWorkspaceSwitch
+          ? await onRequestWorkspaceSwitch(switchTarget.id)
+          : (await switchWorkspace(switchTarget.id), true);
+        if (switched) {
+          publishSuccessNotice(
+            `Archived ${target.display_name}. Switched active workspace to ${switchTarget.display_name}.`,
+          );
+        } else {
+          publishSuccessNotice(
+            `Archived ${target.display_name}. Switch to ${switchTarget.display_name} to continue working.`,
+          );
+        }
       } else {
         publishSuccessNotice(`Archived workspace "${target.display_name}".`);
       }

@@ -280,7 +280,7 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     const user = userEvent.setup();
     let failWorkspaces = true;
     server.use(
-      http.get(`${API_BASE}/workspaces`, ({ request }) => {
+      http.get(`${API_BASE}/workspaces`, () => {
         if (failWorkspaces) {
           return HttpResponse.json(
             { error: { code: 'internal', message: 'Workspace service unavailable.' } },
@@ -301,7 +301,6 @@ describe('WorkspaceSwitcher & workspace switching', () => {
             connection_count: 2,
             member_count: 6,
             primary_role: 'admin',
-            request_url: request.url,
           },
         ]);
       }),
@@ -323,7 +322,7 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     expect(alert).toHaveTextContent(/Unable to load workspaces/i);
     expect(within(menu).queryByText(/No workspaces available/i)).not.toBeInTheDocument();
 
-    const retryBtn = within(menu).getByRole('button', { name: /^Retry$/i });
+    const retryBtn = within(menu).getByRole('menuitem', { name: /^Retry$/i });
     failWorkspaces = false;
     await user.click(retryBtn);
 
