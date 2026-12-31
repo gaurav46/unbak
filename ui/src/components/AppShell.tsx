@@ -169,9 +169,13 @@ export function AppShell({
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
   const activeWorkspace = (() => {
     const list = workspacesQuery.data ?? [];
-    const targetId = activeWorkspaceId ?? user.active_workspace_id ?? list[0]?.id ?? null;
-    return list.find((ws) => ws.id === targetId) ?? list[0] ?? null;
+    const targetId = activeWorkspaceId ?? user.active_workspace_id ?? null;
+    return targetId
+      ? (list.find((ws) => ws.id === targetId) ?? null)
+      : (list.find((ws) => ws.slug === 'default') ?? null);
   })();
+  const isActiveWorkspaceUnavailable =
+    workspacesQuery.isError || (!workspacesQuery.isLoading && !activeWorkspace);
   const activeWorkspaceDisplayName = activeWorkspace?.display_name ?? null;
   const handleSignOut = onSignOut ?? logout;
   const canReadCatalog = hasPermission('catalog:read');
@@ -257,9 +261,18 @@ export function AppShell({
     setCommandPaletteOrigin(null);
   };
 
-  const handleManageWorkspaces = () => {
+  const handleManageWorkspaces = (options?: { openCreate?: boolean }) => {
     setNavDrawerOpen(false);
-    handleRouteNavigate({ screen: 'users', params: { tab: 'workspaces' } });
+    handleRouteNavigate(
+      {
+        screen: 'users',
+        params: {
+          tab: 'workspaces',
+          ...(options?.openCreate ? { openCreate: 'true' as const } : {}),
+        },
+      },
+      activeScreen === 'users' ? { replace: true } : undefined,
+    );
   };
 
   const handleCommandPaletteNavigate = (route: AppRoute) => {
@@ -740,14 +753,21 @@ export function AppShell({
                   <Heading as="h1" level="page" className="whitespace-normal wrap-break-word">
                     {activeNav.label}
                   </Heading>
-                  {activeWorkspaceDisplayName && (
+                  {activeWorkspaceDisplayName ? (
                     <span
                       data-testid="active-workspace-pill"
                       className="inline-flex items-center rounded-full border border-slate-200/90 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600"
                     >
                       Workspace: {activeWorkspaceDisplayName}
                     </span>
-                  )}
+                  ) : isActiveWorkspaceUnavailable ? (
+                    <span
+                      data-testid="active-workspace-pill"
+                      className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2.5 py-0.5 text-xs font-medium text-rose-800"
+                    >
+                      Workspace unavailable
+                    </span>
+                  ) : null}
                 </div>
                 <p className="hidden sm:block text-sm text-on-surface-variant">
                   {activeNav.description}

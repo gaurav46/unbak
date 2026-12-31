@@ -55,6 +55,12 @@ export interface UserManagementScreenProps {
   selectedUserId?: string | null;
   selectedGroupId?: string | null;
   selectedRoleId?: string | null;
+  openCreateWorkspace?: boolean;
+  onConsumeOpenCreateWorkspace?: () => void;
+  workspaceActionNotice?: { tone: 'success' | 'error'; message: string } | null;
+  onWorkspaceActionNoticeChange?: (
+    notice: { tone: 'success' | 'error'; message: string } | null,
+  ) => void;
   onSelectTab?: (tab: AccessTab) => void;
   onSelectUser?: (userId: string | null) => void;
   onSelectGroup?: (groupId: string | null) => void;
@@ -69,6 +75,10 @@ export function UserManagementScreen({
   selectedUserId = null,
   selectedGroupId = null,
   selectedRoleId = null,
+  openCreateWorkspace = false,
+  onConsumeOpenCreateWorkspace,
+  workspaceActionNotice = null,
+  onWorkspaceActionNoticeChange,
   onSelectTab,
   onSelectUser,
   onSelectGroup,
@@ -239,7 +249,13 @@ export function UserManagementScreen({
                       title="Unable to load Workspaces tab."
                       loadingLabel="Loading workspaces…"
                     >
-                      <WorkspacesTab onRequestWorkspaceSwitch={onRequestWorkspaceSwitch} />
+                      <WorkspacesTab
+                        onRequestWorkspaceSwitch={onRequestWorkspaceSwitch}
+                        openCreateWorkspace={openCreateWorkspace}
+                        onConsumeOpenCreateWorkspace={onConsumeOpenCreateWorkspace}
+                        workspaceActionNotice={workspaceActionNotice}
+                        onWorkspaceActionNoticeChange={onWorkspaceActionNoticeChange}
+                      />
                     </LazyInlineSection>
                   );
                 }
