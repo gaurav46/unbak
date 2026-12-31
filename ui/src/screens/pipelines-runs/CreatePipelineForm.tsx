@@ -31,6 +31,7 @@ import {
   PipelineZoneMismatchWarning,
   WorkerZoneSelector,
 } from '../../components/WorkerZoneSelector';
+import { validateWorkerZone } from '../../lib/workerZone';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import {
   draftsToPostJobScriptInputs,
@@ -148,6 +149,8 @@ export function CreatePipelineForm({
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
   const [workerZone, setWorkerZone] = useState<string | null>(null);
+  const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
     createExecutionLimitsDraft(null),
   );
@@ -305,6 +308,10 @@ export function CreatePipelineForm({
     ) {
       return;
     }
+    if (!workerZoneValidation.ok) {
+      focusFieldById('create-pipeline-worker-zone-custom');
+      return;
+    }
     if (executionLimitsValidation.error) {
       const targetId = executionLimitsValidation.maxConcurrentInvalid
         ? 'create-pipeline-max-concurrent'
@@ -367,7 +374,7 @@ export function CreatePipelineForm({
           include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
-          ...(workerZone ? { worker_zone: workerZone } : {}),
+          ...(workerZoneValidation.value ? { worker_zone: workerZoneValidation.value } : {}),
         },
         {
           onSuccess: onDone,
@@ -578,6 +585,7 @@ export function CreatePipelineForm({
             setWorkerZone(nextZone);
             setError(null);
           }}
+          error={workerZoneError}
           workers={workers}
           workersLoaded={workersQuery.isSuccess}
           knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
@@ -592,6 +600,39 @@ export function CreatePipelineForm({
           targetSinkZone={selectedSink?.worker_zone}
           testIdPrefix="create-pipeline-worker-zone"
         />
+        {workersQuery.error && (
+          <QueryErrorBanner
+            error={workersQuery.error}
+            title="Unable to load worker availability."
+            onRetry={() => void workersQuery.refetch()}
+            isRetrying={workersQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-workers-error"
+          />
+        )}
+        {connectionsQuery.error && (
+          <QueryErrorBanner
+            error={connectionsQuery.error}
+            title="Unable to load source connections."
+            onRetry={() => void connectionsQuery.refetch()}
+            isRetrying={connectionsQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-connections-error"
+          />
+        )}
+        {sinksQuery.error && (
+          <QueryErrorBanner
+            error={sinksQuery.error}
+            title="Unable to load target sinks."
+            onRetry={() => void sinksQuery.refetch()}
+            isRetrying={sinksQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-sinks-error"
+          />
+        )}
       </div>
       <div className="sm:col-span-2">
         <PipelineExecutionLimitsSection
@@ -788,6 +829,7 @@ export function CreatePipelineForm({
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
             isScheduleInvalid ||
+            !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }

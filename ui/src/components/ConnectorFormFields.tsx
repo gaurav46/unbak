@@ -839,7 +839,9 @@ function ConnectorTailFields(props: {
       }
     >,
   ) => void;
-  fieldErrors: Partial<Record<'advancedJson' | 'secretId' | SshTunnelFieldKey, string>>;
+  fieldErrors: Partial<
+    Record<'advancedJson' | 'secretId' | 'workerZone' | SshTunnelFieldKey, string>
+  >;
   clearedSecretNotice?: string | null;
   canReadKeys: boolean;
   canManageKeys: boolean;
@@ -884,6 +886,7 @@ function ConnectorTailFields(props: {
         testIdPrefix={`${idPrefix}-worker-zone`}
         value={value.workerZone ?? null}
         onChange={(workerZone) => onPatch({ workerZone })}
+        error={fieldErrors.workerZone}
         workers={workers}
         workersLoaded={workersLoaded ?? workers !== undefined}
         hint={
@@ -1017,7 +1020,9 @@ function useConnectorKindChange<
   };
 
   const handleTailPatch = (
-    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+    patch: Partial<
+      SshTunnelFormFields & { advancedJson: string; secretId: string; workerZone?: string | null }
+    >,
   ) => {
     if ('secretId' in patch && patch.secretId) setClearedSecretNotice(null);
     onChange({ ...value, ...patch });

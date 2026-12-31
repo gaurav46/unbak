@@ -16,6 +16,7 @@ import {
 } from '../lib/connectorSetupGuideState';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
+import { validateWorkerZone } from '../lib/workerZone';
 import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './TestResultBox';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
@@ -84,7 +85,7 @@ function readFocusedGuideSection(event: FocusEvent<HTMLElement>): GuideSectionId
 
 export interface ConnectorResourceSectionProps<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 > {
   headingId: string;
   headingRef?: RefObject<HTMLHeadingElement | null>;
@@ -176,7 +177,7 @@ function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): 
 
 function ConnectorResourceRow<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 >({
   item,
   isSelected,
@@ -243,6 +244,10 @@ function ConnectorResourceRow<
   };
 
   const isEditing = crud.editingId === item.id;
+  const editWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(crud.editForm.workerZone ?? ''),
+    [crud.editForm.workerZone],
+  );
   const isProbingRow = crud.probingIds.has(item.id);
   const isSample = item.is_sample === true;
   const sampleTestDisabledReason =
@@ -517,7 +522,12 @@ function ConnectorResourceRow<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTestingEdit}
+                          disabled={crud.isTestingEdit || !editWorkerZoneValidation.ok}
+                          disabledReason={
+                            !editWorkerZoneValidation.ok
+                              ? editWorkerZoneValidation.error
+                              : undefined
+                          }
                           pending={crud.isUpdating}
                           pendingLabel="Saving…"
                         >
@@ -549,7 +559,7 @@ function ConnectorResourceRow<
 
 export function ConnectorResourceSection<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 >({
   headingId,
   headingRef,
@@ -598,6 +608,10 @@ export function ConnectorResourceSection<
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedKind, setSelectedKind] = useState<string | null>(null);
   const addGuideId = `add-${idPrefix}-setup-guide`;
+  const addWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(crud.addForm.workerZone ?? ''),
+    [crud.addForm.workerZone],
+  );
   const isAnyFormOpen = crud.showForm || crud.editingId !== null;
   const controlledGuideId = crud.showForm
     ? addGuideId
@@ -800,7 +814,10 @@ export function ConnectorResourceSection<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTestingAdd}
+                          disabled={crud.isTestingAdd || !addWorkerZoneValidation.ok}
+                          disabledReason={
+                            !addWorkerZoneValidation.ok ? addWorkerZoneValidation.error : undefined
+                          }
                           pending={crud.isCreating}
                           pendingLabel="Saving…"
                         >
