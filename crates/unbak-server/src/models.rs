@@ -10811,6 +10811,9 @@ pub enum NotificationDeliveryStatus {
 pub struct NotificationDelivery {
     /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
     pub id: Uuid,
+    /// Owning workspace identifier captured from the target channel at delivery time.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Target notification channel UUID.
     pub channel_id: Uuid,
     /// Channel display name captured at delivery time.

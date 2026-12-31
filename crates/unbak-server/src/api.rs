@@ -9800,22 +9800,25 @@ async fn create_notification_channel(
 ) -> Result<(StatusCode, Json<NotificationChannel>)> {
     user.require_permission(Permission::NotificationsManage)?;
     let created = state.store.create_notification_channel(&user, req).await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelCreated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: created.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} created alert channel {}",
-            user.profile.username, created.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Success,
-    });
+    state.events.publish_in_workspace(
+        Some(created.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelCreated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: created.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} created alert channel {}",
+                user.profile.username, created.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        },
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -9830,22 +9833,25 @@ async fn update_notification_channel(
         .store
         .update_notification_channel(&user, channel_id, req)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelUpdated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: updated.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} updated alert channel {}",
-            user.profile.username, updated.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Info,
-    });
+    state.events.publish_in_workspace(
+        Some(updated.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelUpdated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: updated.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} updated alert channel {}",
+                user.profile.username, updated.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
     Ok(Json(updated))
 }
 
@@ -9859,22 +9865,25 @@ async fn delete_notification_channel(
         .store
         .delete_notification_channel(&user, channel_id)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelDeleted,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: deleted.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} deleted alert channel {}",
-            user.profile.username, deleted.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    state.events.publish_in_workspace(
+        Some(user.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelDeleted,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: deleted.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} deleted alert channel {}",
+                user.profile.username, deleted.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
     Ok(Json(deleted))
 }
 
@@ -9892,6 +9901,12 @@ async fn test_notification_channel(
             )
         })?;
     let channel = state.store.get_notification_channel(channel_id).await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: channel_id.to_string(),
+        });
+    }
     let delivery = send_test_notification(
         state.store.as_ref(),
         &channel,
@@ -9919,7 +9934,7 @@ async fn list_notification_deliveries(
     user.require_permission(Permission::NotificationsManage)?;
     let deliveries = state
         .store
-        .list_notification_deliveries(query.channel_id, query.limit)
+        .list_notification_deliveries(user.workspace_id, query.channel_id, query.limit)
         .await?;
     Ok(Json(deliveries))
 }
@@ -9938,10 +9953,22 @@ async fn retry_notification_delivery(
             )
         })?;
     let original = state.store.get_notification_delivery(delivery_id).await?;
+    if original.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_delivery",
+            id: delivery_id.to_string(),
+        });
+    }
     let channel = state
         .store
         .get_notification_channel(original.channel_id)
         .await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: original.channel_id.to_string(),
+        });
+    }
     let replayed = replay_notification_delivery(
         state.store.as_ref(),
         &channel,

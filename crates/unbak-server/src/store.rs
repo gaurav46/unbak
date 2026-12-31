@@ -4885,10 +4885,11 @@ pub trait MetadataStore: Send + Sync {
     /// Look up a single recent outbound notification delivery by ID.
     async fn get_notification_delivery(&self, delivery_id: Uuid) -> Result<NotificationDelivery>;
 
-    /// List recent outbound notification deliveries ordered newest-first, optionally filtered by
-    /// `channel_id` and bounded by `limit`.
+    /// List recent outbound notification deliveries for `workspace_id` ordered newest-first,
+    /// optionally filtered by `channel_id` and bounded by `limit`.
     async fn list_notification_deliveries(
         &self,
+        workspace_id: Uuid,
         channel_id: Option<Uuid>,
         limit: Option<usize>,
     ) -> Result<Vec<NotificationDelivery>>;

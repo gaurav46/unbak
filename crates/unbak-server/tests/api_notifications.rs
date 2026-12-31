@@ -1230,19 +1230,22 @@ async fn notification_channel_and_delivery_realtime_events_are_published_and_rba
         cfg,
     );
 
-    events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::RunFailed,
-        actor_id: Some(op_user.id()),
-        actor_username: op_user.profile.username.clone(),
-        actor_role: op_user.primary_role_label(),
-        resource_kind: "run".to_owned(),
-        resource_id: Uuid::new_v4().to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: "Synthetic run failed".to_owned(),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    events.publish_in_workspace(
+        Some(op_user.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: Some(op_user.id()),
+            actor_username: op_user.profile.username.clone(),
+            actor_role: op_user.primary_role_label(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: "Synthetic run failed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
 
     let mut saw_bg_delivery = false;
     for _ in 0..5 {
@@ -1500,4 +1503,594 @@ async fn split_schema_drift_channels_route_by_severity_and_preserve_legacy_fanou
         .map(|c| c.id)
         .collect();
     assert_eq!(non_breaking_targets, vec![non_breaking_id, legacy_id]);
+}
+
+async fn send_json_ws(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    workspace: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(tok) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if let Some(ws) = workspace {
+        builder = builder.header(unbak_server::auth::WORKSPACE_HEADER, ws);
+    }
+    let req = if let Some(payload) = body {
+        builder
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(payload.to_string()))
+            .expect("build request")
+    } else {
+        builder.body(Body::empty()).expect("build request")
+    };
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let json = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }))
+    };
+    (status, json)
+}
+
+#[tokio::test]
+async fn two_workspace_notification_isolation_enforces_404_and_blocks_cross_tenant_fanout() {
+    use tokio_util::sync::CancellationToken;
+    use unbak_server::notifications::{
+        NotificationDispatcherConfig, spawn_notification_dispatcher,
+    };
+    use unbak_server::probes::ProbePolicy;
+
+    let store = Arc::new(InMemoryStore::new());
+    let pass = format!("ws-iso-{}", Uuid::new_v4());
+    let mut user_ids = std::collections::HashMap::new();
+    for (username, role) in [
+        ("admin.ws", Role::Admin),
+        ("op.alpha", Role::Operator),
+        ("approver.alpha", Role::Approver),
+        ("op.beta", Role::Operator),
+    ] {
+        let profile = store
+            .create_user(NewUser {
+                username: username.to_owned(),
+                display_name: username.to_owned(),
+                password_hash: hash_password(&secret_string(&pass)).expect("hash"),
+                roles: vec![role],
+            })
+            .await
+            .expect("create user");
+        user_ids.insert(username, profile.id);
+    }
+
+    let events = EventHub::new();
+    let mut sub = events.subscribe();
+    let state =
+        AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>).with_events(events.clone());
+    let app = build_router(state);
+
+    let admin_tok = login(&app, "admin.ws", &pass).await;
+    let alpha_tok = login(&app, "op.alpha", &pass).await;
+    let alpha_approver_tok = login(&app, "approver.alpha", &pass).await;
+    let beta_tok = login(&app, "op.beta", &pass).await;
+
+    // Create ws-alpha and ws-beta.
+    let (st, ws_a) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "display_name": "Workspace Alpha", "slug": "ws-alpha" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws-alpha: {ws_a}");
+    let ws_a_id: Uuid = serde_json::from_value(ws_a["id"].clone()).expect("ws_a id");
+    let ws_a_str = ws_a_id.to_string();
+
+    let (st, ws_b) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "display_name": "Workspace Beta", "slug": "ws-beta" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws-beta: {ws_b}");
+    let ws_b_id: Uuid = serde_json::from_value(ws_b["id"].clone()).expect("ws_b id");
+    let ws_b_str = ws_b_id.to_string();
+
+    // Grant op.alpha Operator+DataSteward in ws-alpha only, approver.alpha Approver in ws-alpha,
+    // and op.beta Operator in ws-beta only.
+    let (st, bind_a) = send_json_ws(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_a_id}/members/{}", user_ids["op.alpha"]),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["operator", "data_steward"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind op.alpha: {bind_a}");
+
+    let (st, bind_a_app) = send_json_ws(
+        &app,
+        Method::PUT,
+        &format!(
+            "/api/workspaces/{ws_a_id}/members/{}",
+            user_ids["approver.alpha"]
+        ),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["approver"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind approver.alpha: {bind_a_app}");
+
+    let (st, bind_b) = send_json_ws(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", user_ids["op.beta"]),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind op.beta: {bind_b}");
+
+    // Confirm op.beta cannot access ws-alpha directly (403).
+    let (st, _) = send_json_ws(
+        &app,
+        Method::GET,
+        "/api/notifications/channels",
+        Some(&beta_tok),
+        Some(&ws_a_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Start background notification dispatcher (strict policy blocks loopback quickly without
+    // external network calls while still recording NotificationDelivery entries).
+    let rx = events.take_notification_receiver().expect("rx");
+    let shutdown = CancellationToken::new();
+    let mut cfg = NotificationDispatcherConfig::production(ProbePolicy::strict());
+    cfg.max_retries = 0;
+    let dispatcher = spawn_notification_dispatcher(
+        Arc::clone(&store) as Arc<dyn MetadataStore>,
+        events.clone(),
+        rx,
+        shutdown.clone(),
+        cfg,
+    );
+
+    // Drain setup events before testing notification lifecycle workspace scoping.
+    while sub.try_recv().is_ok() {}
+
+    // op.beta creates an enabled wildcard channel for connection_created in ws-beta.
+    let (st, ws_b_ch) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "name": "Beta Wildcard Hook",
+            "kind": "generic_webhook",
+            "url": "https://127.0.0.1:1/beta-hook",
+            "events": ["connection_created", "run_failed"],
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws-beta channel: {ws_b_ch}");
+    let ws_b_channel_id: Uuid =
+        serde_json::from_value(ws_b_ch["id"].clone()).expect("ws_b_channel_id");
+
+    // Verify NotificationChannelCreated carries ws_b_id.
+    let created_ev = timeout(Duration::from_secs(2), sub.recv())
+        .await
+        .expect("channel created event timeout")
+        .expect("channel created event");
+    assert_eq!(
+        created_ev.event.kind,
+        RealtimeEventKind::NotificationChannelCreated
+    );
+    assert_eq!(created_ev.event.workspace_id, Some(ws_b_id));
+
+    // op.alpha creates an enabled channel in ws-alpha.
+    let (st, ws_a_ch) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "Alpha Wildcard Hook",
+            "kind": "generic_webhook",
+            "url": "https://127.0.0.1:1/alpha-hook",
+            "events": ["connection_created", "run_failed"],
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create ws-alpha channel: {ws_a_ch}"
+    );
+    let ws_a_channel_id: Uuid =
+        serde_json::from_value(ws_a_ch["id"].clone()).expect("ws_a_channel_id");
+
+    // op.alpha creates a connection in ws-alpha, emitting connection_created in ws-alpha.
+    let (st, ws_a_conn) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "alpha-src",
+            "kind": "postgres",
+            "config": {
+                "host": "db-alpha.example.internal",
+                "port": 5432,
+                "database": "alpha_db",
+                "username": "reader",
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws-alpha conn: {ws_a_conn}");
+    let ws_a_conn_id: Uuid = serde_json::from_value(ws_a_conn["id"].clone()).expect("conn id");
+
+    // Wait for ws-alpha channel delivery to be recorded by the background dispatcher.
+    let mut alpha_deliveries = Vec::new();
+    for _ in 0..50 {
+        let (st, val) = send_json_ws(
+            &app,
+            Method::GET,
+            &format!("/api/notifications/deliveries?channel_id={ws_a_channel_id}"),
+            Some(&alpha_tok),
+            Some(&ws_a_str),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        alpha_deliveries = val.as_array().cloned().unwrap_or_default();
+        if !alpha_deliveries.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        !alpha_deliveries.is_empty(),
+        "ws-alpha channel must receive ws-alpha connection_created delivery"
+    );
+
+    // Grace window to ensure no cross-workspace fanout lands on ws-beta.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    // Assert 1: ws-beta wildcard channel received ZERO deliveries for ws-alpha's event.
+    let (st, beta_ch_deliveries) = send_json_ws(
+        &app,
+        Method::GET,
+        &format!("/api/notifications/deliveries?channel_id={ws_b_channel_id}"),
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        beta_ch_deliveries
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|d| !d["request_payload_preview"]
+                .as_str()
+                .unwrap_or("")
+                .contains(&ws_a_conn_id.to_string())),
+        "ws-beta channel must never receive ws-alpha connection_created event: {beta_ch_deliveries}"
+    );
+    assert!(
+        beta_ch_deliveries.as_array().expect("array").is_empty(),
+        "ws-beta channel must have zero deliveries: {beta_ch_deliveries}"
+    );
+
+    // op.alpha triggers a test delivery on ws-alpha's channel.
+    let (st, ws_a_test_delivery) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/channels/{ws_a_channel_id}/test"),
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "ws-alpha test delivery: {ws_a_test_delivery}"
+    );
+    let ws_a_test_delivery_id: Uuid =
+        serde_json::from_value(ws_a_test_delivery["id"].clone()).expect("test delivery id");
+
+    // Assert 2: GET /api/notifications/deliveries from ws-beta never returns ws-alpha deliveries
+    // (both unfiltered and when querying with ws_a_channel_id).
+    let (st, beta_all_deliveries) = send_json_ws(
+        &app,
+        Method::GET,
+        "/api/notifications/deliveries",
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        beta_all_deliveries
+            .as_array()
+            .expect("array")
+            .iter()
+            .all(|d| d["id"].as_str() != Some(ws_a_test_delivery_id.to_string().as_str())),
+        "ws-beta must never see ws-alpha deliveries: {beta_all_deliveries}"
+    );
+    assert!(beta_all_deliveries.as_array().expect("array").is_empty());
+
+    let (st, beta_foreign_ch_deliveries) = send_json_ws(
+        &app,
+        Method::GET,
+        &format!("/api/notifications/deliveries?channel_id={ws_a_channel_id}"),
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        beta_foreign_ch_deliveries
+            .as_array()
+            .expect("array")
+            .is_empty(),
+        "querying foreign channel_id must return empty"
+    );
+
+    // Assert 3: POST /api/notifications/channels/{ws_a_channel_id}/test from ws-beta -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/channels/{ws_a_channel_id}/test"),
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "testing foreign workspace channel must return 404"
+    );
+
+    // Assert 4: POST /api/notifications/deliveries/{ws_a_test_delivery_id}/retry from ws-beta -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/notifications/deliveries/{ws_a_test_delivery_id}/retry"),
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "retrying foreign workspace delivery must return 404"
+    );
+
+    // Assert 5: Create a pipeline in ws-alpha and verify ws-beta cannot bind it on POST or PATCH.
+    let (st, ws_a_sink) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "alpha-sink",
+            "kind": "parquet_local",
+            "config": { "path": "/tmp/alpha-out" },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws-alpha sink: {ws_a_sink}");
+    let ws_a_sink_id: Uuid = serde_json::from_value(ws_a_sink["id"].clone()).expect("sink id");
+
+    let (st, ws_a_policy) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "alpha-policy",
+            "description": "Alpha workspace policy",
+            "connection_id": ws_a_conn_id,
+            "sink_id": ws_a_sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake",
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create ws-alpha policy: {ws_a_policy}"
+    );
+    let ws_a_policy_id: Uuid =
+        serde_json::from_value(ws_a_policy["id"].clone()).expect("policy id");
+
+    let (st, ver) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{ws_a_policy_id}/versions"),
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [{
+                        "column": "id",
+                        "classification": "public",
+                        "action": "keep"
+                    }]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy version: {ver}");
+
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{ws_a_policy_id}/versions/1/submit"),
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{ws_a_policy_id}/versions/1/approve"),
+        Some(&alpha_approver_tok),
+        Some(&ws_a_str),
+        Some(json!({ "comment": "approved for ws-alpha test" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, ws_a_pipeline) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "alpha-pipeline",
+            "connection_id": ws_a_conn_id,
+            "sink_id": ws_a_sink_id,
+            "policy_id": ws_a_policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create ws-alpha pipeline: {ws_a_pipeline}"
+    );
+    let ws_a_pipeline_id: Uuid =
+        serde_json::from_value(ws_a_pipeline["id"].clone()).expect("pipeline id");
+
+    // POST /api/notifications/channels in ws-beta with ws-alpha pipeline_id -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "name": "Beta Foreign Pipeline Bind",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/beta-bind",
+            "events": ["run_failed"],
+            "pipeline_ids": [ws_a_pipeline_id],
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "creating channel with foreign pipeline_id must return 404"
+    );
+
+    // PATCH /api/notifications/channels/{ws_b_channel_id} in ws-beta with ws-alpha pipeline_id -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{ws_b_channel_id}"),
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "pipeline_ids": [ws_a_pipeline_id],
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "updating channel with foreign pipeline_id must return 404"
+    );
+
+    // Verify historical deliveries remain isolated even after ws-alpha's channel is deleted.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::DELETE,
+        &format!("/api/notifications/channels/{ws_a_channel_id}"),
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, beta_after_delete) = send_json_ws(
+        &app,
+        Method::GET,
+        "/api/notifications/deliveries",
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(beta_after_delete.as_array().expect("array").is_empty());
+
+    let (st, alpha_after_delete) = send_json_ws(
+        &app,
+        Method::GET,
+        "/api/notifications/deliveries",
+        Some(&alpha_tok),
+        Some(&ws_a_str),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        alpha_after_delete
+            .as_array()
+            .expect("array")
+            .iter()
+            .any(|d| d["id"].as_str() == Some(ws_a_test_delivery_id.to_string().as_str())),
+        "ws-alpha must retain its historical deliveries after channel deletion"
+    );
+
+    shutdown.cancel();
+    let _ = dispatcher.await;
 }

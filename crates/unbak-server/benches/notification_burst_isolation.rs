@@ -130,19 +130,22 @@ async fn run_benchmark() {
     *burst_start_cell.lock().await = Some(burst_start);
 
     for i in 0..BURST_COUNT {
-        let _ = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "bench.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: format!("run-burst-{i}"),
-            parent_id: None,
-            route_context: None,
-            summary: format!("Burst alert #{i}"),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        let _ = hub.publish_in_workspace(
+            Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "bench.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("run-burst-{i}"),
+                parent_id: None,
+                route_context: None,
+                summary: format!("Burst alert #{i}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         if i % 64 == 63 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
