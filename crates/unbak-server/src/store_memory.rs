@@ -984,6 +984,7 @@ fn validate_notification_secret_references(
         let stored = guard
             .secrets
             .get(&secret_id)
+            .filter(|s| s.meta.workspace_id == actor.workspace_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
@@ -8878,13 +8879,17 @@ impl StoreInner {
         selected_tables: Option<Vec<String>>,
     ) -> Result<(Run, AuditEvent)> {
         let (pipeline, conn_kind, pv) = {
-            let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
-            if ctx.pipeline.workspace_id != actor.workspace_id {
+            let belongs = self
+                .pipelines
+                .get(&pipeline_id)
+                .is_some_and(|p| p.workspace_id == actor.workspace_id);
+            if !belongs {
                 return Err(ServerError::NotFound {
                     resource: "pipeline",
                     id: pipeline_id.to_string(),
                 });
             }
+            let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
             (
                 ctx.pipeline.clone(),
                 ctx.connection.kind.clone(),
@@ -11143,6 +11148,17 @@ impl StoreInner {
                 id: snapshot_id.to_string(),
             });
         };
+        let target_ws = self.connections.get(&connection_id).map(|c| c.workspace_id);
+        let snap_ws = self
+            .connections
+            .get(&snap.connection_id)
+            .map(|c| c.workspace_id);
+        if target_ws.is_some() && snap_ws != target_ws {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        }
         if snap.connection_id != connection_id {
             return Err(ServerError::Validation(format!(
                 "snapshot `{snapshot_id}` does not belong to {owner_label} `{connection_id}`"
@@ -40098,7 +40114,12 @@ impl MetadataStore for InMemoryStore {
         custom_headers: &[crate::models::WebhookCustomHeader],
     ) -> Result<()> {
         let guard = self.read()?;
-        let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
+        let existing = channel_id.and_then(|id| {
+            guard
+                .notification_channels
+                .get(&id)
+                .filter(|c| c.workspace_id == actor.workspace_id)
+        });
         let existing_signing_secret_id = existing.and_then(|c| c.secret_id);
         let existing_header_bindings = existing
             .map(|c| collect_header_secret_bindings(&c.custom_headers))
@@ -56182,7 +56203,42 @@ mod tests {
         };
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_conn(&mut guard, conn_b);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_2, conn_a);
             // Insert out of canonical order to verify BTreeSet index ordering.
             guard.insert_schema_change(mk_change(
                 20,
@@ -56421,7 +56477,41 @@ mod tests {
 
         // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_other, conn_a);
             // Other snapshot record (must be excluded by snapshot_id filter).
             guard.insert_schema_change(mk_change(
                 99,
@@ -56723,7 +56813,43 @@ mod tests {
         let id_other = Uuid::from_u128(103);
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write initial");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_conn(&mut guard, conn_b);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_2, conn_a);
+            seed_test_snap(&mut guard, snap_b, conn_b);
             guard.insert_schema_change(mk_change(
                 id_move,
                 conn_a,
@@ -69793,7 +69919,24 @@ mod tests {
         // Snapshot without a catalog_tables entry returns an empty tables vector.
         let empty_snap_id = Uuid::new_v4();
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            seed_test_conn(&mut guard, conn_id);
             guard.snapshots.insert(
                 empty_snap_id,
                 SourceSnapshot {
@@ -70025,7 +70168,24 @@ mod tests {
         }
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            seed_test_conn(&mut guard, conn_id);
             guard.snapshots.insert(
                 snap_id,
                 SourceSnapshot {

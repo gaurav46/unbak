@@ -9350,17 +9350,17 @@ mod tests {
         hub.publish_in_workspace(
             None,
             RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "system".to_owned(),
-            actor_role: "system".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "unscoped-run".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Unscoped run failed".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "system".to_owned(),
+                actor_role: "system".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "unscoped-run".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Unscoped run failed".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
             },
         );
 

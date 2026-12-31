@@ -1799,7 +1799,17 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
 #[tokio::test]
 async fn websocket_isolates_workspace_scoped_events_across_workspaces() {
     let srv = spawn_test_server().await;
-    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    srv.store
+        .create_user(NewUser {
+            username: "ws.iso.admin".to_owned(),
+            display_name: "WS Iso Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create iso admin");
+    let admin_token = login(&srv.app, "ws.iso.admin", &admin_pw).await;
 
     // Create Workspace A and Workspace B as platform admin.
     let (st_a, ws_a) = http_json(
@@ -1833,12 +1843,13 @@ async fn websocket_isolates_workspace_scoped_events_across_workspaces() {
     let ws_b_id: Uuid = serde_json::from_value(ws_b["id"].clone()).expect("ws_b id");
 
     // Create a non-admin operator assigned to Workspace B only.
+    let op_pw = format!("Pw-{}!", Uuid::new_v4());
     let op_user = srv
         .store
         .create_user(NewUser {
             username: "ws.beta.operator".to_owned(),
             display_name: "Beta Operator".to_owned(),
-            password_hash: hash_password(&secret_string("operator-pass-123")).expect("hash"),
+            password_hash: hash_password(&secret_string(&op_pw)).expect("hash"),
             roles: vec![Role::Operator],
         })
         .await
@@ -1854,7 +1865,7 @@ async fn websocket_isolates_workspace_scoped_events_across_workspaces() {
     .await;
     assert_eq!(bind_st, StatusCode::OK, "bind operator failed: {bind_body}");
 
-    let op_token = login(&srv.app, "ws.beta.operator", "operator-pass-123").await;
+    let op_token = login(&srv.app, "ws.beta.operator", &op_pw).await;
 
     // Connect the Workspace B operator to GET /api/events/ws scoped to ws_b_id.
     let (mut ws_b_client, _) = connect_async(&srv.ws_url).await.expect("connect ws_b");
