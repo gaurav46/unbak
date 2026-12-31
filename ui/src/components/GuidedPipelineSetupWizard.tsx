@@ -68,6 +68,14 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { StatusIndicator } from './StatusIndicator';
+import {
+  createDeadLetterPolicyDraft,
+  getFirstDeadLetterErrorFieldId,
+  PipelineDeadLetterPolicySection,
+  serializeDeadLetterPolicy,
+  validateDeadLetterPolicyDraft,
+  type DeadLetterPolicyDraft,
+} from './PipelineDeadLetterPolicySection';
 import { useSession } from '../context/SessionContext';
 import { defaultNamespaceModeForSink, type DestinationNamingDraft } from '../lib/destinationNaming';
 import {
@@ -859,6 +867,13 @@ export function GuidedPipelineSetupWizard({
     () => [selectedConnection?.worker_zone, selectedSink?.worker_zone],
     [selectedConnection?.worker_zone, selectedSink?.worker_zone],
   );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
+    createDeadLetterPolicyDraft(null),
+  );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
+  );
   const [namingModeOverride, setNamingModeOverride] = useState<
     DestinationNamingDraft['mode'] | null
   >(null);
@@ -1545,6 +1560,12 @@ export function GuidedPipelineSetupWizard({
       );
       return;
     }
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId('wizard-pipeline', deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
+      setPipelineCreateError(deadLetterValidation.error);
+      return;
+    }
 
     const serializedSchedules = serializeScheduleRows(rowEvaluations);
     const primarySchedule =
@@ -1560,6 +1581,11 @@ export function GuidedPipelineSetupWizard({
         sink_id: selectedPolicy.sink_id,
         target_mode: selectedPolicy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        ...(deadLetterPolicy.mode === 'quarantine_continue'
+          ? {
+              dead_letter_policy: serializeDeadLetterPolicy(deadLetterPolicy, deadLetterValidation),
+            }
+          : {}),
         schedules: serializedSchedules,
         schedule_cron: primarySchedule ? primarySchedule.cron : null,
         schedule_timezone: primarySchedule ? (primarySchedule.timezone ?? null) : null,
@@ -3351,6 +3377,19 @@ export function GuidedPipelineSetupWizard({
               )}
             </div>
 
+            {/* Dead-Letter Quarantine */}
+            <PipelineDeadLetterPolicySection
+              idPrefix="wizard-pipeline"
+              testId="wizard-pipeline-dead-letter-policy"
+              draft={deadLetterPolicy}
+              validation={deadLetterValidation}
+              disabled={createPipeline.isPending}
+              onChange={(patch) => {
+                setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
+                setPipelineCreateError(null);
+              }}
+            />
+
             {/* Destination Naming */}
             <LazyWizardFormFields
               loader={DestinationNamingSection}
@@ -3487,6 +3526,7 @@ export function GuidedPipelineSetupWizard({
                 !isSelectedVersionApproved ||
                 isScheduleInvalid ||
                 !workerZoneValidation.ok ||
+                Boolean(deadLetterValidation.error) ||
                 !namingValidation.isValid
               }
               disabledReason={

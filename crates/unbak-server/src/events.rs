@@ -1562,13 +1562,20 @@ where
         ));
     };
 
-    let auth_user =
-        match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await
-        {
-            Ok(u) => u,
-            Err(ServerError::Unauthorized(msg)) => return Err(InitialAuthError::Unauthorized(msg)),
-            Err(other) => return Err(InitialAuthError::Transient(other.to_string())),
-        };
+    let inactivity_timeout_secs = state
+        .runtime_settings_snapshot()
+        .session_inactivity_timeout_secs;
+    let auth_user = match authenticate_bearer_token(
+        state.store.as_ref(),
+        token.expose_secret().as_str(),
+        inactivity_timeout_secs,
+    )
+    .await
+    {
+        Ok(u) => u,
+        Err(ServerError::Unauthorized(msg)) => return Err(InitialAuthError::Unauthorized(msg)),
+        Err(other) => return Err(InitialAuthError::Transient(other.to_string())),
+    };
 
     let scoped_user = match state
         .store
@@ -1600,7 +1607,17 @@ async fn revalidate_ws_session<S>(
 where
     S: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
-    match authenticate_token_hash(state.store.as_ref(), token_hash).await {
+    let inactivity_timeout_secs = state
+        .runtime_settings_snapshot()
+        .session_inactivity_timeout_secs;
+    match authenticate_token_hash(
+        state.store.as_ref(),
+        token_hash,
+        inactivity_timeout_secs,
+        false,
+    )
+    .await
+    {
         Err(ServerError::Unauthorized(_)) => {
             close_unauthorized(
                 ws_tx,
@@ -1909,9 +1926,13 @@ async fn handle_ws_connection(
                                 token,
                                 workspace_id,
                             }) => {
+                                let inactivity_timeout_secs = state
+                                    .runtime_settings_snapshot()
+                                    .session_inactivity_timeout_secs;
                                 match authenticate_bearer_token(
                                     state.store.as_ref(),
                                     token.expose_secret().as_str(),
+                                    inactivity_timeout_secs,
                                 )
                                 .await
                                 {

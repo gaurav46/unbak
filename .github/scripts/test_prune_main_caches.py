@@ -441,6 +441,94 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertIn("would delete: id=2 key=node-cache-Linux-x64-npm-2", output)
         self.assertNotIn("would delete: id=3", output)
 
+    def test_retains_newest_two_setup_go_caches_per_os_arch_and_respects_guards(self) -> None:
+        raw = [
+            # Linux-x64 bucket: obsolete Go version + rotated go.sum hashes -> keep newest 2 (3, 4), delete 1, 2
+            _make_cache(1, "setup-go-Linux-x64-go-1.25.0-aaaa1111", "2026-12-22T10:00:00Z"),
+            _make_cache(2, "setup-go-Linux-x64-go-1.26.12-bbbb2222", "2026-12-23T10:00:00Z"),
+            _make_cache(3, "setup-go-Linux-x64-go-1.26.12-cccc3333", "2026-12-24T10:00:00Z"),
+            _make_cache(4, "setup-go-Linux-x64-go-1.26.12-dddd4444", "2026-12-25T10:00:00Z"),
+            # macOS-arm64 bucket: separate OS/arch prefix -> keep newest 2 (6, 7), delete 5
+            _make_cache(5, "setup-go-macOS-arm64-go-1.25.0-1111aaaa", "2026-12-22T10:00:00Z"),
+            _make_cache(6, "setup-go-macOS-arm64-go-1.26.12-2222bbbb", "2026-12-23T10:00:00Z"),
+            _make_cache(7, "setup-go-macOS-arm64-go-1.26.12-3333cccc", "2026-12-24T10:00:00Z"),
+            # Linux-arm64 bucket: only 1 entry -> keep (8)
+            _make_cache(8, "setup-go-Linux-arm64-go-1.26.12-4444dddd", "2026-12-21T10:00:00Z"),
+            # Fallback bucket (lacks OS/arch segments) -> keep newest 2 (10, 11), delete 9
+            _make_cache(9, "setup-go-1.25.0", "2026-12-20T10:00:00Z"),
+            _make_cache(10, "setup-go-go-1.26.11-eeee", "2026-12-21T10:00:00Z"),
+            _make_cache(11, "setup-go-go-1.26.12-ffff", "2026-12-22T10:00:00Z"),
+            # Protected tokens in setup-go-* keys are always kept
+            _make_cache(12, "setup-go-Linux-x64-nightly-go-1.25.0-old", "2026-12-19T10:00:00Z"),
+            _make_cache(13, "setup-go-Linux-x64-playwright-go-1.25.0-old", "2026-12-19T10:00:00Z"),
+            _make_cache(14, "setup-go-Linux-x64-unbak-testdata-p0-old", "2026-12-19T10:00:00Z"),
+            # Open PR ref stays untouched when PR is not in closed_pr_numbers
+            _make_cache(
+                15,
+                "setup-go-Linux-x64-go-1.25.0-pr-open",
+                "2026-12-19T10:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
+            # Other branch ref stays untouched
+            _make_cache(
+                16,
+                "setup-go-Linux-x64-go-1.25.0-feature",
+                "2026-12-19T10:00:00Z",
+                ref="refs/heads/feature-go",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual(
+            {e.id for e in plan.keep},
+            {3, 4, 6, 7, 8, 10, 11, 12, 13, 14, 15, 16},
+        )
+        self.assertEqual({e.id for e in plan.delete}, {1, 2, 5, 9})
+
+    def test_go_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(1, "setup-go-Linux-x64-go-1.25.0-1111", "2026-12-23T10:00:00Z"),
+            _make_cache(2, "setup-go-Linux-x64-go-1.26.12-2222", "2026-12-24T10:00:00Z"),
+            _make_cache(3, "setup-go-Linux-x64-go-1.26.12-3333", "2026-12-25T10:00:00Z"),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "go_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, go_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            return 204
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--go-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("go_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--go-keep", "1"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn("would delete: id=1 key=setup-go-Linux-x64-go-1.25.0-1111", output)
+        self.assertIn("would delete: id=2 key=setup-go-Linux-x64-go-1.26.12-2222", output)
+        self.assertNotIn("would delete: id=3", output)
+
     def test_prunes_closed_pr_caches_regardless_of_key_while_keeping_open_prs_and_other_refs(self) -> None:
         raw = [
             # Closed PR #1204: all entries deleted regardless of key or protected tokens

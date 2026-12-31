@@ -34,9 +34,13 @@ const BANNER_TONE_CLASSES = {
 
 export interface RunRejectedRecordsPanelProps {
   run: Run;
+  onConfigureDeadLetterPolicy?: () => void;
 }
 
-export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
+export function RunRejectedRecordsPanel({
+  run,
+  onConfigureDeadLetterPolicy,
+}: RunRejectedRecordsPanelProps) {
   const [copyFeedback, setCopyFeedback] = useState<{
     tone: 'success' | 'error';
     message: string;
@@ -61,15 +65,26 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
   }, [run.rejection_reasons]);
 
   if (totalRejected === 0 && rows.length === 0) {
+    const isQuarantineEnabled = policyMode === 'quarantine_continue';
     return (
       <EmptyState
         compact
         icon={<TriangleExclamationPoint className="h-4 w-4" />}
+        iconTone={isQuarantineEnabled ? 'primary' : 'warning'}
         title="No rejected records"
         description={
-          policyMode === 'quarantine_continue'
+          isQuarantineEnabled
             ? 'All rows in this run passed validation and transform checks with zero quarantined records.'
-            : 'Dead-letter quarantine is disabled (fail_partition mode). No rejected records were captured for this run.'
+            : 'Dead-letter quarantine is off for this run. Rows that fail validation stop the partition instead of being quarantined.'
+        }
+        action={
+          !isQuarantineEnabled && onConfigureDeadLetterPolicy
+            ? {
+                label: 'Configure dead-letter policy',
+                onClick: onConfigureDeadLetterPolicy,
+                variant: 'outlined',
+              }
+            : undefined
         }
       />
     );
