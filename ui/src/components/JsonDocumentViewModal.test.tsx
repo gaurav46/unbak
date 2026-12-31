@@ -758,34 +758,85 @@ describe('JsonDocumentViewModal', () => {
     });
 
     // Cancel shows inline confirmation bar instead of closing
-    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    const cancelBtn = within(dialog).getByRole('button', { name: 'Cancel' });
+    act(() => {
+      cancelBtn.focus();
+    });
+    fireEvent.click(cancelBtn);
     expect(onClose).not.toHaveBeenCalled();
     expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('doc-view-keep-editing')).toHaveFocus();
 
-    // Keep editing dismisses the confirmation bar and keeps the modal open
+    // Keep editing dismisses the confirmation bar and restores focus instead of dropping to body
     fireEvent.click(within(dialog).getByTestId('doc-view-keep-editing'));
     expect(within(dialog).queryByTestId('doc-view-discard-confirm')).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
+    expect(cancelBtn).toHaveFocus();
 
-    // Escape also shows the confirmation bar
+    // Escape from a focused inspector control restores focus back to that control on Keep editing
+    const transformSelect = within(dialog).getByTestId('inspector-transform-select');
+    act(() => {
+      transformSelect.focus();
+    });
     fireEvent.keyDown(document, { key: 'Escape' });
     expect(onClose).not.toHaveBeenCalled();
     expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('doc-view-keep-editing')).toHaveFocus();
 
     fireEvent.click(within(dialog).getByTestId('doc-view-keep-editing'));
+    expect(within(dialog).queryByTestId('doc-view-discard-confirm')).not.toBeInTheDocument();
+    expect(transformSelect).toHaveFocus();
 
-    // Backdrop click also shows the confirmation bar
+    // Backdrop click also shows the confirmation bar, and Keep editing falls back to Cancel if body was focused
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
     const backdrop = dialog.parentElement!;
     fireEvent.mouseDown(backdrop);
     expect(onClose).not.toHaveBeenCalled();
     expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByTestId('doc-view-keep-editing'));
+    expect(cancelBtn).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
 
     // Discard changes closes the modal
+    fireEvent.mouseDown(backdrop);
     fireEvent.click(within(dialog).getByTestId('doc-view-discard-changes'));
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('seeds $ when all discovered paths are used and blocks duplicate trimmed JSONPaths', () => {
+  it('preserves inherited key_name when overriding an inherited field via the Leaf transform select', () => {
+    const { onApplyRules } = renderModal({
+      pathRules: [
+        {
+          path: '$..ssn',
+          action: 'tokenize',
+          key_name: 'hipaa-key',
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.ssn'));
+    expect(within(dialog).getByTestId('inspector-inherited-banner')).toBeInTheDocument();
+
+    fireEvent.change(within(dialog).getByTestId('inspector-transform-select'), {
+      target: { value: 'fake' },
+    });
+
+    expect(within(dialog).queryByTestId('inspector-inherited-banner')).not.toBeInTheDocument();
+    fireEvent.click(within(dialog).getByTestId('doc-view-apply-button'));
+    expect(onApplyRules).toHaveBeenCalledTimes(1);
+    const applied = onApplyRules.mock.calls[0]![0] as PathRuleParam[];
+    expect(applied).toHaveLength(2);
+    expect(applied[1]).toMatchObject({
+      path: '$.patient.ssn',
+      action: 'fake',
+      key_name: 'hipaa-key',
+    });
+  });
+
+  it('seeds $ when all discovered paths are used, avoids duplicate $ on repeated clicks, and blocks duplicate trimmed JSONPaths', () => {
     const { onApplyRules } = renderModal({
       pathRules: [
         { path: '$.patient.ssn', action: 'redact' },
@@ -795,16 +846,26 @@ describe('JsonDocumentViewModal', () => {
     });
     const dialog = screen.getByRole('dialog');
 
-    // All discovered leaf paths are already used; Manual path seeds '$' instead of duplicating $.patient.name
+    // All discovered leaf paths are already used; first Manual path seeds '$'
     fireEvent.click(within(dialog).getByTestId('doc-view-add-manual-rule'));
     const pathInput = within(dialog).getByLabelText('JSONPath');
     expect(pathInput).toHaveValue('$');
     expect(pathInput).not.toHaveAttribute('aria-invalid');
 
+    // Clicking Manual path again avoids seeding a duplicate '$'
+    fireEvent.click(within(dialog).getByTestId('doc-view-add-manual-rule'));
+    expect(within(dialog).getByLabelText('JSONPath')).toHaveValue('$.field_1');
+    expect(within(dialog).getByLabelText('JSONPath')).not.toHaveAttribute('aria-invalid');
+
+    fireEvent.click(within(dialog).getByTestId('doc-view-add-manual-rule'));
+    expect(within(dialog).getByLabelText('JSONPath')).toHaveValue('$.field_2');
+    expect(within(dialog).getByLabelText('JSONPath')).not.toHaveAttribute('aria-invalid');
+
     // Typing a duplicate trimmed path triggers an inline error and disables Apply
-    fireEvent.change(pathInput, { target: { value: '  $.patient.ssn  ' } });
-    expect(pathInput).toHaveAttribute('aria-invalid', 'true');
-    const describedBy = pathInput.getAttribute('aria-describedby');
+    const activePathInput = within(dialog).getByLabelText('JSONPath');
+    fireEvent.change(activePathInput, { target: { value: '  $.patient.ssn  ' } });
+    expect(activePathInput).toHaveAttribute('aria-invalid', 'true');
+    const describedBy = activePathInput.getAttribute('aria-describedby');
     expect(describedBy).toBeTruthy();
     expect(document.getElementById(describedBy!)).toHaveTextContent(
       /Duplicate JSONPath "\$\.patient\.ssn"/i,
@@ -820,8 +881,8 @@ describe('JsonDocumentViewModal', () => {
     expect(onApplyRules).not.toHaveBeenCalled();
 
     // Renaming to a unique path re-enables Apply
-    fireEvent.change(pathInput, { target: { value: '$.patient.mrn' } });
-    expect(pathInput).not.toHaveAttribute('aria-invalid');
+    fireEvent.change(activePathInput, { target: { value: '$.patient.mrn' } });
+    expect(activePathInput).not.toHaveAttribute('aria-invalid');
     expect(applyBtn).not.toHaveAttribute('aria-disabled');
     fireEvent.click(applyBtn);
     expect(onApplyRules).toHaveBeenCalledTimes(1);

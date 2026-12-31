@@ -387,7 +387,9 @@ export function JsonDocumentViewModal({
   const blockedWarningId = useId();
   const hybridTabRef = useRef<HTMLButtonElement | null>(null);
   const singleTabRef = useRef<HTMLButtonElement | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const keepEditingBtnRef = useRef<HTMLButtonElement | null>(null);
+  const discardConfirmReturnFocusRef = useRef<HTMLElement | null>(null);
   const searchAnnounceTimerRef = useRef<number | null>(null);
   const latestMatchingLeafCountRef = useRef<number>(0);
 
@@ -716,12 +718,42 @@ export function JsonDocumentViewModal({
 
   const handleRequestClose = () => {
     if (editable && hasUnsavedChanges) {
+      if (!isDiscardConfirmVisible) {
+        const active = document.activeElement;
+        discardConfirmReturnFocusRef.current =
+          active instanceof HTMLElement &&
+          active !== document.body &&
+          active !== keepEditingBtnRef.current
+            ? active
+            : null;
+      }
       setShowDiscardConfirm(true);
       announceStatus('Unsaved masking rule changes. Choose Discard changes or Keep editing.');
       return;
     }
+    discardConfirmReturnFocusRef.current = null;
     setShowDiscardConfirm(false);
     onClose();
+  };
+
+  const handleKeepEditing = () => {
+    const returnTarget = discardConfirmReturnFocusRef.current;
+    discardConfirmReturnFocusRef.current = null;
+    setShowDiscardConfirm(false);
+    if (
+      returnTarget &&
+      returnTarget.isConnected &&
+      returnTarget !== document.body &&
+      returnTarget !== keepEditingBtnRef.current
+    ) {
+      returnTarget.focus();
+    }
+    if (
+      document.activeElement === document.body ||
+      document.activeElement === keepEditingBtnRef.current
+    ) {
+      cancelBtnRef.current?.focus();
+    }
   };
 
   const handleEditWildcardRule = () => {
@@ -730,18 +762,23 @@ export function JsonDocumentViewModal({
     setSelectedPath(inheritedMatch.rule.path);
   };
 
+  const buildInheritedOverrideRule = (
+    path: string,
+    inheritedRule: PathRuleParam,
+  ): PathRuleParam => ({
+    path,
+    action: inheritedRule.action,
+    key_name: inheritedRule.key_name,
+    transform_params: inheritedRule.transform_params
+      ? structuredClone(inheritedRule.transform_params)
+      : undefined,
+  });
+
   const handleCreateFieldOverride = () => {
     if (!editable || !inspectedPath || !inheritedMatch || draftRules.length >= MAX_PATH_RULES) {
       return;
     }
-    const overrideRule: PathRuleParam = {
-      path: inspectedPath,
-      action: inheritedMatch.rule.action,
-      key_name: inheritedMatch.rule.key_name,
-      transform_params: inheritedMatch.rule.transform_params
-        ? structuredClone(inheritedMatch.rule.transform_params)
-        : undefined,
-    };
+    const overrideRule = buildInheritedOverrideRule(inspectedPath, inheritedMatch.rule);
     setDraftRules((prev) => [...prev, overrideRule]);
     setSelectedManualRuleIndex(null);
     setSelectedPath(inspectedPath);
@@ -796,11 +833,10 @@ export function JsonDocumentViewModal({
       );
     } else {
       if (draftRules.length >= MAX_PATH_RULES) return;
-      const seeded = patchLeafSubRule(
-        defaultPathRuleForAction('json_mask', inspectedPath, columnContext, jsonSchema),
-        { action: nextAction },
-        columnContext,
-      );
+      const baseRule = inheritedMatch
+        ? buildInheritedOverrideRule(inspectedPath, inheritedMatch.rule)
+        : defaultPathRuleForAction('json_mask', inspectedPath, columnContext, jsonSchema);
+      const seeded = patchLeafSubRule(baseRule, { action: nextAction }, columnContext);
       setDraftRules((prev) => [...prev, seeded]);
     }
   };
@@ -827,7 +863,18 @@ export function JsonDocumentViewModal({
     if (!editable || draftRules.length >= MAX_PATH_RULES) return;
     const existingSet = new Set(draftRules.map((r) => r.path.trim()));
     const candidate = pickPriorityDiscoveredJsonPath(jsonSchema, existingSet);
-    const seededPath = candidate && !existingSet.has(candidate) ? candidate : '$';
+    let seededPath: string;
+    if (candidate && !existingSet.has(candidate)) {
+      seededPath = candidate;
+    } else if (!existingSet.has('$')) {
+      seededPath = '$';
+    } else {
+      let suffix = 1;
+      while (existingSet.has(`$.field_${suffix}`)) {
+        suffix += 1;
+      }
+      seededPath = `$.field_${suffix}`;
+    }
     const nextRule = defaultPathRuleForAction('json_mask', seededPath, columnContext, jsonSchema);
     const nextIndex = draftRules.length;
     setDraftRules((prev) => [...prev, nextRule]);
@@ -1117,7 +1164,7 @@ export function JsonDocumentViewModal({
             />
           </div>
           <div className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
-          <OutlinedButton type="button" size="sm" onClick={handleRequestClose}>
+          <OutlinedButton ref={cancelBtnRef} type="button" size="sm" onClick={handleRequestClose}>
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -1160,7 +1207,7 @@ export function JsonDocumentViewModal({
               type="button"
               size="sm"
               data-testid="doc-view-keep-editing"
-              onClick={() => setShowDiscardConfirm(false)}
+              onClick={handleKeepEditing}
             >
               Keep editing
             </OutlinedButton>
@@ -1170,6 +1217,7 @@ export function JsonDocumentViewModal({
               data-testid="doc-view-discard-changes"
               tone="danger"
               onClick={() => {
+                discardConfirmReturnFocusRef.current = null;
                 setShowDiscardConfirm(false);
                 onClose();
               }}
