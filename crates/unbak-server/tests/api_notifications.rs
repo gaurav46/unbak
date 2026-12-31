@@ -1144,10 +1144,10 @@ async fn notification_channel_and_delivery_realtime_events_are_published_and_rba
     );
 
     // RBAC check: operator/admin with notifications:manage can receive; viewer cannot.
-    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok)
+    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok, 0)
         .await
         .expect("auth op");
-    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok)
+    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok, 0)
         .await
         .expect("auth viewer");
     assert!(can_receive_event(&op_user, &created_ev.event));

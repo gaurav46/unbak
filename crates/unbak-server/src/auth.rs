@@ -103,6 +103,8 @@ pub struct AuthenticatedToken {
     pub explicit_scopes: Option<Vec<Permission>>,
     /// Expiration timestamp of the authenticating bearer token.
     pub expires_at: Timestamp,
+    /// Most recent observed activity timestamp (`last_seen_at`) recorded for the token/session.
+    pub last_activity_at: Timestamp,
 }
 
 /// Authenticated caller extracted from `Authorization: Bearer <token>`.
@@ -271,9 +273,24 @@ impl AuthUser {
 pub async fn authenticate_token_hash(
     store: &dyn crate::store::MetadataStore,
     token_hash: &[u8; 32],
+    inactivity_timeout_secs: u64,
+    touch_activity: bool,
 ) -> Result<AuthUser> {
-    let token = store.authenticate_token(token_hash).await?;
+    let token = store
+        .authenticate_token(token_hash, inactivity_timeout_secs, touch_activity)
+        .await?;
     if !token.profile.active {
+        return Err(ServerError::Unauthorized(
+            "invalid or expired bearer token".to_owned(),
+        ));
+    }
+    let is_interactive_session =
+        token.personal_token_id.is_none() && token.oauth_application_id.is_none();
+    if is_interactive_session
+        && inactivity_timeout_secs > 0
+        && let Ok(timeout_i64) = i64::try_from(inactivity_timeout_secs)
+        && token.last_activity_at + jiff::SignedDuration::from_secs(timeout_i64) <= Timestamp::now()
+    {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
         ));
@@ -295,6 +312,7 @@ pub async fn authenticate_token_hash(
 pub async fn authenticate_bearer_token(
     store: &dyn crate::store::MetadataStore,
     raw_token: &str,
+    inactivity_timeout_secs: u64,
 ) -> Result<AuthUser> {
     if raw_token.is_empty() {
         return Err(ServerError::Unauthorized("empty bearer token".to_owned()));
@@ -302,7 +320,8 @@ pub async fn authenticate_bearer_token(
 
     let token = secret_string(raw_token);
     let token_hash = hash_bearer_token(&token);
-    let auth_user = authenticate_token_hash(store, &token_hash).await?;
+    let auth_user =
+        authenticate_token_hash(store, &token_hash, inactivity_timeout_secs, true).await?;
     let verified_uid = store.verify_pqc_token(&token).await?;
     if verified_uid != auth_user.id() {
         return Err(ServerError::Unauthorized(
@@ -328,7 +347,10 @@ impl FromRequestParts<AppState> for AuthUser {
             ServerError::Unauthorized("Authorization header must use Bearer scheme".to_owned())
         })?;
 
-        authenticate_bearer_token(state.store.as_ref(), raw_token).await
+        let inactivity_timeout_secs = state
+            .runtime_settings_snapshot()
+            .session_inactivity_timeout_secs;
+        authenticate_bearer_token(state.store.as_ref(), raw_token, inactivity_timeout_secs).await
     }
 }
 
@@ -985,7 +1007,7 @@ mod tests {
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(&forged_claims).expect("claims json"));
         let forged_sig = URL_SAFE_NO_PAD.encode(vec![0u8; 3309]);
         let forged_pqt = format!("{PQC_TOKEN_PREFIX}{forged_payload}.{forged_sig}");
-        let err = authenticate_bearer_token(&store, &forged_pqt)
+        let err = authenticate_bearer_token(&store, &forged_pqt, 0)
             .await
             .expect_err("forged pqt must fail");
         assert!(
@@ -1004,7 +1026,7 @@ mod tests {
             )
             .await
             .expect("mint viewer pqt");
-        let authed = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+        let authed = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str(), 0)
             .await
             .expect("valid pqt must authenticate");
         assert_eq!(authed.id(), viewer.id);
@@ -1014,7 +1036,7 @@ mod tests {
         let mut tampered = viewer_pqt.expose_secret().as_str().to_owned();
         let last = tampered.pop().expect("non-empty");
         tampered.push(if last == 'A' { 'B' } else { 'A' });
-        let err = authenticate_bearer_token(&store, &tampered)
+        let err = authenticate_bearer_token(&store, &tampered, 0)
             .await
             .expect_err("tampered pqt must fail");
         assert!(
@@ -1028,7 +1050,7 @@ mod tests {
             .store_token(viewer.id, tampered_hash, future)
             .await
             .expect("store tampered hash");
-        let err = authenticate_bearer_token(&store, &tampered)
+        let err = authenticate_bearer_token(&store, &tampered, 0)
             .await
             .expect_err("hash-registered tampered pqt must still fail PQC verify");
         assert!(
@@ -1052,7 +1074,7 @@ mod tests {
             .store_token(viewer.id, admin_hash, future)
             .await
             .expect("overwrite token owner");
-        let err = authenticate_bearer_token(&store, admin_pqt.expose_secret().as_str())
+        let err = authenticate_bearer_token(&store, admin_pqt.expose_secret().as_str(), 0)
             .await
             .expect_err("uid mismatch must fail");
         assert!(
@@ -1070,7 +1092,7 @@ mod tests {
             )
             .await
             .expect("mint expired");
-        let err = authenticate_bearer_token(&store, expired_pqt.expose_secret().as_str())
+        let err = authenticate_bearer_token(&store, expired_pqt.expose_secret().as_str(), 0)
             .await
             .expect_err("expired pqt must fail");
         assert!(
@@ -1083,7 +1105,7 @@ mod tests {
             .revoke_user_sessions(&admin_actor, viewer.id)
             .await
             .expect("revoke viewer");
-        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str(), 0)
             .await
             .expect_err("revoked pqt must fail");
         assert!(
@@ -1111,7 +1133,7 @@ mod tests {
             .store_token(viewer.id, viewer_hash, future)
             .await
             .expect("store token for inactive user");
-        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str())
+        let err = authenticate_bearer_token(&store, viewer_pqt.expose_secret().as_str(), 0)
             .await
             .expect_err("inactive user pqt must fail");
         assert!(
@@ -1126,7 +1148,7 @@ mod tests {
             .store_token(admin.id, non_pqc_hash, future)
             .await
             .expect("store non-pqc hash");
-        let err = authenticate_bearer_token(&store, &non_pqc_tok)
+        let err = authenticate_bearer_token(&store, &non_pqc_tok, 0)
             .await
             .expect_err("non-pqc token must be rejected even when hash is present");
         assert!(
@@ -1176,7 +1198,7 @@ mod tests {
         let token_hash = hash_bearer_token(&token);
 
         // Valid active token authenticates in O(1) without calling verify_pqc_token.
-        let authed = authenticate_token_hash(&store, &token_hash)
+        let authed = authenticate_token_hash(&store, &token_hash, 0, false)
             .await
             .expect("valid hash must authenticate");
         assert_eq!(authed.id(), viewer.id);
@@ -1185,7 +1207,7 @@ mod tests {
 
         // Unknown hash fails without calling verify_pqc_token.
         assert!(matches!(
-            authenticate_token_hash(&store, &[0xAB; 32]).await,
+            authenticate_token_hash(&store, &[0xAB; 32], 0, false).await,
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
@@ -1202,7 +1224,7 @@ mod tests {
             .expect("mint expired");
         let expired_hash = hash_bearer_token(&expired);
         assert!(matches!(
-            authenticate_token_hash(&store, &expired_hash).await,
+            authenticate_token_hash(&store, &expired_hash, 0, false).await,
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
@@ -1213,7 +1235,7 @@ mod tests {
             .await
             .expect("revoke");
         assert!(matches!(
-            authenticate_token_hash(&store, &token_hash).await,
+            authenticate_token_hash(&store, &token_hash, 0, false).await,
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
@@ -1238,10 +1260,149 @@ mod tests {
             .await
             .expect("store inactive hash");
         assert!(matches!(
-            authenticate_token_hash(&store, &token_hash).await,
+            authenticate_token_hash(&store, &token_hash, 0, false).await,
             Err(ServerError::Unauthorized(_))
         ));
         assert_eq!(store.pqc_verify_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn interactive_session_enforces_sliding_idle_timeout_and_throttled_refresh() {
+        use crate::models::{CreateApiTokenRequest, CreateOAuthApplicationRequest, Role};
+        use crate::store::{MetadataStore as _, NewUser, SessionClientMetadata};
+        use crate::store_memory::InMemoryStore;
+        use jiff::SignedDuration;
+
+        let store = InMemoryStore::new();
+        let admin = store
+            .create_user(NewUser {
+                username: "idle.admin".to_owned(),
+                display_name: "Idle Admin".to_owned(),
+                password_hash: hash_password(&secret_string("admin-pass-123")).expect("hash"),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let admin_actor = AuthUser::interactive(admin.clone());
+        let future = Timestamp::now() + SignedDuration::from_hours(12);
+
+        // 1. Mint interactive session token.
+        let session_tok = store
+            .mint_pqc_session_token_with_metadata(
+                admin.id,
+                "idle-session",
+                future,
+                SessionClientMetadata::default(),
+            )
+            .await
+            .expect("mint interactive session");
+        let session_hash = hash_bearer_token(&session_tok);
+
+        // With inactivity timeout = 120s, effective throttle = min(300, 120 / 4).max(1) = 30s.
+        // Backdate last_seen_at by 45s (past throttle, within timeout).
+        let backdated_45s = Timestamp::now() - SignedDuration::from_secs(45);
+        assert!(
+            store
+                .set_token_last_seen_at_for_test(&session_hash, backdated_45s)
+                .expect("backdate 45s")
+        );
+
+        // Passive revalidation (touch_activity = false) succeeds but must NOT extend last_seen_at.
+        let passive = store
+            .authenticate_token(&session_hash, 120, false)
+            .await
+            .expect("passive auth within idle window");
+        assert_eq!(passive.last_activity_at, backdated_45s);
+
+        // Active request (touch_activity = true) refreshes last_activity_at past backdated_45s.
+        let active = store
+            .authenticate_token(&session_hash, 120, true)
+            .await
+            .expect("active auth refreshes activity");
+        assert!(
+            active.last_activity_at > backdated_45s,
+            "expected active auth to refresh last_activity_at"
+        );
+
+        // Backdate beyond the 120s inactivity timeout -> rejected with Unauthorized.
+        let expired_idle = Timestamp::now() - SignedDuration::from_secs(125);
+        assert!(
+            store
+                .set_token_last_seen_at_for_test(&session_hash, expired_idle)
+                .expect("backdate 125s")
+        );
+        assert!(matches!(
+            authenticate_token_hash(&store, &session_hash, 120, true).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            authenticate_token_hash(&store, &session_hash, 120, false).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        // When inactivity timeout is disabled (0), the same session remains valid.
+        assert!(
+            authenticate_token_hash(&store, &session_hash, 0, false)
+                .await
+                .is_ok()
+        );
+
+        // 2. Personal API tokens are exempt from idle logoff.
+        let pat = store
+            .create_personal_api_token(
+                &admin_actor,
+                CreateApiTokenRequest {
+                    name: "ci-pat".to_owned(),
+                    expires_in_days: 7,
+                    scopes: Some(vec![Permission::CatalogRead]),
+                },
+            )
+            .await
+            .expect("create pat");
+        let pat_hash = hash_bearer_token(&secret_string(&pat.access_token));
+        assert!(
+            store
+                .set_token_last_seen_at_for_test(&pat_hash, expired_idle)
+                .expect("backdate pat")
+        );
+        let pat_auth = authenticate_token_hash(&store, &pat_hash, 60, true)
+            .await
+            .expect("personal API token must be exempt from idle timeout");
+        assert_eq!(pat_auth.personal_token_id, Some(pat.token.id));
+
+        // 3. OAuth2 application tokens are exempt from idle logoff.
+        let created_app = store
+            .create_oauth_application(
+                &admin_actor,
+                CreateOAuthApplicationRequest {
+                    name: "ci-oauth".to_owned(),
+                    description: None,
+                    scopes: vec![Permission::CatalogRead],
+                    token_ttl_minutes: Some(60),
+                },
+            )
+            .await
+            .expect("create oauth app");
+        let oauth_tok = store
+            .exchange_oauth_client_credentials(
+                &created_app.application.client_id,
+                secret_string(&created_app.client_secret),
+                None,
+            )
+            .await
+            .expect("issue oauth token");
+        let oauth_hash = hash_bearer_token(&secret_string(&oauth_tok.access_token));
+        assert!(
+            store
+                .set_token_last_seen_at_for_test(&oauth_hash, expired_idle)
+                .expect("backdate oauth")
+        );
+        let oauth_auth = authenticate_token_hash(&store, &oauth_hash, 60, true)
+            .await
+            .expect("OAuth2 app token must be exempt from idle timeout");
+        assert_eq!(
+            oauth_auth.oauth_application_id,
+            Some(created_app.application.id)
+        );
     }
 
     #[test]
