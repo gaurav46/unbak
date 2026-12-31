@@ -86,6 +86,7 @@ import {
   formatLineageJson,
   triggerBlobDownload,
 } from '../../lib/export';
+import { formatRejectionReason } from '../../lib/deadLetter';
 import { formatBytes, formatNumber, formatShortHash, formatTimestamp } from '../../lib/format';
 import { formatDestinationKind, formatReadMode } from '../../lib/presentation';
 import {
@@ -3582,14 +3583,24 @@ export function RunDetail({
                         {Object.keys(report.rejection_reasons ?? {}).length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {Object.entries(report.rejection_reasons ?? {}).map(
-                              ([reason, count]) => (
-                                <span
-                                  key={reason}
-                                  className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
-                                >
-                                  {reason}: <strong>{formatNumber(count)}</strong>
-                                </span>
-                              ),
+                              ([reason, count]) => {
+                                const formattedReason = formatRejectionReason(reason);
+                                return (
+                                  <span
+                                    key={reason}
+                                    className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
+                                  >
+                                    {formattedReason !== reason ? (
+                                      <abbr title={reason} className="no-underline">
+                                        {formattedReason}
+                                      </abbr>
+                                    ) : (
+                                      formattedReason
+                                    )}
+                                    : <strong>{formatNumber(count)}</strong>
+                                  </span>
+                                );
+                              },
                             )}
                           </div>
                         )}
