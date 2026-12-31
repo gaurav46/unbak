@@ -3,6 +3,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { WorkerStatus } from '../api/types';
+import { validateWorkerZone } from '../lib/workerZone';
 import { PipelineZoneMismatchWarning, WorkerZoneSelector } from './WorkerZoneSelector';
 
 function mkWorker(overrides: Partial<WorkerStatus> & { worker_id: string }): WorkerStatus {
@@ -145,9 +146,122 @@ describe('WorkerZoneSelector', () => {
     expect(customInput).toHaveAttribute('aria-invalid', 'true');
     expect(screen.getByText('Parent validation error')).toBeInTheDocument();
   });
+
+  it('propagates raw invalid drafts to parent forms, excludes invalid drafts from dropdown options, hides zero-online warning, and blocks parent submission', async () => {
+    const user = userEvent.setup();
+    const submitted: Array<string | null> = [];
+
+    function ControlledParentForm() {
+      const [zone, setZone] = useState<string | null>(null);
+      const validation = validateWorkerZone(zone ?? '');
+      return (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!validation.ok) {
+              document.getElementById('parent-zone-custom')?.focus();
+              return;
+            }
+            submitted.push(validation.value);
+          }}
+        >
+          <WorkerZoneSelector
+            id="parent-zone"
+            value={zone}
+            onChange={setZone}
+            error={!validation.ok ? validation.error : null}
+            workers={workers}
+            workersLoaded
+          />
+          <button type="submit">Submit</button>
+        </form>
+      );
+    }
+
+    render(<ControlledParentForm />);
+
+    const select = screen.getByTestId('worker-zone-select');
+    await user.selectOptions(select, '__custom__');
+    const customInput = screen.getByTestId('worker-zone-custom-input');
+
+    // Typing an invalid draft propagates it to parent state, keeps it out of dropdown options,
+    // hides the zero-online warning, and blocks parent form submission.
+    await user.type(customInput, 'us-east-');
+    expect(customInput).toHaveValue('us-east-');
+    expect(customInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByTestId('worker-zone-zero-online-warning')).not.toBeInTheDocument();
+    const optionValues = Array.from(select.querySelectorAll('option')).map((opt) => opt.value);
+    expect(optionValues).not.toContain('us-east-');
+
+    await user.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(submitted).toEqual([]);
+    expect(customInput).toHaveFocus();
+
+    // Switching back to Default clears the invalid draft and submits null.
+    await user.selectOptions(select, '');
+    expect(screen.queryByTestId('worker-zone-custom-input')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(submitted).toEqual([null]);
+
+    // Entering an invalid draft then fixing to AP-South-1 submits normalized ap-south-1.
+    await user.selectOptions(select, '__custom__');
+    const reopenedCustom = screen.getByTestId('worker-zone-custom-input');
+    await user.type(reopenedCustom, '-bad_zone');
+    await user.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(submitted).toEqual([null]);
+    expect(reopenedCustom).toHaveFocus();
+
+    await user.clear(reopenedCustom);
+    await user.type(reopenedCustom, 'AP-South-1');
+    expect(reopenedCustom).not.toHaveAttribute('aria-invalid');
+    expect(screen.getByTestId('worker-zone-zero-online-warning')).toHaveTextContent(
+      /no online workers are currently serving zone ap-south-1/i,
+    );
+    await user.click(screen.getByRole('button', { name: 'Submit' }));
+    expect(submitted).toEqual([null, 'ap-south-1']);
+  });
 });
 
 describe('PipelineZoneMismatchWarning', () => {
+  it('ignores invalid raw pipelineZone drafts and resumes mismatch evaluation once valid', () => {
+    const { rerender } = render(
+      <PipelineZoneMismatchWarning
+        pipelineZone="-bad_zone"
+        sourceConnectionName="prod-pg"
+        sourceConnectionZone="us-east-vpc"
+        targetSinkName="analytics-ch"
+        targetSinkZone="us-east-vpc"
+      />,
+    );
+
+    expect(screen.queryByTestId('pipeline-worker-zone-mismatch-warning')).not.toBeInTheDocument();
+
+    rerender(
+      <PipelineZoneMismatchWarning
+        pipelineZone="us-east-"
+        sourceConnectionName="prod-pg"
+        sourceConnectionZone="us-east-vpc"
+        targetSinkName="analytics-ch"
+        targetSinkZone="us-east-vpc"
+      />,
+    );
+
+    expect(screen.queryByTestId('pipeline-worker-zone-mismatch-warning')).not.toBeInTheDocument();
+
+    rerender(
+      <PipelineZoneMismatchWarning
+        pipelineZone="AP-South-1"
+        sourceConnectionName="prod-pg"
+        sourceConnectionZone="us-east-vpc"
+        targetSinkName="analytics-ch"
+        targetSinkZone="us-east-vpc"
+      />,
+    );
+
+    expect(screen.getByTestId('pipeline-worker-zone-mismatch-warning')).toHaveTextContent(
+      /selected pipeline zone ap-south-1 differs from source connection prod-pg \(us-east-vpc\) and target sink analytics-ch \(us-east-vpc\)/i,
+    );
+  });
   it('keeps a persistent empty sr-only role="status" container when zones match and injects text into the same node on mismatch', () => {
     const { rerender } = render(
       <PipelineZoneMismatchWarning

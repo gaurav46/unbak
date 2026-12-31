@@ -117,13 +117,13 @@ import {
   type SinkFieldErrors,
   type SinkFormState,
 } from '../lib/connectorFormState';
-import { normalizeWorkerZoneOrNull, validateWorkerZone } from '../lib/workerZone';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { normalizeWorkerZoneOrNull, validateWorkerZone } from '../lib/workerZone';
 import { AsyncSection } from './AsyncSection';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -143,10 +143,10 @@ import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
 import { QueryErrorBanner } from './QueryErrorBanner';
-import { PipelineZoneMismatchWarning, WorkerZoneSelector } from './WorkerZoneSelector';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
+import { PipelineZoneMismatchWarning, WorkerZoneSelector } from './WorkerZoneSelector';
 
 const ConnectionStructuredFields = lazyWithRetry(
   () =>
@@ -1188,7 +1188,7 @@ export function GuidedPipelineSetupWizard({
         config: built.config,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
-        worker_zone: built.worker_zone,
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (res) => setSourceTestResult(res),
@@ -1221,7 +1221,7 @@ export function GuidedPipelineSetupWizard({
         config: built.config,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
-        worker_zone: built.worker_zone,
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (created) => {
@@ -1266,7 +1266,7 @@ export function GuidedPipelineSetupWizard({
         object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
-        worker_zone: built.worker_zone,
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (res) => setSinkTestResult(res),
@@ -1300,7 +1300,7 @@ export function GuidedPipelineSetupWizard({
         object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
-        worker_zone: built.worker_zone,
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (created) => {

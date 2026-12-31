@@ -2697,55 +2697,57 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(chValid.ssh_tunnel_secret_id).toBe(sshCredId);
   });
 
-  it('validates custom workerZone drafts for connections and sinks, recording fieldErrors.workerZone and normalizing valid tags', () => {
-    const invalidConn = validateAndBuildConnectionPayload(
-      {
-        ...emptyConnectionForm('postgres'),
-        name: 'prod-pg',
-        host: 'db.synthetic.example',
-        port: '5432',
-        database: 'clinical',
-        workerZone: 'EU_Central',
-      },
-      { requireName: true, validateUuid: false },
-    );
-    expect(invalidConn.error).toMatch(/use lowercase letters, digits, and hyphens/i);
-    expect(invalidConn.fieldErrors?.workerZone).toMatch(
-      /use lowercase letters, digits, and hyphens/i,
-    );
-    expect(invalidConn.firstInvalidField).toBe('workerZone');
+  it('validates raw custom workerZone drafts, maps workerZone to the custom input ID suffix, and normalizes valid tags', () => {
     expect(CONNECTION_FIELD_ID_SUFFIX.workerZone).toBe('worker-zone-custom');
+    expect(SINK_FIELD_ID_SUFFIX.workerZone).toBe('worker-zone-custom');
+
+    for (const invalidZone of ['EU_Central', '-bad_zone', 'us-east-']) {
+      const badConn = validateAndBuildConnectionPayload(
+        {
+          ...emptyConnectionForm('postgres'),
+          name: 'prod-pg',
+          host: 'db.synthetic.example',
+          port: '5432',
+          database: 'clinical',
+          workerZone: invalidZone,
+        },
+        { requireName: true, validateUuid: false },
+      );
+      expect(badConn.error).toMatch(/use lowercase letters, digits, and hyphens/i);
+      expect(badConn.fieldErrors?.workerZone).toMatch(
+        /use lowercase letters, digits, and hyphens/i,
+      );
+      expect(badConn.firstInvalidField).toBe('workerZone');
+
+      const badSink = validateAndBuildSinkPayload(
+        {
+          ...emptySinkForm('clickhouse'),
+          name: 'vpc-sink',
+          endpoint: 'https://ch.synthetic.example:8443',
+          database: 'analytics',
+          workerZone: invalidZone,
+        },
+        { requireName: true, validateUuid: false },
+      );
+      expect(badSink.error).toMatch(/use lowercase letters, digits, and hyphens/i);
+      expect(badSink.fieldErrors?.workerZone).toMatch(
+        /use lowercase letters, digits, and hyphens/i,
+      );
+      expect(badSink.firstInvalidField).toBe('workerZone');
+    }
 
     const validConn = validateAndBuildConnectionPayload(
       {
-        ...emptyConnectionForm('postgres'),
-        name: 'prod-pg',
-        host: 'db.synthetic.example',
-        port: '5432',
-        database: 'clinical',
+        ...emptyConnectionForm(),
+        name: 'vpc-source',
+        kind: 'mssql-bak',
+        uri: 's3://synthetic-backups/vpc/',
         workerZone: '  AP-South-1  ',
       },
       { requireName: true, validateUuid: false },
     );
     expect(validConn.error).toBeUndefined();
     expect(validConn.worker_zone).toBe('ap-south-1');
-
-    const invalidSink = validateAndBuildSinkPayload(
-      {
-        ...emptySinkForm('clickhouse'),
-        name: 'analytics-ch',
-        endpoint: 'https://ch.synthetic.example:8443',
-        database: 'clinical',
-        workerZone: '-bad-zone',
-      },
-      { requireName: true, validateUuid: false },
-    );
-    expect(invalidSink.error).toMatch(/use lowercase letters, digits, and hyphens/i);
-    expect(invalidSink.fieldErrors?.workerZone).toMatch(
-      /use lowercase letters, digits, and hyphens/i,
-    );
-    expect(invalidSink.firstInvalidField).toBe('workerZone');
-    expect(SINK_FIELD_ID_SUFFIX.workerZone).toBe('worker-zone-custom');
 
     const validSink = validateAndBuildSinkPayload(
       {

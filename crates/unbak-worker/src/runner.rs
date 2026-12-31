@@ -2147,43 +2147,6 @@ impl WorkerRunner {
         }
     }
 
-    /// Poll a control-plane client for both asynchronous snapshot discovery jobs and run
-    /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
-    /// reached when set).
-    ///
-    /// Each leased partition receives a child [`tokio_util::sync::CancellationToken`] derived from
-    /// `cancel` that is triggered automatically on worker shutdown or terminal heartbeat lease
-    /// loss (HTTP 409/404).
-    ///
-    /// Transient control-plane HTTP and transport errors are logged with status/transport details
-    /// and retried with bounded backoff instead of terminating the worker process, while
-    /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
-    /// and return `Err` immediately. Partition execution failures are still reported via
-    /// [`PartitionLeaseClient::fail_with_logs`] (except graceful cancellation and lease loss, which skip
-    /// completion and failure reporting).
-    pub async fn run_lease_loop_with_discovery<C, F, Fut>(
-        &self,
-        client: &C,
-        run_id: Option<uuid::Uuid>,
-        cancel: &tokio_util::sync::CancellationToken,
-        max_idle_polls: Option<usize>,
-        mut executor: F,
-    ) -> Result<usize>
-    where
-        C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
-        F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
-        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
-    {
-        self.run_lease_loop_with_checkpoints(
-            client,
-            run_id,
-            cancel,
-            max_idle_polls,
-            move |part, part_cancel, _tracker, _budget| executor(part, part_cancel),
-        )
-        .await
-    }
-
     fn discovery_options(&self) -> DiscoveryOptions<'_> {
         DiscoveryOptions {
             allowed_backup_dir: self.config.allowed_backup_dir.as_deref(),
@@ -2370,10 +2333,22 @@ impl WorkerRunner {
         Ok(PollStepOutcome::Worked(worked))
     }
 
-    /// Checkpoint- and budget-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies
-    /// each leased partition's [`CheckpointTracker`] and partition-scoped [`ByteBudget`] to
-    /// `executor` so sink flush boundaries are automatically published on every lease heartbeat and
-    /// per-pipeline memory overrides are enforced per partition.
+    /// Poll a control-plane client for probe jobs, asynchronous snapshot discovery jobs, and run
+    /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
+    /// reached when set).
+    ///
+    /// Each leased partition receives a child [`tokio_util::sync::CancellationToken`] derived from
+    /// `cancel` that is triggered automatically on worker shutdown or terminal heartbeat lease
+    /// loss (HTTP 409/404), along with its [`CheckpointTracker`] and partition-scoped
+    /// [`ByteBudget`] so sink flush boundaries are automatically published on every lease
+    /// heartbeat and per-pipeline memory overrides are enforced per partition.
+    ///
+    /// Transient control-plane HTTP and transport errors are logged with status/transport details
+    /// and retried with bounded backoff instead of terminating the worker process, while
+    /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
+    /// and return `Err` immediately. Partition execution failures are still reported via
+    /// [`PartitionLeaseClient::fail_with_logs`] (except graceful cancellation and lease loss, which
+    /// skip completion and failure reporting).
     pub async fn run_lease_loop_with_checkpoints<C, F, Fut>(
         &self,
         client: &C,
@@ -2677,12 +2652,14 @@ mod tests {
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let err = runner
-                .run_lease_loop_with_discovery(
+                .run_lease_loop_with_checkpoints(
                     &client,
                     None,
                     &cancel,
                     Some(10),
-                    |_part, _cancel| async { unreachable!("no partitions leased") },
+                    |_part, _cancel, _tracker, _budget| async {
+                        unreachable!("no partitions leased")
+                    },
                 )
                 .await
                 .expect_err("fatal auth must terminate loop immediately");
@@ -2748,12 +2725,12 @@ mod tests {
         .expect("startup login");
         let runner = fast_runner("w-cred-refresh");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &ok_client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("credential refresh should allow loop to continue");
@@ -2791,12 +2768,12 @@ mod tests {
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let err = runner
-                .run_lease_loop_with_discovery(
+                .run_lease_loop_with_checkpoints(
                     &fail_client,
                     None,
                     &CancellationToken::new(),
                     Some(5),
-                    |_part, _cancel| async { unreachable!("no partitions") },
+                    |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
                 )
                 .await
                 .expect_err("failed re-login must exit immediately");
@@ -2849,12 +2826,12 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client_503,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("503 should remain retryable and stop at max_idle_polls");
@@ -2872,12 +2849,12 @@ mod tests {
         .expect("client");
 
         let completed_dead = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &dead_client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("transport error should remain retryable");
@@ -3069,12 +3046,12 @@ mod tests {
         .expect("client");
         let runner = fast_runner("w-unified");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |part, _cancel| async move {
+                |part, _cancel, _tracker, _budget| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,
@@ -3152,12 +3129,12 @@ mod tests {
         .expect("client");
         let runner = fast_runner("w-idle");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &idle_client,
                 None,
                 &CancellationToken::new(),
                 Some(3),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("idle loop");
@@ -3196,12 +3173,12 @@ mod tests {
         )
         .expect("client");
         let fb_completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &fb_client,
                 None,
                 &CancellationToken::new(),
                 Some(2),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("fallback loop");
