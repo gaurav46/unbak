@@ -47,6 +47,96 @@ fn strip_parent_lock(mut rule: PolicyColumnRule) -> PolicyColumnRule {
     rule
 }
 
+#[derive(Debug, Clone, Copy)]
+enum RowSanitizationMode {
+    PatchComputation,
+    RebaseResolution,
+}
+
+fn sanitize_locked_row_rules(
+    p_table: &PolicyTableRule,
+    candidate_rows: &[PolicyRowRule],
+    locked_col_names: &BTreeSet<String>,
+    mode: RowSanitizationMode,
+    conflicts: &mut Vec<PolicyInheritanceConflict>,
+) -> Vec<PolicyRowRule> {
+    let schema = &p_table.schema_name;
+    let table = &p_table.table_name;
+    let locked_keys = |row: &PolicyRowRule| -> Vec<String> {
+        row.column_overrides
+            .keys()
+            .filter(|col| locked_col_names.contains(&col.to_ascii_lowercase()))
+            .cloned()
+            .collect()
+    };
+    let mut push_conflict = |col_name: String, message: String| {
+        conflicts.push(PolicyInheritanceConflict {
+            kind: PolicyInheritanceConflictKind::LockedByParent,
+            schema_name: Some(schema.clone()),
+            table_name: Some(table.clone()),
+            column: Some(col_name),
+            message,
+        });
+    };
+
+    let parent_row_set: HashSet<&PolicyRowRule> = p_table.rows.iter().collect();
+    let mut cleaned_rows = Vec::with_capacity(candidate_rows.len());
+    for row_rule in candidate_rows {
+        if parent_row_set.contains(row_rule) {
+            cleaned_rows.push(row_rule.clone());
+            continue;
+        }
+        let mut cleaned_rule = row_rule.clone();
+        for col_name in locked_keys(&cleaned_rule) {
+            cleaned_rule.column_overrides.remove(&col_name);
+            let msg = match mode {
+                RowSanitizationMode::PatchComputation => format!(
+                    "Row override on {schema}.{table}.{col_name} is forbidden because the column is locked by the parent policy."
+                ),
+                RowSanitizationMode::RebaseResolution => format!(
+                    "Parent locked {schema}.{table}.{col_name}; row override on locked column was stripped."
+                ),
+            };
+            push_conflict(col_name, msg);
+        }
+        if cleaned_rule.exclude_when.is_some() || !cleaned_rule.column_overrides.is_empty() {
+            cleaned_rows.push(cleaned_rule);
+        }
+    }
+    // Also reject dropping or altering any parent row rule that governs a locked column.
+    if !locked_col_names.is_empty() {
+        let mut candidate_row_set: Option<HashSet<&PolicyRowRule>> = None;
+        let mut restored_rows: Vec<&PolicyRowRule> = Vec::new();
+        let mut cleaned_row_set: Option<HashSet<&PolicyRowRule>> = None;
+        for p_row in &p_table.rows {
+            let parent_locked_keys = locked_keys(p_row);
+            if !parent_locked_keys.is_empty()
+                && !candidate_row_set
+                    .get_or_insert_with(|| candidate_rows.iter().collect())
+                    .contains(p_row)
+            {
+                for col_name in parent_locked_keys {
+                    let msg = match mode {
+                        RowSanitizationMode::PatchComputation => format!(
+                            "Cannot modify or remove parent row rule affecting locked column {schema}.{table}.{col_name}."
+                        ),
+                        RowSanitizationMode::RebaseResolution => format!(
+                            "Parent locked {schema}.{table}.{col_name}; parent row rule was restored."
+                        ),
+                    };
+                    push_conflict(col_name, msg);
+                }
+                let seen = cleaned_row_set.get_or_insert_with(|| cleaned_rows.iter().collect());
+                if seen.insert(p_row) {
+                    restored_rows.push(p_row);
+                }
+            }
+        }
+        cleaned_rows.extend(restored_rows.into_iter().cloned());
+    }
+    cleaned_rows
+}
+
 /// Compute the minimal structured [`PolicyOverridePatch`] that transforms `parent_def` into
 /// `child_def`, collecting any [`PolicyInheritanceConflictKind::LockedByParent`] violations
 /// instead of discarding valid non-conflicting overrides.
@@ -225,81 +315,13 @@ pub fn compute_override_patch_lenient(
                 }
 
                 if c_table.rows != p_table.rows {
-                    let parent_row_set: HashSet<&PolicyRowRule> = p_table.rows.iter().collect();
-                    let mut cleaned_rows = Vec::with_capacity(c_table.rows.len());
-                    for row_rule in &c_table.rows {
-                        if parent_row_set.contains(row_rule) {
-                            cleaned_rows.push(row_rule.clone());
-                            continue;
-                        }
-                        let mut cleaned_rule = row_rule.clone();
-                        let locked_keys: Vec<String> = cleaned_rule
-                            .column_overrides
-                            .keys()
-                            .filter(|col_name| {
-                                locked_col_names.contains(&col_name.to_ascii_lowercase())
-                            })
-                            .cloned()
-                            .collect();
-                        for col_name in locked_keys {
-                            cleaned_rule.column_overrides.remove(&col_name);
-                            conflicts.push(PolicyInheritanceConflict {
-                                kind: PolicyInheritanceConflictKind::LockedByParent,
-                                schema_name: Some(p_table.schema_name.clone()),
-                                table_name: Some(p_table.table_name.clone()),
-                                column: Some(col_name.clone()),
-                                message: format!(
-                                    "Row override on {}.{}.{} is forbidden because the column is locked by the parent policy.",
-                                    p_table.schema_name, p_table.table_name, col_name
-                                ),
-                            });
-                        }
-                        if cleaned_rule.exclude_when.is_some()
-                            || !cleaned_rule.column_overrides.is_empty()
-                        {
-                            cleaned_rows.push(cleaned_rule);
-                        }
-                    }
-                    // Also reject dropping or altering any parent row rule that governs a locked column.
-                    if !locked_col_names.is_empty() {
-                        let mut child_row_set: Option<HashSet<&PolicyRowRule>> = None;
-                        let mut restored_rows: Vec<&PolicyRowRule> = Vec::new();
-                        let mut cleaned_row_set: Option<HashSet<&PolicyRowRule>> = None;
-                        for p_row in &p_table.rows {
-                            let parent_locked_keys: Vec<String> = p_row
-                                .column_overrides
-                                .keys()
-                                .filter(|col_name| {
-                                    locked_col_names.contains(&col_name.to_ascii_lowercase())
-                                })
-                                .cloned()
-                                .collect();
-                            if !parent_locked_keys.is_empty()
-                                && !child_row_set
-                                    .get_or_insert_with(|| c_table.rows.iter().collect())
-                                    .contains(p_row)
-                            {
-                                for col_name in parent_locked_keys {
-                                    conflicts.push(PolicyInheritanceConflict {
-                                        kind: PolicyInheritanceConflictKind::LockedByParent,
-                                        schema_name: Some(p_table.schema_name.clone()),
-                                        table_name: Some(p_table.table_name.clone()),
-                                        column: Some(col_name.clone()),
-                                        message: format!(
-                                            "Cannot modify or remove parent row rule affecting locked column {}.{}.{}.",
-                                            p_table.schema_name, p_table.table_name, col_name
-                                        ),
-                                    });
-                                }
-                                let seen = cleaned_row_set
-                                    .get_or_insert_with(|| cleaned_rows.iter().collect());
-                                if seen.insert(p_row) {
-                                    restored_rows.push(p_row);
-                                }
-                            }
-                        }
-                        cleaned_rows.extend(restored_rows.into_iter().cloned());
-                    }
+                    let cleaned_rows = sanitize_locked_row_rules(
+                        p_table,
+                        &c_table.rows,
+                        &locked_col_names,
+                        RowSanitizationMode::PatchComputation,
+                        &mut conflicts,
+                    );
                     if cleaned_rows != p_table.rows {
                         row_overrides.push(PolicyRowOverride {
                             schema_name: p_table.schema_name.clone(),
@@ -657,78 +679,13 @@ pub fn resolve_child_definition(
                 kept_row_overrides.push(r_ov.clone());
                 kept_overrides += 1;
             } else {
-                let parent_row_set: HashSet<&PolicyRowRule> = p_table.rows.iter().collect();
-                let mut cleaned_rows = Vec::with_capacity(r_ov.rows.len());
-                for row_rule in &r_ov.rows {
-                    if parent_row_set.contains(row_rule) {
-                        cleaned_rows.push(row_rule.clone());
-                        continue;
-                    }
-                    let mut cleaned_rule = row_rule.clone();
-                    let locked_keys: Vec<String> = cleaned_rule
-                        .column_overrides
-                        .keys()
-                        .filter(|col_name| {
-                            locked_col_names.contains(&col_name.to_ascii_lowercase())
-                        })
-                        .cloned()
-                        .collect();
-                    for col_name in locked_keys {
-                        cleaned_rule.column_overrides.remove(&col_name);
-                        conflicts.push(PolicyInheritanceConflict {
-                            kind: PolicyInheritanceConflictKind::LockedByParent,
-                            schema_name: Some(p_table.schema_name.clone()),
-                            table_name: Some(p_table.table_name.clone()),
-                            column: Some(col_name.clone()),
-                            message: format!(
-                                "Parent locked {}.{}.{}; row override on locked column was stripped.",
-                                p_table.schema_name, p_table.table_name, col_name
-                            ),
-                        });
-                    }
-                    if cleaned_rule.exclude_when.is_some()
-                        || !cleaned_rule.column_overrides.is_empty()
-                    {
-                        cleaned_rows.push(cleaned_rule);
-                    }
-                }
-                let mut override_row_set: Option<HashSet<&PolicyRowRule>> = None;
-                let mut restored_rows: Vec<&PolicyRowRule> = Vec::new();
-                let mut cleaned_row_set: Option<HashSet<&PolicyRowRule>> = None;
-                for p_row in &p_table.rows {
-                    let parent_locked_keys: Vec<String> = p_row
-                        .column_overrides
-                        .keys()
-                        .filter(|col_name| {
-                            locked_col_names.contains(&col_name.to_ascii_lowercase())
-                        })
-                        .cloned()
-                        .collect();
-                    if !parent_locked_keys.is_empty()
-                        && !override_row_set
-                            .get_or_insert_with(|| r_ov.rows.iter().collect())
-                            .contains(p_row)
-                    {
-                        for col_name in parent_locked_keys {
-                            conflicts.push(PolicyInheritanceConflict {
-                                kind: PolicyInheritanceConflictKind::LockedByParent,
-                                schema_name: Some(p_table.schema_name.clone()),
-                                table_name: Some(p_table.table_name.clone()),
-                                column: Some(col_name.clone()),
-                                message: format!(
-                                    "Parent locked {}.{}.{}; parent row rule was restored.",
-                                    p_table.schema_name, p_table.table_name, col_name
-                                ),
-                            });
-                        }
-                        let seen =
-                            cleaned_row_set.get_or_insert_with(|| cleaned_rows.iter().collect());
-                        if seen.insert(p_row) {
-                            restored_rows.push(p_row);
-                        }
-                    }
-                }
-                cleaned_rows.extend(restored_rows.into_iter().cloned());
+                let cleaned_rows = sanitize_locked_row_rules(
+                    p_table,
+                    &r_ov.rows,
+                    &locked_col_names,
+                    RowSanitizationMode::RebaseResolution,
+                    &mut conflicts,
+                );
                 if cleaned_rows != p_table.rows {
                     merged_table.rows = cleaned_rows.clone();
                     kept_row_overrides.push(PolicyRowOverride {
@@ -1469,5 +1426,87 @@ mod tests {
                 "where_filter must be cleared when overriding mode to {target_mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn row_sanitization_preserves_empty_lock_semantics_and_exact_conflict_messages() {
+        use crate::models::{PolicyRowRule, RowColumnOverride};
+
+        fn msgs(cs: &[PolicyInheritanceConflict]) -> Vec<&str> {
+            cs.iter().map(|c| c.message.as_str()).collect()
+        }
+        let mk_patch = |rows| PolicyOverridePatch {
+            row_overrides: vec![PolicyRowOverride {
+                schema_name: "PUBLIC".to_owned(),
+                table_name: "CUSTOMERS".to_owned(),
+                rows,
+            }],
+            ..Default::default()
+        };
+        let mk_rule = |when: &str, cols: &[(&str, ColumnAction)]| PolicyRowRule {
+            exclude_when: None,
+            when: Some(when.to_owned()),
+            column_overrides: cols
+                .iter()
+                .map(|(k, a)| ((*k).to_owned(), RowColumnOverride::Action(*a)))
+                .collect(),
+        };
+
+        let empty_rule = mk_rule("region == 'us'", &[]);
+        let mut parent = base_def(vec![col("email", ColumnAction::Redact, false)]);
+        let mut child = parent.clone();
+        child.tables[0].rows = vec![empty_rule.clone()];
+        let (no_lock_patch, no_lock_conflicts) = compute_override_patch_lenient(&parent, &child);
+        assert!(no_lock_conflicts.is_empty() && no_lock_patch.row_overrides.is_empty());
+        let no_lock_merged = resolve_child_definition(
+            &parent,
+            &mk_patch(vec![empty_rule.clone()]),
+            None,
+            PolicyEnvironment::LowerEnv,
+        );
+        assert!(
+            no_lock_merged.conflicts.is_empty()
+                && no_lock_merged.kept_overrides == 1
+                && no_lock_merged.definition.tables[0].rows == vec![empty_rule]
+        );
+
+        parent.tables[0]
+            .columns
+            .push(col("ssn", ColumnAction::Redact, true));
+        parent.tables[0].rows = vec![mk_rule("tier == 'vip'", &[("ssn", ColumnAction::Null)])];
+        let child_row = mk_rule(
+            "tier == 'std'",
+            &[("SSN", ColumnAction::Keep), ("email", ColumnAction::Fake)],
+        );
+        child = parent.clone();
+        child.tables[0].rows = vec![child_row.clone()];
+        let (_, patch_conflicts) = compute_override_patch_lenient(&parent, &child);
+        assert_eq!(
+            msgs(&patch_conflicts),
+            vec![
+                "Row override on public.customers.SSN is forbidden because the column is locked by the parent policy.",
+                "Cannot modify or remove parent row rule affecting locked column public.customers.ssn.",
+            ]
+        );
+        let merged = resolve_child_definition(
+            &parent,
+            &mk_patch(vec![child_row]),
+            None,
+            PolicyEnvironment::LowerEnv,
+        );
+        assert_eq!(
+            msgs(&merged.conflicts),
+            vec![
+                "Parent locked public.customers.SSN; row override on locked column was stripped.",
+                "Parent locked public.customers.ssn; parent row rule was restored.",
+            ]
+        );
+        assert_eq!(
+            (
+                merged.cleaned_patch.row_overrides[0].schema_name.as_str(),
+                merged.cleaned_patch.row_overrides[0].table_name.as_str()
+            ),
+            ("PUBLIC", "CUSTOMERS")
+        );
     }
 }

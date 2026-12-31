@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../../api/client';
 import {
@@ -111,7 +111,7 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
     }
   };
 
-  const handleCreateToken = (e: React.FormEvent) => {
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canManageRoles) {
       setCreateTokenError(CREATE_TOKEN_DISABLED_REASON);
@@ -486,7 +486,10 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
           </p>
         ) : (
           <ScrollableRegion ariaLabel="SCIM bearer tokens table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="SCIM bearer tokens"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">
@@ -634,7 +637,10 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
           </p>
         ) : (
           <ScrollableRegion ariaLabel="Synced IdP groups table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="Synced IdP groups"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">
@@ -749,7 +755,10 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
           </p>
         ) : (
           <ScrollableRegion ariaLabel="Recent SCIM activity table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="Recent SCIM activity"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">

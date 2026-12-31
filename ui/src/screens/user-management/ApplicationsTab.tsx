@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   CircleCheck,
   Info,
@@ -256,7 +256,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     );
   };
 
-  const handleSubmitEditor = async (event: FormEvent) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isEditorPending || isCreateBlocked) return;
     setFormError(null);
@@ -339,7 +339,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     }
   };
 
-  const handleConfirmRotate = async (event: FormEvent) => {
+  const handleConfirmRotate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);
@@ -611,7 +611,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               axis="x"
               ariaLabel="Workspace OAuth2 applications table"
             >
-              <table className="w-full border-collapse text-left">
+              <table
+                aria-label="Workspace OAuth2 applications"
+                className="w-full border-collapse text-left"
+              >
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
                     <th scope="col" className="py-3 pr-3 pl-5">

@@ -809,6 +809,7 @@ impl AppState {
     }
 
     /// Override the per-client rate limit enforced on `POST /api/auth/oauth/token`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_oauth_token_rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
         self.oauth_token_rate_limiter = OAuthClientRateLimiter::new(max_requests, window);
@@ -10474,18 +10475,16 @@ mod draft_probe_mtls_binding_tests {
     }
 
     async fn create_secret(app: &Router, admin_token: &str, name: &str, purpose: &str) -> String {
-        let (st, val) = send_json(
-            app,
-            Method::POST,
-            "/api/keys",
-            admin_token,
-            json!({
-                "name": name,
-                "purpose": purpose,
-                "kek_id": "kek-synthetic-01"
-            }),
-        )
-        .await;
+        let mut body = json!({
+            "name": name,
+            "purpose": purpose,
+            "kek_id": "kek-synthetic-01"
+        });
+        if !crate::store::is_server_generated_secret_purpose(purpose) {
+            body["ciphertext_hex"] = json!("deadbeef");
+            body["wrapped_dek_hex"] = json!("cafebabe");
+        }
+        let (st, val) = send_json(app, Method::POST, "/api/keys", admin_token, body).await;
         assert_eq!(st, StatusCode::CREATED, "{val}");
         val["id"].as_str().expect("secret id").to_owned()
     }

@@ -57,10 +57,10 @@ use crate::watermark::{
 pub const DEFAULT_KEPT_KEY_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Fixed width in bytes of each per-run keyed HMAC-SHA256 key digest stored in RAM and on disk.
-const KEY_DIGEST_BYTES: usize = 32;
+pub(crate) const KEY_DIGEST_BYTES: usize = 32;
 
 /// Page size in bytes for sparse fence-key indexing and coalesced positional reads (4 KiB).
-const SPILL_PAGE_BYTES: usize = 4096;
+pub(crate) const SPILL_PAGE_BYTES: usize = 4096;
 
 /// Number of 32-byte key digests stored per 4 KiB page.
 const DIGESTS_PER_PAGE: usize = SPILL_PAGE_BYTES / KEY_DIGEST_BYTES;
@@ -183,12 +183,12 @@ fn build_fence_keys_from_sorted(digests: &[KeyDigest]) -> Vec<KeyDigest> {
     digests.iter().step_by(DIGESTS_PER_PAGE).copied().collect()
 }
 
-fn retain_fence_index_from_permit(
+pub(crate) fn retain_fence_index_from_permit(
     budget: &ByteBudget,
     fence_keys: Vec<KeyDigest>,
     held_permit: &mut Option<BudgetPermit>,
     min_headroom: usize,
-) -> (Option<FenceIndex>, Option<BudgetPermit>) {
+) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
     let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
         return (None, None);
     };
@@ -205,7 +205,7 @@ fn retain_fence_index_from_permit(
         return (None, None);
     }
     match permit.split(index_bytes) {
-        Ok(fence_permit) => (Some(Arc::new(fence_keys)), Some(fence_permit)),
+        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
         Err(_) => (None, None),
     }
 }
@@ -693,19 +693,20 @@ fn merge_sorted_streams(
     Ok((written_count, captured_fence))
 }
 
-fn try_acquire_fence_index_permit(
+pub(crate) fn try_acquire_fence_index_permit(
     budget: &ByteBudget,
     num_pages: usize,
+    min_headroom: usize,
 ) -> unbak_core::Result<Option<BudgetPermit>> {
     let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
         return Ok(None);
     };
-    // Keep at least one digest of headroom in the budget so downstream waves can insert keys
-    // without being starved by sealed fence indexes.
-    let max_index_bytes = budget.capacity().saturating_sub(KEY_DIGEST_BYTES);
+    // Keep at least `min_headroom` bytes of headroom in the budget so downstream buckets/waves
+    // can insert entries without being starved by sealed fence indexes.
+    let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
     if index_bytes == 0
         || index_bytes > max_index_bytes
-        || budget.available() < index_bytes.saturating_add(KEY_DIGEST_BYTES)
+        || budget.available() < index_bytes.saturating_add(min_headroom)
     {
         return Ok(None);
     }
@@ -725,7 +726,7 @@ fn build_fence_index(
     let Ok(num_pages) = usize::try_from(num_pages_u64) else {
         return Ok((None, None));
     };
-    let Some(permit) = try_acquire_fence_index_permit(budget, num_pages)? else {
+    let Some(permit) = try_acquire_fence_index_permit(budget, num_pages, KEY_DIGEST_BYTES)? else {
         return Ok((None, None));
     };
 
@@ -1171,13 +1172,13 @@ impl KeptKeyStore {
                         .capacity()
                         .saturating_sub(self.budget.capacity() / 4)
                         .max(KEY_DIGEST_BYTES);
-                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                    let (fence_keys, fence_permit) = retain_fence_index_from_permit(
                         &self.budget,
                         fence_keys,
                         &mut remaining_permit,
                         unsealed_headroom,
                     );
-                    chunk.fence_index = fence_index;
+                    chunk.fence_index = fence_keys.map(Arc::new);
                     chunk.fence_permit = fence_permit;
                     bucket.spilled.push(chunk);
                 }
@@ -1272,7 +1273,7 @@ impl KeptKeyStore {
                 }) = guard.buckets.get_mut(bucket_id)
                 {
                     old_permit = permit.take();
-                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                    let (fence_keys, fence_permit) = retain_fence_index_from_permit(
                         &self.budget,
                         fence_keys,
                         &mut old_permit,
@@ -1282,7 +1283,7 @@ impl KeptKeyStore {
                         path: chunk.path,
                         file: chunk.file,
                         count: chunk.count,
-                        fence_index,
+                        fence_index: fence_keys.map(Arc::new),
                         #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     }));
@@ -1569,9 +1570,11 @@ impl KeptKeyStore {
                 })?);
             let (fence_index, index_permit) = match captured_fence_keys {
                 Some(fence_keys) => {
-                    if let Some(permit) =
-                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
-                    {
+                    if let Some(permit) = try_acquire_fence_index_permit(
+                        &self.budget,
+                        fence_keys.len(),
+                        KEY_DIGEST_BYTES,
+                    )? {
                         (Some(Arc::new(fence_keys)), Some(permit))
                     } else {
                         drop(fence_keys);
