@@ -735,7 +735,7 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-interactive span, div, code, and p elements', async () => {
+  it('rejects hover-only title attributes on non-interactive span, div, code, p, td, time, and role=group elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function BadTitleElements({ issuer, id, desc }: { issuer: string; id: string; desc: string }) {
         return (
@@ -752,19 +752,32 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <p title={desc} className="text-xs">
               Summary
             </p>
+            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+              Live
+            </span>
+            <time dateTime="2026-04-01" title="April 1, 2026">
+              Apr 1
+            </time>
+            <table aria-label="Sample">
+              <tbody>
+                <tr>
+                  <td title={desc}>Cell</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(4);
+    expect(violations).toHaveLength(7);
     for (const v of violations) {
       expect(v.message).toContain('DetailPopover');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });
 
-  it('allows non-interactive elements without title, role=img/group indicators, and interactive elements', async () => {
+  it('allows non-interactive elements without title, role=img indicators, and interactive elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function GoodElements({ label }: { label: string }) {
         return (
@@ -774,9 +787,6 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <code className="font-mono text-xs">{label}</code>
             <p className="text-xs">{label}</p>
             <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
-            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
-              Live
-            </span>
             <button type="button" title="Copy value">
               Copy
             </button>
