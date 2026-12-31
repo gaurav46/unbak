@@ -8392,4 +8392,183 @@ describe('ConnectionsSnapshotsScreen', () => {
       vi.useRealTimers();
     }
   });
+
+  it('blocks test, create, and update requests with invalid custom worker zones, focuses the custom input, and submits normalized zones once fixed', async () => {
+    const user = userEvent.setup();
+    const submittedConnectionPayloads: Array<Record<string, unknown>> = [];
+    const submittedSinkPayloads: Array<Record<string, unknown>> = [];
+    let testConnectionCalls = 0;
+    let testSinkCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/connections/test`, () => {
+        testConnectionCalls += 1;
+        return HttpResponse.json({
+          status: 'ok',
+          latency_ms: 12,
+          message: 'ok',
+        });
+      }),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        submittedConnectionPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: 'conn-zone-created',
+            name: body.name,
+            kind: body.kind,
+            config: body.config,
+            secret_id: body.secret_id ?? null,
+            ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+            worker_zone: body.worker_zone ?? null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`${API_BASE}/connections/:id`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        submittedConnectionPayloads.push({ id: params.id, ...body });
+        return HttpResponse.json({
+          id: params.id,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: body.secret_id ?? null,
+          ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+          worker_zone: body.worker_zone ?? null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+      }),
+      http.post(`${API_BASE}/sinks/test`, () => {
+        testSinkCalls += 1;
+        return HttpResponse.json({
+          status: 'ok',
+          latency_ms: 10,
+          message: 'ok',
+        });
+      }),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        submittedSinkPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: 'sink-zone-created',
+            name: body.name,
+            kind: body.kind,
+            config: body.config,
+            object_store_url: body.object_store_url ?? null,
+            secret_id: body.secret_id ?? null,
+            ssh_tunnel_secret_id: body.ssh_tunnel_secret_id ?? null,
+            worker_zone: body.worker_zone ?? null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+    await screen.findByText('clickhouse-lower-env');
+
+    // 1. Add Source Connection: invalid custom zone blocks Test Connection and Save Source Connection.
+    await user.click(screen.getByRole('button', { name: /add source/i }));
+    const connForm = screen.getByRole('form', { name: /register source connection/i });
+    await user.type(await within(connForm).findByLabelText(/connection name/i), 'vpc-zone-source');
+    const backupUriInput = within(connForm).getByLabelText(/backup uri/i);
+    await user.click(backupUriInput);
+    await user.paste('s3://synthetic-backups/vpc/');
+
+    const connZoneSelect = within(connForm).getByTestId('add-conn-worker-zone-select');
+    await user.selectOptions(connZoneSelect, '__custom__');
+    const connCustomInput = within(connForm).getByTestId('add-conn-worker-zone-custom-input');
+    await user.type(connCustomInput, '-bad_zone');
+
+    expect(connCustomInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(connForm).queryByTestId('add-conn-worker-zone-zero-online-warning'),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
+    expect(testConnectionCalls).toBe(0);
+    expect(connCustomInput).toHaveFocus();
+    expect(connCustomInput).toHaveValue('-bad_zone');
+
+    const saveConnBtn = within(connForm).getByRole('button', { name: /save source connection/i });
+    expect(saveConnBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveConnBtn);
+    expect(submittedConnectionPayloads).toHaveLength(0);
+
+    // Fix to mixed-case valid zone -> clears error and submits normalized lowercase zone.
+    await user.clear(connCustomInput);
+    await user.type(connCustomInput, 'AP-South-1');
+    expect(connCustomInput).not.toHaveAttribute('aria-invalid');
+
+    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    await waitFor(() => {
+      expect(submittedConnectionPayloads).toHaveLength(1);
+    });
+    expect(submittedConnectionPayloads[0]?.worker_zone).toBe('ap-south-1');
+
+    // 2. Edit Source Connection: invalid trailing-hyphen zone blocks Save Changes.
+    const sourcesSection = screen.getByRole('region', { name: /source connections/i });
+    const editButtons = within(sourcesSection).getAllByRole('button', { name: /^edit\b/i });
+    await user.click(editButtons[0]!);
+    const editConnForm = within(sourcesSection).getByRole('form', {
+      name: /edit source connection/i,
+    });
+    const editConnSelect = await within(editConnForm).findByLabelText(
+      /^worker zone \(optional\)$/i,
+    );
+    await user.selectOptions(editConnSelect, '__custom__');
+    const editConnCustomInput = within(editConnForm).getByLabelText(
+      /worker zone \(optional\) custom name/i,
+    );
+    await user.clear(editConnCustomInput);
+    await user.type(editConnCustomInput, 'us-east-');
+
+    const saveEditConnBtn = within(editConnForm).getByRole('button', { name: /save changes/i });
+    expect(saveEditConnBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveEditConnBtn);
+    expect(submittedConnectionPayloads).toHaveLength(1);
+    expect(editConnCustomInput).toHaveValue('us-east-');
+
+    await user.click(within(editConnForm).getByRole('button', { name: /^cancel$/i }));
+    const discardDialog = await screen.findByRole('dialog');
+    await user.click(within(discardDialog).getByRole('button', { name: /discard/i }));
+
+    // 3. Add Target Sink: invalid custom zone blocks Test Sink and Save Target Sink, then fixed value submits normalized.
+    await user.click(screen.getByRole('button', { name: /add sink/i }));
+    const sinkForm = screen.getByRole('form', { name: /register target sink/i });
+    await user.type(await within(sinkForm).findByLabelText(/sink name/i), 'vpc-zone-sink');
+    const endpointInput = within(sinkForm).getByLabelText(/endpoint url/i);
+    await user.click(endpointInput);
+    await user.paste('https://ch.synthetic.example:8443');
+    await user.type(within(sinkForm).getByLabelText(/^database$/i), 'analytics');
+
+    const sinkZoneSelect = within(sinkForm).getByTestId('add-sink-worker-zone-select');
+    await user.selectOptions(sinkZoneSelect, '__custom__');
+    const sinkCustomInput = within(sinkForm).getByTestId('add-sink-worker-zone-custom-input');
+    await user.type(sinkCustomInput, 'us-east-');
+
+    await user.click(within(sinkForm).getByRole('button', { name: /test sink/i }));
+    expect(testSinkCalls).toBe(0);
+    expect(sinkCustomInput).toHaveFocus();
+
+    const saveSinkBtn = within(sinkForm).getByRole('button', { name: /^save sink$/i });
+    expect(saveSinkBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveSinkBtn);
+    expect(submittedSinkPayloads).toHaveLength(0);
+
+    await user.clear(sinkCustomInput);
+    await user.type(sinkCustomInput, 'AP-South-1');
+    await user.click(within(sinkForm).getByRole('button', { name: /^save sink$/i }));
+    await waitFor(() => {
+      expect(submittedSinkPayloads).toHaveLength(1);
+    });
+    expect(submittedSinkPayloads[0]?.worker_zone).toBe('ap-south-1');
+  });
 });

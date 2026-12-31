@@ -133,7 +133,7 @@ async fn bench_pipeline_sync_summary() {
     )
     .await;
 
-    let t0 = Timestamp::now() - SignedDuration::from_secs(3600);
+    let t0 = Timestamp::now() - SignedDuration::from_hours(1);
     let num_runs = 30usize;
     let num_tables = 10usize;
     let parts_per_table = 20usize;
@@ -141,7 +141,7 @@ async fn bench_pipeline_sync_summary() {
 
     for run_idx in 0..num_runs {
         let run_id = Uuid::new_v4();
-        let started_at = t0 + SignedDuration::from_secs(i64::try_from(run_idx * 60).unwrap_or(0));
+        let started_at = t0 + SignedDuration::from_mins(i64::try_from(run_idx).unwrap_or(0));
         let finished_at = started_at + SignedDuration::from_secs(45);
         let mut partitions = Vec::with_capacity(parts_per_run);
         for table_idx in 0..num_tables {

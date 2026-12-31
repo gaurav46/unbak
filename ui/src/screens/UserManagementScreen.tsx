@@ -220,6 +220,8 @@ export function UserManagementScreen({
                       <ApplicationsTab
                         callerPermissions={currentUser.permissions}
                         permissions={permissions}
+                        permissionsLoading={permissionsQuery.isLoading}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
                       />
                     </LazyInlineSection>
                   );
@@ -242,7 +244,11 @@ export function UserManagementScreen({
                       title="Unable to load SCIM Provisioning tab."
                       loadingLabel="Loading SCIM provisioning…"
                     >
-                      <ScimProvisioningTab canManageRoles={canManageRoles} />
+                      <ScimProvisioningTab
+                        canManageRoles={canManageRoles}
+                        callerPermissions={currentUser.permissions}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
+                      />
                     </LazyInlineSection>
                   );
                 }

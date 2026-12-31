@@ -12415,7 +12415,7 @@ impl InMemoryStore {
         let mut guard = self.write()?;
         if let Some(inv) = guard.user_invitations.get_mut(&invitation_id) {
             inv.expires_at = Timestamp::now()
-                .checked_sub(SignedDuration::from_secs(60))
+                .checked_sub(SignedDuration::from_mins(1))
                 .unwrap_or(Timestamp::UNIX_EPOCH);
         }
         Ok(())
@@ -12431,7 +12431,7 @@ impl InMemoryStore {
         let mut guard = self.write()?;
         if let Some(reset) = guard.password_resets.get_mut(&reset_id) {
             reset.expires_at = Timestamp::now()
-                .checked_sub(SignedDuration::from_secs(60))
+                .checked_sub(SignedDuration::from_mins(1))
                 .unwrap_or(Timestamp::UNIX_EPOCH);
         }
         Ok(())
@@ -12448,7 +12448,7 @@ impl InMemoryStore {
         if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
             tok.expires_at = Some(
                 Timestamp::now()
-                    .checked_sub(SignedDuration::from_secs(60))
+                    .checked_sub(SignedDuration::from_mins(1))
                     .unwrap_or(Timestamp::UNIX_EPOCH),
             );
         }
@@ -21515,6 +21515,11 @@ impl MetadataStore for InMemoryStore {
             }
 
             let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let challenge = envelope
                     .challenge
                     .as_deref()
@@ -21550,6 +21555,11 @@ impl MetadataStore for InMemoryStore {
                 StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
             } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
             {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let ciphertext =
                     Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
                         ServerError::Validation("invalid hex ciphertext".to_owned())
@@ -21565,6 +21575,11 @@ impl MetadataStore for InMemoryStore {
                 }
                 StoredSecretMaterial::PreWrapped
             } else {
+                if !is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` with `internal_envelope` storage requires secret material; supply `pqc_encrypted_secret` (encrypted via GET /api/crypto/pqc-keys and POST /api/crypto/pqc-challenge) or use an external `storage_backend` with `external_ref`",
+                    )));
+                }
                 let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                     inner: Arc::clone(&self.kek_provider),
                     kek_id: kek_id.clone(),
@@ -42198,7 +42213,7 @@ mod tests {
         // Invalid date range returns BadRequest (400).
         let invalid = store
             .list_audit(AuditListParams {
-                from: Some(e3.occurred_at + SignedDuration::from_secs(60)),
+                from: Some(e3.occurred_at + SignedDuration::from_mins(1)),
                 to: Some(e1.occurred_at),
                 ..Default::default()
             })
@@ -44171,7 +44186,7 @@ mod tests {
         key_b.hash(&mut hb);
         assert_eq!(ha.finish(), hb.finish());
 
-        let expires = Timestamp::now() + SignedDuration::from_secs(3600);
+        let expires = Timestamp::now() + SignedDuration::from_hours(1);
         store
             .store_token(user.id(), valid_hash, expires)
             .await
@@ -44202,8 +44217,8 @@ mod tests {
         let other = mk_fast_user(&store, "other", vec![Role::Operator]).await;
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(60);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(1);
 
         let h1 = synthetic_token_hash(10);
         let h2 = synthetic_token_hash(11);
@@ -44272,7 +44287,7 @@ mod tests {
 
         let now = Timestamp::now();
         let past = now - SignedDuration::from_secs(30);
-        let future = now + SignedDuration::from_secs(3600);
+        let future = now + SignedDuration::from_hours(1);
 
         let expired_hash = synthetic_token_hash(20);
         store
@@ -44313,8 +44328,8 @@ mod tests {
         let u2 = mk_fast_user(&store, "u2", vec![Role::Operator]).await;
 
         let now = Timestamp::now();
-        let t1 = now + SignedDuration::from_secs(600);
-        let t2 = now + SignedDuration::from_secs(1200);
+        let t1 = now + SignedDuration::from_mins(10);
+        let t2 = now + SignedDuration::from_mins(20);
         let dup_hash = synthetic_token_hash(30);
 
         store
@@ -44400,8 +44415,8 @@ mod tests {
         }
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(300);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(5);
 
         // Seed 5,000 tokens for revoked_user and revoke them immediately.
         for i in 0..5_000u64 {
@@ -45405,6 +45420,136 @@ mod tests {
         assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
     }
 
+    #[tokio::test]
+    async fn create_secret_rejects_empty_internal_envelope_for_credential_purposes_and_allows_server_generated()
+     {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "key-gate-admin", vec![Role::Admin]).await;
+
+        // Non-server-generated credential purposes must be rejected when payload fields are omitted.
+        for purpose in [
+            "connection_credential",
+            "sink_credential",
+            "ssh_tunnel_credential",
+        ] {
+            let err = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("empty-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect_err("empty internal_envelope credential secret must be rejected");
+            match err {
+                ServerError::Validation(msg) => {
+                    assert!(
+                        msg.contains("pqc_encrypted_secret") && msg.contains("external_ref"),
+                        "validation message for `{purpose}` should name remedies, got: {msg}"
+                    );
+                }
+                other => panic!("expected ServerError::Validation for `{purpose}`, got {other:?}"),
+            }
+        }
+
+        // Server-generated purposes continue generating random 32-byte keys when payload fields are omitted.
+        for purpose in ["tokenization", "date_shift", "fake_seed"] {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("generated-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("server-generated purpose should succeed with empty payload");
+            let raw = store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap generated key");
+            assert_eq!(
+                raw.expose_secret().len(),
+                32,
+                "generated key for `{purpose}` must be 32 bytes"
+            );
+        }
+
+        // Server-generated purposes must reject uploaded pqc_encrypted_secret payloads.
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:bad-tok:tokenization:{}", challenge.challenge);
+        let mut env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            b"user-supplied-key-material",
+        )
+        .expect("seal");
+        env.challenge = Some(challenge.challenge);
+        let upload_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pqc_encrypted_secret");
+        assert!(
+            matches!(upload_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {upload_err:?}"
+        );
+
+        // Server-generated purposes must also reject pre-wrapped ciphertext/wrapped_dek payloads.
+        let prewrapped_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok-prewrapped".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("aabbccdd".to_owned()),
+                    wrapped_dek_hex: Some("11223344".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pre-wrapped payload");
+        assert!(
+            matches!(prewrapped_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {prewrapped_err:?}"
+        );
+    }
+
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
@@ -45695,7 +45840,7 @@ mod tests {
 
         // Advance past p1's renewed expiry and confirm worker-2 can still complete its
         // un-reclaimed expired lease, removing it from lease_expiries.
-        let t2 = t1 + SignedDuration::from_secs(120);
+        let t2 = t1 + SignedDuration::from_mins(2);
         let completed_p1 = store
             .complete_partition(
                 p1.id,
@@ -45990,7 +46135,7 @@ mod tests {
                         effective_memory_ceiling_bytes: None,
                         zone: None,
                     },
-                    t0 + SignedDuration::from_secs(120),
+                    t0 + SignedDuration::from_mins(2),
                 )
                 .await
                 .expect("poll after terminal failure")
@@ -46108,7 +46253,7 @@ mod tests {
                         effective_memory_ceiling_bytes: None,
                         zone: None,
                     },
-                    t0 + SignedDuration::from_secs(120),
+                    t0 + SignedDuration::from_mins(2),
                 )
                 .await
                 .expect("poll after abort")
@@ -49278,7 +49423,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     zone: None,
                 },
-                t0 + SignedDuration::from_secs(60),
+                t0 + SignedDuration::from_mins(1),
             )
             .await
             .expect("reclaim")
@@ -49405,7 +49550,7 @@ mod tests {
         assert_eq!(leased2.attempts, 1);
 
         // At t1 = t0 + 60s, run1's lease has expired, while run2's lease is still active.
-        let t1 = t0 + SignedDuration::from_secs(60);
+        let t1 = t0 + SignedDuration::from_mins(1);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t1).await;
 
         // Case 4: Expired lease on run1 still reclaims once no reader lock blocks writes.
@@ -49439,12 +49584,12 @@ mod tests {
             )
             .await
             .expect("abort run2");
-        let t_after_run2_exp = t0 + SignedDuration::from_secs(180);
+        let t_after_run2_exp = t0 + SignedDuration::from_mins(3);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t_after_run2_exp)
             .await;
 
         // Case 6: Lease at max_attempts uses shared read-lock fast path even after expiry.
-        let mut t_cur = t1 + SignedDuration::from_secs(60);
+        let mut t_cur = t1 + SignedDuration::from_mins(1);
         let mut final_attempt = reclaimed;
         while final_attempt.attempts < DEFAULT_MAX_ATTEMPTS {
             final_attempt = store
@@ -49464,13 +49609,13 @@ mod tests {
                 .expect("next attempt partition");
             assert_eq!(final_attempt.id, leased1.id);
             if final_attempt.attempts < DEFAULT_MAX_ATTEMPTS {
-                t_cur += SignedDuration::from_secs(60);
+                t_cur += SignedDuration::from_mins(1);
             }
         }
         assert_eq!(final_attempt.id, leased1.id);
         assert_eq!(final_attempt.attempts, DEFAULT_MAX_ATTEMPTS);
 
-        let t3 = t_cur + SignedDuration::from_secs(120);
+        let t3 = t_cur + SignedDuration::from_mins(2);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, None, t3).await;
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run1.id), t3).await;
     }
@@ -51762,7 +51907,7 @@ mod tests {
                     effective_memory_ceiling_bytes: None,
                     zone: None,
                 },
-                t0 + SignedDuration::from_secs(60),
+                t0 + SignedDuration::from_mins(1),
             )
             .await
             .expect("reclaim p0")
@@ -52054,7 +52199,7 @@ mod tests {
             .expect("heartbeat p0");
         assert_eq!(
             renewed.lease_expires_at,
-            Some(t_hb + SignedDuration::from_secs(60))
+            Some(t_hb + SignedDuration::from_mins(1))
         );
         assert_active_leases_by_pipeline_matches_recount(&store, "final_attempt_heartbeat");
 
@@ -52296,7 +52441,7 @@ mod tests {
         let approver = mk_fast_user(&store, "app-fin", vec![Role::Approver]).await;
         let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "fin").await;
         let t0 = Timestamp::now()
-            .checked_sub(SignedDuration::from_secs(300))
+            .checked_sub(SignedDuration::from_mins(5))
             .expect("t0");
 
         let run = store
@@ -52576,7 +52721,7 @@ mod tests {
         let approver = mk_fast_user(&store, "app-hyd", vec![Role::Approver]).await;
         let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "hyd").await;
         let t0 = Timestamp::now()
-            .checked_sub(SignedDuration::from_secs(120))
+            .checked_sub(SignedDuration::from_mins(2))
             .expect("t0");
 
         let run = store
@@ -56800,8 +56945,8 @@ mod tests {
                     name: "webhook-sign-key".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60610,8 +60755,8 @@ mod tests {
                     name: "ch-tls-cred".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60626,8 +60771,8 @@ mod tests {
                     name: "pg-tls-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60812,8 +60957,8 @@ mod tests {
                     name: "pg-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60828,8 +60973,8 @@ mod tests {
                     name: "ch-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60844,8 +60989,8 @@ mod tests {
                     name: "wrong-purpose-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -69528,14 +69673,14 @@ mod tests {
 
         // 6. Trigger freshness deferral on `created` via evaluate_scheduled_pipelines.
         let now = Timestamp::now();
-        let past = now - SignedDuration::from_secs(60);
+        let past = now - SignedDuration::from_mins(1);
         {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(created.id, |p| {
                 p.next_run_at = Some(past);
             });
             guard.mutate_pipeline(cloned.id, |p| {
-                p.next_run_at = Some(now + SignedDuration::from_secs(3600));
+                p.next_run_at = Some(now + SignedDuration::from_hours(1));
             });
             assert_pipeline_schedule_and_freshness_index_parity(&guard);
         }
@@ -69593,7 +69738,7 @@ mod tests {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(created.id, |p| {
                 p.consecutive_failures = 1;
-                p.first_failure_at = Some(now - SignedDuration::from_secs(7200));
+                p.first_failure_at = Some(now - SignedDuration::from_hours(2));
             });
         }
         let leased = store
@@ -69765,8 +69910,8 @@ mod tests {
             setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
         let now = Timestamp::now();
-        let t_earlier = now - SignedDuration::from_secs(120);
-        let t_same = now - SignedDuration::from_secs(60);
+        let t_earlier = now - SignedDuration::from_mins(2);
+        let t_same = now - SignedDuration::from_mins(1);
 
         // Controlled UUIDs so ascending order is id_1 < id_2 < id_3.
         let id_1 = Uuid::from_u128(1);
@@ -69983,8 +70128,8 @@ mod tests {
         // Make both pipelines due on the same connection so the first queues a new
         // discovery job and the second deduplicates onto it.
         let now = Timestamp::now();
-        let first_due = now - SignedDuration::from_secs(120);
-        let second_due = now - SignedDuration::from_secs(60);
+        let first_due = now - SignedDuration::from_mins(2);
+        let second_due = now - SignedDuration::from_mins(1);
         {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(first.id, |p| {
@@ -70105,8 +70250,8 @@ mod tests {
             setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(60);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(1);
 
         let due_pipeline_id = Uuid::new_v4();
         let deferred_pipeline_id = Uuid::new_v4();
@@ -70207,9 +70352,9 @@ mod tests {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
-        let t0 = Timestamp::now() - SignedDuration::from_secs(600);
-        let t1 = t0 + SignedDuration::from_secs(60);
-        let t2 = t0 + SignedDuration::from_secs(120);
+        let t0 = Timestamp::now() - SignedDuration::from_mins(10);
+        let t1 = t0 + SignedDuration::from_mins(1);
+        let t2 = t0 + SignedDuration::from_mins(2);
         let t1_fin = t0 + SignedDuration::from_secs(30);
 
         let run1_id = Uuid::new_v4();
@@ -70612,7 +70757,7 @@ mod tests {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
-        let t0 = Timestamp::now() - SignedDuration::from_secs(3600);
+        let t0 = Timestamp::now() - SignedDuration::from_hours(1);
         let num_runs = MAX_PIPELINE_SYNC_SUMMARY_LIMIT;
         let num_tables = 10usize;
         let parts_per_table = 20usize;
@@ -70622,8 +70767,7 @@ mod tests {
             let mut guard = store.write().expect("write");
             for run_idx in 0..num_runs {
                 let run_id = Uuid::new_v4();
-                let started_at =
-                    t0 + SignedDuration::from_secs(i64::try_from(run_idx * 60).unwrap());
+                let started_at = t0 + SignedDuration::from_mins(i64::try_from(run_idx).unwrap());
                 let finished_at = started_at + SignedDuration::from_secs(45);
                 let mut by_run = BTreeSet::new();
 
@@ -72646,7 +72790,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72664,7 +72808,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72686,7 +72830,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-beta".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72890,7 +73034,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-v1".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72906,7 +73050,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-rotated".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -74154,7 +74298,7 @@ mod tests {
                 let run_id = Uuid::new_v4();
                 run_ids.push(run_id);
                 let started_at =
-                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                    base_ts + jiff::SignedDuration::from_mins(i64::try_from(r).expect("i64"));
                 let finished_at = started_at + jiff::SignedDuration::from_secs(30);
                 let mut by_run = BTreeSet::new();
                 for p in 0..PARTITIONS_PER_RUN {
@@ -74270,7 +74414,7 @@ mod tests {
             }
             for (r, run_id) in run_ids.iter().enumerate() {
                 let started_at =
-                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                    base_ts + jiff::SignedDuration::from_mins(i64::try_from(r).expect("i64"));
                 let finished_at = started_at + jiff::SignedDuration::from_secs(30);
                 for (occurred_at, action, metadata) in [
                     (
@@ -75093,8 +75237,8 @@ mod tests {
                     name: "wh-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -75109,8 +75253,8 @@ mod tests {
                     name: "wh-bearer-header".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -85169,7 +85313,7 @@ mod tests {
                 wave_index: Some(0),
                 status: PartitionStatus::Leased,
                 lease_owner: Some(format!("worker-{}", idx % 4)),
-                lease_expires_at: Some(part_started_at + SignedDuration::from_secs(3600)),
+                lease_expires_at: Some(part_started_at + SignedDuration::from_hours(1)),
                 checkpoint: None,
                 write_manifest: None,
                 attempts: 1,

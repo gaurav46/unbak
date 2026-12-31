@@ -106,7 +106,7 @@ function renderModal(overrides: Partial<Parameters<typeof JsonDocumentViewModal>
       transform_params: { mask_char: '*', keep_last: 4 },
     },
   ];
-  render(
+  const result = render(
     <JsonDocumentViewModal
       open
       onClose={onClose}
@@ -126,7 +126,7 @@ function renderModal(overrides: Partial<Parameters<typeof JsonDocumentViewModal>
       {...overrides}
     />,
   );
-  return { onApplyRules, onClose };
+  return { onApplyRules, onClose, unmount: result.unmount };
 }
 
 describe('JsonDocumentViewModal', () => {
@@ -633,5 +633,352 @@ describe('JsonDocumentViewModal', () => {
     expect(compileSpy).toHaveBeenCalledTimes(1);
     expect(previewSpy).toHaveBeenCalledTimes(1);
     expect(stringifySpy).toHaveBeenCalled();
+  });
+
+  it('restores focus to Leaf transform select after removing a discovered field rule', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const removeBtn = within(dialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      removeBtn.focus();
+    });
+    expect(removeBtn).toHaveFocus();
+
+    fireEvent.click(removeBtn);
+
+    expect(within(dialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('inspector-transform-select')).toHaveFocus();
+  });
+
+  it('restores focus to Manual path button after removing a manual rule, and falls back to search input when Manual path is disabled', () => {
+    const { unmount } = renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+        {
+          path: '$.custom.note',
+          action: 'fake',
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByTestId('doc-manual-rule-1'));
+    const removeBtn = within(dialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      removeBtn.focus();
+    });
+    expect(removeBtn).toHaveFocus();
+
+    fireEvent.click(removeBtn);
+
+    expect(within(dialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('doc-view-add-manual-rule')).toHaveFocus();
+    unmount();
+
+    // When > MAX_PATH_RULES rules exist, removing one still leaves Manual path soft-disabled,
+    // so focus falls back to the field search input inside the modal rather than escaping.
+    const sixtyFiveManualRules: PathRuleParam[] = Array.from({ length: 65 }, (_, i) => ({
+      path: `$.manual_${i}`,
+      action: 'redact',
+    }));
+    renderModal({ pathRules: sixtyFiveManualRules });
+    const overflowDialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(overflowDialog).getByTestId('doc-manual-rule-0'));
+    const overflowRemoveBtn = within(overflowDialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      overflowRemoveBtn.focus();
+    });
+    expect(overflowRemoveBtn).toHaveFocus();
+
+    fireEvent.click(overflowRemoveBtn);
+
+    expect(within(overflowDialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(overflowDialog).getByTestId('doc-view-add-manual-rule')).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(overflowDialog).getByTestId('doc-view-field-search')).toHaveFocus();
+  });
+
+  it('exposes keyboard-focusable vertical ScrollableRegions for Field Inspector and Live masked preview and hides decorative empty-discovery Info icon', () => {
+    const { unmount } = renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const inspectorRegion = within(dialog).getByRole('region', { name: 'Field Inspector' });
+    expect(inspectorRegion).toBe(within(dialog).getByTestId('doc-view-inspector'));
+    expect(inspectorRegion).toHaveAttribute('tabindex', '0');
+    expect(inspectorRegion).toHaveClass('overflow-y-auto');
+    const inspectorLabelledBy = inspectorRegion.getAttribute('aria-labelledby');
+    expect(inspectorLabelledBy).toBeTruthy();
+    expect(document.getElementById(inspectorLabelledBy!)).toHaveTextContent('Field Inspector');
+
+    const previewRegion = within(dialog).getByRole('region', { name: 'Live masked preview' });
+    expect(previewRegion).toHaveAttribute('tabindex', '0');
+    expect(previewRegion).toHaveClass('overflow-y-auto');
+
+    // Inner horizontal JSON scroll regions remain preserved inside the vertical preview region.
+    const originalScrollRegion = within(previewRegion).getByRole('region', {
+      name: 'Masked sample JSON',
+    });
+    const transformedScrollRegion = within(previewRegion).getByRole('region', {
+      name: 'Transformed output JSON',
+    });
+    expect(originalScrollRegion).toHaveAttribute('tabindex', '0');
+    expect(originalScrollRegion).toHaveClass('overflow-x-auto');
+    expect(transformedScrollRegion).toHaveAttribute('tabindex', '0');
+    expect(transformedScrollRegion).toHaveClass('overflow-x-auto');
+    unmount();
+
+    // Empty-discovery decorative Info icon is hidden from assistive technology.
+    renderModal({ jsonSchema: null, pathRules: [] });
+    const emptyDialog = screen.getByRole('dialog');
+    const emptyDiscovery = within(emptyDialog).getByTestId('document-view-empty-discovery');
+    const infoIcon = emptyDiscovery.querySelector('svg');
+    expect(infoIcon).not.toBeNull();
+    expect(infoIcon).toHaveAttribute('aria-hidden', 'true');
+  });
+
+  it('shows inherited wildcard banner for $..ssn and supports Edit wildcard rule and Create field override', () => {
+    const { onApplyRules } = renderModal({
+      pathRules: [
+        {
+          path: '$..ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    // Click $.patient.ssn in the tree — covered by $..ssn
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.ssn'));
+    const banner = within(dialog).getByTestId('inspector-inherited-banner');
+    expect(banner).toHaveTextContent(/Inherited from wildcard rule \$..ssn/);
+    expect(banner).toHaveTextContent(/Active transform:\s*Redact/);
+
+    // Leaf transform shows effective inherited action (not Unmasked)
+    const select = within(dialog).getByTestId<HTMLSelectElement>('inspector-transform-select');
+    expect(select.value).toBe('redact');
+
+    // Clicking Edit wildcard rule jumps to $..ssn in the inspector
+    fireEvent.click(within(dialog).getByTestId('inspector-edit-wildcard-rule'));
+    expect(within(dialog).queryByTestId('inspector-inherited-banner')).not.toBeInTheDocument();
+    expect(within(dialog).getByLabelText('JSONPath')).toHaveValue('$..ssn');
+    expect(within(dialog).getByTestId('doc-manual-rule-0')).toHaveAttribute('aria-current', 'true');
+
+    // Return to $.patient.ssn and click Create field override
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.ssn'));
+    expect(within(dialog).getByTestId('inspector-inherited-banner')).toBeInTheDocument();
+    fireEvent.click(within(dialog).getByTestId('inspector-create-field-override'));
+
+    // Direct override replaces the inherited banner and leaves $..ssn intact
+    expect(within(dialog).queryByTestId('inspector-inherited-banner')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('inspector-jsonpath')).toHaveTextContent('$.patient.ssn');
+    fireEvent.change(within(dialog).getByTestId('inspector-transform-select'), {
+      target: { value: 'fake' },
+    });
+
+    fireEvent.click(within(dialog).getByTestId('doc-view-apply-button'));
+    expect(onApplyRules).toHaveBeenCalledTimes(1);
+    const applied = onApplyRules.mock.calls[0]![0] as PathRuleParam[];
+    expect(applied.map((r) => [r.path, r.action])).toEqual([
+      ['$..ssn', 'redact'],
+      ['$.patient.ssn', 'fake'],
+    ]);
+  });
+
+  it('highlights only the targeted array element for exact-index rules in Live Masked Preview', () => {
+    const arraySchema: JsonColumnSchema = {
+      ...DISCOVERED_SCHEMA,
+      nodes: [
+        DISCOVERED_SCHEMA.nodes[0]!,
+        {
+          path: '$.items',
+          parent_path: '$',
+          key: 'items',
+          depth: 1,
+          value_types: ['array'],
+          present_count: 100,
+          frequency: 1,
+          is_leaf: false,
+          masked_samples: [],
+          sensitivity_hint: null,
+        },
+        {
+          path: '$.items[*].email',
+          parent_path: '$.items',
+          key: 'email',
+          depth: 3,
+          value_types: ['string'],
+          present_count: 94,
+          frequency: 0.94,
+          is_leaf: true,
+          masked_samples: ['a***@example.com'],
+          sensitivity_hint: 'phi.direct',
+        },
+      ],
+      sample_documents: [
+        {
+          items: [
+            { email: 'alice.smith@example.com' },
+            { email: 'billing@clinic.org' },
+            { email: 'intake@clinic.org' },
+          ],
+        },
+      ],
+    };
+
+    renderModal({
+      jsonSchema: arraySchema,
+      pathRules: [{ path: '$.items[0].email', action: 'character_scramble' }],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    const transformedPre = within(dialog).getByTestId('preview-transformed-json');
+    const marks = Array.from(transformedPre.querySelectorAll('mark'));
+    expect(marks).toHaveLength(1);
+    expect(transformedPre).toHaveTextContent('"billing@clinic.org"');
+    expect(transformedPre).toHaveTextContent('"intake@clinic.org"');
+    expect(marks[0]).not.toHaveTextContent('billing@clinic.org');
+    expect(marks[0]).not.toHaveTextContent('intake@clinic.org');
+  });
+
+  it('prompts before discarding unsaved edits on Cancel, Escape, and backdrop click, and closes immediately when clean', () => {
+    const { onClose } = renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    // Clean state: Cancel closes immediately without confirmation
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(within(dialog).queryByTestId('doc-view-discard-confirm')).not.toBeInTheDocument();
+
+    onClose.mockClear();
+
+    // Edit a rule so draftRules diverges from initial pathRules
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.email'));
+    fireEvent.change(within(dialog).getByTestId('inspector-transform-select'), {
+      target: { value: 'fake' },
+    });
+
+    // Cancel shows inline confirmation bar instead of closing
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Cancel' }));
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+
+    // Keep editing dismisses the confirmation bar and keeps the modal open
+    fireEvent.click(within(dialog).getByTestId('doc-view-keep-editing'));
+    expect(within(dialog).queryByTestId('doc-view-discard-confirm')).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // Escape also shows the confirmation bar
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+
+    fireEvent.click(within(dialog).getByTestId('doc-view-keep-editing'));
+
+    // Backdrop click also shows the confirmation bar
+    const backdrop = dialog.parentElement!;
+    fireEvent.mouseDown(backdrop);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByTestId('doc-view-discard-confirm')).toBeInTheDocument();
+
+    // Discard changes closes the modal
+    fireEvent.click(within(dialog).getByTestId('doc-view-discard-changes'));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('seeds $ when all discovered paths are used and blocks duplicate trimmed JSONPaths', () => {
+    const { onApplyRules } = renderModal({
+      pathRules: [
+        { path: '$.patient.ssn', action: 'redact' },
+        { path: '$.patient.email', action: 'fake' },
+        { path: '$.visit.department', action: 'null' },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    // All discovered leaf paths are already used; Manual path seeds '$' instead of duplicating $.patient.name
+    fireEvent.click(within(dialog).getByTestId('doc-view-add-manual-rule'));
+    const pathInput = within(dialog).getByLabelText('JSONPath');
+    expect(pathInput).toHaveValue('$');
+    expect(pathInput).not.toHaveAttribute('aria-invalid');
+
+    // Typing a duplicate trimmed path triggers an inline error and disables Apply
+    fireEvent.change(pathInput, { target: { value: '  $.patient.ssn  ' } });
+    expect(pathInput).toHaveAttribute('aria-invalid', 'true');
+    const describedBy = pathInput.getAttribute('aria-describedby');
+    expect(describedBy).toBeTruthy();
+    expect(document.getElementById(describedBy!)).toHaveTextContent(
+      /Duplicate JSONPath "\$\.patient\.ssn"/i,
+    );
+
+    const applyBtn = within(dialog).getByTestId('doc-view-apply-button');
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+    act(() => {
+      applyBtn.focus();
+    });
+    expect(screen.getByRole('tooltip')).toHaveTextContent(/duplicate jsonpath rules/i);
+    fireEvent.click(applyBtn);
+    expect(onApplyRules).not.toHaveBeenCalled();
+
+    // Renaming to a unique path re-enables Apply
+    fireEvent.change(pathInput, { target: { value: '$.patient.mrn' } });
+    expect(pathInput).not.toHaveAttribute('aria-invalid');
+    expect(applyBtn).not.toHaveAttribute('aria-disabled');
+    fireEvent.click(applyBtn);
+    expect(onApplyRules).toHaveBeenCalledTimes(1);
+  });
+
+  it('displays human-readable formatted action labels across badges, chips, header, and transform select', () => {
+    renderModal({
+      pathRules: [
+        { path: '$.patient.ssn', action: 'character_scramble' },
+        { path: '$..email', action: 'date_shift' },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    // Header scan badge uses "JSON Mask" instead of "json_mask"
+    const scanBadge = within(dialog).getByTestId('document-view-scan-badge');
+    expect(scanBadge).toHaveTextContent('JSON Mask · 100 rows scanned');
+    expect(scanBadge).not.toHaveTextContent('json_mask');
+
+    // Hybrid tree badges use formatted labels
+    expect(within(dialog).getByTestId('doc-tree-node-$.patient.ssn')).toHaveTextContent(
+      'Character Scramble',
+    );
+    expect(within(dialog).getByTestId('doc-tree-node-$.patient.ssn')).not.toHaveTextContent(
+      'character_scramble',
+    );
+    expect(within(dialog).getByTestId('doc-tree-node-$.patient.email')).toHaveTextContent(
+      'Date Shift',
+    );
+
+    // Manual rule chip uses formatted label
+    expect(within(dialog).getByTestId('doc-manual-rule-1')).toHaveTextContent('Date Shift');
+    expect(within(dialog).getByTestId('doc-manual-rule-1')).not.toHaveTextContent('date_shift');
+
+    // Leaf transform select options display formatted labels while preserving snake_case values
+    const select = within(dialog).getByTestId<HTMLSelectElement>('inspector-transform-select');
+    const scrambleOption = Array.from(select.options).find((o) => o.value === 'character_scramble');
+    expect(scrambleOption?.textContent).toBe('Character Scramble');
+    const dateShiftOption = Array.from(select.options).find((o) => o.value === 'date_shift');
+    expect(dateShiftOption?.textContent).toContain('Date Shift');
+
+    // Single view tree badges also use formatted labels
+    fireEvent.click(within(dialog).getByTestId('doc-view-tab-single'));
+    expect(within(dialog).getByTestId('single-tree-node-$.patient.ssn')).toHaveTextContent(
+      'Character Scramble',
+    );
+    expect(within(dialog).getByTestId('single-tree-node-$.patient.ssn')).not.toHaveTextContent(
+      'character_scramble',
+    );
   });
 });

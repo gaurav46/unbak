@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import { KeyRound, Lock, ShieldCheck } from 'lucide-react';
 import { useOidcAdminConfig } from '../../api/hooks';
 import { Heading } from '../../components/FormControls';
@@ -7,6 +8,7 @@ import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
 
 export function OidcStatusCard() {
+  const mappingsHeadingId = useId();
   const configQuery = useOidcAdminConfig(true);
   const config = configQuery.data;
 
@@ -114,7 +116,7 @@ export function OidcStatusCard() {
           </dl>
 
           <div className="space-y-2">
-            <Heading level="card" className="text-slate-800">
+            <Heading id={mappingsHeadingId} level="card" className="text-slate-800">
               Active group-to-role mappings
             </Heading>
             {mappingEntries.length === 0 ? (
@@ -125,7 +127,10 @@ export function OidcStatusCard() {
                 ariaLabel="Active OIDC group-to-role mappings"
                 className="rounded-lg border border-slate-200"
               >
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table
+                  aria-labelledby={mappingsHeadingId}
+                  className="min-w-full divide-y divide-slate-200 text-left text-xs"
+                >
                   <thead className="bg-slate-50 text-slate-600">
                     <tr>
                       <th scope="col" className="px-3 py-2 font-medium">

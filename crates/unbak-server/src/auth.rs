@@ -225,11 +225,6 @@ impl AuthUser {
         }
     }
 
-    /// Returns `true` when the caller authenticated as a workspace OAuth2 application principal.
-    pub fn is_oauth_application(&self) -> bool {
-        self.oauth_application_id.is_some()
-    }
-
     /// Enforce that the caller authenticated with an interactive login session rather than a
     /// personal API token or workspace OAuth2 application bearer token.
     ///

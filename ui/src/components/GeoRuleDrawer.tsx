@@ -1046,7 +1046,10 @@ export function GeoRuleDrawer({
                 <FormErrorSummary error={activePreview.error} />
               ) : activePreview.rows && activePreview.rows.length > 0 ? (
                 <ScrollableRegion ariaLabel="Live paired coordinate preview">
-                  <table className="w-full border-collapse text-left text-xs">
+                  <table
+                    aria-label="Live paired coordinate preview"
+                    className="w-full border-collapse text-left text-xs"
+                  >
                     <thead>
                       <tr className="border-b border-outline-variant bg-surface-container-low text-[11px] font-medium text-on-surface-variant">
                         <th scope="col" className="px-3 py-2">

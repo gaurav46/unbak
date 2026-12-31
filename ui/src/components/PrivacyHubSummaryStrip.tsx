@@ -205,7 +205,7 @@ export function PrivacyHubSummaryStrip({
             )}
             {summary.not_sensitive_columns > 0 && (
               <div
-                className="h-full bg-slate-300"
+                className="h-full bg-outline"
                 style={{ width: `${summary.not_sensitive_pct}%` }}
               />
             )}
