@@ -896,6 +896,33 @@ pub fn normalize_console_origin(raw: &str) -> Option<String> {
     crate::events::parse_origin(raw).map(|origin| origin.to_normalized_string())
 }
 
+fn emit_workspace_event(
+    state: &AppState,
+    actor: &AuthUser,
+    target_workspace_id: Uuid,
+    kind: RealtimeEventKind,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
+    state.events.publish_in_workspace(
+        Some(target_workspace_id),
+        RealtimeEventDraft {
+            kind,
+            actor_id: Some(actor.id()),
+            actor_username: actor.profile.username.clone(),
+            actor_role: actor.primary_role_label(),
+            resource_kind: "workspace".to_owned(),
+            resource_id: target_workspace_id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary,
+            affected_user_ids,
+            severity,
+        },
+    );
+}
+
 #[expect(clippy::too_many_arguments)]
 fn emit_event(
     state: &AppState,
@@ -4399,13 +4426,11 @@ async fn create_workspace(
 ) -> Result<(StatusCode, Json<Workspace>)> {
     user.require_platform_admin()?;
     let created = state.store.create_workspace(&user, req).await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        created.id,
         RealtimeEventKind::WorkspaceCreated,
-        "workspace",
-        created.id.to_string(),
-        None,
         format!("Created workspace `{}`", created.display_name),
         None,
         EventSeverity::Info,
@@ -4432,13 +4457,11 @@ async fn update_workspace(
         .store
         .update_workspace(&user, workspace_id, req)
         .await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        updated.id,
         RealtimeEventKind::WorkspaceUpdated,
-        "workspace",
-        updated.id.to_string(),
-        None,
         format!("Updated workspace `{}`", updated.display_name),
         None,
         EventSeverity::Info,
@@ -4457,13 +4480,11 @@ async fn set_workspace_member_roles(
         .store
         .set_workspace_member_roles(&user, workspace_id, target_user_id, req)
         .await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::WorkspaceMembershipUpdated,
-        "workspace",
-        workspace_id.to_string(),
-        None,
         format!(
             "Updated member roles in workspace `{}`",
             detail.workspace.display_name
@@ -4484,13 +4505,11 @@ async fn remove_workspace_member(
         .store
         .remove_workspace_member(&user, workspace_id, target_user_id)
         .await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::WorkspaceMembershipUpdated,
-        "workspace",
-        workspace_id.to_string(),
-        None,
         "Removed member from workspace".to_owned(),
         Some(vec![target_user_id]),
         EventSeverity::Info,
@@ -4509,13 +4528,11 @@ async fn set_workspace_group_roles(
         .store
         .set_workspace_group_roles(&user, workspace_id, group_id, req)
         .await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::WorkspaceMembershipUpdated,
-        "workspace",
-        workspace_id.to_string(),
-        None,
         format!(
             "Updated group role bindings in workspace `{}`",
             detail.workspace.display_name
@@ -4536,13 +4553,11 @@ async fn remove_workspace_group(
         .store
         .remove_workspace_group(&user, workspace_id, group_id)
         .await?;
-    emit_event(
+    emit_workspace_event(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::WorkspaceMembershipUpdated,
-        "workspace",
-        workspace_id.to_string(),
-        None,
         "Removed group binding from workspace".to_owned(),
         None,
         EventSeverity::Info,
@@ -7040,6 +7055,7 @@ async fn export_pipeline(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "pipeline.export".to_owned(),
@@ -7779,6 +7795,7 @@ async fn list_run_logs(
             state
                 .store
                 .append_audit(AuditEvent {
+                    workspace_id: user.workspace_id,
                     actor_id: Some(user.id()),
                     actor_role: user.primary_role_label(),
                     action: "run.diagnostic_logs.view".to_owned(),
@@ -7909,6 +7926,7 @@ async fn download_run_logs(
         state
             .store
             .append_audit(AuditEvent {
+                workspace_id: user.workspace_id,
                 actor_id: Some(user.id()),
                 actor_role: user.primary_role_label(),
                 action: "run.diagnostic_logs.download".to_owned(),
@@ -9165,6 +9183,7 @@ async fn export_audit(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "audit.export".to_owned(),
@@ -9346,6 +9365,7 @@ async fn export_usage(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "usage.export".to_owned(),
@@ -9707,6 +9727,7 @@ async fn retry_notification_delivery(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "notification.delivery.retry".to_owned(),

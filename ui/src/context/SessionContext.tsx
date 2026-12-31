@@ -282,7 +282,6 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setIsSwitchingWorkspace(true);
       setActiveWorkspaceId(workspaceId);
       setActiveWorkspaceIdState(workspaceId);
-      setWorkspaceVersion((v) => v + 1);
       queryClient.clear();
       try {
         const refreshed = await apiCall('get', '/auth/me');
@@ -290,6 +289,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         setActiveWorkspaceId(resolvedId);
         setActiveWorkspaceIdState(resolvedId);
         setUser(refreshed);
+        setWorkspaceVersion((v) => v + 1);
       } catch (err) {
         setActiveWorkspaceId(previousWorkspaceId);
         setActiveWorkspaceIdState(previousWorkspaceId);

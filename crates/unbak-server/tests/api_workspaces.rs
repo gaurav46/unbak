@@ -89,6 +89,7 @@ async fn login(app: &Router, username: &str, password: &str) -> String {
 struct Fixture {
     app: Router,
     admin_token: String,
+    approver_token: String,
     alice_id: Uuid,
     alice_token: String,
     bob_id: Uuid,
@@ -98,6 +99,7 @@ struct Fixture {
 async fn setup_fixture() -> Fixture {
     let store = Arc::new(InMemoryStore::new());
     let admin_pw = "AdminPass!1234";
+    let approver_pw = "ApproverPass!1234";
     let alice_pw = "AlicePass!1234";
     let bob_pw = "BobPass!1234";
 
@@ -110,6 +112,16 @@ async fn setup_fixture() -> Fixture {
         })
         .await
         .expect("insert admin");
+
+    store
+        .create_user(NewUser {
+            username: "approver".to_owned(),
+            display_name: "Policy Approver".to_owned(),
+            password_hash: hash_password(&secret_string(approver_pw)).expect("hash"),
+            roles: vec![Role::Approver],
+        })
+        .await
+        .expect("insert approver");
 
     let alice = store
         .create_user(NewUser {
@@ -136,12 +148,14 @@ async fn setup_fixture() -> Fixture {
     let app = build_router(state);
 
     let admin_token = login(&app, "admin", admin_pw).await;
+    let approver_token = login(&app, "approver", approver_pw).await;
     let alice_token = login(&app, "alice", alice_pw).await;
     let bob_token = login(&app, "bob", bob_pw).await;
 
     Fixture {
         app,
         admin_token,
+        approver_token,
         alice_id: alice.id,
         alice_token,
         bob_id: bob.id,
@@ -548,14 +562,14 @@ async fn per_workspace_name_uniqueness_and_cross_workspace_reference_rejection()
         &fx.app,
         Method::POST,
         "/api/policies",
-        Some(&fx.bob_token),
+        Some(&fx.admin_token),
         Some(&analytics_id),
         Some(json!({
             "name": "cross-ws-policy",
-            "environment": "staging",
-            "source_connection_id": conn_default_id,
-            "target_sink_id": sink_analytics_id,
-            "target_mode": "database"
+            "environment": "lower-env",
+            "connection_id": conn_default_id,
+            "sink_id": sink_analytics_id,
+            "target_mode": "raw"
         })),
     )
     .await;
@@ -761,4 +775,405 @@ async fn workspace_scoped_audit_websocket_and_api_tokens() {
             .all(|e| e["workspace_id"].as_str() == Some(payments_id.to_string().as_str())),
         "all audit entries returned for Payments must belong to Payments: {entries:?}"
     );
+
+    // Audit chain V3 verification succeeds with explicit workspace_id hashing.
+    let (status, verify_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "audit verify: {verify_body}");
+    assert_eq!(verify_body["chain_valid"], json!(true));
+}
+
+#[tokio::test]
+async fn cross_workspace_mutators_doc_entries_and_token_pinning_fail_closed() {
+    let fx = setup_fixture().await;
+
+    // Create Workspace B ("clinical") and add Bob as admin/operator in Workspace B.
+    let (status, ws_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "slug": "clinical", "display_name": "Clinical" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let clinical_id = ws_body["id"].as_str().expect("clinical_id").to_owned();
+
+    // Non-member Alice cannot pin a personal API token to Clinical (403 Forbidden).
+    let (status, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&fx.alice_token),
+        None,
+        Some(json!({
+            "name": "alice-foreign-pin",
+            "expires_in_days": 7,
+            "workspace_id": clinical_id
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "non-member pinning token to foreign workspace must fail closed: {err}"
+    );
+
+    // Pinning to a nonexistent workspace also fails closed (403 Forbidden).
+    let (status, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "missing-ws-pin",
+            "expires_in_days": 7,
+            "workspace_id": Uuid::new_v4()
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "pinning token to nonexistent workspace must fail closed: {err}"
+    );
+
+    // Seed resources in Default Workspace using admin_token.
+    let (status, conn) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/connections",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-conn",
+            "kind": "postgres",
+            "config": { "host": "def.internal", "port": 5432, "database": "def", "username": "svc" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id = conn["id"].as_str().expect("conn_id").to_owned();
+
+    let (status, sink) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/sinks",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-sink",
+            "kind": "postgres",
+            "config": { "host": "sink.internal", "port": 5432, "database": "dw", "username": "svc" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let sink_id = sink["id"].as_str().expect("sink_id").to_owned();
+
+    let (status, secret) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/keys",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-secret",
+            "purpose": "connection_credentials",
+            "kek_id": "kek-synthetic-01",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create secret: {secret}");
+    let secret_id = secret["id"].as_str().expect("secret_id").to_owned();
+
+    let (status, policy) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/policies",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-policy",
+            "environment": "lower-env",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create policy: {policy}");
+    let policy_id = policy["id"].as_str().expect("policy_id").to_owned();
+
+    // Create, submit, and approve policy version 1 so we can create a pipeline and start a run.
+    let (status, pv) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "definition": {
+                "tables": [
+                    {
+                        "schema_name": "public",
+                        "table_name": "patients",
+                        "mode": "de_identify",
+                        "columns": [
+                            {
+                                "column": "id",
+                                "classification": "public",
+                                "action": "keep"
+                            }
+                        ]
+                    }
+                ]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create policy version: {pv}");
+
+    let (status, sub) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "submit policy version: {sub}");
+
+    let (status, app_resp) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&fx.approver_token),
+        None,
+        Some(json!({ "comment": "approved for test" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approve policy version: {app_resp}");
+
+    let (status, tag) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipeline-tags",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "name": "default-idor-tag", "color": "blue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create tag: {tag}");
+    let tag_id = tag["id"].as_str().expect("tag_id").to_owned();
+
+    let (status, pipeline) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-pipeline",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create pipeline: {pipeline}");
+    let pipeline_id = pipeline["id"].as_str().expect("pipeline_id").to_owned();
+
+    // Start a run in Default Workspace to verify cross-workspace run mutation endpoints return 404.
+    let (status, run) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{pipeline_id}/runs"),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "start run: {run}");
+    let run_id = run["id"].as_str().expect("run_id").to_owned();
+
+    let (status, channel) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "default-idor-channel",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/unbak",
+            "events": ["run_failed"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create channel: {channel}");
+    let channel_id = channel["id"].as_str().expect("channel_id").to_owned();
+
+    // Every mutator/execution call targeting Default Workspace resources while scoped to Clinical
+    // must fail with 404 Not Found (no cross-workspace IDOR).
+    let cross_ws_cases: Vec<(Method, String, Option<Value>)> = vec![
+        (
+            Method::PATCH,
+            format!("/api/connections/{conn_id}"),
+            Some(json!({ "name": "hijacked-conn" })),
+        ),
+        (Method::DELETE, format!("/api/connections/{conn_id}"), None),
+        (
+            Method::PATCH,
+            format!("/api/sinks/{sink_id}"),
+            Some(json!({ "name": "hijacked-sink" })),
+        ),
+        (Method::DELETE, format!("/api/sinks/{sink_id}"), None),
+        (Method::DELETE, format!("/api/keys/{secret_id}"), None),
+        (
+            Method::PATCH,
+            format!("/api/policies/{policy_id}"),
+            Some(json!({ "name": "hijacked-policy" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{policy_id}/archive"),
+            None,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/pipeline-tags/{tag_id}"),
+            Some(json!({ "name": "hijacked-tag" })),
+        ),
+        (Method::DELETE, format!("/api/pipeline-tags/{tag_id}"), None),
+        (
+            Method::PATCH,
+            format!("/api/pipelines/{pipeline_id}"),
+            Some(json!({ "name": "hijacked-pipeline" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/pipelines/{pipeline_id}"),
+            None,
+        ),
+        (
+            Method::PATCH,
+            format!("/api/pipelines/{pipeline_id}/schedule"),
+            Some(json!({ "schedule_enabled": false })),
+        ),
+        (
+            Method::POST,
+            format!("/api/pipelines/{pipeline_id}/runs"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/runs/{run_id}/commit"),
+            Some(json!({ "commit_id": "commit-cross-ws", "leak_scan_passed": true })),
+        ),
+        (
+            Method::POST,
+            format!("/api/runs/{run_id}/post-job"),
+            Some(json!({ "commit_id": "commit-cross-ws" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/runs/{run_id}/retry-failed"),
+            Some(json!({})),
+        ),
+        (
+            Method::PATCH,
+            format!("/api/notifications/channels/{channel_id}"),
+            Some(json!({ "name": "hijacked-channel" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/notifications/channels/{channel_id}"),
+            None,
+        ),
+    ];
+
+    for (method, path, payload) in cross_ws_cases {
+        let (status, body) = send_json(
+            &fx.app,
+            method.clone(),
+            &path,
+            Some(&fx.admin_token),
+            Some(&clinical_id),
+            payload,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "cross-workspace {method} {path} must return 404, got {status}: {body}"
+        );
+    }
+
+    // Cross-workspace doc_entries isolation: same object_ref in Default vs Clinical do not collide.
+    let (status, doc_default) = send_json(
+        &fx.app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "object_kind": "column",
+            "object_ref": "public.patients.ssn",
+            "description": "Default workspace description"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "default doc: {doc_default}");
+    assert_eq!(doc_default["description"], "Default workspace description");
+
+    let (status, doc_clinical) = send_json(
+        &fx.app,
+        Method::PUT,
+        "/api/catalog/docs",
+        Some(&fx.admin_token),
+        Some(&clinical_id),
+        Some(json!({
+            "object_kind": "column",
+            "object_ref": "public.patients.ssn",
+            "description": "Clinical workspace description"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "clinical doc: {doc_clinical}");
+    assert_eq!(
+        doc_clinical["description"],
+        "Clinical workspace description"
+    );
+    assert_ne!(
+        doc_default["id"], doc_clinical["id"],
+        "doc_entries for the same object_ref in different workspaces must have distinct IDs"
+    );
+
+    // Audit chain remains valid after all cross-workspace operations.
+    let (status, verify_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/audit/verify",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(verify_body["chain_valid"], json!(true));
 }

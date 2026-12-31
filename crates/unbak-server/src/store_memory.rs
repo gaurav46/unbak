@@ -4700,7 +4700,7 @@ struct StoreInner {
     schema_changes_by_connection: BTreeMap<Uuid, BTreeSet<SchemaChangeOrderKey>>,
     column_locations: BTreeMap<Uuid, ColumnCatalogLocation>,
     latest_classifications_by_connection: BTreeMap<Uuid, LatestConnectionClassifications>,
-    doc_entries: BTreeMap<String, DocEntry>,
+    doc_entries: BTreeMap<(Uuid, String), DocEntry>,
     suggestions: BTreeMap<Uuid, ClassificationSuggestion>,
     suggestions_by_snapshot: BTreeMap<Uuid, BTreeSet<SuggestionOrderKey>>,
     suggestion_summary_by_snapshot: BTreeMap<Uuid, SnapshotSuggestionSummary>,
@@ -5431,6 +5431,7 @@ impl StoreInner {
         let audit_event =
             if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
                 Some(AuditEvent {
+                    workspace_id: pipeline.workspace_id,
                     actor_id: None,
                     actor_role: "system:scheduler".to_owned(),
                     action: "pipeline.schedule.auto_disabled".to_owned(),
@@ -7000,6 +7001,7 @@ impl StoreInner {
         actor: &AuthUser,
         user_id: Uuid,
         requested_scopes: Option<&[Permission]>,
+        requested_workspace_id: Option<Uuid>,
         now: Timestamp,
     ) -> Result<Option<Vec<Permission>>> {
         let user = self.users.get(&user_id).ok_or_else(|| {
@@ -7009,6 +7011,20 @@ impl StoreInner {
             return Err(ServerError::Unauthorized(
                 "authenticated user account is inactive".to_owned(),
             ));
+        }
+        if let Some(target_ws_id) = requested_workspace_id {
+            let Some(ws) = self.workspaces.get(&target_ws_id) else {
+                return Err(ServerError::Forbidden(
+                    "access denied to requested workspace".to_owned(),
+                ));
+            };
+            if ws.status == WorkspaceStatus::Archived
+                || !self.user_has_workspace_access(target_ws_id, user_id, actor.is_platform_admin)
+            {
+                return Err(ServerError::Forbidden(
+                    "access denied to requested workspace".to_owned(),
+                ));
+            }
         }
         let live_profile = self.user_profile(user);
         let effective_allowed: Vec<Permission> = live_profile
@@ -8622,6 +8638,7 @@ impl StoreInner {
         });
 
         let audit_event = AuditEvent {
+            workspace_id: actor.workspace_id,
             actor_id: Some(actor.id()),
             actor_role: actor.primary_role_label(),
             action: "pipeline.clear".to_owned(),
@@ -8732,6 +8749,7 @@ impl StoreInner {
             ),
         };
         let audit_event = AuditEvent {
+            workspace_id: updated_pipeline.workspace_id,
             actor_id: None,
             actor_role: "system:scheduler".to_owned(),
             action: "pipeline.schedule.skipped".to_owned(),
@@ -8782,6 +8800,7 @@ impl StoreInner {
             );
         }
         let audit_event = AuditEvent {
+            workspace_id: updated_pipeline.workspace_id,
             actor_id: None,
             actor_role: "system:scheduler".to_owned(),
             action: "pipeline.schedule.deferred".to_owned(),
@@ -8904,6 +8923,7 @@ impl StoreInner {
         };
 
         let audit_event = AuditEvent {
+            workspace_id: updated_pipeline.workspace_id,
             actor_id: None,
             actor_role: "system:scheduler".to_owned(),
             action: "run.start".to_owned(),
@@ -10603,6 +10623,10 @@ impl StoreInner {
                 resource: "snapshot",
                 id: snapshot_id.to_string(),
             })?;
+        let snapshot_workspace_id = self
+            .connections
+            .get(&snapshot.connection_id)
+            .map_or(DEFAULT_WORKSPACE_ID, |c| c.workspace_id);
         let tables_arc = self.catalog_tables.get(&snapshot_id).map(Arc::clone);
         let json_schemas_arc = self.snapshot_json_schemas.get(&snapshot_id).map(Arc::clone);
         let mut table_doc_overrides = Vec::new();
@@ -10617,7 +10641,10 @@ impl StoreInner {
                     key_buf.push_str(&table.schema_name);
                     key_buf.push('.');
                     key_buf.push_str(&table.table_name);
-                    if let Some(doc) = self.doc_entries.get(key_buf.as_str()) {
+                    if let Some(doc) = self
+                        .doc_entries
+                        .get(&(snapshot_workspace_id, key_buf.clone()))
+                    {
                         table_doc_overrides.push((table_idx, doc.description.clone()));
                     }
                     key_buf.push('.');
@@ -10625,7 +10652,10 @@ impl StoreInner {
                     for (col_idx, col) in table.columns.iter().enumerate() {
                         key_buf.truncate(prefix_len);
                         key_buf.push_str(&col.name);
-                        if let Some(doc) = self.doc_entries.get(key_buf.as_str()) {
+                        if let Some(doc) = self
+                            .doc_entries
+                            .get(&(snapshot_workspace_id, key_buf.clone()))
+                        {
                             col_doc_overrides.push((table_idx, col_idx, doc.description.clone()));
                         }
                     }
@@ -14589,6 +14619,7 @@ impl InMemoryStore {
                         })
                         .unwrap_or("unknown");
                     AuditEvent {
+                        workspace_id: actor.workspace_id,
                         actor_id: Some(actor.id()),
                         actor_role: actor.primary_role_label(),
                         action: "probe.complete".to_owned(),
@@ -14604,6 +14635,7 @@ impl InMemoryStore {
                     }
                 }
                 ProbeTerminalOutcome::Failed { error_detail } => AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "probe.fail".to_owned(),
@@ -14617,7 +14649,6 @@ impl InMemoryStore {
                         "worker_id": worker_id,
                         "error_detail": error_detail,
                     }),
-                    ..Default::default()
                 },
             };
             Ok((job, Some(audit_event)))
@@ -15874,6 +15905,7 @@ fn commit_precomputed_preset_propagation(
     };
 
     let audit_event = AuditEvent {
+        workspace_id: actor.workspace_id,
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
         action: "transform_preset.propagate".to_owned(),
@@ -16268,6 +16300,7 @@ impl InMemoryStore {
                     guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
 
                     let audit_event = AuditEvent {
+                        workspace_id: actor.workspace_id,
                         actor_id: Some(actor.id()),
                         actor_role: actor.primary_role_label(),
                         action: "discovery.complete".to_owned(),
@@ -16603,6 +16636,7 @@ impl InMemoryStore {
                 override_patch,
             )?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.draft".to_owned(),
@@ -17682,6 +17716,7 @@ impl InMemoryStore {
             )?;
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "schema_change.apply_to_draft".to_owned(),
@@ -18160,6 +18195,7 @@ impl InMemoryStore {
             let enriched_cloned = guard.enrich_policy(&cloned);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.clone".to_owned(),
@@ -18743,6 +18779,7 @@ impl InMemoryStore {
                 })?;
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.sync_parent".to_owned(),
@@ -18988,6 +19025,7 @@ impl InMemoryStore {
                 }
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.approve".to_owned(),
@@ -20341,6 +20379,7 @@ impl MetadataStore for InMemoryStore {
             let existing = guard
                 .connections
                 .get(&connection_id)
+                .filter(|c| c.workspace_id == actor.workspace_id)
                 .cloned()
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "connection",
@@ -20431,6 +20470,7 @@ impl MetadataStore for InMemoryStore {
             guard.connections.insert(connection_id, updated.clone());
             let hydrated = guard.connection_with_latest_snapshot(&updated);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "connection.update".to_owned(),
@@ -20453,6 +20493,7 @@ impl MetadataStore for InMemoryStore {
             let existing = guard
                 .connections
                 .get(&connection_id)
+                .filter(|c| c.workspace_id == actor.workspace_id)
                 .cloned()
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "connection",
@@ -20535,6 +20576,7 @@ impl MetadataStore for InMemoryStore {
             guard.remove_discovery_jobs_for_connection(connection_id);
             guard.remove_schema_changes_for_connection(connection_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "connection.delete".to_owned(),
@@ -20674,15 +20716,15 @@ impl MetadataStore for InMemoryStore {
             None => None,
         };
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .sinks
-                    .get(&sink_id)
-                    .cloned()
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: sink_id.to_string(),
-                    })?;
+            let existing = guard
+                .sinks
+                .get(&sink_id)
+                .filter(|s| s.workspace_id == actor.workspace_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "sink",
+                    id: sink_id.to_string(),
+                })?;
             let next_name = req
                 .name
                 .as_deref()
@@ -20754,6 +20796,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.sinks.insert(sink_id, updated.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "sink.update".to_owned(),
@@ -20769,15 +20812,15 @@ impl MetadataStore for InMemoryStore {
 
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .sinks
-                    .get(&sink_id)
-                    .cloned()
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "sink",
-                        id: sink_id.to_string(),
-                    })?;
+            let existing = guard
+                .sinks
+                .get(&sink_id)
+                .filter(|s| s.workspace_id == actor.workspace_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "sink",
+                    id: sink_id.to_string(),
+                })?;
             let pipeline_refs = guard
                 .pipelines
                 .values()
@@ -20811,6 +20854,7 @@ impl MetadataStore for InMemoryStore {
             }
             guard.sinks.remove(&sink_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "sink.delete".to_owned(),
@@ -21278,6 +21322,7 @@ impl MetadataStore for InMemoryStore {
                         json!(pruned_channels.auto_paused_channel_ids);
                 }
                 Some(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "onboarding.sample_dataset.delete".to_owned(),
@@ -21712,10 +21757,14 @@ impl MetadataStore for InMemoryStore {
 
         let existing_backend = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             stored.meta.storage_backend
         };
 
@@ -21983,6 +22032,7 @@ impl MetadataStore for InMemoryStore {
             updated.used_by = compute_secret_used_by(guard, secret_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.update".to_owned(),
@@ -22013,6 +22063,7 @@ impl MetadataStore for InMemoryStore {
             let existing = guard
                 .secrets
                 .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
                 .map(|s| s.meta.clone())
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "secret",
@@ -22054,6 +22105,7 @@ impl MetadataStore for InMemoryStore {
 
             guard.remove_secret(secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.delete".to_owned(),
@@ -22093,10 +22145,14 @@ impl MetadataStore for InMemoryStore {
 
         let (expected_version, existing_envelope) = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             if stored.meta.storage_backend.is_external() {
                 return Err(ServerError::Validation(
                     "external secret references are rotated in the external secret store, not via Unbak KEK rotation"
@@ -22148,6 +22204,7 @@ impl MetadataStore for InMemoryStore {
             };
             updated.used_by = compute_secret_used_by(guard, secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.rotate".to_owned(),
@@ -22252,6 +22309,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.insert_pending_discovery_job(job.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "discovery.enqueue".to_owned(),
@@ -22335,6 +22393,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "discovery.cancel".to_owned(),
@@ -22547,7 +22606,12 @@ impl MetadataStore for InMemoryStore {
                     None
                 };
 
+                let run_workspace_id = guard
+                    .runs
+                    .get(&run_id)
+                    .map_or(DEFAULT_WORKSPACE_ID, |r| r.workspace_id);
                 audit_events.push(AuditEvent {
+                    workspace_id: run_workspace_id,
                     actor_id: None,
                     actor_role: "system:scheduler".to_owned(),
                     action: "run.timeout".to_owned(),
@@ -22560,7 +22624,6 @@ impl MetadataStore for InMemoryStore {
                         "timeout_secs": timeout_secs,
                         "reason": reason,
                     }),
-                    ..Default::default()
                 });
 
                 if let Some(run_snapshot) = guard.runs.get(&run_id).cloned() {
@@ -22782,7 +22845,12 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
+                let run_workspace_id = guard
+                    .runs
+                    .get(&run_id)
+                    .map_or(DEFAULT_WORKSPACE_ID, |r| r.workspace_id);
                 audit_events.push(AuditEvent {
+                    workspace_id: run_workspace_id,
                     actor_id: None,
                     actor_role: "system:scheduler".to_owned(),
                     action: "partition.timeout".to_owned(),
@@ -22798,7 +22866,6 @@ impl MetadataStore for InMemoryStore {
                         "will_retry": will_retry,
                         "reason": reason,
                     }),
-                    ..Default::default()
                 });
 
                 if let Some(run_snapshot) = guard.runs.get(&run_id).cloned() {
@@ -23006,6 +23073,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.mark_discovery_job_terminal(job_id, connection_id, created_at, old_exp);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "discovery.fail".to_owned(),
@@ -23018,7 +23086,6 @@ impl MetadataStore for InMemoryStore {
                     "worker_id": req.worker_id,
                     "error_detail": sanitized,
                 }),
-                ..Default::default()
             };
             Ok((job, audit_event))
         })
@@ -23328,6 +23395,7 @@ impl MetadataStore for InMemoryStore {
                     id: change_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: action.to_owned(),
@@ -23671,24 +23739,26 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
+            let doc_key = (actor.workspace_id, req.object_ref.clone());
             let id = guard
                 .doc_entries
-                .get(&req.object_ref)
+                .get(&doc_key)
                 .map(|e| e.id)
                 .unwrap_or_else(Uuid::new_v4);
             let entry = DocEntry {
                 id,
                 workspace_id: actor.workspace_id,
                 object_kind: req.object_kind,
-                object_ref: req.object_ref.clone(),
+                object_ref: req.object_ref,
                 description: req.description,
                 owner: req.owner,
                 tags: req.tags,
                 updated_by: Some(actor.id()),
                 updated_at: Timestamp::now(),
             };
-            guard.doc_entries.insert(req.object_ref, entry.clone());
+            guard.doc_entries.insert(doc_key, entry.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "catalog.doc.upsert".to_owned(),
@@ -23978,6 +24048,7 @@ impl MetadataStore for InMemoryStore {
                 }
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "classification.review".to_owned(),
@@ -24035,6 +24106,7 @@ impl MetadataStore for InMemoryStore {
         // Audit metadata records identifiers, count, and reason — NEVER the sample values!
         let audit_entry = self
             .append_audit_event(AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "sample.unmask".to_owned(),
@@ -24149,6 +24221,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.custom_rule_packs.insert(id, record.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "classification_rule_pack.create".to_owned(),
@@ -24254,6 +24327,7 @@ impl MetadataStore for InMemoryStore {
             let updated = entry.clone();
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "classification_rule_pack.update".to_owned(),
@@ -24293,6 +24367,7 @@ impl MetadataStore for InMemoryStore {
                         id: pack_id.to_string(),
                     })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "classification_rule_pack.delete".to_owned(),
@@ -24384,6 +24459,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.custom_transform_presets.insert(id, record.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "transform_preset.create".to_owned(),
@@ -24509,6 +24585,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "transform_preset.update".to_owned(),
@@ -24549,6 +24626,7 @@ impl MetadataStore for InMemoryStore {
                 })?;
             guard.previous_transform_preset_configs.remove(&preset_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "transform_preset.delete".to_owned(),
@@ -24966,6 +25044,7 @@ impl MetadataStore for InMemoryStore {
                 error_count,
             };
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "transform_preset.import".to_owned(),
@@ -25085,6 +25164,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.policies.insert(policy.id, policy.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.create".to_owned(),
@@ -25112,15 +25192,15 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-                let existing =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
+                let existing = guard
+                    .policies
+                    .get(&policy_id)
+                    .filter(|p| p.workspace_id == actor.workspace_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "policy",
+                        id: policy_id.to_string(),
+                    })?;
                 if existing.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -25132,7 +25212,10 @@ impl MetadataStore for InMemoryStore {
                     match req.name {
                         Some(name) => {
                             if guard.policies.values().any(|p| {
-                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                                p.workspace_id == actor.workspace_id
+                                    && p.id != policy_id
+                                    && p.archived_at.is_none()
+                                    && p.name == name
                             }) {
                                 return Err(ServerError::Conflict(format!(
                                     "policy `{name}` already exists"
@@ -25172,17 +25255,27 @@ impl MetadataStore for InMemoryStore {
                             existing.name, pipeline.name
                         )));
                     }
-                    if !guard.connections.contains_key(&next_connection_id) {
-                        return Err(ServerError::NotFound {
+                    let conn = guard.connections.get(&next_connection_id).ok_or_else(|| {
+                        ServerError::NotFound {
                             resource: "connection",
                             id: next_connection_id.to_string(),
-                        });
+                        }
+                    })?;
+                    if conn.workspace_id != actor.workspace_id {
+                        return Err(ServerError::Validation(
+                            "policy connection must belong to the same workspace".to_owned(),
+                        ));
                     }
-                    if !guard.sinks.contains_key(&next_sink_id) {
-                        return Err(ServerError::NotFound {
+                    let sink = guard.sinks.get(&next_sink_id).ok_or_else(|| {
+                        ServerError::NotFound {
                             resource: "sink",
                             id: next_sink_id.to_string(),
-                        });
+                        }
+                    })?;
+                    if sink.workspace_id != actor.workspace_id {
+                        return Err(ServerError::Validation(
+                            "policy sink must belong to the same workspace".to_owned(),
+                        ));
                     }
                 }
 
@@ -25197,6 +25290,7 @@ impl MetadataStore for InMemoryStore {
                 };
                 guard.policies.insert(policy_id, updated.clone());
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "policy.update".to_owned(),
@@ -25225,15 +25319,15 @@ impl MetadataStore for InMemoryStore {
 
     async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .policies
-                    .get(&policy_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+            let existing = guard
+                .policies
+                .get(&policy_id)
+                .filter(|p| p.workspace_id == actor.workspace_id)
+                .cloned()
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
             if existing.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` is already archived",
@@ -25288,6 +25382,7 @@ impl MetadataStore for InMemoryStore {
             guard.policies.insert(policy_id, archived.clone());
             guard.sync_policy_preset_index(policy_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.archive".to_owned(),
@@ -25346,6 +25441,7 @@ impl MetadataStore for InMemoryStore {
                 guard.sync_policy_preset_index(policy_id);
                 let enriched_restored = guard.enrich_policy(&restored);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "policy.restore".to_owned(),
@@ -25528,6 +25624,7 @@ impl MetadataStore for InMemoryStore {
             guard.policies.insert(policy_id, detached.clone());
             let enriched = guard.enrich_policy(&detached);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.detach".to_owned(),
@@ -25592,6 +25689,7 @@ impl MetadataStore for InMemoryStore {
             }
             let enriched_updated = guard.enrich_policy_version(&updated);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.submit".to_owned(),
@@ -25673,6 +25771,7 @@ impl MetadataStore for InMemoryStore {
             let enriched_version = guard.enrich_policy_version(&updated);
             let enriched_approval = guard.enrich_approval_record(&approval);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.reject".to_owned(),
@@ -25689,7 +25788,6 @@ impl MetadataStore for InMemoryStore {
                     "version": version,
                     "approval_id": approval.id
                 }),
-                ..Default::default()
             };
             Ok((
                 PolicyDecisionResponse {
@@ -26066,6 +26164,7 @@ impl MetadataStore for InMemoryStore {
             // Audit metadata records identifiers, counts, and reason — NEVER sample inputs or outputs!
             let audit_entry = self
                 .append_audit_event(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "sample.preview_unmasked".to_owned(),
@@ -26261,6 +26360,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.pipeline_tags.insert(tag.id, tag.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline_tag.create".to_owned(),
@@ -26288,15 +26388,15 @@ impl MetadataStore for InMemoryStore {
             None => None,
         };
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .pipeline_tags
-                    .get(&tag_id)
-                    .cloned()
-                    .ok_or_else(|| ServerError::NotFound {
-                        resource: "pipeline_tag",
-                        id: tag_id.to_string(),
-                    })?;
+            let existing = guard
+                .pipeline_tags
+                .get(&tag_id)
+                .filter(|t| t.workspace_id == actor.workspace_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "pipeline_tag",
+                    id: tag_id.to_string(),
+                })?;
             let next_name = match validated_name {
                 Some(ref name) => {
                     let normalized_lower = name.to_lowercase();
@@ -26325,6 +26425,7 @@ impl MetadataStore for InMemoryStore {
             guard.pipeline_tags.insert(tag_id, updated.clone());
             sync_pipelines_for_tag(guard, tag_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline_tag.update".to_owned(),
@@ -26347,6 +26448,16 @@ impl MetadataStore for InMemoryStore {
         tag_id: Uuid,
     ) -> Result<DeletePipelineTagResponse> {
         self.audited_write(|guard| {
+            if !guard
+                .pipeline_tags
+                .get(&tag_id)
+                .is_some_and(|t| t.workspace_id == actor.workspace_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline_tag",
+                    id: tag_id.to_string(),
+                });
+            }
             let existing =
                 guard
                     .pipeline_tags
@@ -26367,6 +26478,7 @@ impl MetadataStore for InMemoryStore {
                 }
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline_tag.delete".to_owned(),
@@ -26827,6 +26939,7 @@ impl MetadataStore for InMemoryStore {
                         }
                         guard.pipelines.insert(pipeline.id, pipeline.clone());
                         let audit_event = AuditEvent {
+                            workspace_id: actor.workspace_id,
                             actor_id: Some(actor.id()),
                             actor_role: actor.primary_role_label(),
                             action: "pipeline.create".to_owned(),
@@ -27241,6 +27354,7 @@ impl MetadataStore for InMemoryStore {
                     }
                     guard.pipelines.insert(pipeline.id, pipeline.clone());
                     let audit_event = AuditEvent {
+                        workspace_id: actor.workspace_id,
                         actor_id: Some(actor.id()),
                         actor_role: actor.primary_role_label(),
                         action: "pipeline.clone".to_owned(),
@@ -27370,14 +27484,14 @@ impl MetadataStore for InMemoryStore {
                 // Phase 1: Snapshot existing pipeline, target sink, and policy version validation
                 // inputs under a short read lock.
                 |guard| {
-                    let existing =
-                        guard
-                            .pipelines
-                            .get(&pipeline_id)
-                            .ok_or_else(|| ServerError::NotFound {
-                                resource: "pipeline",
-                                id: pipeline_id.to_string(),
-                            })?;
+                    let existing = guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .filter(|p| p.workspace_id == actor.workspace_id)
+                        .ok_or_else(|| ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        })?;
                     if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
                         return Err(ServerError::Conflict(format!(
                             "pipeline `{}` cannot be updated while run `{}` is {}",
@@ -27393,11 +27507,11 @@ impl MetadataStore for InMemoryStore {
                                 "pipeline name must be non-empty".to_owned(),
                             ));
                         }
-                        if guard
-                            .pipelines
-                            .values()
-                            .any(|p| p.id != pipeline_id && p.name == trimmed)
-                        {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id
+                                && p.id != pipeline_id
+                                && p.name == trimmed
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{trimmed}` already exists"
                             )));
@@ -27531,12 +27645,14 @@ impl MetadataStore for InMemoryStore {
                 |attempt, snapshot, precomputed| async move {
                     let mut precomputed_slot = Some(precomputed);
                     self.audited_write_many(max_audit_events, |guard| {
-                        let existing =
-                            guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
-                                ServerError::NotFound {
-                                    resource: "pipeline",
-                                    id: pipeline_id.to_string(),
-                                }
+                        let existing = guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .filter(|p| p.workspace_id == actor.workspace_id)
+                            .cloned()
+                            .ok_or_else(|| ServerError::NotFound {
+                                resource: "pipeline",
+                                id: pipeline_id.to_string(),
                             })?;
 
                         if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
@@ -27556,11 +27672,11 @@ impl MetadataStore for InMemoryStore {
                                         "pipeline name must be non-empty".to_owned(),
                                     ));
                                 }
-                                if guard
-                                    .pipelines
-                                    .values()
-                                    .any(|p| p.id != pipeline_id && p.name == trimmed)
-                                {
+                                if guard.pipelines.values().any(|p| {
+                                    p.workspace_id == actor.workspace_id
+                                        && p.id != pipeline_id
+                                        && p.name == trimmed
+                                }) {
                                     return Err(ServerError::Conflict(format!(
                                         "pipeline `{trimmed}` already exists"
                                     )));
@@ -27817,6 +27933,7 @@ impl MetadataStore for InMemoryStore {
                         }
                         guard.replace_pipeline(updated.clone());
                         let audit_event = AuditEvent {
+                            workspace_id: actor.workspace_id,
                             actor_id: Some(actor.id()),
                             actor_role: actor.primary_role_label(),
                             action: "pipeline.update".to_owned(),
@@ -28509,6 +28626,7 @@ impl MetadataStore for InMemoryStore {
                             PipelineImportMode::Update => "update",
                         };
                         let audit_event = AuditEvent {
+                            workspace_id: actor.workspace_id,
                             actor_id: Some(actor.id()),
                             actor_role: actor.primary_role_label(),
                             action: "pipeline.import".to_owned(),
@@ -28555,12 +28673,15 @@ impl MetadataStore for InMemoryStore {
         pipeline_id: Uuid,
     ) -> Result<DeletePipelineResponse> {
         self.audited_write(|guard| {
-            let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
-                ServerError::NotFound {
+            let existing = guard
+                .pipelines
+                .get(&pipeline_id)
+                .filter(|p| p.workspace_id == actor.workspace_id)
+                .cloned()
+                .ok_or_else(|| ServerError::NotFound {
                     resource: "pipeline",
                     id: pipeline_id.to_string(),
-                }
-            })?;
+                })?;
 
             if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
                 return Err(ServerError::Conflict(format!(
@@ -28592,6 +28713,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.delete".to_owned(),
@@ -28656,14 +28778,14 @@ impl MetadataStore for InMemoryStore {
             // Phase 1: Validate failure thresholds, retry/execution limits, and snapshot existing
             // pipeline schedule state under a short read lock.
             |guard| {
-                let pipeline =
-                    guard
-                        .pipelines
-                        .get(&pipeline_id)
-                        .ok_or(ServerError::NotFound {
-                            resource: "pipeline",
-                            id: pipeline_id.to_string(),
-                        })?;
+                let pipeline = guard
+                    .pipelines
+                    .get(&pipeline_id)
+                    .filter(|p| p.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    })?;
                 let _ = validate_pipeline_schedule_policies(pipeline, &policy_overrides)?;
                 Ok(UpdatePipelineScheduleSnapshot::from_pipeline(pipeline))
             },
@@ -28694,14 +28816,14 @@ impl MetadataStore for InMemoryStore {
             |attempt, snapshot, precomputed| async move {
                 let mut precomputed_slot = Some(precomputed);
                 self.audited_write_optional(|guard| {
-                    let pipeline =
-                        guard
-                            .pipelines
-                            .get(&pipeline_id)
-                            .ok_or(ServerError::NotFound {
-                                resource: "pipeline",
-                                id: pipeline_id.to_string(),
-                            })?;
+                    let pipeline = guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .filter(|p| p.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "pipeline",
+                            id: pipeline_id.to_string(),
+                        })?;
 
                     let policies =
                         validate_pipeline_schedule_policies(pipeline, &policy_overrides)?;
@@ -28786,6 +28908,7 @@ impl MetadataStore for InMemoryStore {
                             id: pipeline_id.to_string(),
                         })?;
                     let audit_event = AuditEvent {
+                        workspace_id: actor.workspace_id,
                         actor_id: Some(actor.id()),
                         actor_role: actor.primary_role_label(),
                         action: "pipeline.schedule.update".to_owned(),
@@ -29019,6 +29142,7 @@ impl MetadataStore for InMemoryStore {
                 let skipped_ids: Vec<Uuid> = skipped.iter().map(|s| s.pipeline_id).collect();
                 let error_ids: Vec<Uuid> = errors.iter().map(|e| e.pipeline_id).collect();
                 Some(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "pipeline.schedule.bulk_update".to_owned(),
@@ -30600,6 +30724,7 @@ impl MetadataStore for InMemoryStore {
             let reset_at = Timestamp::now();
             let cleared = removed.is_some();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_reset".to_owned(),
@@ -30716,6 +30841,7 @@ impl MetadataStore for InMemoryStore {
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_updated".to_owned(),
@@ -30751,6 +30877,12 @@ impl MetadataStore for InMemoryStore {
             let (planning_input, fingerprint, validated_selected_tables, validated_selected_set) = {
                 let guard = self.read()?;
                 let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
+                if ctx.pipeline.workspace_id != actor.workspace_id {
+                    return Err(ServerError::NotFound {
+                        resource: "pipeline",
+                        id: pipeline_id.to_string(),
+                    });
+                }
                 if ctx.policy_version.state != PolicyVersionState::Approved {
                     return Err(ServerError::Validation(
                         "cannot start a run with an unapproved policy version".to_owned(),
@@ -30817,6 +30949,12 @@ impl MetadataStore for InMemoryStore {
                 .audited_write_optional(|guard| {
                     let commit_meta = {
                         let ctx = guard.resolve_pipeline_execution_context(pipeline_id)?;
+                        if ctx.pipeline.workspace_id != actor.workspace_id {
+                            return Err(ServerError::NotFound {
+                                resource: "pipeline",
+                                id: pipeline_id.to_string(),
+                            });
+                        }
                         if ctx.policy_version.state != PolicyVersionState::Approved {
                             return Err(ServerError::Validation(
                                 "cannot start a run with an unapproved policy version".to_owned(),
@@ -31007,6 +31145,7 @@ impl MetadataStore for InMemoryStore {
                         "diagnostic_reason": diagnostic_reason,
                     });
                     let audit_event = AuditEvent {
+                        workspace_id: actor.workspace_id,
                         actor_id: Some(actor.id()),
                         actor_role: actor.primary_role_label(),
                         action: "run.start".to_owned(),
@@ -31362,6 +31501,22 @@ impl MetadataStore for InMemoryStore {
         let mut audit_permits = self.reserve_audit_slots(initial_slots).await?;
         let outcome = {
             let mut guard = self.write()?;
+            {
+                let run = guard
+                    .runs
+                    .get(&run_id)
+                    .filter(|r| r.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
+                    return Err(ServerError::Conflict(format!(
+                        "run `{run_id}` is already in terminal state {:?}",
+                        run.status
+                    )));
+                }
+            }
             let (has_live_partitions, all_completed) = guard.run_partition_completion_state(run_id);
             if !has_live_partitions {
                 return Err(ServerError::NotFound {
@@ -31375,21 +31530,9 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
 
-            {
-                let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-                if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
-                    return Err(ServerError::Conflict(format!(
-                        "run `{run_id}` is already in terminal state {:?}",
-                        run.status
-                    )));
-                }
-            }
-
             if !req.leak_scan_passed {
                 let audit_rx = audit_permits.take_slot()?.enqueue(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.commit_rejected".to_owned(),
@@ -31402,7 +31545,6 @@ impl MetadataStore for InMemoryStore {
                         "leak_scan_passed": false,
                         "reason": "canary leak scan failed"
                     }),
-                    ..Default::default()
                 });
                 Err(audit_rx)
             } else {
@@ -31656,6 +31798,7 @@ impl MetadataStore for InMemoryStore {
                         id: run_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.commit".to_owned(),
@@ -31722,6 +31865,16 @@ impl MetadataStore for InMemoryStore {
         }
         let mut final_run = self
             .audited_write(|guard| {
+                if !guard
+                    .runs
+                    .get(&run_id)
+                    .is_some_and(|r| r.workspace_id == actor.workspace_id)
+                {
+                    return Err(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    });
+                }
                 let (has_live_partitions, all_completed) =
                     guard.run_partition_completion_state(run_id);
                 if !has_live_partitions {
@@ -31776,6 +31929,7 @@ impl MetadataStore for InMemoryStore {
                 final_run.data_committed = true;
                 final_run.status = RunStatus::PostJob;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.post_job_start".to_owned(),
@@ -31865,10 +32019,14 @@ impl MetadataStore for InMemoryStore {
             .audited_write(|guard| {
                 let now = Timestamp::now();
                 let was_active = {
-                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get_mut(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if run.status == RunStatus::Committed
                         || run.status == RunStatus::PostJob
                         || run.data_committed
@@ -31933,6 +32091,7 @@ impl MetadataStore for InMemoryStore {
                         id: run_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.abort".to_owned(),
@@ -31945,7 +32104,6 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({"reason": req.reason}),
-                    ..Default::default()
                 };
                 Ok((run, audit_event))
             })
@@ -32015,10 +32173,14 @@ impl MetadataStore for InMemoryStore {
 
         self.audited_write(|guard| {
                 let (policy_version_id, initial_run_status) = {
-                    let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if !matches!(run.status, RunStatus::Failed | RunStatus::Running) {
                         return Err(ServerError::Conflict(format!(
                             "cannot retry failed partitions for run `{run_id}` in status {:?}",
@@ -32262,6 +32424,7 @@ impl MetadataStore for InMemoryStore {
                 updated_run.partitions = guard.run_partitions_for(run_id);
 
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.retry_failed".to_owned(),
@@ -32278,7 +32441,6 @@ impl MetadataStore for InMemoryStore {
                         "requeued_pending_count": requeued_pending_count,
                         "reset_checkpoint": req.reset_checkpoint,
                     }),
-                    ..Default::default()
                 };
                 Ok((updated_run, audit_event))
 }).await
@@ -32360,6 +32522,7 @@ impl MetadataStore for InMemoryStore {
             updated_run.partitions = guard.run_partitions_for(run_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "run.reset_partition_checkpoint".to_owned(),
@@ -33782,6 +33945,7 @@ impl MetadataStore for InMemoryStore {
 
             guard.revoke_single_token_locked(token_hash);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
                 action: "auth.session_revoked".to_owned(),
@@ -33842,6 +34006,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
                 action: "auth.sessions_revoked_other".to_owned(),
@@ -33874,6 +34039,7 @@ impl MetadataStore for InMemoryStore {
                 actor,
                 user_id,
                 requested_scopes,
+                req.workspace_id,
                 Timestamp::now(),
             )?;
         }
@@ -33901,6 +34067,7 @@ impl MetadataStore for InMemoryStore {
                     actor,
                     user_id,
                     requested_scopes,
+                    req.workspace_id,
                     now,
                 )?;
                 guard.prune_expired_tokens_locked(now);
@@ -33938,6 +34105,7 @@ impl MetadataStore for InMemoryStore {
                     .or_default()
                     .push(token_id);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(user_id),
                     actor_role: actor.primary_role_label(),
                     action: "auth.token.create".to_owned(),
@@ -34041,6 +34209,7 @@ impl MetadataStore for InMemoryStore {
                     status: ApiTokenStatus::Revoked,
                 };
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(user_id),
                     actor_role: actor.primary_role_label(),
                     action: "auth.token.revoke".to_owned(),
@@ -34150,6 +34319,7 @@ impl MetadataStore for InMemoryStore {
                     .insert(client_id.clone(), app_id);
                 guard.oauth_applications.insert(app_id, stored);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(created_by),
                     actor_role: actor.primary_role_label(),
                     action: "auth.application.create".to_owned(),
@@ -34260,6 +34430,7 @@ impl MetadataStore for InMemoryStore {
                 guard.revoke_oauth_application_tokens_locked(app_id, now);
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "auth.application.update".to_owned(),
@@ -34348,6 +34519,7 @@ impl MetadataStore for InMemoryStore {
                 app.updated_at = now;
                 let summary = app.summary(now);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "auth.application.rotate_secret".to_owned(),
@@ -34426,6 +34598,7 @@ impl MetadataStore for InMemoryStore {
                 revoked_tokens,
             };
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "auth.application.revoke".to_owned(),
@@ -34726,6 +34899,7 @@ impl MetadataStore for InMemoryStore {
 
             let summary = pqc.public_keys_response();
             let audit_rx = audit_permit.enqueue(AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pqc.keys.rotate".to_owned(),
@@ -34846,6 +35020,7 @@ impl MetadataStore for InMemoryStore {
             let high_risk = profile.permissions.iter().any(|p| p.is_high_risk());
             guard.insert_user(stored);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "user.create".to_owned(),
@@ -34976,6 +35151,7 @@ impl MetadataStore for InMemoryStore {
                 guard.user_invitations.insert(invitation_id, stored);
 
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "user.invitation.create".to_owned(),
@@ -35093,6 +35269,7 @@ impl MetadataStore for InMemoryStore {
                 let public_inv = inv_mut.to_public(now);
 
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "user.invitation.resend".to_owned(),
@@ -35140,6 +35317,7 @@ impl MetadataStore for InMemoryStore {
             }
             let public_inv = inv.to_public(now);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "user.invitation.revoke".to_owned(),
@@ -35658,6 +35836,7 @@ impl MetadataStore for InMemoryStore {
                         id: user_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "user.update".to_owned(),
@@ -35711,6 +35890,7 @@ impl MetadataStore for InMemoryStore {
                 };
                 let revoked_count = guard.revoke_all_user_tokens_count_locked(user_id);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "user.password_reset".to_owned(),
@@ -35756,6 +35936,7 @@ impl MetadataStore for InMemoryStore {
                 let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
                 let revoked_count = guard.revoke_all_user_tokens_count_locked(user_id);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "user.sessions_revoke".to_owned(),
@@ -35865,6 +36046,7 @@ impl MetadataStore for InMemoryStore {
             };
             let revoked = guard.revoke_user_tokens_locked(user_id, revoke_api_tokens);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(user_id),
                 actor_role: actor.primary_role_label(),
                 action: "auth.password_changed".to_owned(),
@@ -35892,6 +36074,7 @@ impl MetadataStore for InMemoryStore {
         self.audited_write(|guard| {
             guard.revoke_single_token_locked(*token_hash);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "auth.logout".to_owned(),
@@ -35940,6 +36123,7 @@ impl MetadataStore for InMemoryStore {
             guard.remove_user_personal_tokens_locked(user_id);
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "user.delete".to_owned(),
@@ -36028,6 +36212,7 @@ impl MetadataStore for InMemoryStore {
                 .insert(TokenHashKey(token_hash), id);
             guard.scim_tokens.insert(id, stored);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "scim.token.created".to_owned(),
@@ -36100,6 +36285,7 @@ impl MetadataStore for InMemoryStore {
                     (tok.summary(now), tok.name.clone(), tok.token_prefix.clone())
                 };
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "scim.token.revoked".to_owned(),
@@ -37316,6 +37502,7 @@ impl MetadataStore for InMemoryStore {
             };
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "scim.group.mapping_updated".to_owned(),
@@ -37415,6 +37602,7 @@ impl MetadataStore for InMemoryStore {
                 let record = guard.role_record(&stored);
                 guard.insert_role(stored);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "role.create".to_owned(),
@@ -37553,6 +37741,7 @@ impl MetadataStore for InMemoryStore {
                         id: role_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "role.update".to_owned(),
@@ -37617,6 +37806,7 @@ impl MetadataStore for InMemoryStore {
 
                 guard.remove_role(role_id);
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "role.delete".to_owned(),
@@ -37727,6 +37917,7 @@ impl MetadataStore for InMemoryStore {
             let record = guard.group_record(&stored);
             guard.insert_group(stored);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.create".to_owned(),
@@ -37886,6 +38077,7 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.update".to_owned(),
@@ -37955,6 +38147,7 @@ impl MetadataStore for InMemoryStore {
                     .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.delete".to_owned(),
@@ -38070,6 +38263,7 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.member.add".to_owned(),
@@ -38171,6 +38365,7 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.member.remove".to_owned(),
@@ -38238,6 +38433,7 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "group.roles.update".to_owned(),
@@ -38377,6 +38573,7 @@ impl MetadataStore for InMemoryStore {
                 .insert(channel.id, channel.clone());
             self.publish_notification_routing_snapshot(&guard.notification_channels);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "notification.channel.create".to_owned(),
@@ -38437,6 +38634,7 @@ impl MetadataStore for InMemoryStore {
             ) = guard
                 .notification_channels
                 .get(&channel_id)
+                .filter(|existing| existing.workspace_id == actor.workspace_id)
                 .map(|existing| {
                     (
                         existing.kind,
@@ -38514,7 +38712,10 @@ impl MetadataStore for InMemoryStore {
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
                     if !existing_pipeline_ids.contains(&pipeline_id)
-                        && !guard.pipelines.contains_key(&pipeline_id)
+                        && !guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .is_some_and(|p| p.workspace_id == actor.workspace_id)
                     {
                         return Err(ServerError::NotFound {
                             resource: "pipeline",
@@ -38524,10 +38725,11 @@ impl MetadataStore for InMemoryStore {
                 }
             }
             if let Some(ref name) = next_name
-                && guard
-                    .notification_channels
-                    .values()
-                    .any(|c| c.id != channel_id && c.name.eq_ignore_ascii_case(name))
+                && guard.notification_channels.values().any(|c| {
+                    c.workspace_id == actor.workspace_id
+                        && c.id != channel_id
+                        && c.name.eq_ignore_ascii_case(name)
+                })
             {
                 return Err(ServerError::Conflict(format!(
                     "notification channel named `{name}` already exists"
@@ -38578,6 +38780,7 @@ impl MetadataStore for InMemoryStore {
                 .filter(|h| h.secret_id.is_some())
                 .count();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "notification.channel.update".to_owned(),
@@ -38609,6 +38812,16 @@ impl MetadataStore for InMemoryStore {
         channel_id: Uuid,
     ) -> Result<DeleteNotificationChannelResponse> {
         self.audited_write(|guard| {
+            if !guard
+                .notification_channels
+                .get(&channel_id)
+                .is_some_and(|c| c.workspace_id == actor.workspace_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "notification_channel",
+                    id: channel_id.to_string(),
+                });
+            }
             let removed = guard
                 .notification_channels
                 .remove(&channel_id)
@@ -38618,6 +38831,7 @@ impl MetadataStore for InMemoryStore {
                 })?;
             self.publish_notification_routing_snapshot(&guard.notification_channels);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "notification.channel.delete".to_owned(),
@@ -38815,6 +39029,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.signup_settings = updated.clone();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "settings.signup.update".to_owned(),
@@ -39018,6 +39233,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.smtp_settings = updated.clone();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "notification.smtp.update".to_owned(),
@@ -39043,6 +39259,7 @@ impl MetadataStore for InMemoryStore {
             let cleared = WorkspaceSmtpSettings::default();
             guard.smtp_settings = cleared.clone();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "notification.smtp.clear".to_owned(),
@@ -39085,6 +39302,7 @@ impl MetadataStore for InMemoryStore {
                 .runtime_setting_overrides
                 .insert(key_owned.clone(), record.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "system.settings.override".to_owned(),
@@ -39109,6 +39327,7 @@ impl MetadataStore for InMemoryStore {
             let had_override = removed.is_some();
             let previous_override = removed.map(|entry| entry.value);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "system.settings.reset".to_owned(),
@@ -40964,6 +41183,7 @@ fn diff_post_job_script_audit_events(
         match before_by_id.get(&script.id) {
             None => {
                 events.push(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "pipeline.post_job_script.create".to_owned(),
@@ -40983,6 +41203,7 @@ fn diff_post_job_script_audit_events(
             }
             Some(&(prev_idx, prev)) if prev_idx != idx || prev != script => {
                 events.push(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "pipeline.post_job_script.update".to_owned(),
@@ -41007,6 +41228,7 @@ fn diff_post_job_script_audit_events(
     for prev in before {
         if !after_ids.contains(&prev.id) {
             events.push(AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.post_job_script.delete".to_owned(),
@@ -41067,6 +41289,7 @@ fn post_job_execution_audit_event(
     execution: &PostJobScriptExecution,
 ) -> AuditEvent {
     AuditEvent {
+        workspace_id: actor.workspace_id,
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
         action: "run.post_job_script.executed".to_owned(),
@@ -68753,14 +68976,18 @@ mod tests {
                 .map(|t| (**t).clone())
                 .unwrap_or_default();
 
+            let snapshot_ws_id = guard
+                .connections
+                .get(&snapshot.connection_id)
+                .map_or(DEFAULT_WORKSPACE_ID, |c| c.workspace_id);
             for table in &mut tables {
                 let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-                if let Some(doc) = guard.doc_entries.get(&table_ref) {
+                if let Some(doc) = guard.doc_entries.get(&(snapshot_ws_id, table_ref.clone())) {
                     table.description = Some(doc.description.clone());
                 }
                 for col in &mut table.columns {
                     let col_ref = format!("{table_ref}.{}", col.name);
-                    if let Some(doc) = guard.doc_entries.get(&col_ref) {
+                    if let Some(doc) = guard.doc_entries.get(&(snapshot_ws_id, col_ref)) {
                         col.description = Some(doc.description.clone());
                     }
                     if let Some(cls) = guard.latest_classification_for_column(col.id) {
@@ -71713,7 +71940,7 @@ mod tests {
             let guard = store.read().expect("read store");
             assert_eq!(
                 guard
-                    .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                    .validate_personal_api_token_creation_locked(&actor, user_id, None, None, now)
                     .expect("unscoped creation should succeed"),
                 None
             );
@@ -71724,6 +71951,7 @@ mod tests {
                         &actor,
                         user_id,
                         Some(&[allowed, allowed]),
+                        None,
                         now,
                     )
                     .expect("scoped creation should deduplicate valid permissions"),
@@ -71732,10 +71960,31 @@ mod tests {
 
             // Missing user -> Unauthorized.
             let err = guard
-                .validate_personal_api_token_creation_locked(&actor, Uuid::new_v4(), None, now)
+                .validate_personal_api_token_creation_locked(
+                    &actor,
+                    Uuid::new_v4(),
+                    None,
+                    None,
+                    now,
+                )
                 .expect_err("missing user must fail");
             assert!(
                 matches!(err, ServerError::Unauthorized(ref m) if m == "authenticated user no longer exists"),
+                "unexpected error: {err:?}"
+            );
+
+            // Foreign / non-existent workspace pinning -> Forbidden.
+            let err = guard
+                .validate_personal_api_token_creation_locked(
+                    &actor,
+                    user_id,
+                    None,
+                    Some(Uuid::new_v4()),
+                    now,
+                )
+                .expect_err("foreign workspace pinning must fail");
+            assert!(
+                matches!(err, ServerError::Forbidden(_)),
                 "unexpected error: {err:?}"
             );
 
@@ -71743,7 +71992,7 @@ mod tests {
             let mut restricted = actor.clone();
             restricted.profile.permissions.truncate(1);
             let err = guard
-                .validate_personal_api_token_creation_locked(&restricted, user_id, None, now)
+                .validate_personal_api_token_creation_locked(&restricted, user_id, None, None, now)
                 .expect_err("restricted actor without scopes must fail");
             assert!(
                 matches!(err, ServerError::Validation(ref m) if m == "scoped tokens must specify explicit scopes within their own permissions"),
@@ -71752,7 +72001,7 @@ mod tests {
 
             // Empty scopes -> Validation.
             let err = guard
-                .validate_personal_api_token_creation_locked(&actor, user_id, Some(&[]), now)
+                .validate_personal_api_token_creation_locked(&actor, user_id, Some(&[]), None, now)
                 .expect_err("empty scopes must fail");
             assert!(
                 matches!(err, ServerError::Validation(_)),
@@ -71794,7 +72043,7 @@ mod tests {
             // One token is expired, so 24 active tokens -> still allowed.
             assert!(
                 guard
-                    .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                    .validate_personal_api_token_creation_locked(&actor, user_id, None, None, now)
                     .is_ok()
             );
 
@@ -71824,7 +72073,7 @@ mod tests {
                 .or_default()
                 .push(extra_id);
             let err = guard
-                .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                .validate_personal_api_token_creation_locked(&actor, user_id, None, None, now)
                 .expect_err("cap reached must fail");
             assert!(
                 matches!(err, ServerError::Conflict(ref m) if m == &format!("maximum of {MAX_ACTIVE_API_TOKENS_PER_USER} active personal API tokens per user reached")),
@@ -71834,7 +72083,7 @@ mod tests {
             // Inactive user -> Unauthorized (checked before quota).
             guard.users.get_mut(&user_id).expect("user exists").active = false;
             let err = guard
-                .validate_personal_api_token_creation_locked(&actor, user_id, None, now)
+                .validate_personal_api_token_creation_locked(&actor, user_id, None, None, now)
                 .expect_err("inactive user must fail");
             assert!(
                 matches!(err, ServerError::Unauthorized(ref m) if m == "authenticated user account is inactive"),

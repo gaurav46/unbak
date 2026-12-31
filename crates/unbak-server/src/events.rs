@@ -1130,6 +1130,22 @@ impl EventHub {
 /// Enforce deny-by-default per-subscriber workspace isolation and RBAC filtering on every
 /// outgoing [`RealtimeEvent`].
 pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
+    if matches!(
+        event.kind,
+        RealtimeEventKind::WorkspaceCreated
+            | RealtimeEventKind::WorkspaceUpdated
+            | RealtimeEventKind::WorkspaceMembershipUpdated
+    ) {
+        if user.is_platform_admin {
+            return true;
+        }
+        return event.workspace_id == Some(user.workspace_id)
+            && user.has_any_permission(&[
+                Permission::UsersManage,
+                Permission::RolesManage,
+                Permission::AuditRead,
+            ]);
+    }
     if let Some(event_ws_id) = event.workspace_id
         && event_ws_id != user.workspace_id
     {
@@ -1141,14 +1157,7 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         RealtimeEventKind::PqcKeysRotated | RealtimeEventKind::WorkerFleetUpdated => true,
         RealtimeEventKind::WorkspaceCreated
         | RealtimeEventKind::WorkspaceUpdated
-        | RealtimeEventKind::WorkspaceMembershipUpdated => {
-            user.is_platform_admin
-                || user.has_any_permission(&[
-                    Permission::UsersManage,
-                    Permission::RolesManage,
-                    Permission::AuditRead,
-                ])
-        }
+        | RealtimeEventKind::WorkspaceMembershipUpdated => false,
         RealtimeEventKind::SampleUnmasked => {
             user.has_any_permission(&[Permission::AuditRead, Permission::SamplesUnmask])
         }
@@ -2682,6 +2691,79 @@ mod tests {
                 assert_eq!(user.permissions, auth_user.profile.permissions);
             }
             other => panic!("expected Authenticated frame, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn workspace_events_do_not_leak_across_workspaces_to_non_admins() {
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+
+        let mut non_admin_ws_a = user_with_permissions(vec![
+            Permission::AuditRead,
+            Permission::UsersManage,
+            Permission::RolesManage,
+        ]);
+        non_admin_ws_a.workspace_id = ws_a;
+        non_admin_ws_a.is_platform_admin = false;
+
+        let mut platform_admin_ws_a = user_with_permissions(vec![
+            Permission::AuditRead,
+            Permission::UsersManage,
+            Permission::RolesManage,
+        ]);
+        platform_admin_ws_a.workspace_id = ws_a;
+        platform_admin_ws_a.is_platform_admin = true;
+
+        let make_event = |kind: RealtimeEventKind, workspace_id: Option<Uuid>| RealtimeEvent {
+            id: Uuid::new_v4(),
+            seq: 1,
+            occurred_at: Timestamp::now(),
+            kind,
+            screen: kind.default_screen().to_owned(),
+            actor_id: None,
+            actor_username: "admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "workspace".to_owned(),
+            resource_id: ws_b.to_string(),
+            workspace_id,
+            parent_id: None,
+            route_context: None,
+            summary: "Workspace change".to_owned(),
+            affected_user_ids: Some(vec![Uuid::new_v4()]),
+            severity: EventSeverity::Info,
+        };
+
+        for kind in [
+            RealtimeEventKind::WorkspaceCreated,
+            RealtimeEventKind::WorkspaceUpdated,
+            RealtimeEventKind::WorkspaceMembershipUpdated,
+        ] {
+            // Foreign workspace event must NOT leak to non-admin even with AuditRead/UsersManage/RolesManage.
+            let foreign_event = make_event(kind, Some(ws_b));
+            assert!(
+                !can_receive_event(&non_admin_ws_a, &foreign_event),
+                "non-admin in ws_a must not receive foreign {kind:?} for ws_b"
+            );
+            // Platform admin receives cross-workspace workspace events.
+            assert!(
+                can_receive_event(&platform_admin_ws_a, &foreign_event),
+                "platform admin should receive {kind:?}"
+            );
+
+            // Fail-closed: unscoped (None) workspace event must NOT leak to non-admin.
+            let unscoped_event = make_event(kind, None);
+            assert!(
+                !can_receive_event(&non_admin_ws_a, &unscoped_event),
+                "non-admin must not receive unscoped {kind:?}"
+            );
+
+            // Same-workspace event IS delivered to authorized non-admin.
+            let same_ws_event = make_event(kind, Some(ws_a));
+            assert!(
+                can_receive_event(&non_admin_ws_a, &same_ws_event),
+                "authorized non-admin in ws_a should receive same-workspace {kind:?}"
+            );
         }
     }
 }

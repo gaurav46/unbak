@@ -1,5 +1,5 @@
--- 0039_workspaces.down.sql
--- Reverses 0039_workspaces.up.sql.
+-- 0040_workspaces.down.sql
+-- Reverses 0040_workspaces.up.sql.
 
 DROP INDEX IF EXISTS idx_api_tokens_workspace_id;
 ALTER TABLE api_tokens DROP COLUMN IF EXISTS workspace_id;

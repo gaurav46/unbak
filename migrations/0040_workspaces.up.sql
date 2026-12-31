@@ -1,9 +1,9 @@
--- 0039_workspaces.up.sql
+-- 0040_workspaces.up.sql
 -- Add first-class workspaces, workspace-scoped RBAC bindings (direct members,
 -- group-inherited roles, and permission overrides), workspace_id ownership on
 -- workspace-scoped resources, per-workspace name uniqueness constraints, and
 -- automatic backfill into the default workspace.
--- Reversible via 0039_workspaces.down.sql.
+-- Reversible via 0040_workspaces.down.sql.
 
 -- ---------------------------------------------------------------------------
 -- 1. Workspaces table & default workspace seed
@@ -201,7 +201,8 @@ ALTER TABLE audit_log
         REFERENCES workspaces (id) ON DELETE RESTRICT;
 CREATE INDEX IF NOT EXISTS idx_audit_log_workspace_seq ON audit_log (workspace_id, seq);
 
--- Optional workspace pinning on API tokens (NULL defaults to the default workspace for legacy tokens)
+-- Optional workspace pinning on API tokens (NULL defaults to the default workspace for legacy tokens;
+-- CASCADE deletes pinned tokens if their workspace is ever removed so tokens can never widen scope)
 ALTER TABLE api_tokens
-    ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces (id) ON DELETE SET NULL;
+    ADD COLUMN IF NOT EXISTS workspace_id UUID REFERENCES workspaces (id) ON DELETE CASCADE;
 CREATE INDEX IF NOT EXISTS idx_api_tokens_workspace_id ON api_tokens (workspace_id);
