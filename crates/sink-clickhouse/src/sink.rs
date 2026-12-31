@@ -246,6 +246,14 @@ fn current_commit_version_u64() -> u64 {
     u64::try_from(dur.as_micros()).unwrap_or(u64::MAX).max(1)
 }
 
+fn quote_column_list(columns: &[String]) -> Result<String> {
+    let quoted_cols: Vec<String> = columns
+        .iter()
+        .map(|c| quote_ident(c))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(quoted_cols.join(", "))
+}
+
 fn validate_credentials_headers(creds: &ClickHouseCredentials) -> Result<()> {
     let _ = HeaderValue::from_str(&creds.username).map_err(|_| {
         Error::data(
@@ -1543,6 +1551,13 @@ impl ClickHouseSink {
         }
     }
 
+    fn stage_meta_for(&self, stage_id: &str) -> Option<StageMeta> {
+        self.stages
+            .read()
+            .ok()
+            .and_then(|guard| guard.get(stage_id).cloned())
+    }
+
     fn lookup_stage_pk(&self, stage_id: &str) -> Vec<String> {
         self.stages
             .read()
@@ -1742,20 +1757,11 @@ impl Sink for ClickHouseSink {
 
         let (commit_sql, commit_prefix, log_msg) = match handle.mode {
             WriteMode::Incremental => {
-                let stage_meta = self
-                    .stages
-                    .read()
-                    .ok()
-                    .and_then(|guard| guard.get(&handle.stage_id).cloned());
+                let stage_meta = self.stage_meta_for(&handle.stage_id);
                 let commit_version = current_commit_version_u64();
                 let sql = match stage_meta {
                     Some(meta) if !meta.columns.is_empty() && !meta.has_explicit_version => {
-                        let quoted_cols: Vec<String> = meta
-                            .columns
-                            .iter()
-                            .map(|c| quote_ident(c))
-                            .collect::<Result<Vec<_>>>()?;
-                        let cols_csv = quoted_cols.join(", ");
+                        let cols_csv = quote_column_list(&meta.columns)?;
                         format!(
                             "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}, `_version`) SELECT {cols_csv}, {commit_version} FROM {quoted_db}.{quoted_stage}"
                         )
@@ -1770,13 +1776,25 @@ impl Sink for ClickHouseSink {
                     "appending ClickHouse incremental delta batch into ReplacingMergeTree target",
                 )
             }
-            WriteMode::FullRefreshAppend => (
-                format!(
-                    "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
-                ),
-                "ch-full-refresh-append",
-                "appending ClickHouse full-refresh snapshot batch into MergeTree target",
-            ),
+            WriteMode::FullRefreshAppend => {
+                let stage_meta = self.stage_meta_for(&handle.stage_id);
+                let sql = match stage_meta {
+                    Some(meta) if !meta.columns.is_empty() => {
+                        let cols_csv = quote_column_list(&meta.columns)?;
+                        format!(
+                            "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}) SELECT {cols_csv} FROM {quoted_db}.{quoted_stage}"
+                        )
+                    }
+                    _ => format!(
+                        "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
+                    ),
+                };
+                (
+                    sql,
+                    "ch-full-refresh-append",
+                    "appending ClickHouse full-refresh snapshot batch into MergeTree target",
+                )
+            }
             WriteMode::Raw | WriteMode::Lake => (
                 format!(
                     "EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}"
@@ -3960,9 +3978,9 @@ SYSTEM REFRESH VIEW mv_two;
         );
         assert!(
             joined.contains(
-                "INSERT INTO `analytics`.`public_audit_snapshots` SELECT * FROM `analytics`."
+                "INSERT INTO `analytics`.`public_audit_snapshots` (`snapshot_id`, `region`) SELECT `snapshot_id`, `region` FROM `analytics`."
             ),
-            "full_refresh_append commit must append rows via INSERT INTO ... SELECT *: {joined}"
+            "full_refresh_append commit must append rows via explicit column list INSERT INTO ... SELECT: {joined}"
         );
         assert!(
             !joined.contains("EXCHANGE TABLES"),

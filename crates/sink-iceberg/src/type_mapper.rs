@@ -189,8 +189,9 @@ impl IcebergTypeMapper {
     /// [`WriteMode`], assigning deterministic column field IDs `1..=N` in column order.
     ///
     /// - [`WriteMode::Raw`]: preserves exact Arrow field nullability (`required = !nullable`).
-    /// - [`WriteMode::Lake`]: preserves nullability for primary-key columns and marks non-PK
-    ///   columns optional (`required = false`) for analytics evolution friendliness.
+    /// - [`WriteMode::Lake`], [`WriteMode::Incremental`], and [`WriteMode::FullRefreshAppend`]:
+    ///   preserves nullability for primary-key columns and marks non-PK columns optional
+    ///   (`required = false`) for analytics evolution friendliness.
     ///
     /// # Errors
     /// Returns [`Error::InvalidInput`] if the schema has zero columns, invalid/duplicate column

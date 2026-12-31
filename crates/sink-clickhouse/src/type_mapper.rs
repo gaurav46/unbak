@@ -150,6 +150,12 @@ pub fn sanitize_run_id_segment(run_id: &str) -> Result<String> {
 /// - [`WriteMode::Lake`]: makes all non-primary-key columns `Nullable(...)`, appends
 ///   `` `_version` UInt64 DEFAULT 0 `` (if not already present), and uses
 ///   `ENGINE = ReplacingMergeTree(`_version`)`.
+/// - [`WriteMode::Incremental`]: makes non-PK, non-CDC columns `Nullable(...)`, appends
+///   `` `_version` UInt64 DEFAULT 0 `` (if not already present), and uses
+///   `ENGINE = ReplacingMergeTree(`_version`)` (or `ReplacingMergeTree(`_version`, `_is_deleted`)`
+///   when `_is_deleted` is present).
+/// - [`WriteMode::FullRefreshAppend`]: makes all non-primary-key columns `Nullable(...)`, omits
+///   `_version`, and uses `ENGINE = MergeTree()` so repeated keys across runs do not collapse.
 ///
 /// # Errors
 /// Returns [`Error::InvalidInput`] for invalid identifiers, empty schemas, duplicate columns, or

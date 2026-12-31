@@ -209,7 +209,9 @@ pub enum WriteMode {
     /// de-identified snapshot rows without overwriting prior committed snapshots.
     ///
     /// ClickHouse targets use `MergeTree()` with nullable non-PK columns so repeated keys
-    /// across runs do not collapse, and commit via `INSERT INTO target SELECT * FROM stage`.
+    /// across runs do not collapse, and commit via an explicit-column
+    /// `INSERT INTO target (cols...) SELECT cols... FROM stage` (falling back to `SELECT *`
+    /// only if stage column metadata is unavailable).
     /// Iceberg targets use lake-compatible optional non-PK fields and append a new snapshot.
     FullRefreshAppend,
 }

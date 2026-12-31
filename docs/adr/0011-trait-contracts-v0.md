@@ -190,3 +190,14 @@ Explicitly unsupported in P0 (`TypeError::Unsupported`): `datetimeoffset`, `xml`
 - **Removed `TypeMapperRegistry` (`unbak-types`, Wave 55):** Wave 55 (#1157) removed the unused
   `TypeMapperRegistry` helper from `crates/unbak-types/src/mapper.rs` and its re-export from
   `crates/unbak-types/src/lib.rs`, leaving the five ADR-gated traits untouched.
+
+- **Added `WriteMode::FullRefreshAppend` (`unbak-core`, pending architect sign-off):** added the
+  `FullRefreshAppend` variant to the exhaustive `unbak_core::WriteMode` enum passed to
+  `Sink::prepare` (`crates/unbak-core/src/sink.rs`) so cursorless tables and backup files can read
+  the full source table on every run and append snapshot rows without overwriting prior history.
+  `Sink` implementations handle `WriteMode::FullRefreshAppend` by creating non-deduplicating target
+  tables (ClickHouse `MergeTree()` with nullable non-PK columns and no `_version`, committing via
+  explicit-column `INSERT INTO target (cols...) SELECT cols... FROM stage`) or appending new
+  lake-compatible snapshots (Iceberg with optional non-PK fields). Because `WriteMode` is not
+  `#[non_exhaustive]`, this addendum tracks architect sign-off per Section 2.
+

@@ -1458,6 +1458,79 @@ describe('ApprovalsScreen', () => {
     ).toBeInTheDocument();
   });
 
+  it('shows Full refresh append badge and inline notice in Full Policy view', async () => {
+    const user = userEvent.setup();
+    const policyId = 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeee99';
+    const policy = {
+      id: policyId,
+      name: 'Full Refresh Append Policy',
+      description: 'Verifies full_refresh_append mode badge and inline notice in Full Policy view',
+      environment: 'dev' as const,
+      classification_default: 'deny' as const,
+      created_at: '2026-11-10T09:00:00Z',
+    };
+
+    const version = {
+      id: 'eeeeeeee-eeee-eeee-eeee-eeeeeeeeee98',
+      policy_id: policyId,
+      version: 1,
+      state: 'in_review' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'DailySnapshots',
+            mode: 'full_refresh_append' as const,
+            columns: [
+              { column: 'snapshot_id', action: 'keep' as const, classification: 'public' as const },
+            ],
+            rows: [],
+          },
+        ],
+      },
+      definition_hash: 'sha256:fra-v1',
+      created_at: '2026-11-11T09:00:00Z',
+      submitted_at: '2026-11-11T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version, approvals: [] },
+            previous: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for Full Refresh Append Policy version 1/i,
+    });
+
+    await user.click(within(card).getByRole('tab', { name: /full policy \(1 table\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(1 table\)/i });
+    const tableList = within(fullPanel).getByTestId('full-policy-table-list');
+
+    const nameNode = within(tableList).getByText('dbo.DailySnapshots');
+    const headerRow = nameNode.closest('div[data-index]');
+    expect(headerRow).not.toBeNull();
+    expect(within(headerRow as HTMLElement).getByText('Full refresh append')).toBeInTheDocument();
+    expect(
+      within(tableList).getByText(
+        /Full refresh append reads the full source table on every run and appends rows without overwriting prior snapshots, tagging each row with _unbak_run_id and _unbak_extracted_at metadata columns\./i,
+      ),
+    ).toBeInTheDocument();
+  });
+
   it('exposes ARIA table, sticky columnheader, rowheader/cell, heading, and row-rule list semantics in Full Policy view', async () => {
     const user = userEvent.setup();
     const policyId = 'ffffffff-ffff-ffff-ffff-fffffffffff1';
