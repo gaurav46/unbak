@@ -132,11 +132,7 @@ async fn create_and_login_worker(
         Some(json!({ "username": username, "password": password })),
     )
     .await;
-    assert_eq!(
-        status,
-        StatusCode::OK,
-        "login failed for {username}: {body}"
-    );
+    assert_eq!(status, StatusCode::OK, "worker login failed");
     let parsed: LoginResponse = serde_json::from_value(body).expect("parse login response");
     assert_eq!(parsed.token_type, "Bearer");
     parsed.access_token
@@ -180,7 +176,8 @@ async fn setup_harness() -> TestHarness {
         vec![Role::Operator],
     )
     .await;
-    let worker_tok = create_and_login_worker(&app, &store, "worker", "pw-worker-7").await;
+    let worker_pw = format!("Pw-{}!", Uuid::new_v4());
+    let worker_tok = create_and_login_worker(&app, &store, "worker", &worker_pw).await;
     let admin_tok = create_and_login(&app, &store, "admin", "pw-admin-6", vec![Role::Admin]).await;
 
     TestHarness {
@@ -1404,7 +1401,8 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     let approver_tok =
         create_and_login(&app, &store, "ap_edge", "pw-ap-1", vec![Role::Approver]).await;
     let op_tok = create_and_login(&app, &store, "op_edge", "pw-op-1", vec![Role::Operator]).await;
-    let worker_tok = create_and_login_worker(&app, &store, "worker_edge", "pw-wk-1").await;
+    let worker_pw = format!("Pw-{}!", Uuid::new_v4());
+    let worker_tok = create_and_login_worker(&app, &store, "worker_edge", &worker_pw).await;
     let admin_tok = create_and_login(&app, &store, "ad_edge", "pw-ad-1", vec![Role::Admin]).await;
 
     assert!(
