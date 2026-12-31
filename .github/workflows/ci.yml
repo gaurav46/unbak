@@ -37,6 +37,8 @@ jobs:
       workflows: ${{ steps.d.outputs.workflows }}
       compose: ${{ steps.d.outputs.compose }}
       deploy_scripts: ${{ steps.d.outputs.deploy_scripts }}
+      python: ${{ steps.d.outputs.python }}
+      terraform: ${{ steps.d.outputs.terraform }}
       containers: ${{ steps.d.outputs.containers }}
       actions: ${{ steps.d.outputs.actions }}
       runner: ${{ steps.runner.outputs.runner }}
@@ -564,6 +566,8 @@ jobs:
 
   python-sdk:
     name: Python · SDK, Airflow, Dagster & OpenAPI contract
+    needs: detect
+    if: needs.detect.outputs.python == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -573,6 +577,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: python/requirements-ci.txt
       - name: Install Python SDK, Airflow provider, and Dagster packages
         run: |
           python3 -m venv .venv-python-sdk
@@ -593,7 +599,7 @@ jobs:
   terraform-and-openapi:
     name: OpenAPI contract · CLI & Terraform acceptance
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.terraform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

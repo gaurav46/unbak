@@ -242,6 +242,32 @@ class ClassifyPathsTest(unittest.TestCase):
         )
         self.assertEqual({k for k, v in wf_scopes.items() if v}, {"workflows", "actions"})
 
+    def test_python_and_openapi_scopes(self) -> None:
+        python_scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+            ["python/unbak-sdk/src/unbak_sdk/client.py", "python/requirements-ci.txt"],
+            ALL_PRESENT,
+        )
+        self.assertFalse(is_fallback)
+        self.assertIsNone(fallback_path)
+        self.assertEqual({k for k, v in python_scopes.items() if v}, {"python"})
+
+        openapi_scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+            ["docs/api/openapi.json"],
+            ALL_PRESENT,
+        )
+        self.assertFalse(is_fallback)
+        self.assertIsNone(fallback_path)
+        self.assertEqual({k for k, v in openapi_scopes.items() if v}, {"docs", "python"})
+
+    def test_terraform_only_pr_enables_only_terraform(self) -> None:
+        tf_scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+            ["terraform-provider-unbak/internal/provider/provider.go", "terraform-provider-unbak/go.mod"],
+            ALL_PRESENT,
+        )
+        self.assertFalse(is_fallback)
+        self.assertIsNone(fallback_path)
+        self.assertEqual({k for k, v in tf_scopes.items() if v}, {"terraform"})
+
     def test_shared_workflow_or_classifier_edits_fall_back_to_all_present(self) -> None:
         for trigger_path in (
             ".github/workflows/ci.yml",
@@ -428,6 +454,8 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(json.loads(outputs["fuzz_targets"]), [])
             self.assertEqual(outputs["containers"], "false")
             self.assertEqual(outputs["docs"], "false")
+            self.assertEqual(outputs["python"], "false")
+            self.assertEqual(outputs["terraform"], "false")
             self.assertEqual(outputs["actions"], "false")
 
 
@@ -450,6 +478,8 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect_step["env"]["GITHUB_EVENT_NAME"], "${{ github.event_name }}")
         self.assertEqual(detect_step["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
         self.assertEqual(detect_step["env"]["HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(detect["outputs"]["python"], "${{ steps.d.outputs.python }}")
+        self.assertEqual(detect["outputs"]["terraform"], "${{ steps.d.outputs.terraform }}")
 
         runner_step = next(s for s in detect["steps"] if s.get("id") == "runner")
         self.assertEqual(runner_step["env"]["RUST_ENABLED"], "${{ steps.d.outputs.rust }}")
@@ -490,11 +520,27 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "workflows": "needs.detect.outputs.workflows == 'true'",
             "compose": "needs.detect.outputs.compose == 'true'",
             "deploy-scripts": "needs.detect.outputs.deploy_scripts == 'true'",
+            "python-sdk": "needs.detect.outputs.python == 'true'",
+            "terraform-and-openapi": (
+                "needs.detect.outputs.rust == 'true' || needs.detect.outputs.terraform == 'true'"
+            ),
             "containers": "needs.detect.outputs.containers == 'true'",
         }
         for job_id, expected_if in expected_gated.items():
             self.assertEqual(jobs[job_id]["needs"], "detect", msg=job_id)
             self.assertEqual(jobs[job_id]["if"], expected_if, msg=job_id)
+
+        # python-sdk caches pip dependencies keyed on python/requirements-ci.txt.
+        setup_python_step = next(
+            s
+            for s in jobs["python-sdk"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/setup-python@")
+        )
+        self.assertEqual(setup_python_step["with"]["cache"], "pip")
+        self.assertEqual(
+            setup_python_step["with"]["cache-dependency-path"],
+            "python/requirements-ci.txt",
+        )
 
         # Unfiltered compliance jobs.
         self.assertNotIn("needs", jobs["dco"])

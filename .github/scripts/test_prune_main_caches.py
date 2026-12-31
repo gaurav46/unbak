@@ -441,6 +441,75 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertIn("would delete: id=2 key=node-cache-Linux-x64-npm-2", output)
         self.assertNotIn("would delete: id=3", output)
 
+    def test_retains_newest_two_pip_caches_and_keeps_other_refs_and_protected(self) -> None:
+        raw = [
+            _make_cache(1, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-1111", "2026-12-22T10:00:00Z"),
+            _make_cache(2, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-2222", "2026-12-23T10:00:00Z"),
+            _make_cache(3, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-3333", "2026-12-24T10:00:00Z"),
+            _make_cache(4, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-4444", "2026-12-25T10:00:00Z"),
+            # Open PR pip cache stays untouched when PR is not in closed_pr_numbers.
+            _make_cache(
+                5,
+                "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-pr-open",
+                "2026-12-20T10:00:00Z",
+                ref="refs/pull/42/merge",
+            ),
+            # Protected token overrides managed prefix if ever combined.
+            _make_cache(
+                6,
+                "setup-python-Linux-x64-playwright-9999",
+                "2026-12-20T10:00:00Z",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual({e.id for e in plan.keep}, {3, 4, 5, 6})
+        self.assertEqual({e.id for e in plan.delete}, {1, 2})
+
+    def test_pip_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(1, "setup-python-Linux-x64-pip-1", "2026-12-23T10:00:00Z"),
+            _make_cache(2, "setup-python-Linux-x64-pip-2", "2026-12-24T10:00:00Z"),
+            _make_cache(3, "setup-python-Linux-x64-pip-3", "2026-12-25T10:00:00Z"),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "pip_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, pip_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            return 204
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--pip-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("pip_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--pip-keep", "1"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn("would delete: id=1 key=setup-python-Linux-x64-pip-1", output)
+        self.assertIn("would delete: id=2 key=setup-python-Linux-x64-pip-2", output)
+        self.assertNotIn("would delete: id=3", output)
+
     def test_prunes_closed_pr_caches_regardless_of_key_while_keeping_open_prs_and_other_refs(self) -> None:
         raw = [
             # Closed PR #1204: all entries deleted regardless of key or protected tokens
