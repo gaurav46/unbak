@@ -397,6 +397,9 @@ pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/subset-estimate` (1 MiB).
 pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/validate-predicate` (128 KiB).
+pub const VALIDATE_PREDICATE_MAX_BODY_BYTES: usize = 128 * 1024;
+
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -1240,6 +1243,20 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let validate_predicate_route = Router::new()
+        .route(
+            "/api/policies/validate-predicate",
+            post(validate_policy_predicate),
+        )
+        .layer(DefaultBodyLimit::max(VALIDATE_PREDICATE_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(
+            VALIDATE_PREDICATE_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pipeline_import_route = Router::new()
         .route("/api/pipelines/import", post(import_pipeline))
         .layer(DefaultBodyLimit::max(PIPELINE_IMPORT_MAX_BODY_BYTES))
@@ -1673,6 +1690,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(preview_route)
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
+        .merge(validate_predicate_route)
         .merge(pipeline_import_route)
         .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
@@ -7152,6 +7170,73 @@ async fn policy_subset_estimate(
     .await
     .map_err(|err| ServerError::Internal(format!("subset estimate task failed: {err}")))??;
     Ok(Json(resp))
+}
+
+async fn validate_policy_predicate(
+    user: AuthUser,
+    ApiJson(req): ApiJson<crate::models::ValidatePredicateRequest>,
+) -> Result<Json<crate::models::ValidatePredicateResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let trimmed = req.predicate.trim();
+    if trimmed.is_empty() {
+        return Ok(Json(crate::models::ValidatePredicateResponse {
+            valid: false,
+            error: Some("Predicate must not be empty.".to_owned()),
+            referenced_columns: Vec::new(),
+        }));
+    }
+
+    let parsed = match unbak_policy::RowPredicate::parse(trimmed) {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Ok(Json(crate::models::ValidatePredicateResponse {
+                valid: false,
+                error: Some(err.to_string()),
+                referenced_columns: Vec::new(),
+            }));
+        }
+    };
+
+    let referenced_columns: Vec<String> = parsed.referenced_columns().into_iter().collect();
+    if !req.columns.is_empty() {
+        let allowed: std::collections::HashSet<&str> =
+            req.columns.iter().map(String::as_str).collect();
+        let unknown: Vec<&str> = referenced_columns
+            .iter()
+            .map(String::as_str)
+            .filter(|col| !allowed.contains(col))
+            .collect();
+        if !unknown.is_empty() {
+            let target = req
+                .table_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| format!(" in {name}"))
+                .unwrap_or_default();
+            let error = if unknown.len() == 1 {
+                format!("Unknown column \"{}\"{target}.", unknown[0])
+            } else {
+                let joined = unknown
+                    .iter()
+                    .map(|col| format!("\"{col}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Unknown columns {joined}{target}.")
+            };
+            return Ok(Json(crate::models::ValidatePredicateResponse {
+                valid: false,
+                error: Some(error),
+                referenced_columns,
+            }));
+        }
+    }
+
+    Ok(Json(crate::models::ValidatePredicateResponse {
+        valid: true,
+        error: None,
+        referenced_columns,
+    }))
 }
 
 async fn list_pipeline_tags(
@@ -12873,5 +12958,174 @@ mod draft_probe_mtls_binding_tests {
             .await
             .expect("connections response");
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn validate_policy_predicate_enforces_rust_regex_and_column_rules() {
+        let store = Arc::new(InMemoryStore::new());
+        let pass = "ValPred-Test-Pass-2026!".to_owned();
+        let hash = hash_password(&secret_string(&pass)).expect("hash");
+        store
+            .create_user(NewUser {
+                username: "pred.viewer".to_owned(),
+                display_name: "Predicate Viewer".to_owned(),
+                password_hash: hash.clone(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create viewer");
+        store
+            .create_user(NewUser {
+                username: "pred.nocat".to_owned(),
+                display_name: "No Catalog".to_owned(),
+                password_hash: hash,
+                roles: vec![],
+            })
+            .await
+            .expect("create no-catalog user");
+        let app = build_router(AppState::new(store));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            let pass = pass.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": pass }).to_string(),
+                    ))
+                    .expect("login req");
+                let resp = app.oneshot(req).await.expect("login resp");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("body"),
+                )
+                .expect("json");
+                val["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+
+        let viewer_token = login("pred.viewer").await;
+        let nocat_token = login("pred.nocat").await;
+
+        let post_validate = |token: Option<&str>, payload: Value| {
+            let app = app.clone();
+            let token = token.map(str::to_owned);
+            async move {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/policies/validate-predicate")
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(tok) = token {
+                    builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let resp = app
+                    .oneshot(
+                        builder
+                            .body(Body::from(payload.to_string()))
+                            .expect("validate req"),
+                    )
+                    .await
+                    .expect("validate resp");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("resp bytes");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+
+        // Unauthenticated requests are rejected with 401.
+        let (status, _) = post_validate(None, json!({ "predicate": "status = 'active'" })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Callers without catalog:read are rejected with 403.
+        let (status, _) = post_validate(
+            Some(&nocat_token),
+            json!({ "predicate": "status = 'active'" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Valid Rust regex inline flag (?i) passes.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE '(?i)^active$'",
+                "columns": ["status", "region_code"],
+                "table_name": "public.orders"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(true));
+        assert!(body.get("error").is_none());
+        assert_eq!(body["referenced_columns"], json!(["status"]));
+
+        // JS-only lookahead (?=foo)bar is rejected by Rust regex::RegexBuilder.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE '(?=foo)bar'",
+                "columns": ["status"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        let err_msg = body["error"].as_str().expect("error string");
+        assert!(
+            err_msg.to_lowercase().contains("look-around")
+                || err_msg.to_lowercase().contains("invalid rlike"),
+            "unexpected lookahead error: {err_msg}"
+        );
+
+        // MAX_RLIKE_REGEX_BYTES is enforced for oversized compiled regex automata.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE 'a{100000}'"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        let size_err = body["error"].as_str().expect("size error string");
+        assert!(
+            size_err.to_lowercase().contains("size limit")
+                || size_err.to_lowercase().contains("exceeds"),
+            "unexpected regex size limit error: {size_err}"
+        );
+
+        // Unknown columns are reported when columns list is provided.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "ghost_col RLIKE '(?i)^active$'",
+                "columns": ["status"],
+                "table_name": "public.orders"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        assert_eq!(
+            body["error"],
+            json!("Unknown column \"ghost_col\" in public.orders.")
+        );
+        assert_eq!(body["referenced_columns"], json!(["ghost_col"]));
+
+        // Empty predicates are rejected.
+        let (status, body) =
+            post_validate(Some(&viewer_token), json!({ "predicate": "   " })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        assert_eq!(body["error"], json!("Predicate must not be empty."));
     }
 }
