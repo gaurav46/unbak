@@ -159,6 +159,7 @@ export function EditPipelineForm({
   );
   const [workerZone, setWorkerZone] = useState<string | null>(initialBaseline.workerZone);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
     () => initialBaseline.executionLimits,
   );
@@ -306,7 +307,8 @@ export function EditPipelineForm({
     driftPolicy !== initialBaseline.driftPolicy ||
     preRunFreshnessEnabled !== initialBaseline.preRunFreshnessEnabled ||
     preRunFreshnessLimitSecs !== initialBaseline.preRunFreshnessLimitSecs ||
-    workerZone !== initialBaseline.workerZone ||
+    !workerZoneValidation.ok ||
+    workerZoneValidation.value !== initialBaseline.workerZone ||
     executionLimits.maxConcurrentInput !== initialBaseline.executionLimits.maxConcurrentInput ||
     executionLimits.memoryBudgetMibInput !== initialBaseline.executionLimits.memoryBudgetMibInput ||
     executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
@@ -340,8 +342,8 @@ export function EditPipelineForm({
     saveDisabledReason = 'Fix invalid schedule settings before saving.';
   } else if (requiresClearConfirmation && !confirmClearSchedules) {
     saveDisabledReason = 'Confirm clearing all schedules before saving.';
-  } else if (!workerZoneValidation.ok) {
-    saveDisabledReason = workerZoneValidation.error;
+  } else if (workerZoneError) {
+    saveDisabledReason = workerZoneError;
   } else if (executionLimitsValidation.error) {
     saveDisabledReason = executionLimitsValidation.error;
   } else if (deadLetterValidation.error) {
@@ -670,7 +672,7 @@ export function EditPipelineForm({
                 setWorkerZone(nextZone);
                 setError(null);
               }}
-              error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
+              error={workerZoneError}
               workers={workers}
               workersLoaded={workersQuery.isSuccess}
               knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
@@ -685,6 +687,39 @@ export function EditPipelineForm({
               targetSinkZone={selectedSink?.worker_zone}
               testIdPrefix={`edit-pipeline-worker-zone-${pipeline.id}`}
             />
+            {workersQuery.error && (
+              <QueryErrorBanner
+                error={workersQuery.error}
+                title="Unable to load worker availability."
+                onRetry={() => void workersQuery.refetch()}
+                isRetrying={workersQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-workers-error-${pipeline.id}`}
+              />
+            )}
+            {connectionsQuery.error && (
+              <QueryErrorBanner
+                error={connectionsQuery.error}
+                title="Unable to load source connections."
+                onRetry={() => void connectionsQuery.refetch()}
+                isRetrying={connectionsQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-connections-error-${pipeline.id}`}
+              />
+            )}
+            {sinksQuery.error && (
+              <QueryErrorBanner
+                error={sinksQuery.error}
+                title="Unable to load target sinks."
+                onRetry={() => void sinksQuery.refetch()}
+                isRetrying={sinksQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-sinks-error-${pipeline.id}`}
+              />
+            )}
           </div>
           <PipelineExecutionLimitsSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
@@ -827,6 +862,7 @@ export function EditPipelineForm({
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
+            !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
             Boolean(deadLetterValidation.error) ||
             !namingValidation.isValid
