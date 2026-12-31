@@ -7189,19 +7189,21 @@ async fn validate_policy_predicate(
     }
 
     let owned = trimmed.to_owned();
-    let parsed = match tokio::task::spawn_blocking(move || unbak_policy::RowPredicate::parse(&owned))
-        .await
-        .map_err(|err| ServerError::Internal(format!("predicate validation task failed: {err}")))?
-    {
-        Ok(parsed) => parsed,
-        Err(err) => {
-            return Ok(Json(crate::models::ValidatePredicateResponse {
-                valid: false,
-                error: Some(err.to_string()),
-                referenced_columns: Vec::new(),
-            }));
-        }
-    };
+    let parsed =
+        match tokio::task::spawn_blocking(move || unbak_policy::RowPredicate::parse(&owned))
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("predicate validation task failed: {err}"))
+            })? {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(Json(crate::models::ValidatePredicateResponse {
+                    valid: false,
+                    error: Some(err.to_string()),
+                    referenced_columns: Vec::new(),
+                }));
+            }
+        };
 
     let referenced_columns: Vec<String> = parsed.referenced_columns().into_iter().collect();
     if !req.columns.is_empty() {
