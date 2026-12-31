@@ -73,7 +73,10 @@ export class ApiClientError extends Error {
 // The bearer token lives in memory only: it is never written to localStorage or sessionStorage,
 // so a reload or a new tab signs the user out.
 let bearerToken: string | null = null;
+let activeWorkspaceId: string | null = null;
 let unauthorizedListener: (() => void) | null = null;
+
+export const WORKSPACE_HEADER = 'X-Unbak-Workspace';
 
 export function setBearerToken(token: string | null): void {
   bearerToken = token;
@@ -81,6 +84,14 @@ export function setBearerToken(token: string | null): void {
 
 export function getBearerToken(): string | null {
   return bearerToken;
+}
+
+export function setActiveWorkspaceId(workspaceId: string | null): void {
+  activeWorkspaceId = workspaceId;
+}
+
+export function getActiveWorkspaceId(): string | null {
+  return activeWorkspaceId;
 }
 
 /** Called when the server answers 401 to an authenticated request (expired or revoked token). */
@@ -236,6 +247,7 @@ export async function apiCall<R extends ApiRoute, M extends MethodOf<R>>(
   const headers = new Headers({ Accept: 'application/json' });
   if (options.body !== undefined) headers.set('Content-Type', 'application/json');
   if (activeToken) headers.set('Authorization', `Bearer ${activeToken}`);
+  if (activeWorkspaceId) headers.set(WORKSPACE_HEADER, activeWorkspaceId);
 
   const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),
@@ -306,6 +318,7 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
   const headers = new Headers();
   if (options.accept) headers.set('Accept', options.accept);
   if (activeToken) headers.set('Authorization', `Bearer ${activeToken}`);
+  if (activeWorkspaceId) headers.set(WORKSPACE_HEADER, activeWorkspaceId);
 
   const response = await fetchOrNetworkError(url, {
     method: method.toUpperCase(),

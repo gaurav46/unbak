@@ -2287,6 +2287,7 @@ pub async fn send_test_notification(
         resource_kind: "notification_channel".to_owned(),
         resource_id: channel.id.to_string(),
         parent_id: None,
+        workspace_id: Some(channel.workspace_id),
         summary: format!(
             "Test notification for channel \"{}\" from unbak Governance Console",
             channel.name
@@ -2556,6 +2557,7 @@ pub async fn test_workspace_smtp_settings(
             resource_kind: "smtp_settings".to_owned(),
             resource_id: "workspace".to_owned(),
             parent_id: None,
+            workspace_id: Some(actor.workspace_id),
             summary: format!(
                 "SMTP relay connectivity test from unbak Governance Console ({host}:{port}, {})",
                 smtp_tls_mode_label(tls_mode)
@@ -2696,6 +2698,7 @@ pub async fn test_notification_channel_draft(
     let now = Timestamp::now();
     let draft_channel = NotificationChannel {
         id: req.channel_id.unwrap_or_else(Uuid::new_v4),
+        workspace_id: actor.workspace_id,
         name,
         kind: req.kind,
         url,
@@ -2729,6 +2732,7 @@ pub async fn test_notification_channel_draft(
         resource_kind: "notification_channel".to_owned(),
         resource_id: draft_channel.id.to_string(),
         parent_id: None,
+        workspace_id: Some(draft_channel.workspace_id),
         summary: format!(
             "Draft test notification for channel \"{}\" from unbak Governance Console",
             draft_channel.name
@@ -3318,6 +3322,7 @@ mod tests {
     ) -> NotificationChannel {
         let now = Timestamp::now();
         NotificationChannel {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: Uuid::new_v4(),
             name: "test-channel".to_owned(),
             kind,
@@ -3338,6 +3343,7 @@ mod tests {
 
     fn test_event(kind: RealtimeEventKind) -> RealtimeEvent {
         RealtimeEvent {
+            workspace_id: None,
             id: Uuid::new_v4(),
             seq: 42,
             occurred_at: Timestamp::now(),

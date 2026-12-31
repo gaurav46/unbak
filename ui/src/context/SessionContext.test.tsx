@@ -11,11 +11,14 @@ function SessionConsumer() {
   const {
     user,
     tokenVersion,
+    activeWorkspaceId,
+    workspaceVersion,
     hasAnyRole,
     login,
     changePassword,
     logout,
     revokeSession,
+    switchWorkspace,
     sessionEndedReason,
     sessionEndKind,
     lastSignedInUserId,
@@ -25,6 +28,8 @@ function SessionConsumer() {
     <div>
       <span data-testid="username">{user?.username ?? 'none'}</span>
       <span data-testid="token-version">{tokenVersion}</span>
+      <span data-testid="active-workspace">{activeWorkspaceId ?? ''}</span>
+      <span data-testid="workspace-version">{workspaceVersion}</span>
       <span data-testid="can-approve">{String(hasAnyRole('approver'))}</span>
       <span data-testid="reason">{sessionEndedReason ?? ''}</span>
       <span data-testid="end-kind">{sessionEndKind ?? ''}</span>
@@ -43,6 +48,14 @@ function SessionConsumer() {
         onClick={() => void changePassword(MOCK_PASSWORD, 'RotatedPassword!2026')}
       >
         Change password
+      </button>
+      <button
+        type="button"
+        onClick={() => {
+          void switchWorkspace('ws-forbidden-999').catch(() => undefined);
+        }}
+      >
+        Switch to forbidden workspace
       </button>
       <button type="button" onClick={logout}>
         Log out
@@ -220,5 +233,24 @@ describe('SessionContext', () => {
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
     expect(tokensSeenDuringInvalidate).toHaveLength(4);
     expect(tokensSeenDuringInvalidate.every((token) => token === rotatedToken)).toBe(true);
+  });
+
+  it('rolls back activeWorkspaceId and does not increment workspaceVersion when switchWorkspace fails', async () => {
+    const user = userEvent.setup();
+    renderWithProvider();
+    await user.click(screen.getByRole('button', { name: /^log in$/i }));
+    await screen.findByText('morgan.approver');
+
+    const initialWorkspaceId = screen.getByTestId('active-workspace').textContent;
+    const initialWorkspaceVersion = Number(screen.getByTestId('workspace-version').textContent);
+
+    await user.click(screen.getByRole('button', { name: /switch to forbidden workspace/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace')).toHaveTextContent(initialWorkspaceId ?? '');
+    });
+    expect(Number(screen.getByTestId('workspace-version').textContent)).toBe(
+      initialWorkspaceVersion,
+    );
   });
 });

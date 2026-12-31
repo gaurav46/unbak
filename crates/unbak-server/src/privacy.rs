@@ -4214,6 +4214,7 @@ mod tests {
 
         let transform_presets = vec![
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: valid_preset_id,
                 name: "Tokenize Clinical MRN".to_owned(),
                 description: "Format-preserving MRN tokenization".to_owned(),
@@ -4230,6 +4231,7 @@ mod tests {
                 updated_at: Timestamp::UNIX_EPOCH,
             },
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: forbidden_preset_id,
                 name: "Generalize Only".to_owned(),
                 description: "Forbidden for phi.direct in lower-env".to_owned(),
@@ -4243,6 +4245,7 @@ mod tests {
                 updated_at: Timestamp::UNIX_EPOCH,
             },
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: disabled_preset_id,
                 name: "Disabled Pack Preset".to_owned(),
                 description: "Should not apply when pack is disabled".to_owned(),
@@ -4259,6 +4262,7 @@ mod tests {
 
         let custom_rule_packs = vec![
             ClassificationRulePackRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: Uuid::new_v4(),
                 name: "clinical-custom".to_owned(),
                 version: "1.0.0".to_owned(),
@@ -4306,6 +4310,7 @@ mod tests {
                 updated_at: Timestamp::UNIX_EPOCH,
             },
             ClassificationRulePackRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: Uuid::new_v4(),
                 name: "disabled-custom".to_owned(),
                 version: "1.0.0".to_owned(),
@@ -4520,6 +4525,7 @@ mod tests {
 
         let transform_presets = vec![
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: unsafe_redact_preset_id,
                 name: "Wide Redact".to_owned(),
                 description: "Keeps 6 trailing characters".to_owned(),
@@ -4536,6 +4542,7 @@ mod tests {
                 updated_at: Timestamp::UNIX_EPOCH,
             },
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: unsafe_json_preset_id,
                 name: "Permissive JSON Mask".to_owned(),
                 description: "Keeps unparseable JSON payloads".to_owned(),
@@ -4560,6 +4567,7 @@ mod tests {
         ];
 
         let custom_rule_packs = vec![ClassificationRulePackRecord {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: Uuid::new_v4(),
             name: "param-guardrails".to_owned(),
             version: "1.0.0".to_owned(),

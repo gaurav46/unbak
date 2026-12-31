@@ -331,6 +331,10 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         opTarget(['governance', 'readiness'], { exact: true }),
         auditTarget(),
       ];
+    case 'workspace_created':
+    case 'workspace_updated':
+    case 'workspace_membership_updated':
+      return [opTarget(['workspaces']), auditTarget()];
     case 'key_created':
     case 'key_updated':
     case 'key_deleted':

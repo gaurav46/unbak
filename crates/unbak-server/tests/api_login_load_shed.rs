@@ -605,6 +605,7 @@ async fn websocket_route_is_excluded_from_global_http_request_timeout() {
     let (mut ws, _) = connect_async(&ws_url).await.expect("connect ws");
     let auth_frame = serde_json::to_string(&WsClientFrame::Auth {
         token: secret_string(&token),
+        workspace_id: None,
     })
     .expect("serialize auth frame");
     ws.send(Message::Text(auth_frame.into()))

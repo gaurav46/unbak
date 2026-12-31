@@ -146,6 +146,7 @@ async fn mcp_handshake_tools_and_run_troubleshooting_against_live_server() {
             name: "mcp-full-agent".to_owned(),
             expires_in_days: 30,
             scopes: None,
+            workspace_id: None,
         })
         .await
         .expect("create admin token");
@@ -157,6 +158,7 @@ async fn mcp_handshake_tools_and_run_troubleshooting_against_live_server() {
             name: "mcp-readonly-agent".to_owned(),
             expires_in_days: 30,
             scopes: Some(vec![Permission::CatalogRead]),
+            workspace_id: None,
         })
         .await
         .expect("create scoped token");
