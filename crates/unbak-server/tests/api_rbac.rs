@@ -5416,16 +5416,21 @@ async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpos
         ("synth-fake-seed", "fake_seed"),
         ("siem-webhook-hmac", "webhook_signing"),
     ] {
+        let mut payload = json!({
+            "name": name,
+            "purpose": purpose,
+            "kek_id": "kek-primary-2026",
+        });
+        if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+            payload["ciphertext_hex"] = json!("deadbeef");
+            payload["wrapped_dek_hex"] = json!("cafebabe");
+        }
         let (st, val) = send_json(
             &h.app,
             Method::POST,
             "/api/keys",
             Some(&h.admin_tok),
-            Some(json!({
-                "name": name,
-                "purpose": purpose,
-                "kek_id": "kek-primary-2026",
-            })),
+            Some(payload),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "seed {name}: {val}");
