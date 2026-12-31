@@ -7208,6 +7208,7 @@ async fn export_pipeline(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "pipeline.export".to_owned(),
@@ -8026,6 +8027,7 @@ async fn list_run_logs(
             state
                 .store
                 .append_audit(AuditEvent {
+                    workspace_id: user.workspace_id,
                     actor_id: Some(user.id()),
                     actor_role: user.primary_role_label(),
                     action: "run.diagnostic_logs.view".to_owned(),
@@ -8156,6 +8158,7 @@ async fn download_run_logs(
         state
             .store
             .append_audit(AuditEvent {
+                workspace_id: user.workspace_id,
                 actor_id: Some(user.id()),
                 actor_role: user.primary_role_label(),
                 action: "run.diagnostic_logs.download".to_owned(),
@@ -9412,6 +9415,7 @@ async fn export_audit(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "audit.export".to_owned(),
@@ -9593,6 +9597,7 @@ async fn export_usage(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "usage.export".to_owned(),
@@ -9954,6 +9959,7 @@ async fn retry_notification_delivery(
     state
         .store
         .append_audit(AuditEvent {
+            workspace_id: user.workspace_id,
             actor_id: Some(user.id()),
             actor_role: user.primary_role_label(),
             action: "notification.delivery.retry".to_owned(),
