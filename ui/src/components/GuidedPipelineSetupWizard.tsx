@@ -52,6 +52,7 @@ import {
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
+  useSystemWorkers,
   useTestConnection,
   useTestSink,
   useTriggerDiscovery,
@@ -120,6 +121,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { normalizeWorkerZoneOrNull } from '../lib/workerZone';
 import { AsyncSection } from './AsyncSection';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -141,6 +143,7 @@ import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
+import { PipelineZoneMismatchWarning, WorkerZoneSelector } from './WorkerZoneSelector';
 
 const ConnectionStructuredFields = lazyWithRetry(
   () =>
@@ -473,11 +476,13 @@ export function GuidedPipelineSetupWizard({
   const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canManageConnections && !canReadKeys);
+  const workersQuery = useSystemWorkers();
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
   const allPipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
+  const workers = useMemo(() => workersQuery.data ?? [], [workersQuery.data]);
   const keys = useMemo(
     () => (canReadKeys ? (keysQuery.data ?? []) : (credentialKeysQuery.data ?? [])),
     [canReadKeys, keysQuery.data, credentialKeysQuery.data],
@@ -830,6 +835,18 @@ export function GuidedPipelineSetupWizard({
     : suggestPipelineName(selectedConnection?.name, selectedSink?.name);
 
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
+  const sharedEndpointWorkerZone = useMemo(() => {
+    const sourceZone = normalizeWorkerZoneOrNull(selectedConnection?.worker_zone);
+    const sinkZone = normalizeWorkerZoneOrNull(selectedSink?.worker_zone);
+    return sourceZone !== null && sourceZone === sinkZone ? sourceZone : null;
+  }, [selectedConnection?.worker_zone, selectedSink?.worker_zone]);
+  const [workerZoneInput, setWorkerZoneInput] = useState<string | null>(null);
+  const [workerZoneTouched, setWorkerZoneTouched] = useState(false);
+  const resolvedWorkerZone = workerZoneTouched ? workerZoneInput : sharedEndpointWorkerZone;
+  const step5KnownZones = useMemo(
+    () => [selectedConnection?.worker_zone, selectedSink?.worker_zone],
+    [selectedConnection?.worker_zone, selectedSink?.worker_zone],
+  );
   const [namingModeOverride, setNamingModeOverride] = useState<
     DestinationNamingDraft['mode'] | null
   >(null);
@@ -874,6 +891,8 @@ export function GuidedPipelineSetupWizard({
       if (endpointChanged) {
         setPipelineNameTouched(false);
         setPipelineNameInput('');
+        setWorkerZoneTouched(false);
+        setWorkerZoneInput(null);
         setPolicyModeOverride(null);
         setNamingModeOverride(null);
         setApprovalActionError(null);
@@ -994,6 +1013,7 @@ export function GuidedPipelineSetupWizard({
     if (approvalComment.trim().length > 0) return true;
     if (
       driftPolicy !== '' ||
+      (workerZoneTouched && workerZoneInput !== sharedEndpointWorkerZone) ||
       namingModeOverride !== null ||
       namingFormat.trim().length > 0 ||
       tablePrefix.trim().length > 0 ||
@@ -1018,6 +1038,9 @@ export function GuidedPipelineSetupWizard({
     draftPolicyTargetMode,
     approvalComment,
     driftPolicy,
+    workerZoneTouched,
+    workerZoneInput,
+    sharedEndpointWorkerZone,
     namingModeOverride,
     namingFormat,
     tablePrefix,
@@ -1044,6 +1067,8 @@ export function GuidedPipelineSetupWizard({
     setApprovalComment('');
     setApprovalActionError(null);
     setDriftPolicy('');
+    setWorkerZoneTouched(false);
+    setWorkerZoneInput(null);
     setNamingModeOverride(null);
     setNamingFormat('');
     setTablePrefix('');
@@ -1144,6 +1169,7 @@ export function GuidedPipelineSetupWizard({
         config: built.config,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (res) => setSourceTestResult(res),
@@ -1173,6 +1199,7 @@ export function GuidedPipelineSetupWizard({
         config: built.config,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (created) => {
@@ -1214,6 +1241,7 @@ export function GuidedPipelineSetupWizard({
         object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (res) => setSinkTestResult(res),
@@ -1244,6 +1272,7 @@ export function GuidedPipelineSetupWizard({
         object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
+        ...(built.worker_zone ? { worker_zone: built.worker_zone } : {}),
       },
       {
         onSuccess: (created) => {
@@ -1498,6 +1527,7 @@ export function GuidedPipelineSetupWizard({
           effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         include_destination_metadata_columns: includeMetadataColumns,
+        ...(resolvedWorkerZone ? { worker_zone: resolvedWorkerZone } : {}),
       },
       {
         onSuccess: (created) => {
@@ -1832,6 +1862,8 @@ export function GuidedPipelineSetupWizard({
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    workers={workers}
+                    workersLoaded={workersQuery.isSuccess}
                     onCreateSecret={() => openSecretDialog('source')}
                     onCreateSshTunnelSecret={() => openSecretDialog('source-ssh')}
                     onCreateTlsSecret={() => openSecretDialog('source-tls')}
@@ -2105,6 +2137,8 @@ export function GuidedPipelineSetupWizard({
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    workers={workers}
+                    workersLoaded={workersQuery.isSuccess}
                     onCreateSecret={() => openSecretDialog('sink')}
                     onCreateSshTunnelSecret={() => openSecretDialog('sink-ssh')}
                   />
@@ -3181,6 +3215,32 @@ export function GuidedPipelineSetupWizard({
                   ))}
                 </Select>
               </label>
+            </div>
+
+            <div className="space-y-2">
+              <WorkerZoneSelector
+                id="wizard-pipeline-worker-zone"
+                testIdPrefix="wizard-pipeline-worker-zone"
+                value={resolvedWorkerZone}
+                onChange={(nextZone) => {
+                  setWorkerZoneTouched(true);
+                  setWorkerZoneInput(nextZone);
+                  setPipelineCreateError(null);
+                }}
+                workers={workers}
+                workersLoaded={workersQuery.isSuccess}
+                knownZones={step5KnownZones}
+                disabled={createPipeline.isPending}
+                hint="Routes pipeline runs and partition work strictly to workers in this zone."
+              />
+              <PipelineZoneMismatchWarning
+                pipelineZone={resolvedWorkerZone}
+                sourceConnectionName={selectedConnection?.name}
+                sourceConnectionZone={selectedConnection?.worker_zone}
+                targetSinkName={selectedSink?.name}
+                targetSinkZone={selectedSink?.worker_zone}
+                testIdPrefix="wizard-pipeline-worker-zone"
+              />
             </div>
 
             {/* Destination Naming */}
