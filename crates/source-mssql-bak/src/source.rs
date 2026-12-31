@@ -6351,7 +6351,7 @@ impl MetadataScanAccumulator {
 
     fn new_with_sample_prefix_cap(budget: Arc<ByteBudget>, sample_prefix_cap: usize) -> Self {
         Self {
-            catalog: CatalogAccumulator::new(),
+            catalog: CatalogAccumulator::with_budget(Arc::clone(&budget)),
             fuzzy: StreamingFuzzyLsnAccumulator::new(),
             alloc_index: AllocationIndexBuilder::with_budget(Arc::clone(&budget)),
             mqda_spans: Vec::new(),
@@ -6369,8 +6369,9 @@ impl MetadataScanAccumulator {
     }
 
     fn permit_bytes(&self) -> usize {
-        self.alloc_index
+        self.catalog
             .permit_bytes()
+            .saturating_add(self.alloc_index.permit_bytes())
             .saturating_add(self.permit.as_ref().map_or(0, BudgetPermit::bytes))
     }
 
@@ -6401,8 +6402,12 @@ impl MetadataScanAccumulator {
         if additional_pages == 0 {
             return 0;
         }
-        self.alloc_index
+        self.catalog
             .additional_budget_bytes_for_pages(additional_pages)
+            .saturating_add(
+                self.alloc_index
+                    .additional_budget_bytes_for_pages(additional_pages),
+            )
             .saturating_add(self.additional_lob_budget_bytes_for_pages(additional_pages))
             .saturating_add(self.additional_sample_budget_bytes_for_pages(additional_pages))
     }
@@ -6424,6 +6429,14 @@ impl MetadataScanAccumulator {
         additional_pages: usize,
         mut permit: BudgetPermit,
     ) -> BakResult<()> {
+        let catalog_bytes = self
+            .catalog
+            .additional_budget_bytes_for_pages(additional_pages);
+        if catalog_bytes > 0 {
+            let catalog_permit = permit.split(catalog_bytes).map_err(BakError::Core)?;
+            self.catalog.reserve_with_permit(catalog_permit)?;
+        }
+
         let alloc_bytes = self
             .alloc_index
             .additional_budget_bytes_for_pages(additional_pages);

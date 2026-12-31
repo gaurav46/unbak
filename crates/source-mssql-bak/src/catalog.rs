@@ -19,7 +19,10 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use unbak_core::{Catalog, ColumnMeta, Sensitive, TableId, TableMeta};
+use unbak_core::{
+    BudgetPermit, ByteBudget, Catalog, ColumnMeta, Error as CoreError, Sensitive, TableId,
+    TableMeta,
+};
 use unbak_types::{LogicalType, MssqlTypeMapper, NativeType, TypeMapper};
 
 use crate::error::{BakError, BakResult};
@@ -289,6 +292,151 @@ struct SysSeObjValueRow {
     variant: Option<Sensitive<Vec<u8>>>,
 }
 
+const CATALOG_HEADROOM_BYTES_PER_PAGE: usize = 64;
+const CATALOG_HEADROOM_CAP_BYTES: usize = 32 * 1024;
+
+#[derive(Default)]
+struct CatalogBudget {
+    budget: Option<Arc<ByteBudget>>,
+    tracked_bytes: usize,
+    permit: Option<BudgetPermit>,
+}
+
+impl CatalogBudget {
+    fn with_budget(budget: Arc<ByteBudget>) -> Self {
+        Self {
+            budget: Some(budget),
+            tracked_bytes: 0,
+            permit: None,
+        }
+    }
+
+    fn permit_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
+    fn headroom_bytes(&self) -> usize {
+        self.permit_bytes().saturating_sub(self.tracked_bytes)
+    }
+
+    fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
+        if self.budget.is_none() || additional_pages == 0 {
+            return 0;
+        }
+        let needed = additional_pages
+            .saturating_mul(CATALOG_HEADROOM_BYTES_PER_PAGE)
+            .min(CATALOG_HEADROOM_CAP_BYTES);
+        needed.saturating_sub(self.headroom_bytes())
+    }
+
+    fn merge_permit(&mut self, extra: BudgetPermit) -> BakResult<()> {
+        if extra.bytes() == 0 {
+            return Ok(());
+        }
+        if let Some(active) = self.permit.as_mut() {
+            active.merge(extra).map_err(BakError::Core)?;
+        } else {
+            self.permit = Some(extra);
+        }
+        Ok(())
+    }
+
+    fn charge_bytes(&mut self, bytes: usize) -> BakResult<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(budget) = self.budget.as_deref() else {
+            return Ok(());
+        };
+        let headroom = self.headroom_bytes();
+        if bytes <= headroom {
+            self.tracked_bytes = self.tracked_bytes.saturating_add(bytes);
+            return Ok(());
+        }
+        let deficit = bytes - headroom;
+        let extra = match budget.try_acquire(deficit) {
+            Ok(Some(permit)) => permit,
+            Ok(None) | Err(CoreError::BudgetExceeded { .. }) => {
+                return Err(BakError::Core(CoreError::BudgetExceeded {
+                    requested: self.permit_bytes().saturating_add(deficit),
+                    capacity: budget.capacity(),
+                }));
+            }
+            Err(err) => return Err(BakError::Core(err)),
+        };
+        self.merge_permit(extra)?;
+        self.tracked_bytes = self.tracked_bytes.saturating_add(bytes);
+        Ok(())
+    }
+
+    fn reserve_vec<T>(&mut self, vec: &mut Vec<T>) -> BakResult<()> {
+        const INITIAL_CAPACITY: usize = 16;
+
+        if vec.len() < vec.capacity() {
+            return Ok(());
+        }
+        let elem_size = std::mem::size_of::<T>();
+        let cur_cap = vec.capacity();
+        let desired_add = if cur_cap == 0 {
+            INITIAL_CAPACITY
+        } else {
+            cur_cap
+        };
+
+        let Some(budget) = self.budget.as_deref() else {
+            vec.reserve(desired_add);
+            return Ok(());
+        };
+
+        let headroom = self.headroom_bytes();
+        let desired_bytes = desired_add
+            .checked_mul(elem_size)
+            .ok_or(BakError::Overflow {
+                context: "catalog_budget_mul",
+            })?;
+        if desired_bytes <= headroom {
+            self.tracked_bytes = self.tracked_bytes.saturating_add(desired_bytes);
+            vec.reserve_exact(desired_add);
+            return Ok(());
+        }
+
+        let acquire_add = |add: usize| -> BakResult<Option<(usize, Option<BudgetPermit>)>> {
+            let delta_bytes = add.checked_mul(elem_size).ok_or(BakError::Overflow {
+                context: "catalog_budget_mul",
+            })?;
+            if delta_bytes <= headroom {
+                return Ok(Some((delta_bytes, None)));
+            }
+            let deficit = delta_bytes - headroom;
+            match budget.try_acquire(deficit) {
+                Ok(Some(extra)) => Ok(Some((delta_bytes, Some(extra)))),
+                Ok(None) | Err(CoreError::BudgetExceeded { .. }) => Ok(None),
+                Err(err) => Err(BakError::Core(err)),
+            }
+        };
+
+        let (actual_add, delta_bytes, extra_permit) =
+            if let Some((bytes, extra)) = acquire_add(desired_add)? {
+                (desired_add, bytes, extra)
+            } else if let Some((bytes, extra)) = acquire_add(1)? {
+                (1, bytes, extra)
+            } else {
+                let deficit = elem_size.saturating_sub(headroom);
+                return Err(BakError::Core(CoreError::BudgetExceeded {
+                    requested: self.permit_bytes().saturating_add(deficit),
+                    capacity: budget.capacity(),
+                }));
+            };
+
+        if let Some(extra) = extra_permit {
+            self.merge_permit(extra)?;
+        }
+        self.tracked_bytes = self.tracked_bytes.saturating_add(delta_bytes);
+        vec.reserve_exact(actual_add);
+        Ok(())
+    }
+}
+
 /// Streaming accumulator for automatic SQL Server system catalog discovery fed one parsed
 /// 8 KiB [`Page`] at a time without retaining raw page buffers in memory.
 #[derive(Default)]
@@ -304,6 +452,8 @@ pub struct CatalogAccumulator {
     rscols: Vec<FromPage<SysRsColRow>>,
     added_defaults: Vec<FromPage<SysSeObjValueRow>>,
     scratch: String,
+    // Declared last so all owned collections drop before releasing permits to `ByteBudget`.
+    budget: CatalogBudget,
 }
 
 impl std::fmt::Debug for CatalogAccumulator {
@@ -315,15 +465,45 @@ impl std::fmt::Debug for CatalogAccumulator {
             .field("objects_count", &self.objects.len())
             .field("rowsets_count", &self.rowsets.len())
             .field("alloc_units_count", &self.alloc_units.len())
+            .field("budgeted_bytes", &self.budget.tracked_bytes)
             .finish_non_exhaustive()
     }
 }
 
 impl CatalogAccumulator {
-    /// Construct an empty [`CatalogAccumulator`].
+    /// Construct an empty, unbudgeted [`CatalogAccumulator`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Construct an empty [`CatalogAccumulator`] that accounts for its internal collections and
+    /// cloned catalog strings/byte vectors against `budget`.
+    #[must_use]
+    pub fn with_budget(budget: Arc<ByteBudget>) -> Self {
+        Self {
+            budget: CatalogBudget::with_budget(budget),
+            ..Self::default()
+        }
+    }
+
+    /// Return the total [`ByteBudget`] bytes currently held by this accumulator's permit.
+    #[must_use]
+    pub(crate) fn permit_bytes(&self) -> usize {
+        self.budget.permit_bytes()
+    }
+
+    /// Compute additional [`ByteBudget`] headroom bytes to pre-reserve for `additional_pages`
+    /// upcoming page observations, avoiding contention on `try_acquire` during concurrent scans.
+    #[must_use]
+    pub(crate) fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
+        self.budget
+            .additional_budget_bytes_for_pages(additional_pages)
+    }
+
+    /// Pre-reserve headroom using a caller-supplied [`BudgetPermit`].
+    pub(crate) fn reserve_with_permit(&mut self, permit: BudgetPermit) -> BakResult<()> {
+        self.budget.merge_permit(permit)
     }
 
     /// Return the checkpoint LSN observed on boot page `(1:9)`, if already encountered.
@@ -335,14 +515,19 @@ impl CatalogAccumulator {
     /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`] at logical MTF offset `mtf_offset`.
     ///
     /// # Errors
-    /// Returns [`BakError`] if a boot page or system base table page is malformed.
+    /// Returns [`BakError`] if a boot page or system base table page is malformed, or
+    /// [`BakError::Core`] with [`CoreError::BudgetExceeded`] if catalog allocations exceed the
+    /// configured [`ByteBudget`].
     pub fn observe_page(&mut self, mtf_offset: u64, page: &Page<'_>) -> BakResult<()> {
         let hdr = page.header();
 
         // Boot page (1:9) carries the database name (`dbi_dbname`) and checkpoint LSN.
         if hdr.page_type == PageType::Boot && hdr.file_id == 1 && hdr.page_id == 9 {
             if let Some(name) = parse_boot_database_name(page, &mut self.scratch)? {
-                self.database_name = Some(name);
+                let prev_len = self.database_name.as_ref().map_or(0, String::len);
+                self.budget
+                    .charge_bytes(name.len().saturating_sub(prev_len))?;
+                self.database_name = Some(name.to_owned());
             }
             if let Some(lsn) = parse_boot_checkpoint_lsn(page)? {
                 self.checkpoint_lsn = Some(lsn);
@@ -357,22 +542,47 @@ impl CatalogAccumulator {
         let from = self.pages.len();
         match (hdr.obj_id, hdr.index_id) {
             SYS_OWNERS_AU => {
-                parse_sysowners_page(page, from, &mut self.owners, &mut self.scratch)?;
+                parse_sysowners_page(
+                    page,
+                    from,
+                    &mut self.owners,
+                    &mut self.scratch,
+                    &mut self.budget,
+                )?;
             }
             SYS_SCHOBJS_AU => {
-                parse_sysschobjs_page(page, from, &mut self.objects, &mut self.scratch)?;
+                parse_sysschobjs_page(
+                    page,
+                    from,
+                    &mut self.objects,
+                    &mut self.scratch,
+                    &mut self.budget,
+                )?;
             }
-            SYS_ROWSETS_AU => parse_sysrowsets_page(page, from, &mut self.rowsets)?,
-            SYS_ALLOCUNITS_AU => parse_sysallocunits_page(page, from, &mut self.alloc_units)?,
+            SYS_ROWSETS_AU => {
+                parse_sysrowsets_page(page, from, &mut self.rowsets, &mut self.budget)?;
+            }
+            SYS_ALLOCUNITS_AU => {
+                parse_sysallocunits_page(page, from, &mut self.alloc_units, &mut self.budget)?;
+            }
             SYS_COLPARS_AU => {
-                parse_syscolpars_page(page, from, &mut self.colpars, &mut self.scratch)?;
+                parse_syscolpars_page(
+                    page,
+                    from,
+                    &mut self.colpars,
+                    &mut self.scratch,
+                    &mut self.budget,
+                )?;
             }
-            SYS_RSCOLS_AU => parse_sysrscols_page(page, from, &mut self.rscols)?,
+            SYS_RSCOLS_AU => {
+                parse_sysrscols_page(page, from, &mut self.rscols, &mut self.budget)?;
+            }
             SYS_SEOBJVALUES_AU => {
-                parse_sysseobjvalues_page(page, from, &mut self.added_defaults)?;
+                parse_sysseobjvalues_page(page, from, &mut self.added_defaults, &mut self.budget)?;
             }
             _ => return Ok(()),
         }
+        self.budget.reserve_vec(&mut self.pages)?;
         self.pages.push(CatalogPage {
             allocation_unit_id: hdr.allocation_unit_id(),
             page_id: PageId::new(hdr.file_id, hdr.page_id),
@@ -390,6 +600,7 @@ impl CatalogAccumulator {
     #[expect(clippy::too_many_lines)]
     pub fn finish(self, alloc_index: &AllocationIndex) -> BakResult<DiscoveredBackup> {
         let Self {
+            budget: _budget,
             database_name,
             checkpoint_lsn,
             pages,
@@ -730,7 +941,10 @@ fn parse_boot_checkpoint_lsn(page: &Page<'_>) -> BakResult<Option<PageLsn>> {
     }
 }
 
-fn parse_boot_database_name(page: &Page<'_>, scratch: &mut String) -> BakResult<Option<String>> {
+fn parse_boot_database_name<'a>(
+    page: &Page<'_>,
+    scratch: &'a mut String,
+) -> BakResult<Option<&'a str>> {
     if page.header().slot_count == 0 {
         return Ok(None);
     }
@@ -752,7 +966,7 @@ fn parse_boot_database_name(page: &Page<'_>, scratch: &mut String) -> BakResult<
     if trimmed.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(trimmed.to_owned()))
+        Ok(Some(trimmed))
     }
 }
 
@@ -761,6 +975,7 @@ fn parse_sysowners_page(
     from: usize,
     owners: &mut Vec<FromPage<SysOwnerRow>>,
     scratch: &mut String,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -780,6 +995,8 @@ fn parse_sysowners_page(
         let name_var = rec.var_slice(0)?;
         if !name_var.is_complex && !name_var.bytes.is_empty() {
             let name = decode_utf16le_into(name_var.bytes, scratch, "sysowners.name", "nvarchar")?;
+            budget.reserve_vec(owners)?;
+            budget.charge_bytes(name.len())?;
             owners.push(FromPage {
                 page: from,
                 row: SysOwnerRow {
@@ -797,6 +1014,7 @@ fn parse_sysschobjs_page(
     from: usize,
     objects: &mut Vec<FromPage<SysObjectRow>>,
     scratch: &mut String,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -835,6 +1053,8 @@ fn parse_sysschobjs_page(
             continue;
         }
         let name = decode_utf16le_into(name_var.bytes, scratch, "sysschobjs.name", "nvarchar")?;
+        budget.reserve_vec(objects)?;
+        budget.charge_bytes(name.len())?;
         objects.push(FromPage {
             page: from,
             row: SysObjectRow {
@@ -851,6 +1071,7 @@ fn parse_sysseobjvalues_page(
     page: &Page<'_>,
     from: usize,
     added_defaults: &mut Vec<FromPage<SysSeObjValueRow>>,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -878,6 +1099,13 @@ fn parse_sysseobjvalues_page(
             continue;
         };
         let value = rec.var_slice(0)?;
+        let variant_bytes = if value.is_complex {
+            0
+        } else {
+            value.bytes.len()
+        };
+        budget.reserve_vec(added_defaults)?;
+        budget.charge_bytes(variant_bytes)?;
         added_defaults.push(FromPage {
             page: from,
             row: SysSeObjValueRow {
@@ -928,6 +1156,7 @@ fn parse_sysrowsets_page(
     page: &Page<'_>,
     from: usize,
     rowsets: &mut Vec<FromPage<SysRowsetRow>>,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -950,6 +1179,7 @@ fn parse_sysrowsets_page(
         let row_count = read_i64_le(rec.fixed_slice(31, 8)?, 0).ok_or_else(fixed_err)?;
         // `cmprlevel`: 0 = none, 1 = row, 2 = page, 3 and above = columnstore.
         let data_compressed = rec.fixed_len() > 39 && rec.fixed_slice(39, 1)?[0] != 0;
+        budget.reserve_vec(rowsets)?;
         rowsets.push(FromPage {
             page: from,
             row: SysRowsetRow {
@@ -968,6 +1198,7 @@ fn parse_sysallocunits_page(
     page: &Page<'_>,
     from: usize,
     alloc_units: &mut Vec<FromPage<SysAllocUnitRow>>,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -994,6 +1225,7 @@ fn parse_sysallocunits_page(
         let auid = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
         let owner_hobt_id = read_u64_le(rec.fixed_slice(13, 8)?, 0).ok_or_else(fixed_err)?;
         let data_pages = read_i64_le(rec.fixed_slice(53, 8)?, 0).ok_or_else(fixed_err)?;
+        budget.reserve_vec(alloc_units)?;
         alloc_units.push(FromPage {
             page: from,
             row: SysAllocUnitRow {
@@ -1012,6 +1244,7 @@ fn parse_syscolpars_page(
     from: usize,
     colpars: &mut Vec<FromPage<SysColParRow>>,
     scratch: &mut String,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -1050,6 +1283,8 @@ fn parse_syscolpars_page(
             continue;
         }
         let name = decode_utf16le_into(name_var.bytes, scratch, "syscolpars.name", "nvarchar")?;
+        budget.reserve_vec(colpars)?;
+        budget.charge_bytes(name.len())?;
         colpars.push(FromPage {
             page: from,
             row: SysColParRow {
@@ -1072,6 +1307,7 @@ fn parse_sysrscols_page(
     page: &Page<'_>,
     from: usize,
     rscols: &mut Vec<FromPage<SysRsColRow>>,
+    budget: &mut CatalogBudget,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -1100,6 +1336,7 @@ fn parse_sysrscols_page(
             u8::try_from(read_u16_le(rec.fixed_slice(52, 2)?, 0).ok_or_else(fixed_err)?)
                 .unwrap_or(0);
 
+        budget.reserve_vec(rscols)?;
         rscols.push(FromPage {
             page: from,
             row: SysRsColRow {
@@ -1241,5 +1478,153 @@ mod tests {
                 "failed mapping xtype={xtype} ({name})"
             );
         }
+    }
+
+    fn craft_varlen_record(fixed: &[u8], var0: &[u8]) -> Vec<u8> {
+        let fixed_len = 4 + fixed.len();
+        let mut rec = Vec::with_capacity(fixed_len + 2 + 1 + 2 + 2 + var0.len());
+        rec.push(0x30); // primary record with null bitmap + varlen columns
+        rec.push(0x00);
+        rec.extend_from_slice(&u16::try_from(fixed_len).expect("u16").to_le_bytes());
+        rec.extend_from_slice(fixed);
+        // Column count = 2, 1-byte null bitmap (all non-null)
+        rec.extend_from_slice(&2u16.to_le_bytes());
+        rec.push(0x00);
+        // Variable column count = 1, 1 offset entry pointing to end of var0
+        rec.extend_from_slice(&1u16.to_le_bytes());
+        let var_end = rec.len() + 2 + var0.len();
+        rec.extend_from_slice(&u16::try_from(var_end).expect("u16").to_le_bytes());
+        rec.extend_from_slice(var0);
+        rec
+    }
+
+    fn craft_catalog_data_page(
+        page_id: i32,
+        obj_id: i32,
+        index_id: u16,
+        records: &[Vec<u8>],
+    ) -> [u8; PAGE_SIZE] {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1; // header_version
+        raw[1] = 1; // PageType::Data
+        raw[6..8].copy_from_slice(&index_id.to_le_bytes());
+        raw[22..24].copy_from_slice(&u16::try_from(records.len()).expect("u16").to_le_bytes());
+        raw[24..28].copy_from_slice(&obj_id.to_le_bytes());
+        raw[32..36].copy_from_slice(&page_id.to_le_bytes());
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes()); // file_id = 1
+
+        let mut cursor = 96usize;
+        for (slot, rec) in records.iter().enumerate() {
+            raw[cursor..cursor + rec.len()].copy_from_slice(rec);
+            let slot_pos = PAGE_SIZE - (slot + 1) * 2;
+            raw[slot_pos..slot_pos + 2]
+                .copy_from_slice(&u16::try_from(cursor).expect("u16").to_le_bytes());
+            cursor += rec.len();
+        }
+        raw
+    }
+
+    #[test]
+    fn catalog_accumulator_enforces_byte_budget_on_sysseobjvalues_and_releases_permits() {
+        let mut fixed = vec![0u8; 21]; // fixed_len = 4 + 21 = 25
+        fixed[0] = VALCLASS_ADDED_COLUMN_DEFAULT;
+        fixed[1..9].copy_from_slice(&42u64.to_le_bytes()); // rowset_id
+        fixed[9..17].copy_from_slice(&1u64.to_le_bytes()); // sub_id (storage_column_id)
+        fixed[17..21].copy_from_slice(&0i32.to_le_bytes()); // value_num = 0
+        let payload = vec![0xABu8; 2000];
+        let rec = craft_varlen_record(&fixed, &payload);
+        let records = vec![rec.clone(), rec.clone(), rec];
+
+        let budget = Arc::new(ByteBudget::new(8 * 1024).expect("8 KiB budget"));
+        let mut acc = CatalogAccumulator::with_budget(Arc::clone(&budget));
+
+        let mut observed = 0usize;
+        let mut hit_budget_exceeded = false;
+        for i in 0..8i32 {
+            let raw = craft_catalog_data_page(
+                100 + i,
+                SYS_SEOBJVALUES_AU.0,
+                SYS_SEOBJVALUES_AU.1,
+                &records,
+            );
+            let page = Page::parse(&raw).expect("valid page");
+            match acc.observe_page(u64::try_from(i).expect("u64") * PAGE_SIZE as u64, &page) {
+                Ok(()) => {
+                    observed += 1;
+                    assert!(budget.stats().in_use > 0);
+                    assert!(budget.stats().in_use <= budget.capacity());
+                }
+                Err(BakError::Core(CoreError::BudgetExceeded { .. })) => {
+                    hit_budget_exceeded = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(observed >= 1, "at least one page should fit in 8 KiB");
+        assert!(
+            hit_budget_exceeded,
+            "expected BudgetExceeded on large SYS_SEOBJVALUES_AU scan"
+        );
+        drop(acc);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping CatalogAccumulator must release all permits"
+        );
+    }
+
+    #[test]
+    fn catalog_accumulator_enforces_byte_budget_on_sysschobjs_and_releases_on_finish() {
+        let mut fixed = vec![0u8; 15]; // fixed_len = 4 + 15 = 19
+        fixed[0..4].copy_from_slice(&1001i32.to_le_bytes()); // object_id
+        fixed[4..8].copy_from_slice(&1i32.to_le_bytes()); // schema_id (dbo)
+        fixed[8] = 0; // nsclass
+        fixed[9..13].copy_from_slice(&0i32.to_le_bytes()); // status (not ms_shipped)
+        fixed[13..15].copy_from_slice(b"U "); // user table
+        let name_utf16: Vec<u8> = "t"
+            .repeat(512)
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let rec = craft_varlen_record(&fixed, &name_utf16);
+        let records = vec![rec.clone(), rec.clone(), rec];
+
+        let small_budget = Arc::new(ByteBudget::new(4 * 1024).expect("4 KiB budget"));
+        let mut small_acc = CatalogAccumulator::with_budget(Arc::clone(&small_budget));
+        let mut hit_budget_exceeded = false;
+        for i in 0..8i32 {
+            let raw =
+                craft_catalog_data_page(200 + i, SYS_SCHOBJS_AU.0, SYS_SCHOBJS_AU.1, &records);
+            let page = Page::parse(&raw).expect("valid page");
+            if let Err(BakError::Core(CoreError::BudgetExceeded { .. })) =
+                small_acc.observe_page(u64::try_from(i).expect("u64") * PAGE_SIZE as u64, &page)
+            {
+                hit_budget_exceeded = true;
+                break;
+            }
+        }
+        assert!(
+            hit_budget_exceeded,
+            "expected BudgetExceeded on large SYS_SCHOBJS_AU scan"
+        );
+        drop(small_acc);
+        assert_eq!(small_budget.stats().in_use, 0);
+
+        let ok_budget = Arc::new(ByteBudget::new(64 * 1024).expect("64 KiB budget"));
+        let mut ok_acc = CatalogAccumulator::with_budget(Arc::clone(&ok_budget));
+        let raw = craft_catalog_data_page(200, SYS_SCHOBJS_AU.0, SYS_SCHOBJS_AU.1, &records);
+        ok_acc
+            .observe_page(0, &Page::parse(&raw).expect("valid page"))
+            .expect("fits in 64 KiB");
+        assert!(ok_budget.stats().in_use > 0);
+        let _discovered = ok_acc
+            .finish(&AllocationIndex::default())
+            .expect("finish succeeds");
+        assert_eq!(
+            ok_budget.stats().in_use,
+            0,
+            "finish() must release all CatalogAccumulator permits"
+        );
     }
 }
