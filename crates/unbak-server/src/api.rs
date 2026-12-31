@@ -400,6 +400,10 @@ pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/validate-predicate` (128 KiB).
 pub const VALIDATE_PREDICATE_MAX_BODY_BYTES: usize = 128 * 1024;
 
+/// Default maximum simultaneous in-flight `POST /api/policies/validate-predicate` requests before
+/// load shedding with HTTP 429.
+pub const DEFAULT_PREDICATE_VALIDATE_CONCURRENCY_LIMIT: usize = 4;
+
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -486,6 +490,7 @@ pub struct AppState {
     /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
     pub usage_export_max_bytes: usize,
     discovery_complete_semaphore: Arc<Semaphore>,
+    predicate_validate_semaphore: Arc<Semaphore>,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -549,6 +554,9 @@ impl AppState {
             usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
             discovery_complete_semaphore: Arc::new(Semaphore::new(
                 DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT,
+            )),
+            predicate_validate_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_PREDICATE_VALIDATE_CONCURRENCY_LIMIT,
             )),
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
@@ -806,6 +814,13 @@ impl AppState {
     #[must_use]
     pub fn discovery_complete_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.discovery_complete_semaphore)
+    }
+
+    /// Access the predicate validation concurrency semaphore (for diagnostics and tests).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn predicate_validate_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.predicate_validate_semaphore)
     }
 
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
@@ -7176,6 +7191,7 @@ async fn policy_subset_estimate(
 
 async fn validate_policy_predicate(
     user: AuthUser,
+    State(state): State<AppState>,
     ApiJson(req): ApiJson<crate::models::ValidatePredicateRequest>,
 ) -> Result<Json<crate::models::ValidatePredicateResponse>> {
     user.require_permission(Permission::CatalogRead)?;
@@ -7188,22 +7204,35 @@ async fn validate_policy_predicate(
         }));
     }
 
+    let validate_permit = state
+        .predicate_validate_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "predicate validation concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+
     let owned = trimmed.to_owned();
-    let parsed =
-        match tokio::task::spawn_blocking(move || unbak_policy::RowPredicate::parse(&owned))
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("predicate validation task failed: {err}"))
-            })? {
-            Ok(parsed) => parsed,
-            Err(err) => {
-                return Ok(Json(crate::models::ValidatePredicateResponse {
-                    valid: false,
-                    error: Some(err.to_string()),
-                    referenced_columns: Vec::new(),
-                }));
-            }
-        };
+    let parsed = match tokio::task::spawn_blocking(move || {
+        // Keep the concurrency permit alive for the full duration of blocking
+        // predicate parsing even if the caller's future is cancelled or times out.
+        let _permit = validate_permit;
+        unbak_policy::RowPredicate::parse(&owned)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("predicate validation task failed: {err}")))?
+    {
+        Ok(parsed) => parsed,
+        Err(err) => {
+            return Ok(Json(crate::models::ValidatePredicateResponse {
+                valid: false,
+                error: Some(err.to_string()),
+                referenced_columns: Vec::new(),
+            }));
+        }
+    };
 
     let referenced_columns: Vec<String> = parsed.referenced_columns().into_iter().collect();
     if !req.columns.is_empty() {
@@ -12991,7 +13020,9 @@ mod draft_probe_mtls_binding_tests {
             })
             .await
             .expect("create no-catalog user");
-        let app = build_router(AppState::new(store));
+        let state = AppState::new(store);
+        let validate_semaphore = state.predicate_validate_semaphore();
+        let app = build_router(state);
 
         let login = |username: &str| {
             let app = app.clone();
@@ -13135,6 +13166,45 @@ mod draft_probe_mtls_binding_tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["valid"], json!(false));
         assert_eq!(body["error"], json!("Predicate must not be empty."));
+
+        // Predicates exceeding MAX_RLIKE_CLAUSES are rejected.
+        let excess_rlike = (0..=unbak_policy::MAX_RLIKE_CLAUSES)
+            .map(|i| format!("status RLIKE '^v{i}$'"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        let (status, body) =
+            post_validate(Some(&viewer_token), json!({ "predicate": excess_rlike })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        let rlike_cap_err = body["error"].as_str().expect("rlike cap error string");
+        assert!(
+            rlike_cap_err.contains(&unbak_policy::MAX_RLIKE_CLAUSES.to_string()),
+            "unexpected RLIKE clause cap error: {rlike_cap_err}"
+        );
+
+        // Concurrent requests beyond the validation semaphore capacity receive HTTP 429.
+        let held_permits = validate_semaphore
+            .acquire_many_owned(
+                u32::try_from(super::DEFAULT_PREDICATE_VALIDATE_CONCURRENCY_LIMIT)
+                    .expect("u32 limit"),
+            )
+            .await
+            .expect("acquire all predicate validation permits");
+        let (status, _) = post_validate(
+            Some(&viewer_token),
+            json!({ "predicate": "status = 'active'" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+        drop(held_permits);
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({ "predicate": "status = 'active'" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(true));
     }
 
     async fn send_ws_json(
