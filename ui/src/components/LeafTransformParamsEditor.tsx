@@ -1178,6 +1178,7 @@ export function LeafTransformParamsEditor({
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
+  const intKeyMinInputRef = useRef<HTMLInputElement | null>(null);
 
   const customCategoryEntries: CustomCategoryValue[] =
     action === 'custom_categorical' && Array.isArray(params?.values) ? params.values : [];
@@ -1386,6 +1387,15 @@ export function LeafTransformParamsEditor({
       : params?.max_int !== undefined && params?.max_int !== null
         ? String(params.max_int)
         : '';
+  const hasAnyIntKeyBounds =
+    displayedIntKeyMin.trim() !== '' ||
+    displayedIntKeyMax.trim() !== '' ||
+    params?.min_int !== undefined ||
+    params?.max_int !== undefined;
+  const armIntKeyResetFocusRestore = useDismissFocusRestore({
+    isVisible: action === 'integer_key' && editable && hasAnyIntKeyBounds,
+    returnFocusRef: intKeyMinInputRef,
+  });
   const displayedRandTsStart =
     randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
       ? randTsStartDraft.value
@@ -1707,120 +1717,118 @@ export function LeafTransformParamsEditor({
       onChange(Object.keys(next).length > 0 ? next : null);
     };
 
-    const hasAnyBounds =
-      trimmedMin !== '' ||
-      trimmedMax !== '' ||
-      params?.min_int !== undefined ||
-      params?.max_int !== undefined;
-
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
-        <div
-          className={compact ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}
-        >
-          <label className={labelClass}>
-            Minimum value
-            <TextInput
-              disabled={!editable}
-              invalid={Boolean(intKeyError)}
-              aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
-              type="number"
-              step={1}
-              placeholder="Column min"
-              value={displayedIntKeyMin}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setIntKeyMinDraft({ source: fullDraftSourceKey, value: raw });
-                const trimmed = raw.trim();
-                const currentMax =
-                  trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
-                if (trimmed === '') {
-                  commitIntKeyBounds(undefined, currentMax);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null) {
-                  commitIntKeyBounds(parsed, currentMax);
-                }
-              }}
-              onBlur={() => {
-                if (intKeyError) return;
-                const trimmed = displayedIntKeyMin.trim();
-                setIntKeyMinDraft(null);
-                const currentMax =
-                  trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
-                if (trimmed === '') {
-                  commitIntKeyBounds(undefined, currentMax);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null) {
-                  commitIntKeyBounds(parsed, currentMax);
-                }
-              }}
-              className={`${inputClass} font-mono tabular-nums`}
-            />
-          </label>
-          <label className={labelClass}>
-            Maximum value
-            <TextInput
-              disabled={!editable}
-              invalid={Boolean(intKeyError)}
-              aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
-              type="number"
-              step={1}
-              placeholder="Column max"
-              value={displayedIntKeyMax}
-              onChange={(e) => {
-                const raw = e.target.value;
-                setIntKeyMaxDraft({ source: fullDraftSourceKey, value: raw });
-                const trimmed = raw.trim();
-                const currentMin =
-                  trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
-                if (trimmed === '') {
-                  commitIntKeyBounds(currentMin, undefined);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null) {
-                  commitIntKeyBounds(currentMin, parsed);
-                }
-              }}
-              onBlur={() => {
-                if (intKeyError) return;
-                const trimmed = displayedIntKeyMax.trim();
-                setIntKeyMaxDraft(null);
-                const currentMin =
-                  trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
-                if (trimmed === '') {
-                  commitIntKeyBounds(currentMin, undefined);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null) {
-                  commitIntKeyBounds(currentMin, parsed);
-                }
-              }}
-              className={`${inputClass} font-mono tabular-nums`}
-            />
-          </label>
+        <div>
+          <div
+            className={compact ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}
+          >
+            <label className={labelClass}>
+              Minimum value
+              <TextInput
+                ref={intKeyMinInputRef}
+                disabled={!editable}
+                invalid={Boolean(intKeyError)}
+                aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
+                type="number"
+                step={1}
+                placeholder="Column min"
+                value={displayedIntKeyMin}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setIntKeyMinDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  const currentMax =
+                    trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
+                  if (trimmed === '') {
+                    commitIntKeyBounds(undefined, currentMax);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null) {
+                    commitIntKeyBounds(parsed, currentMax);
+                  }
+                }}
+                onBlur={() => {
+                  if (intKeyError) return;
+                  const trimmed = displayedIntKeyMin.trim();
+                  setIntKeyMinDraft(null);
+                  const currentMax =
+                    trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
+                  if (trimmed === '') {
+                    commitIntKeyBounds(undefined, currentMax);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null) {
+                    commitIntKeyBounds(parsed, currentMax);
+                  }
+                }}
+                className={`${inputClass} font-mono tabular-nums`}
+              />
+            </label>
+            <label className={labelClass}>
+              Maximum value
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(intKeyError)}
+                aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
+                type="number"
+                step={1}
+                placeholder="Column max"
+                value={displayedIntKeyMax}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setIntKeyMaxDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  const currentMin =
+                    trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
+                  if (trimmed === '') {
+                    commitIntKeyBounds(currentMin, undefined);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null) {
+                    commitIntKeyBounds(currentMin, parsed);
+                  }
+                }}
+                onBlur={() => {
+                  if (intKeyError) return;
+                  const trimmed = displayedIntKeyMax.trim();
+                  setIntKeyMaxDraft(null);
+                  const currentMin =
+                    trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
+                  if (trimmed === '') {
+                    commitIntKeyBounds(currentMin, undefined);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null) {
+                    commitIntKeyBounds(currentMin, parsed);
+                  }
+                }}
+                className={`${inputClass} font-mono tabular-nums`}
+              />
+            </label>
+          </div>
+          <FieldError
+            id={intKeyBoundsErrorId}
+            error={intKeyError}
+            live="polite"
+            compact={compact}
+          />
         </div>
-
-        {intKeyError && (
-          <p id={intKeyBoundsErrorId} role="alert" className="text-[11px] text-rose-600">
-            {intKeyError}
-          </p>
-        )}
 
         <div className="flex items-start justify-between gap-2">
           <p className="text-[11px] leading-relaxed text-slate-500">
             Bijective Feistel FPE guarantees unique integers within bounds. Leave blank for native
             positive integer range.
           </p>
-          {editable && hasAnyBounds && (
+          {editable && hasAnyIntKeyBounds && (
             <button
               type="button"
               onClick={() => {
+                armIntKeyResetFocusRestore();
                 setIntKeyMinDraft(null);
                 setIntKeyMaxDraft(null);
                 onChange(null);

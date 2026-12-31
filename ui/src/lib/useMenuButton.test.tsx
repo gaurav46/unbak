@@ -413,4 +413,164 @@ describe('useMenuButton', () => {
     expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
   });
+
+  it('navigates menuitemradio and menuitemcheckbox items with ArrowDown, ArrowUp, Home, End, Escape, and blocks aria-disabled activation', async () => {
+    const user = userEvent.setup();
+    const onAction = vi.fn();
+
+    function MixedRoleMenuHarness() {
+      const {
+        open,
+        close,
+        containerRef,
+        setTriggerRef,
+        menuRef,
+        handleTriggerClick,
+        handleTriggerKeyDown,
+        handleMenuKeyDown,
+      } = useMenuButton();
+
+      return (
+        <div ref={containerRef}>
+          <button
+            ref={setTriggerRef}
+            type="button"
+            aria-haspopup="menu"
+            aria-expanded={open}
+            aria-controls={open ? 'mixed-role-menu' : undefined}
+            onClick={handleTriggerClick}
+            onKeyDown={handleTriggerKeyDown}
+          >
+            Workspaces
+          </button>
+
+          {open && (
+            <div
+              id="mixed-role-menu"
+              ref={menuRef}
+              role="menu"
+              aria-label="Workspaces menu"
+              tabIndex={-1}
+              onKeyDown={handleMenuKeyDown}
+            >
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked="true"
+                onClick={() => {
+                  close();
+                  onAction('radio-1');
+                }}
+              >
+                Default Workspace
+              </button>
+              <button type="button" role="menuitemradio" aria-checked="false" disabled>
+                Native Disabled Radio
+              </button>
+              <button
+                type="button"
+                role="menuitemradio"
+                aria-checked="false"
+                aria-disabled="true"
+                onClick={() => {
+                  close();
+                  onAction('radio-disabled');
+                }}
+              >
+                Disabled Radio
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked="true"
+                aria-disabled="true"
+                onClick={() => {
+                  close();
+                  onAction('checkbox-disabled');
+                }}
+              >
+                Disabled Checkbox
+              </button>
+              <button
+                type="button"
+                role="menuitemcheckbox"
+                aria-checked="false"
+                onClick={() => {
+                  close();
+                  onAction('checkbox-1');
+                }}
+              >
+                Show Archived
+              </button>
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  close();
+                  onAction('manage');
+                }}
+              >
+                Manage workspaces
+              </button>
+            </div>
+          )}
+        </div>
+      );
+    }
+
+    render(<MixedRoleMenuHarness />);
+
+    const trigger = screen.getByRole('button', { name: 'Workspaces' });
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+
+    const firstRadio = screen.getByRole('menuitemradio', { name: 'Default Workspace' });
+    const disabledRadio = screen.getByRole('menuitemradio', { name: 'Disabled Radio' });
+    const disabledCheckbox = screen.getByRole('menuitemcheckbox', { name: 'Disabled Checkbox' });
+    const enabledCheckbox = screen.getByRole('menuitemcheckbox', { name: 'Show Archived' });
+    const manageItem = screen.getByRole('menuitem', { name: 'Manage workspaces' });
+
+    expect(firstRadio).toHaveFocus();
+
+    // ArrowDown skips native disabled radio and lands on aria-disabled="true" menuitemradio.
+    await user.keyboard('{ArrowDown}');
+    expect(disabledRadio).toHaveFocus();
+
+    // Enter, Space, and click on aria-disabled="true" menuitemradio are blocked.
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(disabledRadio);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Workspaces menu' })).toBeInTheDocument();
+
+    // ArrowDown moves to aria-disabled="true" menuitemcheckbox; activation is also blocked.
+    await user.keyboard('{ArrowDown}');
+    expect(disabledCheckbox).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(disabledCheckbox);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Workspaces menu' })).toBeInTheDocument();
+
+    // ArrowDown continues to enabled menuitemcheckbox and menuitem, then wraps.
+    await user.keyboard('{ArrowDown}');
+    expect(enabledCheckbox).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(manageItem).toHaveFocus();
+    await user.keyboard('{ArrowDown}');
+    expect(firstRadio).toHaveFocus();
+
+    // End, Home, and ArrowUp work across mixed roles.
+    await user.keyboard('{End}');
+    expect(manageItem).toHaveFocus();
+    await user.keyboard('{Home}');
+    expect(firstRadio).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
+    expect(manageItem).toHaveFocus();
+
+    // Escape closes the menu and restores focus to the trigger.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu', { name: 'Workspaces menu' })).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
 });
