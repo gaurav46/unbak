@@ -1394,7 +1394,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
 
     let token_hash = hash_bearer_token(&secret_string(&created.access_token));
     let authenticated = store
-        .authenticate_token(&token_hash)
+        .authenticate_token(&token_hash, 0, true)
         .await
         .expect("personal token authenticates");
     assert_eq!(authenticated.personal_token_id, Some(created.token.id));

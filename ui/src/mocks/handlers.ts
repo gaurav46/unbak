@@ -711,6 +711,8 @@ interface MockRuntimeSettingOverride {
 
 const MAX_MOCK_EXPORT_BYTES = 100 * 1024 * 1024;
 const MAX_MOCK_LONG_POLL_TIMEOUT_SECS = 300;
+const MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS = 86_400;
+const MAX_MOCK_SESSION_MAX_LENGTH_HOURS = 168;
 
 let mockRuntimeSettingOverrides = new Map<string, MockRuntimeSettingOverride>();
 
@@ -835,6 +837,28 @@ function buildMockRuntimeSettingsResponse(): RuntimeEnvironmentSettingsResponse 
         default_value: 30,
         startup_value: null,
       }),
+      mkLive({
+        key: 'session_inactivity_timeout_secs',
+        category: 'security',
+        description:
+          'Idle timeout in seconds before interactive user sessions expire automatically (0 disables idle logoff).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 0,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'session_max_length_hours',
+        category: 'security',
+        description:
+          'Maximum absolute lifetime in hours for newly minted interactive user sessions.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'hours',
+        default_value: 12,
+        startup_value: null,
+      }),
       mkStartup({
         key: 'cors_origins',
         category: 'security',
@@ -953,6 +977,42 @@ function validateAndNormalizeMockRuntimeSetting(key: string, raw: unknown): unkn
             : Number.NaN;
       if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_LONG_POLL_TIMEOUT_SECS) {
         throw badRequest(`${key} must be between 1 and ${MAX_MOCK_LONG_POLL_TIMEOUT_SECS} seconds`);
+      }
+      return parsed;
+    }
+    case 'session_inactivity_timeout_secs': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 0 ||
+        parsed > MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS
+      ) {
+        throw badRequest(
+          `${key} must be an integer between 0 and ${MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS} seconds (0 disables idle logoff)`,
+        );
+      }
+      return parsed;
+    }
+    case 'session_max_length_hours': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 1 ||
+        parsed > MAX_MOCK_SESSION_MAX_LENGTH_HOURS
+      ) {
+        throw badRequest(
+          `${key} must be an integer between 1 and ${MAX_MOCK_SESSION_MAX_LENGTH_HOURS} hours`,
+        );
       }
       return parsed;
     }

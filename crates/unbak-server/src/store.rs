@@ -3153,7 +3153,19 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<UserProfile>;
 
     /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
+    ///
+    /// For interactive user sessions (`personal_token_id.is_none() && oauth_application_id.is_none()`):
+    /// - When `inactivity_timeout_secs > 0`, rejects sessions whose idle elapsed time since
+    ///   `last_seen_at` has reached or exceeded `inactivity_timeout_secs`.
+    /// - When `touch_activity` is `true`, updates `last_seen_at` using a throttled window so active
+    ///   sessions do not expire mid-throttle; when `false` (e.g. passive WebSocket rechecks), does
+    ///   not extend `last_seen_at`.
+    async fn authenticate_token(
+        &self,
+        token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
+        touch_activity: bool,
+    ) -> Result<AuthenticatedToken>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
