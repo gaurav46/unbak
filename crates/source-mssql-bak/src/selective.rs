@@ -115,6 +115,17 @@ impl IamPage {
     /// Returns [`BakError::InvalidPage`] if `page` is not an IAM page or its slot 0 / slot 1
     /// structures are malformed.
     pub fn parse(page: &Page<'_>) -> BakResult<Self> {
+        let mut no_permit = None;
+        let mut tracked = 0;
+        Self::parse_with_budget(page, None, &mut no_permit, &mut tracked)
+    }
+
+    fn parse_with_budget(
+        page: &Page<'_>,
+        budget: Option<&ByteBudget>,
+        permit: &mut Option<BudgetPermit>,
+        tracked_bytes: &mut usize,
+    ) -> BakResult<Self> {
         let hdr = page.header();
         if hdr.page_type != PageType::Iam {
             return Err(BakError::InvalidPage {
@@ -156,21 +167,7 @@ impl IamPage {
         let base_file_num = read_i16_le(hdr_rec, IAM_START_PAGE_OFFSET + 4).ok_or_else(hdr_err)?;
         let start_page = PageId::new(base_file_num, base_page_num);
 
-        let mut single_page_slots = Vec::new();
-        for slot_i in 0..IAM_SINGLE_PAGE_SLOTS {
-            let base = IAM_SINGLE_SLOTS_OFFSET
-                .checked_add(slot_i.checked_mul(6).ok_or(BakError::Overflow {
-                    context: "iam_single_slot_mul",
-                })?)
-                .ok_or(BakError::Overflow {
-                    context: "iam_single_slot_off",
-                })?;
-            let page_num = read_i32_le(hdr_rec, base).ok_or_else(hdr_err)?;
-            let file_num = read_i16_le(hdr_rec, base + 4).ok_or_else(hdr_err)?;
-            if file_num > 0 && page_num >= 0 {
-                single_page_slots.push(PageId::new(file_num, page_num));
-            }
-        }
+        let (single_slot_buf, single_slot_count) = parse_iam_single_page_slots(hdr_rec, hdr_err)?;
 
         // Slot 1 contains a 4-byte fixed record header followed by up to 7988 extent-bitmap bytes.
         let slot1 = page.record_slice(1)?.ok_or(BakError::InvalidPage {
@@ -179,8 +176,36 @@ impl IamPage {
             detail: "IAM page slot 1 (extent bitmap) is empty",
         })?;
         let iam_page_id = PageId::new(hdr.file_id, hdr.page_id);
+        let bitmap = slot1_extent_bitmap(slot1, iam_page_id, &IAM_BITMAP_LABELS)?;
+        let extent_count: usize = bitmap
+            .iter()
+            .map(|byte| usize::try_from(byte.count_ones()).unwrap_or(0))
+            .sum();
+
+        let single_slots_bytes = single_slot_count
+            .checked_mul(std::mem::size_of::<PageId>())
+            .ok_or(BakError::Overflow {
+                context: "iam_single_slots_budget_mul",
+            })?;
+        let extents_bytes =
+            extent_count
+                .checked_mul(std::mem::size_of::<u64>())
+                .ok_or(BakError::Overflow {
+                    context: "iam_extents_budget_mul",
+                })?;
+        let heap_bytes =
+            single_slots_bytes
+                .checked_add(extents_bytes)
+                .ok_or(BakError::Overflow {
+                    context: "iam_heap_budget_add",
+                })?;
+        charge_budget_bytes(budget, permit, tracked_bytes, heap_bytes)?;
+
+        let mut single_page_slots = Vec::with_capacity(single_slot_count);
+        single_page_slots.extend_from_slice(&single_slot_buf[..single_slot_count]);
+
         let base_extent = start_page.extent_id().unwrap_or(0);
-        let mut allocated_extents = Vec::new();
+        let mut allocated_extents = Vec::with_capacity(extent_count);
         decode_slot1_extent_bitmap(
             slot1,
             base_extent,
@@ -206,6 +231,30 @@ impl IamPage {
     }
 }
 
+fn parse_iam_single_page_slots(
+    hdr_rec: &[u8],
+    hdr_err: impl Fn() -> BakError,
+) -> BakResult<([PageId; IAM_SINGLE_PAGE_SLOTS], usize)> {
+    let mut single_slot_buf = [PageId::new(0, 0); IAM_SINGLE_PAGE_SLOTS];
+    let mut single_slot_count = 0usize;
+    for slot_i in 0..IAM_SINGLE_PAGE_SLOTS {
+        let base = IAM_SINGLE_SLOTS_OFFSET
+            .checked_add(slot_i.checked_mul(6).ok_or(BakError::Overflow {
+                context: "iam_single_slot_mul",
+            })?)
+            .ok_or(BakError::Overflow {
+                context: "iam_single_slot_off",
+            })?;
+        let page_num = read_i32_le(hdr_rec, base).ok_or_else(&hdr_err)?;
+        let file_num = read_i16_le(hdr_rec, base + 4).ok_or_else(&hdr_err)?;
+        if file_num > 0 && page_num >= 0 {
+            single_slot_buf[single_slot_count] = PageId::new(file_num, page_num);
+            single_slot_count += 1;
+        }
+    }
+    Ok((single_slot_buf, single_slot_count))
+}
+
 /// Static error labels for [`decode_slot1_extent_bitmap`].
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ExtentBitmapLabels {
@@ -222,15 +271,11 @@ const IAM_BITMAP_LABELS: ExtentBitmapLabels = ExtentBitmapLabels {
     global_extent_context: "iam_global_extent",
 };
 
-/// Decode a SQL Server allocation-map (IAM / DCM) slot 1 extent bitmap into `out` in ascending
-/// global extent order.
-pub(crate) fn decode_slot1_extent_bitmap(
-    slot1: &[u8],
-    base_extent: u64,
+fn slot1_extent_bitmap<'a>(
+    slot1: &'a [u8],
     page_id: PageId,
     labels: &ExtentBitmapLabels,
-    out: &mut impl Extend<u64>,
-) -> BakResult<()> {
+) -> BakResult<&'a [u8]> {
     let hdr_err = || BakError::InvalidPage {
         file_id: page_id.file_id,
         page_id: page_id.page_id,
@@ -241,11 +286,23 @@ pub(crate) fn decode_slot1_extent_bitmap(
     let bitmap_end = declared_len
         .min(slot1.len())
         .min(4 + EXTENT_BITMAP_MAX_BYTES);
-    let bitmap = if bitmap_end > 4 {
+    Ok(if bitmap_end > 4 {
         slot1.get(4..bitmap_end).unwrap_or(&[])
     } else {
         &[]
-    };
+    })
+}
+
+/// Decode a SQL Server allocation-map (IAM / DCM) slot 1 extent bitmap into `out` in ascending
+/// global extent order.
+pub(crate) fn decode_slot1_extent_bitmap(
+    slot1: &[u8],
+    base_extent: u64,
+    page_id: PageId,
+    labels: &ExtentBitmapLabels,
+    out: &mut impl Extend<u64>,
+) -> BakResult<()> {
+    let bitmap = slot1_extent_bitmap(slot1, page_id, labels)?;
 
     for (byte_idx, &byte) in bitmap.iter().enumerate() {
         if byte == 0 {
@@ -293,6 +350,15 @@ impl PfsPage {
     /// Returns [`BakError::InvalidPage`] if `page` is not a PFS page or its slot 0 status byte
     /// array is malformed.
     pub fn parse(page: &Page<'_>) -> BakResult<Self> {
+        let (file_id, start_page_id, status_slice) = Self::parse_parts(page)?;
+        Ok(Self {
+            file_id,
+            start_page_id,
+            status_bytes: status_slice.to_vec(),
+        })
+    }
+
+    fn parse_parts<'a>(page: &'a Page<'a>) -> BakResult<(i16, i32, &'a [u8])> {
         let hdr = page.header();
         if hdr.page_type != PageType::Pfs {
             return Err(BakError::InvalidPage {
@@ -336,14 +402,10 @@ impl PfsPage {
                 detail: "PFS slot 0 fixed_len smaller than 4",
             });
         }
-        let status_bytes = slot0.get(4..end).unwrap_or(&[]).to_vec();
+        let status_slice = slot0.get(4..end).unwrap_or(&[]);
         let start_page_id = if hdr.page_id == 1 { 0 } else { hdr.page_id };
 
-        Ok(Self {
-            file_id: hdr.file_id,
-            start_page_id,
-            status_bytes,
-        })
+        Ok((hdr.file_id, start_page_id, status_slice))
     }
 
     /// Return the raw PFS status byte for `page_id`, or `None` if outside this PFS interval.
@@ -406,6 +468,13 @@ impl PfsMap {
     pub fn insert(&mut self, pfs: PfsPage) {
         let interval = pfs.start_page_id / PFS_INTERVAL_PAGES;
         self.intervals.insert((pfs.file_id, interval), pfs);
+    }
+
+    fn interval_status_bytes_len(&self, file_id: i16, start_page_id: i32) -> Option<usize> {
+        let interval = start_page_id / PFS_INTERVAL_PAGES;
+        self.intervals
+            .get(&(file_id, interval))
+            .map(|pfs| pfs.status_bytes.len())
     }
 
     /// Number of indexed PFS intervals.
@@ -797,13 +866,53 @@ fn resolve_overlapping_runs(runs: &mut [PageRun]) -> impl Iterator<Item = PageRu
     resolved.into_values()
 }
 
-/// Reserve additional capacity for `vec` against an optional [`ByteBudget`], recording acquired
-/// bytes into `permit` and `tracked_bytes` before allocating.
+/// Charge an exact number of heap bytes against an optional [`ByteBudget`], consuming pre-reserved
+/// headroom first and acquiring only the deficit into `permit` before allocating.
+fn charge_budget_bytes(
+    budget: Option<&ByteBudget>,
+    permit: &mut Option<BudgetPermit>,
+    total_tracked_bytes: &mut usize,
+    bytes: usize,
+) -> BakResult<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let Some(budget) = budget else {
+        return Ok(());
+    };
+    let permit_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
+    let headroom = permit_bytes.saturating_sub(*total_tracked_bytes);
+    if bytes <= headroom {
+        *total_tracked_bytes = total_tracked_bytes.saturating_add(bytes);
+        return Ok(());
+    }
+    let deficit = bytes - headroom;
+    let extra = match budget.try_acquire(deficit) {
+        Ok(Some(extra)) => extra,
+        Ok(None) | Err(CoreError::BudgetExceeded { .. }) => {
+            return Err(BakError::Core(CoreError::BudgetExceeded {
+                requested: permit_bytes.saturating_add(deficit),
+                capacity: budget.capacity(),
+            }));
+        }
+        Err(err) => return Err(BakError::Core(err)),
+    };
+    if let Some(active) = permit.as_mut() {
+        active.merge(extra).map_err(BakError::Core)?;
+    } else {
+        *permit = Some(extra);
+    }
+    *total_tracked_bytes = total_tracked_bytes.saturating_add(bytes);
+    Ok(())
+}
+
+/// Reserve additional capacity for `vec` against an optional [`ByteBudget`], consuming pre-reserved
+/// headroom first and acquiring only the deficit into `permit` before allocating.
 fn reserve_budgeted<T>(
     vec: &mut Vec<T>,
     budget: Option<&ByteBudget>,
     permit: &mut Option<BudgetPermit>,
-    tracked_bytes: &mut usize,
+    total_tracked_bytes: &mut usize,
 ) -> BakResult<()> {
     const INITIAL_CAPACITY: usize = 16;
 
@@ -823,39 +932,55 @@ fn reserve_budgeted<T>(
         return Ok(());
     };
 
-    let acquire_add = |add: usize| -> BakResult<Option<BudgetPermit>> {
+    let permit_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
+    let headroom = permit_bytes.saturating_sub(*total_tracked_bytes);
+    let desired_bytes = desired_add
+        .checked_mul(elem_size)
+        .ok_or(BakError::Overflow {
+            context: "alloc_index_budget_mul",
+        })?;
+    if desired_bytes <= headroom {
+        *total_tracked_bytes = total_tracked_bytes.saturating_add(desired_bytes);
+        vec.reserve_exact(desired_add);
+        return Ok(());
+    }
+
+    let acquire_add = |add: usize| -> BakResult<Option<(usize, Option<BudgetPermit>)>> {
         let delta_bytes = add.checked_mul(elem_size).ok_or(BakError::Overflow {
             context: "alloc_index_budget_mul",
         })?;
-        match budget.try_acquire(delta_bytes) {
-            Ok(Some(extra)) => Ok(Some(extra)),
+        if delta_bytes <= headroom {
+            return Ok(Some((delta_bytes, None)));
+        }
+        let deficit = delta_bytes - headroom;
+        match budget.try_acquire(deficit) {
+            Ok(Some(extra)) => Ok(Some((delta_bytes, Some(extra)))),
             Ok(None) | Err(CoreError::BudgetExceeded { .. }) => Ok(None),
             Err(err) => Err(BakError::Core(err)),
         }
     };
 
-    let (actual_add, extra_permit) = if let Some(extra) = acquire_add(desired_add)? {
-        (desired_add, extra)
-    } else if let Some(extra) = acquire_add(1)? {
-        (1, extra)
-    } else {
-        let requested = permit
-            .as_ref()
-            .map_or(0, BudgetPermit::bytes)
-            .saturating_add(elem_size);
-        return Err(BakError::Core(CoreError::BudgetExceeded {
-            requested,
-            capacity: budget.capacity(),
-        }));
-    };
+    let (actual_add, delta_bytes, extra_permit) =
+        if let Some((bytes, extra)) = acquire_add(desired_add)? {
+            (desired_add, bytes, extra)
+        } else if let Some((bytes, extra)) = acquire_add(1)? {
+            (1, bytes, extra)
+        } else {
+            let deficit = elem_size.saturating_sub(headroom);
+            return Err(BakError::Core(CoreError::BudgetExceeded {
+                requested: permit_bytes.saturating_add(deficit),
+                capacity: budget.capacity(),
+            }));
+        };
 
-    let acquired_bytes = extra_permit.bytes();
-    if let Some(active) = permit.as_mut() {
-        active.merge(extra_permit).map_err(BakError::Core)?;
-    } else {
-        *permit = Some(extra_permit);
+    if let Some(extra) = extra_permit {
+        if let Some(active) = permit.as_mut() {
+            active.merge(extra).map_err(BakError::Core)?;
+        } else {
+            *permit = Some(extra);
+        }
     }
-    *tracked_bytes = tracked_bytes.saturating_add(acquired_bytes);
+    *total_tracked_bytes = total_tracked_bytes.saturating_add(delta_bytes);
     vec.reserve_exact(actual_add);
     Ok(())
 }
@@ -872,6 +997,9 @@ pub struct AllocationIndex {
     page_runs: Vec<PageRun>,
 }
 
+const ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE: usize = 64;
+const ALLOC_METADATA_HEADROOM_CAP_BYTES: usize = 32 * 1024;
+
 /// Streaming builder for [`AllocationIndex`] that parses `IAM`/`PFS` pages on the fly and
 /// records compact runs of consecutive pages under optional [`ByteBudget`] accounting
 /// without retaining raw 8 KiB page buffers in memory.
@@ -880,7 +1008,7 @@ pub struct AllocationIndexBuilder {
     iam_pages: Vec<IamPage>,
     pfs_map: PfsMap,
     page_runs: Vec<PageRun>,
-    page_runs_budgeted_bytes: usize,
+    tracked_bytes: usize,
     budget: Option<Arc<ByteBudget>>,
     // Declared last so all owned vectors drop before the permit releases bytes to `ByteBudget`.
     permit: Option<BudgetPermit>,
@@ -910,7 +1038,7 @@ impl AllocationIndexBuilder {
     }
 
     /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve capacity for
-    /// `additional_pages` upcoming page observations.
+    /// `additional_pages` upcoming page observations (plus modest IAM/PFS headroom).
     #[must_use]
     pub(crate) fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
         if self.budget.is_none() || additional_pages == 0 {
@@ -918,9 +1046,14 @@ impl AllocationIndexBuilder {
         }
         // Worst case: no page continues the previous run.
         let target_runs = self.page_runs.len().saturating_add(additional_pages);
-        target_runs
+        let runs_bytes = target_runs
             .saturating_sub(self.page_runs.capacity())
-            .saturating_mul(std::mem::size_of::<PageRun>())
+            .saturating_mul(std::mem::size_of::<PageRun>());
+        let headroom = self.permit_bytes().saturating_sub(self.tracked_bytes);
+        let needed_headroom = additional_pages
+            .saturating_mul(ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE)
+            .min(ALLOC_METADATA_HEADROOM_CAP_BYTES);
+        runs_bytes.saturating_add(needed_headroom.saturating_sub(headroom))
     }
 
     /// Pre-reserve internal buffer capacity for up to `additional_pages` upcoming observations
@@ -940,7 +1073,7 @@ impl AllocationIndexBuilder {
         } else {
             self.permit = Some(permit);
         }
-        self.page_runs_budgeted_bytes = self.page_runs_budgeted_bytes.saturating_add(runs_bytes);
+        self.tracked_bytes = self.tracked_bytes.saturating_add(runs_bytes);
         if runs_add > 0 {
             // `reserve_exact` counts from `len`, so this grows capacity by exactly `runs_add`.
             self.page_runs.reserve_exact(additional_pages);
@@ -982,7 +1115,7 @@ impl AllocationIndexBuilder {
                     &mut self.page_runs,
                     self.budget.as_deref(),
                     &mut self.permit,
-                    &mut self.page_runs_budgeted_bytes,
+                    &mut self.tracked_bytes,
                 )?;
                 self.page_runs.push(PageRun {
                     start: pid,
@@ -995,10 +1128,44 @@ impl AllocationIndexBuilder {
         }
         match hdr.page_type {
             PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
-                self.iam_pages.push(IamPage::parse(page)?);
+                reserve_budgeted(
+                    &mut self.iam_pages,
+                    self.budget.as_deref(),
+                    &mut self.permit,
+                    &mut self.tracked_bytes,
+                )?;
+                let iam = IamPage::parse_with_budget(
+                    page,
+                    self.budget.as_deref(),
+                    &mut self.permit,
+                    &mut self.tracked_bytes,
+                )?;
+                self.iam_pages.push(iam);
             }
             PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
-                self.pfs_map.insert(PfsPage::parse(page)?);
+                let (file_id, start_page_id, status_slice) = PfsPage::parse_parts(page)?;
+                let delta_bytes = match self
+                    .pfs_map
+                    .interval_status_bytes_len(file_id, start_page_id)
+                {
+                    Some(existing_len) => status_slice.len().saturating_sub(existing_len),
+                    None => std::mem::size_of::<((i16, i32), PfsPage)>()
+                        .checked_add(status_slice.len())
+                        .ok_or(BakError::Overflow {
+                            context: "pfs_budget_add",
+                        })?,
+                };
+                charge_budget_bytes(
+                    self.budget.as_deref(),
+                    &mut self.permit,
+                    &mut self.tracked_bytes,
+                    delta_bytes,
+                )?;
+                self.pfs_map.insert(PfsPage {
+                    file_id,
+                    start_page_id,
+                    status_bytes: status_slice.to_vec(),
+                });
             }
             _ => {}
         }
@@ -3375,6 +3542,127 @@ mod tests {
             ok_budget.stats().in_use,
             0,
             "finish() must release all builder permits"
+        );
+    }
+
+    #[test]
+    fn allocation_index_builder_enforces_byte_budget_on_dense_iam_pages() {
+        // Craft a dense IAM page with all 7,988 extent bitmap bytes set to 0xFF (~511 KiB of u64s).
+        let mut dense_iam = craft_iam_page(1, 10, 222, 256, PageId::new(1, 0), &[], &[]);
+        dense_iam[192..194].copy_from_slice(
+            &u16::try_from(4 + EXTENT_BITMAP_MAX_BYTES)
+                .expect("u16")
+                .to_le_bytes(),
+        );
+        dense_iam[194..194 + EXTENT_BITMAP_MAX_BYTES].fill(0xFF);
+
+        // 1 MiB budget can hold 1 dense IAM page (~511 KiB) plus container overhead, but not 3.
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("1 MiB budget"));
+        let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
+
+        let mut observed = 0usize;
+        let mut hit_budget_exceeded = false;
+        for i in 0..4i32 {
+            let mut raw = dense_iam;
+            raw[32..36].copy_from_slice(&(10 + i * 2).to_le_bytes());
+            let page = Page::parse(&raw).expect("valid iam page");
+            match builder.observe_page(u64::try_from(i).expect("u64") * PAGE_SIZE as u64, &page) {
+                Ok(()) => {
+                    observed += 1;
+                    assert!(budget.stats().in_use > 0);
+                    assert!(budget.stats().in_use <= budget.capacity());
+                }
+                Err(BakError::Core(CoreError::BudgetExceeded { .. })) => {
+                    hit_budget_exceeded = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(
+            observed >= 1,
+            "at least one dense IAM page should fit in 1 MiB"
+        );
+        assert!(
+            hit_budget_exceeded,
+            "expected BudgetExceeded on dense IAM scan"
+        );
+        drop(builder);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping builder after IAM BudgetExceeded must release all permits"
+        );
+    }
+
+    #[test]
+    fn allocation_index_builder_enforces_byte_budget_on_pfs_pages_and_releases_on_finish() {
+        // Each PFS interval stores 8,088 status bytes (~8 KiB). 20 KiB allows 2 intervals, not 4.
+        let budget = Arc::new(ByteBudget::new(20 * 1024).expect("20 KiB budget"));
+        let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
+
+        let mut observed = 0usize;
+        let mut hit_budget_exceeded = false;
+        for interval in 0..4i32 {
+            let pfs_page_id = if interval == 0 {
+                1
+            } else {
+                interval * PFS_INTERVAL_PAGES
+            };
+            let mut raw = craft_pfs_page(1, &[0, 1]);
+            raw[32..36].copy_from_slice(&pfs_page_id.to_le_bytes());
+            let page = Page::parse(&raw).expect("valid pfs page");
+            match builder.observe_page(
+                u64::try_from(interval).expect("u64") * PAGE_SIZE as u64,
+                &page,
+            ) {
+                Ok(()) => {
+                    observed += 1;
+                    assert!(budget.stats().in_use > 0);
+                    assert!(budget.stats().in_use <= budget.capacity());
+                }
+                Err(BakError::Core(CoreError::BudgetExceeded { .. })) => {
+                    hit_budget_exceeded = true;
+                    break;
+                }
+                Err(other) => panic!("unexpected error: {other:?}"),
+            }
+        }
+        assert!(observed >= 1, "at least one PFS page should fit in 20 KiB");
+        assert!(
+            hit_budget_exceeded,
+            "expected BudgetExceeded on multi-interval PFS scan"
+        );
+        drop(builder);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping builder after PFS BudgetExceeded must release all permits"
+        );
+
+        // With sufficient budget, replacing an existing PFS interval does not double-charge,
+        // and finish() releases all permits back to 0.
+        let ok_budget = Arc::new(ByteBudget::new(64 * 1024).expect("64 KiB budget"));
+        let mut ok_builder = AllocationIndexBuilder::with_budget(Arc::clone(&ok_budget));
+        let pfs1 = craft_pfs_page(1, &[0, 1]);
+        ok_builder
+            .observe_page(0, &Page::parse(&pfs1).expect("pfs1"))
+            .expect("first pfs1");
+        let after_first = ok_budget.stats().in_use;
+        assert!(after_first >= usize::try_from(PFS_INTERVAL_PAGES).expect("usize"));
+        ok_builder
+            .observe_page(PAGE_SIZE as u64, &Page::parse(&pfs1).expect("pfs1 copy"))
+            .expect("second pfs1 copy");
+        let after_dup = ok_budget.stats().in_use;
+        assert!(
+            after_dup - after_first < 1024,
+            "replacing existing PFS interval should not double-charge status_bytes"
+        );
+        let _idx = ok_builder.finish(None);
+        assert_eq!(
+            ok_budget.stats().in_use,
+            0,
+            "finish() must release all IAM/PFS builder permits"
         );
     }
 
