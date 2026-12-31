@@ -35,7 +35,7 @@ import {
   type SshTunnelFormFields,
   type UrlAliasConflict,
 } from '../lib/connectorFormState';
-import { formatSecretPurposeLabel } from '../lib/secretMetadata';
+import { formatSecretOptionLabel, formatSecretPurposeLabel } from '../lib/secretMetadata';
 import { S3_SCHEME_RE, parseAzureUri } from '../lib/storageUri';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
@@ -50,6 +50,7 @@ import {
 import { useDisclosureProps } from './useDisclosureProps';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
+import { SecretProvenanceSummary } from './SecretProvenanceSummary';
 import type { ConnectorSecretBaseline } from './useConnectorResourceCrud';
 
 function retainsBaselineSecret(baseline: string | undefined, current: string | undefined): boolean {
@@ -156,8 +157,8 @@ function SecretKeyField({
   const hasUnknownSelectedKey = value !== '' && !selectedKey;
   const hint = hintText ?? (
     <>
-      Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
-      <code className="font-mono">/api/keys</code> and never stored in config JSON.
+      Credentials are managed via Keys &amp; Secrets or <code className="font-mono">/api/keys</code>{' '}
+      (internal envelope encryption or external secret stores) and never stored in config JSON.
     </>
   );
 
@@ -203,17 +204,18 @@ function SecretKeyField({
             <option value="">{noneLabel}</option>
             {allowedKeys.map((k) => (
               <option key={k.id} value={k.id}>
-                {k.name} ({formatSecretPurposeLabel(k.purpose)} · v{k.version})
+                {formatSecretOptionLabel(k, { includePurpose: true })}
               </option>
             ))}
             {hasDisallowedSelectedKey && selectedKey && (
               <option value={selectedKey.id}>
-                ⚠ {selectedKey.name} ({formatSecretPurposeLabel(selectedKey.purpose)} · v
-                {selectedKey.version} —{' '}
-                {allowedPurposes.includes('ssh_tunnel_credential')
-                  ? 'not allowed for SSH tunnels'
-                  : 'not allowed for connectors'}
-                )
+                {formatSecretOptionLabel(selectedKey, {
+                  includePurpose: true,
+                  prefix: '⚠',
+                  suffixNote: allowedPurposes.includes('ssh_tunnel_credential')
+                    ? 'not allowed for SSH tunnels'
+                    : 'not allowed for connectors',
+                })}
               </option>
             )}
             {hasUnknownSelectedKey && <option value={value}>{value}</option>}
@@ -223,7 +225,7 @@ function SecretKeyField({
               disabled={!canManageKeys}
               disabledReason={!canManageKeys ? 'Ask an Admin to create a new secret' : undefined}
               onClick={onCreateSecret}
-              title={canManageKeys ? 'Create a new envelope-encrypted secret' : undefined}
+              title={canManageKeys ? 'Create or register a new secret' : undefined}
               className="shrink-0 whitespace-nowrap"
             >
               + New Secret
@@ -231,6 +233,7 @@ function SecretKeyField({
           )}
         </div>
         <FieldError id={errorId} error={error} />
+        <SecretProvenanceSummary secret={selectedKey} />
         <LiveStatusRegion
           tone="warning"
           icon={<Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />}
@@ -259,9 +262,10 @@ function SecretKeyField({
           >
             {hintText ?? (
               <>
-                Credentials are envelope-encrypted via Keys &amp; Secrets or{' '}
-                <code className="font-mono">/api/keys</code>. Only connector credential keys can be
-                attached, and an Admin can create new credentials.
+                Credentials are managed via Keys &amp; Secrets or{' '}
+                <code className="font-mono">/api/keys</code> (internal envelope encryption or
+                external secret stores). Only connector credential keys can be attached, and an
+                Admin can create new credentials.
               </>
             )}
           </p>
@@ -482,7 +486,7 @@ function SshTunnelSection({
             label="SSH Tunnel Secret"
             fallbackLabel="SSH Tunnel Secret ID (UUID)"
             noneLabel="Select an SSH tunnel secret…"
-            hintText="SSH private keys and bastion passwords are encrypted before storage and unwrapped only on worker nodes when opening the tunnel."
+            hintText="SSH private keys and bastion passwords are managed via Keys & Secrets (internal envelope encryption or external secret stores) and resolved only on worker nodes when opening the tunnel."
           />
         </div>
       )}
@@ -665,7 +669,7 @@ function PostgresTlsPanel({
               Client authentication (mTLS, optional)
             </div>
             <div className="text-[11px] text-slate-500">
-              Attach an envelope-encrypted client certificate secret
+              Attach a client certificate secret from Keys &amp; Secrets
             </div>
           </div>
           <div className="flex items-center gap-2 shrink-0">
@@ -729,13 +733,16 @@ function PostgresTlsPanel({
                     <option value="">None (server TLS only)</option>
                     {tlsKeys.map((k) => (
                       <option key={k.id} value={k.id}>
-                        {k.name} ({formatSecretPurposeLabel(k.purpose)} · v{k.version})
+                        {formatSecretOptionLabel(k, { includePurpose: true })}
                       </option>
                     ))}
                     {hasDisallowedSelectedTlsKey && selectedTlsKey && (
                       <option value={selectedTlsKey.id}>
-                        ⚠ {selectedTlsKey.name} ({formatSecretPurposeLabel(selectedTlsKey.purpose)}{' '}
-                        · v{selectedTlsKey.version} — not a TLS client certificate)
+                        {formatSecretOptionLabel(selectedTlsKey, {
+                          includePurpose: true,
+                          prefix: '⚠',
+                          suffixNote: 'not a TLS client certificate',
+                        })}
                       </option>
                     )}
                     {hasUnknownSelectedTlsKey && (
@@ -751,7 +758,7 @@ function PostgresTlsPanel({
                       onClick={onCreateTlsSecret}
                       title={
                         canManageKeys
-                          ? 'Create a new envelope-encrypted mTLS client certificate secret'
+                          ? 'Create or register a new mTLS client certificate secret'
                           : undefined
                       }
                       className="shrink-0 whitespace-nowrap"
@@ -761,6 +768,7 @@ function PostgresTlsPanel({
                   )}
                 </div>
                 <FieldError id={tlsSecretErrorId} error={tlsClientSecretIdError} />
+                <SecretProvenanceSummary secret={selectedTlsKey} />
                 {showDisallowedWarning && selectedTlsKey && (
                   <p
                     id={tlsSecretWarningId}

@@ -80,6 +80,7 @@ function SectionHarness({
   canManageKeys,
   canRegister = true,
   items = [PG_CONNECTION],
+  keys = SAMPLE_KEYS,
   selectedItemId,
   getPipelineUsageCount,
   onOpenPipelines,
@@ -94,6 +95,7 @@ function SectionHarness({
   canManageKeys: boolean;
   canRegister?: boolean;
   items?: readonly Connection[];
+  keys?: readonly SecretRef[];
   selectedItemId?: string | null;
   getPipelineUsageCount?: (item: Connection) => number | null | undefined;
   onOpenPipelines?: (item: Connection) => void;
@@ -105,7 +107,7 @@ function SectionHarness({
   onCaptureProbeControls?: (controls: PendingProbeControls) => void;
   onCaptureRowProbeControls?: (id: string, controls: PendingProbeControls) => void;
 }) {
-  const keysById = new Map(SAMPLE_KEYS.map((k) => [k.id, k]));
+  const keysById = new Map(keys.map((k) => [k.id, k]));
   const [queryClient] = useState(
     () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   );
@@ -863,5 +865,61 @@ describe('ConnectorResourceSection', () => {
     await user.selectOptions(zoneSelect, '');
     expect(saveBtn).not.toHaveAttribute('aria-disabled');
     expect(saveBtn).toBeEnabled();
+
+  it('displays backend provenance badges for primary, mTLS, and SSH tunnel secrets on connector resource cards', () => {
+    const sshSecretId = '00000000-0000-4000-8013-000000000503';
+    const externalKeys: SecretRef[] = [
+      {
+        ...SAMPLE_KEYS[0]!,
+        name: 'aws-billing-creds',
+        storage_backend: 'aws_secrets_manager',
+        external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/billing-ro',
+      },
+      {
+        ...SAMPLE_KEYS[1]!,
+        name: 'azure-pg-client-cert',
+        storage_backend: 'azure_key_vault',
+        external_ref: 'https://clinical-kv.vault.azure.net/secrets/pg-client-cert',
+      },
+      {
+        id: sshSecretId,
+        name: 'vault-bastion-ssh',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: '',
+        storage_backend: 'hashicorp_vault',
+        external_ref: 'secret/data/unbak/bastion#private_key',
+        algorithm: 'EXTERNAL',
+        version: 4,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+    const connWithAllSecrets: Connection = {
+      ...PG_CONNECTION,
+      ssh_tunnel_secret_id: sshSecretId,
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={false}
+        items={[connWithAllSecrets]}
+        keys={externalKeys}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const secretRow = screen.getByText('Secret:').closest('div');
+    expect(secretRow).toHaveTextContent('aws-billing-creds (v2)');
+    expect(secretRow).toHaveTextContent('AWS Secrets Manager');
+
+    const mtlsRow = screen.getByText('mTLS Secret:').closest('div');
+    expect(mtlsRow).toHaveTextContent('azure-pg-client-cert (v2)');
+    expect(mtlsRow).toHaveTextContent('Azure Key Vault');
+
+    const sshRow = screen.getByText('SSH Tunnel Secret:').closest('div');
+    expect(sshRow).toHaveTextContent('vault-bastion-ssh (v4)');
+    expect(sshRow).toHaveTextContent('HashiCorp Vault');
   });
 });
