@@ -4,7 +4,7 @@
 //! Format details are documented in `docs/formats/mssql-bak-container.md`.
 
 use tokio_util::sync::CancellationToken;
-use unbak_core::Error as CoreError;
+use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
 use crate::le::read_u32_le;
@@ -102,7 +102,13 @@ const FLAG_SEGMENT_END: u8 = 0x24;
 const FLAG_SEGMENT_END_WITH_INDEX: u8 = 0x2c;
 
 /// Upper bound on chunk descriptors accepted from a single container (loop cap).
-const MAX_CHUNKS: usize = 1_000_000;
+///
+/// Covers about 1 TiB of uncompressed data at 64 KiB per chunk. Memory is limited separately:
+/// metadata scans charge every descriptor to the [`ByteBudget`].
+const MAX_CHUNKS: usize = 16_777_216;
+
+/// Largest number of chunk descriptors reserved at once while indexing under a [`ByteBudget`].
+const MAX_CHUNK_RESERVE: usize = 16_384;
 
 /// Upper bound on seek-index entries accepted from a single `0x2c` trailer.
 const MAX_SEEK_INDEX_ENTRIES: usize = 1_000_000;
@@ -241,6 +247,50 @@ pub fn detect_format(data: &[u8]) -> BakResult<ContainerFormat> {
     Ok(ContainerFormat::MssqlBakV2 { version, algorithm })
 }
 
+/// [`ByteBudget`] reservation for a growing chunk index.
+struct ChunkIndexBudget<'a> {
+    budget: &'a ByteBudget,
+    cancel: &'a CancellationToken,
+    rt_handle: &'a tokio::runtime::Handle,
+    permit: Option<BudgetPermit>,
+}
+
+impl ChunkIndexBudget<'_> {
+    /// Ensure `chunks` can grow by one entry, reserving budget before allocating.
+    ///
+    /// Only the first reservation waits for other budget users. Waiting while already holding part
+    /// of the index could deadlock two scans, so later ones fail like other index growth does.
+    fn reserve_one(&mut self, chunks: &mut Vec<CompressedChunkDesc>) -> BakResult<()> {
+        if chunks.len() < chunks.capacity() {
+            return Ok(());
+        }
+        let additional = chunks.capacity().clamp(4, MAX_CHUNK_RESERVE);
+        let bytes = additional.saturating_mul(std::mem::size_of::<CompressedChunkDesc>());
+        let held = self.permit.as_ref().map_or(0, BudgetPermit::bytes);
+        let exceeded = || {
+            BakError::Core(CoreError::BudgetExceeded {
+                requested: held.saturating_add(bytes),
+                capacity: self.budget.capacity(),
+            })
+        };
+        let extra = match self.budget.try_acquire(bytes) {
+            Ok(Some(extra)) => extra,
+            Ok(None) if held == 0 => self
+                .rt_handle
+                .block_on(self.budget.acquire_cancellable(bytes, self.cancel))
+                .map_err(BakError::Core)?,
+            Ok(None) | Err(CoreError::BudgetExceeded { .. }) => return Err(exceeded()),
+            Err(err) => return Err(BakError::Core(err)),
+        };
+        match self.permit.as_mut() {
+            Some(active) => active.merge(extra).map_err(BakError::Core)?,
+            None => self.permit = Some(extra),
+        }
+        chunks.reserve_exact(additional);
+        Ok(())
+    }
+}
+
 impl BakContainer {
     /// Parse and index the top-level container structure of `data`.
     ///
@@ -267,6 +317,38 @@ impl BakContainer {
     pub fn parse_from_reader<R: BakReadAt + ?Sized>(
         reader: &R,
         cancel: Option<&CancellationToken>,
+    ) -> BakResult<Self> {
+        Self::parse_from_reader_inner(reader, cancel, None)
+    }
+
+    /// Like [`Self::parse_from_reader`], but charges the chunk index to `budget` as it grows.
+    ///
+    /// The returned permit covers [`Self::chunks`] and is `None` if no chunk was indexed. Must run
+    /// on a blocking thread, because it may wait on `rt_handle` for `budget` to become available.
+    ///
+    /// # Errors
+    /// Also returns [`CoreError::BudgetExceeded`] if the chunk index does not fit in `budget`.
+    pub fn parse_from_reader_budgeted<R: BakReadAt + ?Sized>(
+        reader: &R,
+        cancel: &CancellationToken,
+        budget: &ByteBudget,
+        rt_handle: &tokio::runtime::Handle,
+    ) -> BakResult<(Self, Option<BudgetPermit>)> {
+        let mut chunk_budget = ChunkIndexBudget {
+            budget,
+            cancel,
+            rt_handle,
+            permit: None,
+        };
+        let container =
+            Self::parse_from_reader_inner(reader, Some(cancel), Some(&mut chunk_budget))?;
+        Ok((container, chunk_budget.permit))
+    }
+
+    fn parse_from_reader_inner<R: BakReadAt + ?Sized>(
+        reader: &R,
+        cancel: Option<&CancellationToken>,
+        chunk_budget: Option<&mut ChunkIndexBudget<'_>>,
     ) -> BakResult<Self> {
         if cancel.is_some_and(CancellationToken::is_cancelled) {
             return Err(BakError::Core(CoreError::Cancelled));
@@ -299,7 +381,7 @@ impl BakContainer {
                 total_uncompressed_bytes: total_len,
             }),
             ContainerFormat::MssqlBakV2 { .. } => {
-                Self::parse_mssqlbak_v2_from_reader(reader, format, cancel)
+                Self::parse_mssqlbak_v2_from_reader(reader, format, cancel, chunk_budget)
             }
         }
     }
@@ -308,12 +390,14 @@ impl BakContainer {
         reader: &R,
         format: ContainerFormat,
         cancel: Option<&CancellationToken>,
+        chunk_budget: Option<&mut ChunkIndexBudget<'_>>,
     ) -> BakResult<Self> {
         Self::parse_mssqlbak_v2_from_reader_with_window(
             reader,
             format,
             CONTAINER_HEADER_READ_BUF_BYTES,
             cancel,
+            chunk_budget,
         )
     }
 
@@ -323,6 +407,7 @@ impl BakContainer {
         format: ContainerFormat,
         window_bytes: usize,
         cancel: Option<&CancellationToken>,
+        mut chunk_budget: Option<&mut ChunkIndexBudget<'_>>,
     ) -> BakResult<Self> {
         let total_len = reader.len();
         let header_size_u64 =
@@ -370,6 +455,10 @@ impl BakContainer {
                     actual: chunks.len(),
                     limit: MAX_CHUNKS,
                 });
+            }
+            // Each iteration appends at most one descriptor.
+            if let Some(budget) = chunk_budget.as_deref_mut() {
+                budget.reserve_one(&mut chunks)?;
             }
 
             let off_usize = usize::try_from(off).map_err(|_| BakError::Overflow {
@@ -1685,6 +1774,7 @@ mod tests {
                 format,
                 window_bytes,
                 None,
+                None,
             )
             .expect("windowed parse");
             assert_eq!(
@@ -1701,6 +1791,7 @@ mod tests {
             &SliceReader(&bad_pad),
             format,
             64,
+            None,
             None,
         )
         .expect_err("non-zero trailing padding must fail");
@@ -2032,5 +2123,48 @@ mod tests {
             ),
             "unexpected uncompressed truncation error: {raw_err:?}"
         );
+    }
+
+    #[test]
+    fn budgeted_parse_charges_chunk_index_and_fails_when_it_does_not_fit() {
+        // Uncompressed one-sector chunks: chunk header plus 512 payload bytes.
+        let mut raw = vec![0u8; MSSQLBAK_HEADER_SIZE];
+        raw[0..8].copy_from_slice(MSSQLBAK_MAGIC);
+        raw[8..12].copy_from_slice(&MSSQLBAK_VERSION_2.to_le_bytes());
+        raw[12..16].copy_from_slice(&3u32.to_le_bytes());
+        for _ in 0..100 {
+            raw.extend_from_slice(&[FLAG_UNCOMPRESSED_CHUNK, 1, 0, 0]);
+            raw.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
+            raw.extend_from_slice(&[0u8; SECTOR_SIZE]);
+        }
+        let reader = SliceReader(&raw);
+        let cancel = CancellationToken::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let expected = BakContainer::parse(&raw).expect("unbudgeted parse");
+        assert_eq!(expected.chunks.len(), 100);
+
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let (container, permit) =
+            BakContainer::parse_from_reader_budgeted(&reader, &cancel, &budget, rt.handle())
+                .expect("fits");
+        let permit = permit.expect("chunk index permit");
+        assert_eq!(container.chunks, expected.chunks);
+        assert_eq!(
+            permit.bytes(),
+            container.chunks.capacity() * std::mem::size_of::<CompressedChunkDesc>()
+        );
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+
+        let tight = ByteBudget::new(1024).expect("budget");
+        let err = BakContainer::parse_from_reader_budgeted(&reader, &cancel, &tight, rt.handle())
+            .expect_err("index larger than the budget");
+        assert!(matches!(
+            err,
+            BakError::Core(CoreError::BudgetExceeded { .. })
+        ));
+        assert_eq!(tight.stats().in_use, 0);
     }
 }

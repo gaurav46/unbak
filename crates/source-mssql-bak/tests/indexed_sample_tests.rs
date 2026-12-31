@@ -37,7 +37,7 @@ use futures::TryStreamExt;
 use source_mssql_bak::BakContainer;
 use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_IN_ROW_ROOT, COMPLEX_PTR_ROW_OVERFLOW,
-    LOB_CHILD_LINK_SIZE, LobAddress, ROW_OVERFLOW_POINTER_SIZE,
+    LOB_INTERNAL_LINK_SIZE, LobAddress, ROW_OVERFLOW_POINTER_SIZE,
 };
 use source_mssql_bak::page::{PAGE_SIZE, PageLsn};
 use source_mssql_bak::reader::{BakReadAt, BakReader};
@@ -268,11 +268,12 @@ fn build_multi_slot_lob_page(
 }
 
 fn encode_internal_node_body(links: &[(u32, LobAddress)]) -> Vec<u8> {
-    let mut body = Vec::with_capacity(4 + links.len() * LOB_CHILD_LINK_SIZE);
+    let mut body = Vec::with_capacity(6 + links.len() * LOB_INTERNAL_LINK_SIZE);
+    body.extend_from_slice(&501u16.to_le_bytes());
     body.extend_from_slice(&u16::try_from(links.len()).expect("u16").to_le_bytes());
     body.extend_from_slice(&1u16.to_le_bytes());
     for &(size, addr) in links {
-        body.extend_from_slice(&size.to_le_bytes());
+        body.extend_from_slice(&u64::from(size).to_le_bytes());
         body.extend_from_slice(&addr.page_id.to_le_bytes());
         body.extend_from_slice(&addr.file_id.to_le_bytes());
         body.extend_from_slice(&addr.slot.to_le_bytes());
@@ -342,7 +343,8 @@ fn build_catalog_pages(tables: &[TableDef<'_>]) -> Vec<[u8; PAGE_SIZE]> {
 
             let mut rc = vec![0u8; 50];
             rc[0..8].copy_from_slice(&t.hobt_id.to_le_bytes());
-            rc[12..16].copy_from_slice(&colid.to_le_bytes());
+            rc[8..12].copy_from_slice(&colid.to_le_bytes()); // rscolid
+            rc[12..16].copy_from_slice(&colid.to_le_bytes()); // hbcolid
             rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
             let null_bit = u16::try_from(colid).expect("u16");
             rc[44..46].copy_from_slice(&null_bit.to_le_bytes());

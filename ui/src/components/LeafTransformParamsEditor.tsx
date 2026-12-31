@@ -1109,15 +1109,17 @@ function computeFlushedLeafTransformParams({
         maxDraft,
         columnLogicalType,
       });
-      if (validation.error === null) {
-        const nextMin =
-          validation.parsedMin !== null && Number.isSafeInteger(Number(validation.parsedMin))
-            ? Number(validation.parsedMin)
-            : undefined;
-        const nextMax =
-          validation.parsedMax !== null && Number.isSafeInteger(Number(validation.parsedMax))
-            ? Number(validation.parsedMax)
-            : undefined;
+      const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+      const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+      const minOutOfSafeRange =
+        validation.parsedMin !== null &&
+        (validation.parsedMin < minSafe || validation.parsedMin > maxSafe);
+      const maxOutOfSafeRange =
+        validation.parsedMax !== null &&
+        (validation.parsedMax < minSafe || validation.parsedMax > maxSafe);
+      if (validation.error === null && !minOutOfSafeRange && !maxOutOfSafeRange) {
+        const nextMin = validation.parsedMin !== null ? Number(validation.parsedMin) : undefined;
+        const nextMax = validation.parsedMax !== null ? Number(validation.parsedMax) : undefined;
         const copy: TransformParams = { ...nextParams };
         if (nextMin === undefined) {
           delete copy.min_int;
@@ -1424,7 +1426,25 @@ export function LeafTransformParamsEditor({
           columnLogicalType: resolvedColumnLogicalType,
         })
       : null;
-  const integerKeyLiveDraftError = intKeyValidation?.error ?? null;
+  const intKeySafeRangeError = (() => {
+    if (!intKeyValidation) return null;
+    const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+    const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+    if (
+      intKeyValidation.parsedMin !== null &&
+      (intKeyValidation.parsedMin < minSafe || intKeyValidation.parsedMin > maxSafe)
+    ) {
+      return `Minimum value (${intKeyValidation.parsedMin.toString()}) exceeds the safe JSON integer range [${minSafe.toString()}, ${maxSafe.toString()}].`;
+    }
+    if (
+      intKeyValidation.parsedMax !== null &&
+      (intKeyValidation.parsedMax < minSafe || intKeyValidation.parsedMax > maxSafe)
+    ) {
+      return `Maximum value (${intKeyValidation.parsedMax.toString()}) exceeds the safe JSON integer range [${minSafe.toString()}, ${maxSafe.toString()}].`;
+    }
+    return null;
+  })();
+  const integerKeyLiveDraftError = intKeyValidation?.error ?? intKeySafeRangeError;
   useEffect(() => {
     onIntegerKeyDraftErrorChange?.(integerKeyLiveDraftError);
   }, [onIntegerKeyDraftErrorChange, integerKeyLiveDraftError]);
@@ -1737,7 +1757,7 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'integer_key') {
-    const intKeyError = intKeyValidation?.error ?? null;
+    const intKeyError = integerKeyLiveDraftError;
     const intKeyColumnTypeWarning = intKeyValidation?.columnTypeWarning ?? null;
     const intKeyNativeRange = intKeyValidation?.nativeRange ?? null;
 
@@ -1750,14 +1770,20 @@ export function LeafTransformParamsEditor({
       if (nextValidation.error !== null) {
         return false;
       }
+      const minSafe = BigInt(Number.MIN_SAFE_INTEGER);
+      const maxSafe = BigInt(Number.MAX_SAFE_INTEGER);
+      if (
+        (nextValidation.parsedMin !== null &&
+          (nextValidation.parsedMin < minSafe || nextValidation.parsedMin > maxSafe)) ||
+        (nextValidation.parsedMax !== null &&
+          (nextValidation.parsedMax < minSafe || nextValidation.parsedMax > maxSafe))
+      ) {
+        return false;
+      }
       const nextMinVal =
-        nextValidation.parsedMin !== null && Number.isSafeInteger(Number(nextValidation.parsedMin))
-          ? Number(nextValidation.parsedMin)
-          : undefined;
+        nextValidation.parsedMin !== null ? Number(nextValidation.parsedMin) : undefined;
       const nextMaxVal =
-        nextValidation.parsedMax !== null && Number.isSafeInteger(Number(nextValidation.parsedMax))
-          ? Number(nextValidation.parsedMax)
-          : undefined;
+        nextValidation.parsedMax !== null ? Number(nextValidation.parsedMax) : undefined;
       const next: TransformParams = {};
       if (nextMinVal !== undefined) {
         next.min_int = nextMinVal;

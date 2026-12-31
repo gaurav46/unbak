@@ -97,7 +97,9 @@ fn record_parses_all_record_types_accessors_and_error_paths() {
         assert_eq!(parsed.record_type(), rtype);
         assert_eq!(parsed.status_a(), status_a);
         assert_eq!(parsed.status_b(), 0xAB);
-        assert_eq!(parsed.num_columns(), 1);
+        // A stub holds only the address of the moved row.
+        let columns = u16::from(rtype != RecordType::ForwardingStub);
+        assert_eq!(parsed.num_columns(), columns);
         assert_eq!(parsed.var_col_count(), 0);
         assert!(!parsed.is_null(0));
     }

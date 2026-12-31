@@ -51,6 +51,10 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
         })
         .await
         .expect("create worker user");
+    store
+        .mark_service_account(worker_profile.id)
+        .await
+        .expect("mark bench worker service account");
     let approver_pw = format!("bench-ap-{}!Aa1", Uuid::new_v4());
     let approver_hash = hash_password_async(secret_string(&approver_pw))
         .await

@@ -2776,7 +2776,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lease the next pending or expired discovery job for a worker (runs:execute) */
+        /** Lease the next pending or expired discovery job for a worker (worker:execute) */
         post: operations["leaseDiscoveryJob"];
         delete?: never;
         options?: never;
@@ -2793,7 +2793,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute) */
+        /** Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (worker:execute) */
         post: operations["completeDiscoveryJob"];
         delete?: never;
         options?: never;
@@ -2810,7 +2810,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute) */
+        /** Mark a leased discovery job failed with a sanitized error diagnostic (worker:execute) */
         post: operations["failDiscoveryJob"];
         delete?: never;
         options?: never;
@@ -2827,7 +2827,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Renew an active discovery job lease (runs:execute) */
+        /** Renew an active discovery job lease (worker:execute) */
         post: operations["heartbeatDiscoveryJob"];
         delete?: never;
         options?: never;
@@ -2844,7 +2844,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lease the next available partition via SKIP LOCKED semantics (runs:execute) */
+        /** Lease the next available partition via SKIP LOCKED semantics (worker:execute) */
         post: operations["leasePartition"];
         delete?: never;
         options?: never;
@@ -2861,7 +2861,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Idempotently complete a leased partition with write manifest and lineage (runs:execute) */
+        /** Idempotently complete a leased partition with write manifest and lineage (worker:execute) */
         post: operations["completePartition"];
         delete?: never;
         options?: never;
@@ -2878,7 +2878,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Report a partition failure for retry or termination (runs:execute) */
+        /** Report a partition failure for retry or termination (worker:execute) */
         post: operations["failPartition"];
         delete?: never;
         options?: never;
@@ -2895,7 +2895,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Extend a partition lease and persist value-free checkpoint (runs:execute) */
+        /** Extend a partition lease and persist value-free checkpoint (worker:execute) */
         post: operations["heartbeatPartition"];
         delete?: never;
         options?: never;
@@ -2912,7 +2912,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute) */
+        /** Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (worker:execute) */
         post: operations["pushPartitionLogs"];
         delete?: never;
         options?: never;
@@ -2929,7 +2929,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute) */
+        /** Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (worker:execute) */
         post: operations["leaseProbeJob"];
         delete?: never;
         options?: never;
@@ -2946,7 +2946,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Complete a leased probe job with per-stage verification results (runs:execute) */
+        /** Complete a leased probe job with per-stage verification results (worker:execute) */
         post: operations["completeProbeJob"];
         delete?: never;
         options?: never;
@@ -2963,7 +2963,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Mark a leased probe job failed with a sanitized error diagnostic (runs:execute) */
+        /** Mark a leased probe job failed with a sanitized error diagnostic (worker:execute) */
         post: operations["failProbeJob"];
         delete?: never;
         options?: never;
@@ -2980,7 +2980,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Report intermediate stage progress for a leased probe job (runs:execute) */
+        /** Report intermediate stage progress for a leased probe job (worker:execute) */
         post: operations["reportProbeProgress"];
         delete?: never;
         options?: never;
@@ -2997,7 +2997,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute) */
+        /** Atomically lease the next available probe job, discovery job, or run partition in strict priority order (worker:execute) */
         post: operations["leaseWork"];
         delete?: never;
         options?: never;
@@ -4467,7 +4467,7 @@ export interface components {
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
-        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage" | "system:settings_manage";
+        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "worker:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage" | "system:settings_manage";
         /** @enum {string} */
         PermissionEffect: "grant" | "deny";
         PermissionInfo: {
@@ -22516,6 +22516,13 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+            /** @description Payload Too Large (discovery result exceeds 64 MiB limit) */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation error */
             422: {

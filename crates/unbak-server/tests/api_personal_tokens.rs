@@ -225,8 +225,9 @@ async fn non_admin_create_list_worker_lease_and_isolated_revoke() {
     assert_eq!(listed[0].id, t2.token.id);
     assert_eq!(listed[1].id, t1.token.id);
 
-    // Operator personal token works for /api/worker/lease.
-    let (lease_ok, _) = send_json(
+    // Plain non-service-account operator personal token is denied /api/worker/lease (403)
+    // but works for control-plane routes like GET /api/runs (200).
+    let (lease_forbidden, _) = send_json(
         &fx.app,
         Method::POST,
         "/api/worker/lease",
@@ -234,7 +235,17 @@ async fn non_admin_create_list_worker_lease_and_isolated_revoke() {
         Some(json!({ "worker_id": "worker-local-1", "lease_secs": 30 })),
     )
     .await;
-    assert_eq!(lease_ok, StatusCode::OK);
+    assert_eq!(lease_forbidden, StatusCode::FORBIDDEN);
+
+    let (runs_ok, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/runs",
+        Some(&t1.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(runs_ok, StatusCode::OK);
 
     // Cross-user revocation returns 404 Not Found and leaves victim's token active.
     let (cross_status, _) = send_json(
@@ -877,7 +888,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
         Some(json!({
             "name": "worker-only",
             "expires_in_days": 90,
-            "scopes": ["runs:execute", "runs:execute"]
+            "scopes": ["worker:execute", "worker:execute"]
         })),
     )
     .await;
@@ -888,10 +899,10 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
     );
     let created: CreateApiTokenResponse =
         serde_json::from_value(create_val).expect("parse scoped token");
-    assert_eq!(created.token.scopes, Some(vec![Permission::RunsExecute]));
+    assert_eq!(created.token.scopes, Some(vec![Permission::WorkerExecute]));
     assert!(created.token.last_used_at.is_none());
 
-    // 5. Scoped token succeeds on runs:execute endpoint (/api/worker/lease).
+    // 5. Scoped token succeeds on worker:execute endpoint (/api/worker/lease).
     let (st_lease, _) = send_json(
         &fx.app,
         Method::POST,
@@ -937,7 +948,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
     )
     .await;
     assert_eq!(st_me, StatusCode::OK);
-    assert_eq!(me_val["permissions"], json!(["runs:execute"]));
+    assert_eq!(me_val["permissions"], json!(["worker:execute"]));
 
     // 8. Personal API tokens cannot manage tokens (including minting unscoped or broader tokens).
     let (st_esc_none, _) = send_json(
@@ -979,7 +990,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
         .iter()
         .find(|t| t.id == created.token.id)
         .expect("worker-only token");
-    assert_eq!(rec.scopes, Some(vec![Permission::RunsExecute]));
+    assert_eq!(rec.scopes, Some(vec![Permission::WorkerExecute]));
     assert!(
         rec.last_used_at.is_some(),
         "expected last_used_at to be populated after authentication"
@@ -1001,7 +1012,7 @@ async fn scoped_token_enforces_subset_records_audit_and_rejects_invalid_scopes()
         .iter()
         .find(|e| e.action == "auth.token.create" && e.resource_id == created.token.id.to_string())
         .expect("auth.token.create audit entry");
-    assert_eq!(create_entry.metadata["scopes"], json!(["runs:execute"]));
+    assert_eq!(create_entry.metadata["scopes"], json!(["worker:execute"]));
 }
 
 #[tokio::test]
@@ -1010,7 +1021,7 @@ async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
     let admin_session = login(&fx.app, "admin.tokens", &fx.admin_password).await;
     let operator_session = login(&fx.app, "riley.operator", &fx.operator_password).await;
 
-    // Operator mints a token scoped to runs:execute + catalog:read.
+    // Operator mints a token scoped to connections:manage + catalog:read.
     let (st_create, create_val) = send_json(
         &fx.app,
         Method::POST,
@@ -1019,25 +1030,25 @@ async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
         Some(json!({
             "name": "operator-scoped",
             "expires_in_days": 30,
-            "scopes": ["runs:execute", "catalog:read"]
+            "scopes": ["connections:manage", "catalog:read"]
         })),
     )
     .await;
     assert_eq!(st_create, StatusCode::CREATED);
     let created: CreateApiTokenResponse = serde_json::from_value(create_val).expect("parse");
 
-    // Works for runs:execute initially.
+    // Works for connections:manage initially.
     let (st_before, _) = send_json(
         &fx.app,
         Method::POST,
-        "/api/worker/lease",
+        "/api/connections",
         Some(&created.access_token),
-        Some(json!({ "worker_id": "op-worker-1" })),
+        Some(json!({ "name": "op-scoped-conn", "kind": "mssql-bak" })),
     )
     .await;
-    assert_eq!(st_before, StatusCode::OK);
+    assert_eq!(st_before, StatusCode::CREATED);
 
-    // Admin revokes Operator role and assigns only Viewer (which lacks runs:execute).
+    // Admin revokes Operator role and assigns only Viewer (which lacks connections:manage).
     let (st_update, update_val) = send_json(
         &fx.app,
         Method::PATCH,
@@ -1052,19 +1063,19 @@ async fn role_revocation_immediately_shrinks_active_scoped_token_permissions() {
         "update user failed: {update_val}"
     );
 
-    // Immediately, runs:execute is denied (unbak revokes existing tokens on permission reduction
+    // Immediately, connections:manage is denied (unbak revokes existing tokens on permission reduction
     // and intersects live permissions on every request).
-    let (st_after_lease, _) = send_json(
+    let (st_after_conn, _) = send_json(
         &fx.app,
         Method::POST,
-        "/api/worker/lease",
+        "/api/connections",
         Some(&created.access_token),
-        Some(json!({ "worker_id": "op-worker-1" })),
+        Some(json!({ "name": "op-scoped-conn-2", "kind": "mssql-bak" })),
     )
     .await;
     assert!(
-        st_after_lease == StatusCode::UNAUTHORIZED || st_after_lease == StatusCode::FORBIDDEN,
-        "expected 401 or 403 after role revocation, got {st_after_lease}"
+        st_after_conn == StatusCode::UNAUTHORIZED || st_after_conn == StatusCode::FORBIDDEN,
+        "expected 401 or 403 after role revocation, got {st_after_conn}"
     );
 }
 

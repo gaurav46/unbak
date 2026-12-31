@@ -294,7 +294,7 @@ Pass `--server-url` explicitly whenever the control-plane server is not running 
 
 ```bash
 mkdir -p .dev-backups
-RUST_LOG=unbak_worker=info cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 67108864 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
+RUST_LOG=unbak_worker=info,warn cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 268435456 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
 ```
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
@@ -307,7 +307,7 @@ values map to the unzoned default so the worker serves unzoned default jobs only
 non-UTF-8 values fail closed at startup), authentication via either `--token-file` or paired
 `--username` + `--password-file` (exchanges credentials via `POST /api/auth/login` and
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
-`--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides; falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when unset, treating blank values as unset and failing closed on non-UTF-8, unparseable, or out-of-range values outside `--memory-limit-bytes` through `MAX_BUDGET_CAPACITY`), `--poll-interval-ms` (default 500; how often an
+`--memory-limit-bytes` (the worker's `ByteBudget`; finding the tables in a multi-GB `.bak` needs about 100 MB, so the Docker Compose dev stack uses 256 MiB, which `UNBAK_WORKER_MEMORY_LIMIT_BYTES` in `deploy/.env` overrides), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides; falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when unset, treating blank values as unset and failing closed on non-UTF-8, unparseable, or out-of-range values outside `--memory-limit-bytes` through `MAX_BUDGET_CAPACITY`), `--poll-interval-ms` (default 500; how often an
 idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
 milliseconds; must be > 0 and at most half the lease TTL), `--stall-timeout-secs` (optional
 data-plane progress stall timeout in seconds; cancels a lease when no rows/bytes advance within the
@@ -378,7 +378,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | Service | Address | Default user / password (override in a `.env`) |
 |---|---|---|
 | Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations or a Postgres major upgrade, see [deploy/README.md](../deploy/README.md)) | `unbak_dev` / `dev_only_change_me` |
-| ClickHouse | HTTP `127.0.0.1:8125`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
+| ClickHouse | HTTP `127.0.0.1:8125` (override the host port with `UNBAK_CH_HTTP_PORT` in `deploy/.env`), native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
 
 > **Native Test Connection / Test Sink against `127.0.0.1`:** Because both binaries block loopback probes by default, if you run `unbak-server` and `unbak-worker` natively (§5.2–§5.3) and want to test the Compose services above on `127.0.0.1`, start `unbak-server --probe-allow-loopback` and `unbak-worker --allow-loopback-probes` (dev-only; both log a startup warning and still block link-local and cloud metadata addresses). When running the whole stack in containers (`--profile app`), use the Compose service hostnames (`postgres`, `clickhouse`, `minio`) instead.
@@ -687,6 +687,6 @@ rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 | A clippy warning about `std::env::var` (`disallowed_methods`) | Library code must not read environment variables ad hoc. Take the value as configuration from the binary instead; see the coding guidelines. |
 | Decoder or E2E tests say the factory cache is missing | Run `python3 testdata/factory/generate.py` (needs Docker), or set `UNBAK_TESTDATA_CACHE` to where your cache lives. |
 | `smoke_*` tests fail to start a container | Make sure Docker is running and your user can run `docker` without `sudo`. |
-| Port 5432, 8125, 9000, 9001, 9002 or 8080 is already in use | Stop the other service, or change the host port in a compose override file. |
+| Port 5432, 8125, 9000, 9001, 9002 or 8080 is already in use | Stop the other service, or change the host port: for 8125 set `UNBAK_CH_HTTP_PORT` in `deploy/.env`; for the others use a compose override file. |
 | The UI shows mock data while the server is running | Start it with `VITE_USE_MOCKS=false`. |
 | The KEK file is rejected | The mode must not allow group write or any world access: `chmod 0400` it. |

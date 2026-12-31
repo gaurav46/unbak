@@ -2542,59 +2542,80 @@ fn build_paths() -> Value {
     );
     add(
         "/api/worker/work/lease",
-        json!({ "post": op("leaseWork", "worker", "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute)", true, json!([]), Some(req_body("LeaseWorkRequest")), "200", ref_schema("LeasedWork")) }),
+        json!({ "post": op("leaseWork", "worker", "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (worker:execute)", true, json!([]), Some(req_body("LeaseWorkRequest")), "200", ref_schema("LeasedWork")) }),
     );
     add(
         "/api/worker/lease",
-        json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (runs:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
+        json!({ "post": op("leasePartition", "worker", "Lease the next available partition via SKIP LOCKED semantics (worker:execute)", true, json!([]), Some(req_body("LeasePartitionRequest")), "200", ref_schema("LeasePartitionResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/heartbeat",
-        json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (runs:execute)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("heartbeatPartition", "worker", "Extend a partition lease and persist value-free checkpoint (worker:execute)", true, json!([id_param.clone()]), Some(req_body("HeartbeatRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/partitions/{id}/logs",
-        json!({ "post": op("pushPartitionLogs", "worker", "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute)", true, json!([id_param.clone()]), Some(req_body("PushPartitionLogsRequest")), "200", ref_schema("PushPartitionLogsResponse")) }),
+        json!({ "post": op("pushPartitionLogs", "worker", "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (worker:execute)", true, json!([id_param.clone()]), Some(req_body("PushPartitionLogsRequest")), "200", ref_schema("PushPartitionLogsResponse")) }),
     );
     add(
         "/api/worker/partitions/{id}/complete",
-        json!({ "post": op("completePartition", "worker", "Idempotently complete a leased partition with write manifest and lineage (runs:execute)", true, json!([id_param.clone()]), Some(req_body("CompletePartitionRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("completePartition", "worker", "Idempotently complete a leased partition with write manifest and lineage (worker:execute)", true, json!([id_param.clone()]), Some(req_body("CompletePartitionRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/partitions/{id}/fail",
-        json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (runs:execute)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
+        json!({ "post": op("failPartition", "worker", "Report a partition failure for retry or termination (worker:execute)", true, json!([id_param.clone()]), Some(req_body("FailPartitionRequest")), "200", ref_schema("RunPartition")) }),
     );
     add(
         "/api/worker/discovery/lease",
-        json!({ "post": op("leaseDiscoveryJob", "worker", "Lease the next pending or expired discovery job for a worker (runs:execute)", true, json!([]), Some(req_body("LeaseDiscoveryJobRequest")), "200", ref_schema("LeaseDiscoveryJobResponse")) }),
+        json!({ "post": op("leaseDiscoveryJob", "worker", "Lease the next pending or expired discovery job for a worker (worker:execute)", true, json!([]), Some(req_body("LeaseDiscoveryJobRequest")), "200", ref_schema("LeaseDiscoveryJobResponse")) }),
     );
     add(
         "/api/worker/discovery/{job_id}/heartbeat",
-        json!({ "post": op("heartbeatDiscoveryJob", "worker", "Renew an active discovery job lease (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("HeartbeatDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+        json!({ "post": op("heartbeatDiscoveryJob", "worker", "Renew an active discovery job lease (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("HeartbeatDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
     );
+    let mut complete_discovery_op = op(
+        "completeDiscoveryJob",
+        "worker",
+        "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (worker:execute)",
+        true,
+        json!([job_id_param.clone()]),
+        Some(req_body("CompleteDiscoveryJobRequest")),
+        "200",
+        ref_schema("CompleteDiscoveryJobResponse"),
+    );
+    if let Some(responses) = complete_discovery_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (discovery result exceeds 64 MiB limit)"
+            }),
+        );
+    }
     add(
         "/api/worker/discovery/{job_id}/complete",
-        json!({ "post": op("completeDiscoveryJob", "worker", "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteDiscoveryJobRequest")), "200", ref_schema("CompleteDiscoveryJobResponse")) }),
+        json!({ "post": complete_discovery_op }),
     );
     add(
         "/api/worker/discovery/{job_id}/fail",
-        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
+        json!({ "post": op("failDiscoveryJob", "worker", "Mark a leased discovery job failed with a sanitized error diagnostic (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("FailDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
     );
     add(
         "/api/worker/probes/lease",
-        json!({ "post": op("leaseProbeJob", "worker", "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute)", true, json!([]), Some(req_body("LeaseProbeJobRequest")), "200", ref_schema("LeaseProbeJobResponse")) }),
+        json!({ "post": op("leaseProbeJob", "worker", "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (worker:execute)", true, json!([]), Some(req_body("LeaseProbeJobRequest")), "200", ref_schema("LeaseProbeJobResponse")) }),
     );
     add(
         "/api/worker/probes/{job_id}/progress",
-        json!({ "post": op("reportProbeProgress", "worker", "Report intermediate stage progress for a leased probe job (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("ReportProbeProgressRequest")), "200", ref_schema("ProbeJob")) }),
+        json!({ "post": op("reportProbeProgress", "worker", "Report intermediate stage progress for a leased probe job (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("ReportProbeProgressRequest")), "200", ref_schema("ProbeJob")) }),
     );
     add(
         "/api/worker/probes/{job_id}/complete",
-        json!({ "post": op("completeProbeJob", "worker", "Complete a leased probe job with per-stage verification results (runs:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
+        json!({ "post": op("completeProbeJob", "worker", "Complete a leased probe job with per-stage verification results (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
     );
     add(
         "/api/worker/probes/{job_id}/fail",
-        json!({ "post": op("failProbeJob", "worker", "Mark a leased probe job failed with a sanitized error diagnostic (runs:execute)", true, json!([job_id_param]), Some(req_body("FailProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
+        json!({ "post": op("failProbeJob", "worker", "Mark a leased probe job failed with a sanitized error diagnostic (worker:execute)", true, json!([job_id_param]), Some(req_body("FailProbeJobRequest")), "200", ref_schema("ProbeJob")) }),
     );
     add(
         "/api/keys",
@@ -3410,6 +3431,7 @@ fn build_schemas() -> Value {
                 "pipelines:dry_run",
                 "runs:execute",
                 "runs:diagnostic_logs",
+                "worker:execute",
                 "keys:read",
                 "keys:manage",
                 "audit:read",

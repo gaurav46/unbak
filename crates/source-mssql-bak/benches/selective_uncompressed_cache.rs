@@ -196,7 +196,8 @@ fn build_catalog_pages(
     let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-        rc[12..16].copy_from_slice(&colid.to_le_bytes());
+        rc[8..12].copy_from_slice(&colid.to_le_bytes()); // rscolid
+        rc[12..16].copy_from_slice(&colid.to_le_bytes()); // hbcolid
         rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
         rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
         make_sys_record(0, &rc, None)

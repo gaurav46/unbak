@@ -91,7 +91,8 @@ fn build_catalog_pages(tables: &[SyntheticTableDef<'_>], lsn: PageLsn) -> Vec<[u
 
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&t.hobt_id.to_le_bytes());
-        rc[12..16].copy_from_slice(&1i32.to_le_bytes()); // hbcolid = 1
+        rc[8..12].copy_from_slice(&1i32.to_le_bytes()); // rscolid
+        rc[12..16].copy_from_slice(&1i32.to_le_bytes()); // hbcolid
         rc[32..34].copy_from_slice(&1u16.to_le_bytes()); // ordkey = 1 (PK)
         rc[40..42].copy_from_slice(&4i16.to_le_bytes()); // leaf_offset = 4
         rc[44..46].copy_from_slice(&1u16.to_le_bytes()); // leaf_null_bit = 1

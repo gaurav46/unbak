@@ -54,7 +54,8 @@ async fn setup_with_store(
         let password_hash = hash_password_async(secret_string("synthetic-test-pass-123!"))
             .await
             .expect("hash password");
-        store
+        let is_worker = roles.contains(&Role::Operator);
+        let user = store
             .create_user(NewUser {
                 username: username.to_owned(),
                 display_name: display_name.to_owned(),
@@ -63,6 +64,12 @@ async fn setup_with_store(
             })
             .await
             .expect("create user");
+        if is_worker {
+            store
+                .mark_service_account(user.id)
+                .await
+                .expect("mark worker service account");
+        }
     }
 
     let state = configure(AppState::new(store.clone()));
