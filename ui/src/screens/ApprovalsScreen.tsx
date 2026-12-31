@@ -1486,7 +1486,7 @@ type FullPolicyItem =
       kind: 'table-mode-notice';
       key: string;
       tableName: string;
-      mode: 'truncate' | 'preserve_destination' | 'incremental';
+      mode: 'truncate' | 'preserve_destination' | 'incremental' | 'full_refresh_append';
       incrementalSummary?: string | null;
     }
   | {
