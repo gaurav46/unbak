@@ -23,6 +23,7 @@ import {
   Select,
   TextInput,
   Heading,
+  focusFieldById,
 } from '../../components/FormControls';
 import { LazyInlineSection } from '../../components/LazyInlineSection';
 import { ModalDialog } from '../../components/ModalDialog';
@@ -34,15 +35,22 @@ import {
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS } from './shared';
 import {
+  areDeadLetterPolicyDraftsEqual,
   areScheduleInputsEqual,
+  createDeadLetterPolicyDraft,
   DestinationNamingSection,
   EMPTY_PIPELINES,
+  getFirstDeadLetterErrorFieldId,
   MultiScheduleListEditor,
+  PipelineDeadLetterPolicySection,
   PreRunFreshnessFields,
   ReadOnlyTargetModeField,
+  serializeDeadLetterPolicy,
   usePipelineNamingPolicyTables,
   useScheduleRowDrafts,
+  validateDeadLetterPolicyDraft,
   validatePipelineFormSubmission,
+  type DeadLetterPolicyDraft,
 } from './pipelineFormShared';
 
 export function ClonePipelineModal({
@@ -81,6 +89,20 @@ export function ClonePipelineModal({
   );
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     () => source?.pre_run_freshness_limit_secs ?? DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
+  const [initialDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
+    createDeadLetterPolicyDraft(source?.dead_letter_policy),
+  );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(
+    () => initialDeadLetterPolicy,
+  );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
+  );
+  const deadLetterPolicyChanged = !areDeadLetterPolicyDraftsEqual(
+    deadLetterPolicy,
+    initialDeadLetterPolicy,
   );
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -203,6 +225,11 @@ export function ClonePipelineModal({
     ) {
       return;
     }
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId('clone-pipeline', deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
+      return;
+    }
     if (
       policiesQuery.isLoading ||
       policiesQuery.error ||
@@ -230,6 +257,14 @@ export function ClonePipelineModal({
           backfill_new_columns: Boolean(source.backfill_new_columns),
           ...(shouldSendSchedules ? { schedules: currentSerializedSchedules } : {}),
           schedule_enabled: hasAnyEnabledSchedule,
+          ...(deadLetterPolicyChanged || deadLetterPolicy.mode === 'quarantine_continue'
+            ? {
+                dead_letter_policy: serializeDeadLetterPolicy(
+                  deadLetterPolicy,
+                  deadLetterValidation,
+                ),
+              }
+            : {}),
           destination_namespace_mode: effectiveNamingMode ?? undefined,
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -296,6 +331,7 @@ export function ClonePipelineModal({
               Boolean(approvedVersionsQuery.error) ||
               effectiveVersion === null ||
               isScheduleInvalid ||
+              Boolean(deadLetterValidation.error) ||
               !namingValidation.isValid
             }
             pending={clonePipeline.isPending}
@@ -487,6 +523,20 @@ export function ClonePipelineModal({
             limitSecs={preRunFreshnessLimitSecs}
             onEnabledChange={setPreRunFreshnessEnabled}
             onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
+          <PipelineDeadLetterPolicySection
+            idPrefix="clone-pipeline"
+            testId="clone-pipeline-dead-letter-policy"
+            draft={deadLetterPolicy}
+            validation={deadLetterValidation}
+            disabled={clonePipeline.isPending}
+            onChange={(patch) => {
+              setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
+              setError(null);
+            }}
           />
         </div>
 

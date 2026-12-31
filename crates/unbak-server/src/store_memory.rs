@@ -12406,6 +12406,26 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Backdate a stored token's `last_seen_at` timestamp for idle-timeout and throttling tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_token_last_seen_at_for_test(
+        &self,
+        token_hash: &[u8; 32],
+        last_seen_at: Timestamp,
+    ) -> Result<bool> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.tokens_by_hash.get_mut(&TokenHashKey(*token_hash)) {
+            tok.last_seen_at = last_seen_at;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Acquire and hold the global `StoreInner` read lock for concurrency tests.
     ///
     /// # Errors
@@ -19966,12 +19986,23 @@ impl MetadataStore for InMemoryStore {
         }
     }
 
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
+    async fn authenticate_token(
+        &self,
+        token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
+        touch_activity: bool,
+    ) -> Result<AuthenticatedToken> {
         #[cfg(any(test, feature = "test-support"))]
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
-        let (authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
+        let effective_session_throttle_secs = if inactivity_timeout_secs > 0 {
+            let quarter = i64::try_from(inactivity_timeout_secs / 4).unwrap_or(i64::MAX);
+            SESSION_LAST_SEEN_THROTTLE_SECS.min(quarter).max(1)
+        } else {
+            SESSION_LAST_SEEN_THROTTLE_SECS
+        };
+        let (mut authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
             let guard = self.read()?;
             let tok = guard
                 .tokens_by_hash
@@ -19998,9 +20029,26 @@ impl MetadataStore for InMemoryStore {
                     oauth_application_id: Some(app_id),
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (authenticated, None, needs_touch.then_some(app_id), false)
             } else {
+                let is_interactive = tok.personal_token_id.is_none();
+                if is_interactive && inactivity_timeout_secs > 0 {
+                    let expired = i64::try_from(inactivity_timeout_secs)
+                        .ok()
+                        .and_then(|secs| {
+                            tok.last_seen_at
+                                .checked_add(SignedDuration::from_secs(secs))
+                                .ok()
+                        })
+                        .is_none_or(|deadline| deadline <= now);
+                    if expired {
+                        return Err(ServerError::Unauthorized(
+                            "invalid or expired bearer token".to_owned(),
+                        ));
+                    }
+                }
                 let mut profile = guard
                     .users
                     .get(&tok.user_id)
@@ -20016,15 +20064,17 @@ impl MetadataStore for InMemoryStore {
                     });
                     needs_update.then_some(pid)
                 });
-                let should_touch_session = tok.personal_token_id.is_none()
+                let should_touch_session = touch_activity
+                    && is_interactive
                     && (now.as_second() - tok.last_seen_at.as_second()
-                        >= SESSION_LAST_SEEN_THROTTLE_SECS);
+                        >= effective_session_throttle_secs);
                 let authenticated = AuthenticatedToken {
                     profile,
                     personal_token_id: tok.personal_token_id,
                     oauth_application_id: None,
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (
                     authenticated,
@@ -20064,9 +20114,10 @@ impl MetadataStore for InMemoryStore {
             && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
             && tok.personal_token_id.is_none()
             && tok.oauth_application_id.is_none()
-            && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
+            && now.as_second() - tok.last_seen_at.as_second() >= effective_session_throttle_secs
         {
             tok.last_seen_at = now;
+            authenticated.last_activity_at = now;
             #[cfg(any(test, feature = "test-support"))]
             self.token_last_used_write_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -43472,7 +43523,7 @@ mod tests {
             .expect("store token");
 
         let authed = store
-            .authenticate_token(&valid_hash)
+            .authenticate_token(&valid_hash, 0, true)
             .await
             .expect("valid token should authenticate");
         assert_eq!(authed.profile.id, user.id());
@@ -43482,7 +43533,7 @@ mod tests {
         assert_eq!(authed.expires_at, expires);
 
         let err = store
-            .authenticate_token(&near_miss)
+            .authenticate_token(&near_miss, 0, true)
             .await
             .expect_err("near-miss token hash must be rejected");
         assert!(matches!(err, ServerError::Unauthorized(_)));
@@ -43531,12 +43582,12 @@ mod tests {
             .expect("revoke");
         assert_eq!(revoked.revoked_count, 2);
 
-        assert!(store.authenticate_token(&h1).await.is_err());
-        assert!(store.authenticate_token(&h2).await.is_err());
-        assert!(store.authenticate_token(&h_expired).await.is_err());
+        assert!(store.authenticate_token(&h1, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h2, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h_expired, 0, true).await.is_err());
         assert_eq!(
             store
-                .authenticate_token(&h_other)
+                .authenticate_token(&h_other, 0, true)
                 .await
                 .expect("other token unaffected")
                 .profile
@@ -43575,7 +43626,12 @@ mod tests {
             .expect("store expired");
 
         // Even before a pruning write occurs, expired tokens are rejected and not counted.
-        assert!(store.authenticate_token(&expired_hash).await.is_err());
+        assert!(
+            store
+                .authenticate_token(&expired_hash, 0, true)
+                .await
+                .is_err()
+        );
         assert_eq!(
             store.get_user(u1.id()).await.expect("u1").active_sessions,
             0
@@ -43621,7 +43677,7 @@ mod tests {
             .expect("replacement");
 
         let authed = store
-            .authenticate_token(&dup_hash)
+            .authenticate_token(&dup_hash, 0, true)
             .await
             .expect("replacement authenticates as u2");
         assert_eq!(authed.profile.id, u2.id());
@@ -43776,7 +43832,7 @@ mod tests {
 
         // Verify token authentication and listing before pruning (5,000 expired tokens resident).
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth before prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -43801,7 +43857,7 @@ mod tests {
 
         // Verify token authentication and listing after pruning.
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth after prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -63970,7 +64026,7 @@ mod tests {
 
         // Immediately authenticating within the 300s throttle window must not bump last_seen_at.
         let authed = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate within throttle window");
         assert_eq!(authed.profile.id, user_id);
@@ -63995,7 +64051,7 @@ mod tests {
         }
 
         let authed_stale = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate after throttle window");
         assert_eq!(authed_stale.profile.id, user_id);

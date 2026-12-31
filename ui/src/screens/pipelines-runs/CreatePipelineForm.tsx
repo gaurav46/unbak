@@ -53,23 +53,29 @@ import type { AppRoute } from '../../lib/router';
 import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, formatDriftPolicy } from './shared';
 import {
   BackfillNewColumnsField,
+  createDeadLetterPolicyDraft,
   createExecutionLimitsDraft,
   DestinationNamingSection,
   DRIFT_POLICY_OPTIONS,
   EMPTY_PIPELINES,
   evaluateScheduleRows,
+  getFirstDeadLetterErrorFieldId,
   MAX_PIPELINE_SCHEDULES,
   MultiScheduleListEditor,
   pickNextScheduleDefaultCron,
+  PipelineDeadLetterPolicySection,
   PipelineExecutionLimitsSection,
   PostJobScriptsEditor,
   PreRunFreshnessFields,
   ReadOnlyTargetModeField,
+  serializeDeadLetterPolicy,
   serializeScheduleRows,
   sinkConfiguredClickHouseDatabase,
   usePipelineNamingPolicyTables,
+  validateDeadLetterPolicyDraft,
   validateExecutionLimitsDraft,
   validatePipelineFormSubmission,
+  type DeadLetterPolicyDraft,
   type ExecutionLimitsDraft,
   type ScheduleRowDraft,
 } from './pipelineFormShared';
@@ -159,6 +165,13 @@ export function CreatePipelineForm({
   const executionLimitsValidation = useMemo(
     () => validateExecutionLimitsDraft(executionLimits, null),
     [executionLimits],
+  );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
+    createDeadLetterPolicyDraft(null),
+  );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
   );
   const createFormErrorSummaryId = 'create-pipeline-error-summary';
   const [namingModeOverride, setNamingModeOverride] = useState<
@@ -325,6 +338,11 @@ export function CreatePipelineForm({
       focusFieldById(targetId);
       return;
     }
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId('create-pipeline', deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
+      return;
+    }
     if (
       policiesQuery.isLoading ||
       policiesQuery.error ||
@@ -369,6 +387,14 @@ export function CreatePipelineForm({
             : {}),
           ...(executionLimitsValidation.parsedPartitionTimeoutSecs !== null
             ? { partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs }
+            : {}),
+          ...(deadLetterPolicy.mode === 'quarantine_continue'
+            ? {
+                dead_letter_policy: serializeDeadLetterPolicy(
+                  deadLetterPolicy,
+                  deadLetterValidation,
+                ),
+              }
             : {}),
           ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
           destination_namespace_format:
@@ -665,6 +691,19 @@ export function CreatePipelineForm({
           }}
         />
       </div>
+      <div className="sm:col-span-2">
+        <PipelineDeadLetterPolicySection
+          idPrefix="create-pipeline"
+          testId="create-pipeline-dead-letter-policy"
+          draft={deadLetterPolicy}
+          validation={deadLetterValidation}
+          disabled={create.isPending}
+          onChange={(patch) => {
+            setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
+            setError(null);
+          }}
+        />
+      </div>
       <LiveStatusRegion
         tone="warning"
         icon={null}
@@ -845,6 +884,7 @@ export function CreatePipelineForm({
             isScheduleInvalid ||
             !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
+            Boolean(deadLetterValidation.error) ||
             !namingValidation.isValid
           }
           pending={createLock.isPending || create.isPending}
