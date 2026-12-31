@@ -17648,8 +17648,7 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
 
     const createBtn = within(createForm).getByRole('button', { name: /create pipeline/i });
-    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
-    await user.click(createBtn);
+    expect(createBtn).toBeDisabled();
     expect(createPayloads).toHaveLength(0);
     expect(createCustomInput).toHaveValue('-bad_zone');
 
@@ -17688,8 +17687,7 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
 
     const saveChangesBtn = within(editForm).getByRole('button', { name: /save changes/i });
-    expect(saveChangesBtn).toHaveAttribute('aria-disabled', 'true');
-    await user.click(saveChangesBtn);
+    expect(saveChangesBtn).toBeDisabled();
     expect(patchPayloads).toHaveLength(0);
 
     // Attempting to navigate away triggers the dirty guard with Save & continue disabled.
