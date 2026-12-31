@@ -330,7 +330,9 @@ impl McpServer {
                 Some(jsonrpc_error(
                     Value::Null,
                     JSONRPC_INVALID_REQUEST,
-                    format!("MCP JSON-RPC message exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"),
+                    &format!(
+                        "MCP JSON-RPC message exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"
+                    ),
                 ))
             } else if let Ok(line) = std::str::from_utf8(&buf) {
                 let trimmed = line.trim();

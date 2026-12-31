@@ -2805,7 +2805,7 @@ async fn oidc_callback(
             .await;
             return build_oidc_error_redirect(
                 effective_public_url,
-                "server_error",
+                OidcErrorCode::ProviderError,
                 verified.return_to.as_deref(),
                 Some(&clear_cookie),
             );
