@@ -303,6 +303,7 @@ export function ColumnPreviewDrawer({
         >
           <table
             data-testid="column-preview-table"
+            aria-label={`Column preview for ${tableRule.schema_name}.${tableRule.table_name}.${columnRule.column}`}
             className="w-full border-collapse text-left font-mono text-xs"
           >
             <thead>

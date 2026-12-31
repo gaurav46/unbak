@@ -71,6 +71,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
 
     // 4. Revoke the newly created token using token-specific accessible names
     const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+    expect(
+      within(tokensSection).getByRole('table', { name: 'SCIM bearer tokens' }),
+    ).toBeInTheDocument();
     const stagingCell = await within(tokensSection).findByText('Okta Staging');
     const stagingRow = stagingCell.closest('tr') as HTMLTableRowElement;
     await user.click(
@@ -85,6 +88,7 @@ describe('SCIM 2.0 Provisioning UI', () => {
     });
 
     // 5. Update a synced IdP group's mapped unbak role
+    expect(screen.getByRole('table', { name: 'Synced IdP groups' })).toBeInTheDocument();
     const viewersSelect = screen.getByLabelText(/mapped unbak role for unbak-viewers/i);
     await user.selectOptions(viewersSelect, 'viewer');
 
@@ -95,6 +99,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
     // Recent SCIM activity reflects the mapping update
     const activitySection = screen.getByRole('region', { name: /^recent scim activity$/i });
     expect(await within(activitySection).findByText(/mapped to viewer/i)).toBeInTheDocument();
+    expect(
+      within(activitySection).getByRole('table', { name: 'Recent SCIM activity' }),
+    ).toBeInTheDocument();
   });
 
   it('manages disclosure focus, Escape dismissal, and revealed token banner focus restoration', async () => {

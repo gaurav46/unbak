@@ -629,6 +629,7 @@ describe('PolicyEditorScreen', () => {
       diff.id,
     );
     expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
+    expect(within(diff).getByRole('table', { name: 'Policy conflict diff' })).toBeInTheDocument();
 
     // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
     await user.click(within(banner).getByRole('button', { name: /save my edits as v5/i }));

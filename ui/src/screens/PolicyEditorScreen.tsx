@@ -5279,7 +5279,10 @@ function PolicyVersionEditor({
                   No differences between your local draft and v{latest.version}.
                 </p>
               ) : (
-                <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+                <table
+                  aria-label="Policy conflict diff"
+                  className="min-w-full divide-y divide-slate-200 text-left text-xs"
+                >
                   <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wider text-slate-500">
                     <tr>
                       <th scope="col" className="px-3 py-2">

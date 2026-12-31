@@ -876,7 +876,7 @@ export function KeysSecretsScreen({
                 />
               ) : (
                 <ScrollableRegion ref={tableScrollRef} ariaLabel="Keys and secrets table">
-                  <table className="min-w-full text-left text-xs">
+                  <table aria-label="Keys and secrets" className="min-w-full text-left text-xs">
                     <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                       <tr>
                         <th scope="col" className="px-3 py-2.5">

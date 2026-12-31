@@ -436,6 +436,7 @@ function SubsetVolumeTable({
       className="max-h-[420px] rounded-md border border-slate-200 bg-white"
     >
       <table
+        aria-label="Subset volume"
         aria-rowcount={rows.length === 0 ? 2 : rows.length + 1}
         className="w-full border-collapse text-left text-xs"
       >

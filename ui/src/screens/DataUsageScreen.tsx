@@ -340,7 +340,11 @@ function UsageBreakdownTable({
       className="max-h-[480px]"
       data-testid="usage-table-scroll-region"
     >
-      <table aria-rowcount={rowCount + 1} className="w-full border-collapse text-left">
+      <table
+        aria-label="Data usage breakdown"
+        aria-rowcount={rowCount + 1}
+        className="w-full border-collapse text-left"
+      >
         <thead className="sticky top-0 z-10">
           <tr aria-rowindex={1} className="bg-slate-50 border-b border-slate-200">
             <th

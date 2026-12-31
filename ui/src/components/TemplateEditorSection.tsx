@@ -910,6 +910,7 @@ export function TemplateEditorSection({
             className="rounded-lg border border-outline"
           >
             <table
+              aria-label="Live row-aligned template preview"
               aria-busy={isPreviewUpdating ? true : undefined}
               className="w-full border-collapse text-left text-xs"
             >

@@ -577,7 +577,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               axis="x"
               ariaLabel="Workspace OAuth2 applications table"
             >
-              <table className="w-full border-collapse text-left">
+              <table
+                aria-label="Workspace OAuth2 applications"
+                className="w-full border-collapse text-left"
+              >
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
                     <th scope="col" className="py-3 pr-3 pl-5">

@@ -49,6 +49,7 @@ describe('TransformPresetsScreen', () => {
     // Custom preset seeded in mocks has 2 baseline matches + 1 override
     const presetButton = await screen.findByRole('button', { name: /Clinical Patient Token/i });
     expect(presetButton).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: 'Transform presets catalog' })).toBeInTheDocument();
 
     // Filter by source = Custom
     const sourceSelect = screen.getByLabelText(/filter by source/i);

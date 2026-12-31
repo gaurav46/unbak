@@ -687,7 +687,10 @@ export function EnvironmentSettingsPanel({
           {!settingsQuery.isLoading && (
             <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
               <ScrollableRegion axis="x" ariaLabel="Runtime environment settings table">
-                <table className="w-full min-w-[760px] border-collapse text-left">
+                <table
+                  aria-label="Runtime environment settings"
+                  className="w-full min-w-[760px] border-collapse text-left"
+                >
                   <thead>
                     <tr className="border-b border-slate-200 bg-slate-50/70">
                       <th
