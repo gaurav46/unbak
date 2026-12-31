@@ -22,11 +22,11 @@ import {
   FormField,
   Heading,
   OutlinedButton,
-  Select,
   TextInput,
 } from '../../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { ModalDialog } from '../../components/ModalDialog';
+import { PickerQueryState, QueryBackedSelect } from '../../components/PickerQueryState';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../../context/SessionContext';
 import type { RequestWorkspaceSwitch } from '../../lib/dirtyGuard';
@@ -53,6 +53,20 @@ function slugifyWorkspaceName(value: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '')
     .slice(0, 64);
+}
+
+function toggleRoleSelection(current: readonly string[], role: string): string[] {
+  return current.includes(role) ? current.filter((item) => item !== role) : [...current, role];
+}
+
+function dedupeRoles(selected: readonly string[]): string[] {
+  const ordered: string[] = [];
+  for (const role of selected) {
+    if (!ordered.includes(role)) {
+      ordered.push(role);
+    }
+  }
+  return ordered;
 }
 
 export function WorkspacesTab({
@@ -107,12 +121,14 @@ export function WorkspacesTab({
   const editMetaButtonRef = useRef<HTMLButtonElement | null>(null);
   const editingMetaForIdRef = useRef<string | null>(null);
   const memberUserSelectRef = useRef<HTMLSelectElement | null>(null);
+  const memberRolesGroupRef = useRef<HTMLDivElement | null>(null);
   const groupSelectRef = useRef<HTMLSelectElement | null>(null);
+  const groupRolesGroupRef = useRef<HTMLDivElement | null>(null);
 
   const [addMemberUserId, setAddMemberUserId] = useState('');
-  const [addMemberRole, setAddMemberRole] = useState('operator');
+  const [addMemberRoles, setAddMemberRoles] = useState<string[]>(['operator']);
   const [addGroupId, setAddGroupId] = useState('');
-  const [addGroupRole, setAddGroupRole] = useState('viewer');
+  const [addGroupRoles, setAddGroupRoles] = useState<string[]>(['viewer']);
 
   const workspacesQuery = useWorkspaces({ includeArchived });
   const workspaces = useMemo(() => workspacesQuery.data ?? [], [workspacesQuery.data]);
@@ -147,6 +163,24 @@ export function WorkspacesTab({
   const isEditingSelectedMeta = Boolean(selectedWs && editingMetaForId === selectedWs.id);
   const members = selectedDetail?.members ?? [];
   const groupBindings = selectedDetail?.group_bindings ?? [];
+  const selectedExistingMember = addMemberUserId
+    ? (members.find((m) => m.user_id === addMemberUserId) ?? null)
+    : null;
+  const selectedExistingGroup = addGroupId
+    ? (groupBindings.find((g) => g.group_id === addGroupId) ?? null)
+    : null;
+  const memberRoleChoices = useMemo(
+    () => [...roleOptions, ...addMemberRoles.filter((role) => !roleOptions.includes(role))],
+    [roleOptions, addMemberRoles],
+  );
+  const groupRoleChoices = useMemo(
+    () => [...roleOptions, ...addGroupRoles.filter((role) => !roleOptions.includes(role))],
+    [roleOptions, addGroupRoles],
+  );
+  const defaultMemberRole = roleOptions.includes('operator')
+    ? 'operator'
+    : (roleOptions[0] ?? 'operator');
+  const defaultGroupRole = roleOptions.includes('viewer') ? 'viewer' : (roleOptions[0] ?? 'viewer');
 
   const armEditMetaFocusRestore = useDismissFocusRestore({
     isVisible: isEditingSelectedMeta,
@@ -379,17 +413,40 @@ export function WorkspacesTab({
     }
   };
 
+  const handleSelectMemberUser = (nextUserId: string) => {
+    setAddMemberUserId(nextUserId);
+    const existing = members.find((m) => m.user_id === nextUserId);
+    setAddMemberRoles(
+      existing && existing.roles.length > 0 ? [...existing.roles] : [defaultMemberRole],
+    );
+  };
+
+  const handleEditMemberRow = (userId: string, currentRoles: readonly string[]) => {
+    setAddMemberUserId(userId);
+    setAddMemberRoles(currentRoles.length > 0 ? [...currentRoles] : [defaultMemberRole]);
+    const firstCheckbox = memberRolesGroupRef.current?.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]:not(:disabled)',
+    );
+    if (firstCheckbox) {
+      firstCheckbox.focus();
+    } else {
+      memberUserSelectRef.current?.focus();
+    }
+  };
+
   const handleAddOrUpdateMember = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!effectiveSelectedId || !addMemberUserId) return;
+    const rolesToSubmit = dedupeRoles(addMemberRoles);
+    if (!effectiveSelectedId || !addMemberUserId || rolesToSubmit.length === 0) return;
     setFormError(null);
     try {
       await setMemberRoles.mutateAsync({
         workspaceId: effectiveSelectedId,
         userId: addMemberUserId,
-        body: { roles: [addMemberRole] },
+        body: { roles: rolesToSubmit },
       });
       setAddMemberUserId('');
+      setAddMemberRoles([defaultMemberRole]);
       setActionNotice('Updated workspace member binding.');
     } catch (err) {
       setFormError(errorMessage(err, 'Failed to update member binding.'));
@@ -409,17 +466,40 @@ export function WorkspacesTab({
     }
   };
 
+  const handleSelectGroup = (nextGroupId: string) => {
+    setAddGroupId(nextGroupId);
+    const existing = groupBindings.find((g) => g.group_id === nextGroupId);
+    setAddGroupRoles(
+      existing && existing.roles.length > 0 ? [...existing.roles] : [defaultGroupRole],
+    );
+  };
+
+  const handleEditGroupRow = (groupId: string, currentRoles: readonly string[]) => {
+    setAddGroupId(groupId);
+    setAddGroupRoles(currentRoles.length > 0 ? [...currentRoles] : [defaultGroupRole]);
+    const firstCheckbox = groupRolesGroupRef.current?.querySelector<HTMLInputElement>(
+      'input[type="checkbox"]:not(:disabled)',
+    );
+    if (firstCheckbox) {
+      firstCheckbox.focus();
+    } else {
+      groupSelectRef.current?.focus();
+    }
+  };
+
   const handleAddOrUpdateGroup = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!effectiveSelectedId || !addGroupId) return;
+    const rolesToSubmit = dedupeRoles(addGroupRoles);
+    if (!effectiveSelectedId || !addGroupId || rolesToSubmit.length === 0) return;
     setFormError(null);
     try {
       await setGroupRoles.mutateAsync({
         workspaceId: effectiveSelectedId,
         groupId: addGroupId,
-        body: { roles: [addGroupRole] },
+        body: { roles: rolesToSubmit },
       });
       setAddGroupId('');
+      setAddGroupRoles([defaultGroupRole]);
       setActionNotice('Updated workspace group binding.');
     } catch (err) {
       setFormError(errorMessage(err, 'Failed to update group binding.'));
@@ -512,6 +592,10 @@ export function WorkspacesTab({
                   setSelectedWorkspaceId(ws.id);
                   setEditingMetaForId(null);
                   setFormError(null);
+                  setAddMemberUserId('');
+                  setAddMemberRoles([defaultMemberRole]);
+                  setAddGroupId('');
+                  setAddGroupRoles([defaultGroupRole]);
                 }}
                 className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                   isSelected
@@ -675,27 +759,43 @@ export function WorkspacesTab({
 
               {/* Direct Members */}
               <section className="space-y-3" aria-label="Direct workspace members">
-                <div className="flex items-center gap-2">
-                  <Users className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
-                  <h4 className="text-sm font-semibold text-on-surface">Direct Member Bindings</h4>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <Users className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
+                    <h4 className="text-sm font-semibold text-on-surface">
+                      Direct Member Bindings
+                    </h4>
+                  </div>
+                  {!detailQuery.isLoading && !detailQuery.error && selectedDetail !== null && (
+                    <span className="text-xs text-on-surface-variant tabular-nums">
+                      {members.length} {members.length === 1 ? 'member' : 'members'}
+                    </span>
+                  )}
                 </div>
                 <form
                   onSubmit={(e) => void handleAddOrUpdateMember(e)}
-                  className="flex flex-wrap items-end gap-2"
+                  className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3.5"
                 >
-                  <div className="min-w-44 flex-1">
+                  <div>
                     <label
                       className="mb-1 block text-xs font-medium text-on-surface-variant"
                       htmlFor="ws-member-user"
                     >
                       User
                     </label>
-                    <Select
+                    <QueryBackedSelect
                       ref={memberUserSelectRef}
                       id="ws-member-user"
                       value={addMemberUserId}
-                      onChange={(e) => setAddMemberUserId(e.target.value)}
+                      onChange={(e) => handleSelectMemberUser(e.target.value)}
                       className="w-full rounded-lg px-2.5 py-1.5 text-sm"
+                      isLoading={usersQuery.isLoading}
+                      error={usersQuery.error}
+                      isFetching={usersQuery.isFetching}
+                      onRetry={() => void usersQuery.refetch()}
+                      loadingLabel="Loading users…"
+                      errorTitle="Unable to load users."
+                      errorFallback="Could not load user directory."
                     >
                       <option value="">Select user…</option>
                       {(usersQuery.data ?? []).map((u) => (
@@ -703,100 +803,175 @@ export function WorkspacesTab({
                           {u.display_name} ({u.username})
                         </option>
                       ))}
-                    </Select>
+                    </QueryBackedSelect>
                   </div>
-                  <div className="w-40">
-                    <label
-                      className="mb-1 block text-xs font-medium text-on-surface-variant"
-                      htmlFor="ws-member-role"
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <span className="block text-xs font-medium text-on-surface-variant">
+                        Workspace roles
+                      </span>
+                      <PickerQueryState
+                        isLoading={rolesQuery.isLoading}
+                        error={rolesQuery.error}
+                        isFetching={rolesQuery.isFetching}
+                        onRetry={() => void rolesQuery.refetch()}
+                        loadingLabel="Loading roles…"
+                        errorTitle="Unable to load workspace roles."
+                        errorFallback="Could not load role options."
+                      >
+                        <div
+                          ref={memberRolesGroupRef}
+                          role="group"
+                          aria-label="Member workspace roles"
+                          className="flex flex-wrap items-center gap-1.5"
+                        >
+                          {memberRoleChoices.map((role) => {
+                            const checked = addMemberRoles.includes(role);
+                            return (
+                              <label
+                                key={role}
+                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                  checked
+                                    ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                                    : 'border-outline bg-white text-on-surface-variant hover:bg-slate-50'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setAddMemberRoles((prev) => toggleRoleSelection(prev, role))
+                                  }
+                                  className="h-3.5 w-3.5 rounded border-outline text-emerald-700 focus:ring-emerald-700"
+                                />
+                                <span>{formatRoleLabel(role)}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </PickerQueryState>
+                    </div>
+                    <OutlinedButton
+                      type="submit"
+                      disabled={
+                        !addMemberUserId ||
+                        addMemberRoles.length === 0 ||
+                        usersQuery.isLoading ||
+                        Boolean(usersQuery.error) ||
+                        rolesQuery.isLoading ||
+                        Boolean(rolesQuery.error)
+                      }
+                      pending={setMemberRoles.isPending}
                     >
-                      Workspace role
-                    </label>
-                    <Select
-                      id="ws-member-role"
-                      value={addMemberRole}
-                      onChange={(e) => setAddMemberRole(e.target.value)}
-                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
-                    >
-                      {roleOptions.map((role) => (
-                        <option key={role} value={role}>
-                          {formatRoleLabel(role)}
-                        </option>
-                      ))}
-                    </Select>
+                      {selectedExistingMember ? 'Update roles' : 'Assign'}
+                    </OutlinedButton>
                   </div>
-                  <OutlinedButton
-                    type="submit"
-                    disabled={!addMemberUserId}
-                    pending={setMemberRoles.isPending}
-                  >
-                    Assign
-                  </OutlinedButton>
                 </form>
 
-                <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-                  {members.length === 0 ? (
-                    <p className="px-3 py-3 text-xs text-on-surface-variant">
-                      No direct user bindings in this workspace.
-                    </p>
-                  ) : (
-                    members.map((m, index) => (
-                      <div
-                        key={m.user_id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-medium text-on-surface">{m.display_name}</p>
-                          <p className="text-on-surface-variant">{m.username}</p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {m.roles.map((r) => (
-                            <span
-                              key={r}
-                              className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                <LoadingStatus
+                  active={detailQuery.isLoading}
+                  as="p"
+                  className="text-xs text-slate-600"
+                >
+                  Loading direct member bindings…
+                </LoadingStatus>
+
+                {!detailQuery.isLoading && detailQuery.error ? (
+                  <QueryErrorBanner
+                    compact
+                    error={detailQuery.error}
+                    title="Unable to load direct member bindings."
+                    fallback="Could not load workspace member bindings."
+                    onRetry={() => void detailQuery.refetch()}
+                    isRetrying={detailQuery.isFetching}
+                  />
+                ) : !detailQuery.isLoading && !detailQuery.error && selectedDetail !== null ? (
+                  <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
+                    {members.length === 0 ? (
+                      <p className="px-3 py-3 text-xs text-on-surface-variant">
+                        No direct user bindings in this workspace.
+                      </p>
+                    ) : (
+                      members.map((m, index) => (
+                        <div
+                          key={m.user_id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-on-surface">{m.display_name}</p>
+                            <p className="text-on-surface-variant">{m.username}</p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {m.roles.map((r) => (
+                              <span
+                                key={r}
+                                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                              >
+                                {formatRoleLabel(r)}
+                              </span>
+                            ))}
+                            <OutlinedButton
+                              type="button"
+                              size="sm"
+                              aria-label={`Edit roles for ${m.username}`}
+                              onClick={() => handleEditMemberRow(m.user_id, m.roles)}
                             >
-                              {formatRoleLabel(r)}
-                            </span>
-                          ))}
-                          <button
-                            ref={memberRemovalFocus.getItemRef(index)}
-                            type="button"
-                            aria-label={`Remove ${m.username} from workspace`}
-                            onClick={() => void handleRemoveMember(m.user_id, index)}
-                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          >
-                            <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
+                              Edit
+                            </OutlinedButton>
+                            <button
+                              ref={memberRemovalFocus.getItemRef(index)}
+                              type="button"
+                              aria-label={`Remove ${m.username} from workspace`}
+                              onClick={() => void handleRemoveMember(m.user_id, index)}
+                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))
-                  )}
-                </div>
+                      ))
+                    )}
+                  </div>
+                ) : null}
               </section>
 
               {/* Group Bindings */}
               <section className="space-y-3" aria-label="Workspace group bindings">
-                <div className="flex items-center gap-2">
-                  <UsersRound className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
-                  <h4 className="text-sm font-semibold text-on-surface">Group Role Bindings</h4>
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <UsersRound className="h-4 w-4 text-on-surface-variant" aria-hidden="true" />
+                    <h4 className="text-sm font-semibold text-on-surface">Group Role Bindings</h4>
+                  </div>
+                  {!detailQuery.isLoading && !detailQuery.error && selectedDetail !== null && (
+                    <span className="text-xs text-on-surface-variant tabular-nums">
+                      {groupBindings.length} {groupBindings.length === 1 ? 'group' : 'groups'}
+                    </span>
+                  )}
                 </div>
                 <form
                   onSubmit={(e) => void handleAddOrUpdateGroup(e)}
-                  className="flex flex-wrap items-end gap-2"
+                  className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/60 p-3.5"
                 >
-                  <div className="min-w-44 flex-1">
+                  <div>
                     <label
                       className="mb-1 block text-xs font-medium text-on-surface-variant"
                       htmlFor="ws-group-select"
                     >
                       Group
                     </label>
-                    <Select
+                    <QueryBackedSelect
                       ref={groupSelectRef}
                       id="ws-group-select"
                       value={addGroupId}
-                      onChange={(e) => setAddGroupId(e.target.value)}
+                      onChange={(e) => handleSelectGroup(e.target.value)}
                       className="w-full rounded-lg px-2.5 py-1.5 text-sm"
+                      isLoading={groupsQuery.isLoading}
+                      error={groupsQuery.error}
+                      isFetching={groupsQuery.isFetching}
+                      onRetry={() => void groupsQuery.refetch()}
+                      loadingLabel="Loading groups…"
+                      errorTitle="Unable to load groups."
+                      errorFallback="Could not load group directory."
                     >
                       <option value="">Select group…</option>
                       {(groupsQuery.data ?? []).map((g) => (
@@ -804,78 +979,139 @@ export function WorkspacesTab({
                           {g.display_name} ({g.slug})
                         </option>
                       ))}
-                    </Select>
+                    </QueryBackedSelect>
                   </div>
-                  <div className="w-40">
-                    <label
-                      className="mb-1 block text-xs font-medium text-on-surface-variant"
-                      htmlFor="ws-group-role"
+                  <div className="flex flex-wrap items-end justify-between gap-3">
+                    <div className="min-w-0 flex-1 space-y-1.5">
+                      <span className="block text-xs font-medium text-on-surface-variant">
+                        Workspace roles
+                      </span>
+                      <PickerQueryState
+                        isLoading={rolesQuery.isLoading}
+                        error={rolesQuery.error}
+                        isFetching={rolesQuery.isFetching}
+                        onRetry={() => void rolesQuery.refetch()}
+                        loadingLabel="Loading roles…"
+                        errorTitle="Unable to load workspace roles."
+                        errorFallback="Could not load role options."
+                      >
+                        <div
+                          ref={groupRolesGroupRef}
+                          role="group"
+                          aria-label="Group workspace roles"
+                          className="flex flex-wrap items-center gap-1.5"
+                        >
+                          {groupRoleChoices.map((role) => {
+                            const checked = addGroupRoles.includes(role);
+                            return (
+                              <label
+                                key={role}
+                                className={`inline-flex cursor-pointer items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                  checked
+                                    ? 'border-emerald-600 bg-emerald-50 text-emerald-900'
+                                    : 'border-outline bg-white text-on-surface-variant hover:bg-slate-50'
+                                }`}
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() =>
+                                    setAddGroupRoles((prev) => toggleRoleSelection(prev, role))
+                                  }
+                                  className="h-3.5 w-3.5 rounded border-outline text-emerald-700 focus:ring-emerald-700"
+                                />
+                                <span>{formatRoleLabel(role)}</span>
+                              </label>
+                            );
+                          })}
+                        </div>
+                      </PickerQueryState>
+                    </div>
+                    <OutlinedButton
+                      type="submit"
+                      disabled={
+                        !addGroupId ||
+                        addGroupRoles.length === 0 ||
+                        groupsQuery.isLoading ||
+                        Boolean(groupsQuery.error) ||
+                        rolesQuery.isLoading ||
+                        Boolean(rolesQuery.error)
+                      }
+                      pending={setGroupRoles.isPending}
                     >
-                      Workspace role
-                    </label>
-                    <Select
-                      id="ws-group-role"
-                      value={addGroupRole}
-                      onChange={(e) => setAddGroupRole(e.target.value)}
-                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
-                    >
-                      {roleOptions.map((role) => (
-                        <option key={role} value={role}>
-                          {formatRoleLabel(role)}
-                        </option>
-                      ))}
-                    </Select>
+                      {selectedExistingGroup ? 'Update roles' : 'Bind group'}
+                    </OutlinedButton>
                   </div>
-                  <OutlinedButton
-                    type="submit"
-                    disabled={!addGroupId}
-                    pending={setGroupRoles.isPending}
-                  >
-                    Bind group
-                  </OutlinedButton>
                 </form>
 
-                <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-                  {groupBindings.length === 0 ? (
-                    <p className="px-3 py-3 text-xs text-on-surface-variant">
-                      No group role bindings configured for this workspace.
-                    </p>
-                  ) : (
-                    groupBindings.map((g, index) => (
-                      <div
-                        key={g.group_id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
-                      >
-                        <div className="min-w-0">
-                          <p className="font-medium text-on-surface">{g.group_display_name}</p>
-                          <p className="text-on-surface-variant">
-                            {g.group_slug} · {g.member_count}{' '}
-                            {g.member_count === 1 ? 'member' : 'members'}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2">
-                          {g.roles.map((r) => (
-                            <span
-                              key={r}
-                              className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                <LoadingStatus
+                  active={detailQuery.isLoading}
+                  as="p"
+                  className="text-xs text-slate-600"
+                >
+                  Loading group role bindings…
+                </LoadingStatus>
+
+                {!detailQuery.isLoading && detailQuery.error ? (
+                  <QueryErrorBanner
+                    compact
+                    error={detailQuery.error}
+                    title="Unable to load group role bindings."
+                    fallback="Could not load workspace group bindings."
+                    onRetry={() => void detailQuery.refetch()}
+                    isRetrying={detailQuery.isFetching}
+                  />
+                ) : !detailQuery.isLoading && !detailQuery.error && selectedDetail !== null ? (
+                  <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
+                    {groupBindings.length === 0 ? (
+                      <p className="px-3 py-3 text-xs text-on-surface-variant">
+                        No group role bindings configured for this workspace.
+                      </p>
+                    ) : (
+                      groupBindings.map((g, index) => (
+                        <div
+                          key={g.group_id}
+                          className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="font-medium text-on-surface">{g.group_display_name}</p>
+                            <p className="text-on-surface-variant">
+                              {g.group_slug} · {g.member_count}{' '}
+                              {g.member_count === 1 ? 'member' : 'members'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-2">
+                            {g.roles.map((r) => (
+                              <span
+                                key={r}
+                                className="rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
+                              >
+                                {formatRoleLabel(r)}
+                              </span>
+                            ))}
+                            <OutlinedButton
+                              type="button"
+                              size="sm"
+                              aria-label={`Edit roles for group ${g.group_slug}`}
+                              onClick={() => handleEditGroupRow(g.group_id, g.roles)}
                             >
-                              {formatRoleLabel(r)}
-                            </span>
-                          ))}
-                          <button
-                            ref={groupRemovalFocus.getItemRef(index)}
-                            type="button"
-                            aria-label={`Remove group ${g.group_slug} from workspace`}
-                            onClick={() => void handleRemoveGroup(g.group_id, index)}
-                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
-                          >
-                            <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                          </button>
+                              Edit
+                            </OutlinedButton>
+                            <button
+                              ref={groupRemovalFocus.getItemRef(index)}
+                              type="button"
+                              aria-label={`Remove group ${g.group_slug} from workspace`}
+                              onClick={() => void handleRemoveGroup(g.group_id, index)}
+                              className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            >
+                              <Trash className="h-3.5 w-3.5" aria-hidden="true" />
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                    ))
-                  )}
-                </div>
+                      ))
+                    )}
+                  </div>
+                ) : null}
               </section>
             </div>
           ) : (
@@ -901,7 +1137,6 @@ export function WorkspacesTab({
             Create an isolated tenant boundary with its own connections, policies, pipelines, and
             RBAC bindings.
           </p>
-          <FormErrorSummary error={createError} />
           <FormField
             id="new-workspace-name"
             label="Display name"
@@ -918,6 +1153,9 @@ export function WorkspacesTab({
                 onChange={(e) => {
                   const nextName = e.target.value;
                   setNewDisplayName(nextName);
+                  if (createError) {
+                    setCreateError(null);
+                  }
                   if (createFieldErrors.displayName && nextName.trim()) {
                     setCreateFieldErrors((prev) => ({ ...prev, displayName: undefined }));
                   }
@@ -949,6 +1187,9 @@ export function WorkspacesTab({
                   const nextSlug = e.target.value;
                   setSlugTouched(true);
                   setNewSlug(nextSlug);
+                  if (createError) {
+                    setCreateError(null);
+                  }
                   if (createFieldErrors.slug && nextSlug.trim()) {
                     setCreateFieldErrors((prev) => ({ ...prev, slug: undefined }));
                   }
@@ -971,6 +1212,7 @@ export function WorkspacesTab({
               onChange={(e) => setNewDescription(e.target.value)}
             />
           </div>
+          <FormErrorSummary error={createError} />
           <div className="flex justify-end gap-2 pt-2">
             <OutlinedButton type="button" onClick={closeCreateDialog}>
               Cancel
