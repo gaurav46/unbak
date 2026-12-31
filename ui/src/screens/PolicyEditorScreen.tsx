@@ -104,6 +104,7 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
 import { AsyncSection } from '../components/AsyncSection';
+import { DetailPopover } from '../components/DetailPopover';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import type { GeoColumnPairUpdate } from '../components/GeoRuleDrawer';
@@ -1494,35 +1495,38 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         {included &&
           (tableMode === 'truncate' || tableMode === 'preserve_destination') &&
           atRiskCount === 0 && (
-            <span
-              data-testid={`table-zero-row-protected-badge-${key}`}
-              // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-              title="No source rows are emitted"
-              className="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800"
+            <DetailPopover
+              heading="Zero-row protection"
+              content="No source rows are emitted"
+              ariaLabel={`Zero-row protection details for ${key}`}
+              triggerTestId={`table-zero-row-protected-badge-${key}`}
+              triggerClassName="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
             >
               <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span>Protected · 0 rows</span>
-            </span>
+            </DetailPopover>
           )}
         {atRiskCount > 0 && (
-          <span
-            data-testid={`table-at-risk-badge-${key}`}
-            // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-            title={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
-            className="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 tabular-nums"
+          <DetailPopover
+            heading="At-risk sensitive columns"
+            content={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
+            ariaLabel={`At-risk column details for ${key}`}
+            triggerTestId={`table-at-risk-badge-${key}`}
+            triggerClassName="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 hover:bg-rose-100 tabular-nums cursor-pointer"
           >
             {atRiskCount} at risk
-          </span>
+          </DetailPopover>
         )}
         {driftCount > 0 && (
-          <span
-            data-testid={`table-drift-badge-${key}`}
-            // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-            title={`${driftCount} ${driftSuffix}`}
-            className={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold ${
+          <DetailPopover
+            heading={hasBreakingDrift ? 'Breaking schema drift' : 'Schema drift'}
+            content={`${driftCount} ${driftSuffix}`}
+            ariaLabel={`Schema drift details for ${key}`}
+            triggerTestId={`table-drift-badge-${key}`}
+            triggerClassName={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold cursor-pointer ${
               hasBreakingDrift
-                ? 'border-rose-200 bg-rose-100 text-rose-800'
-                : 'border-amber-200 bg-amber-100 text-amber-900'
+                ? 'border-rose-200 bg-rose-100 text-rose-800 hover:bg-rose-200/70'
+                : 'border-amber-200 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
             }`}
           >
             {hasBreakingDrift ? (
@@ -1533,7 +1537,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
             <span>{driftCount}</span>{' '}
             <span aria-hidden="true">{hasBreakingDrift ? 'breaking' : 'drift'}</span>{' '}
             <span className="sr-only">{driftSuffix}</span>
-          </span>
+          </DetailPopover>
         )}
         <Switch
           size="sm"

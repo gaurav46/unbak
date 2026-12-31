@@ -1241,11 +1241,20 @@ describe('KeysSecretsScreen', () => {
     const alertLink = screen.getByRole('link', { name: /alert: sec-ops-pagerduty/i });
     expect(alertLink).toHaveAttribute('href', '/alerts');
 
-    // Verify probe_job is a static badge with tooltip and NOT a link
-    const probeBadge = screen.getByText('Probe: nightly-probe');
-    expect(probeBadge.tagName).toBe('SPAN');
-    expect(probeBadge).toHaveAttribute('title', expect.stringMatching(/no dedicated screen/i));
+    // Verify probe_job opens an accessible DetailPopover and is NOT a navigation link
+    const probeBadge = screen.getByRole('button', { name: 'Probe: nightly-probe' });
+    expect(probeBadge).not.toHaveAttribute('title');
     expect(screen.queryByRole('link', { name: /probe: nightly-probe/i })).not.toBeInTheDocument();
+    probeBadge.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: 'Details for Probe: nightly-probe' }),
+    ).toHaveTextContent(/no dedicated screen/i);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'Details for Probe: nightly-probe' }),
+    ).not.toBeInTheDocument();
+    expect(probeBadge).toHaveFocus();
 
     // Clicking a usage link inside Rotate Key dialog closes the dialog and navigates to /policies?policyId=...
     await user.click(screen.getByRole('button', { name: /rotate key multi-ref-secret/i }));

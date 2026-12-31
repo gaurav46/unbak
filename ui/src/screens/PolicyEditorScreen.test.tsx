@@ -2419,7 +2419,7 @@ describe('PolicyEditorScreen', () => {
       name: /include table dbo\.Patients/i,
     });
     expect(patientsCb).toBeChecked();
-    expect(within(tableList).getByTitle(/unresolved schema change/i)).toBeInTheDocument();
+    expect(within(tableList).getByTestId('table-drift-badge-dbo.Patients')).toBeInTheDocument();
 
     // Non-matching query shows empty message.
     await user.clear(tableSearch);
@@ -4334,7 +4334,7 @@ describe('PolicyEditorScreen', () => {
     expect(subsetEstimatePosts[0]?.snapshot_id).toBe(expectedSnapshotId);
   });
 
-  it('renders distinct severity icons, visible labels, sr-only context, and wrapping layout for sidebar drift badges', () => {
+  it('renders distinct severity icons, visible labels, sr-only context, and wrapping layout for sidebar drift badges', async () => {
     const breakingKey = 'dbo.PatientsWithVeryLongClinicalTableName';
     const nonBreakingKey = 'dbo.Encounters';
     const pluralBreakingKey = 'dbo.LabResults';
@@ -4374,8 +4374,21 @@ describe('PolicyEditorScreen', () => {
 
     // Breaking singular drift row (combined with Truncate and at-risk badges)
     const breakingBadge = screen.getByTestId(`table-drift-badge-${breakingKey}`);
-    expect(breakingBadge).toHaveAttribute('title', '1 unresolved schema change (breaking)');
+    expect(breakingBadge.tagName).toBe('BUTTON');
+    expect(breakingBadge).not.toHaveAttribute('title');
     expect(breakingBadge).toHaveClass('border-rose-200', 'bg-rose-100', 'text-rose-800');
+
+    const user = userEvent.setup();
+    breakingBadge.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: `Schema drift details for ${breakingKey}` }),
+    ).toHaveTextContent('1 unresolved schema change (breaking)');
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: `Schema drift details for ${breakingKey}` }),
+    ).not.toBeInTheDocument();
+    expect(breakingBadge).toHaveFocus();
 
     const breakingIcon = breakingBadge.querySelector('svg');
     expect(breakingIcon).not.toBeNull();
@@ -4391,8 +4404,17 @@ describe('PolicyEditorScreen', () => {
 
     // Non-breaking plural drift row
     const nonBreakingBadge = screen.getByTestId(`table-drift-badge-${nonBreakingKey}`);
-    expect(nonBreakingBadge).toHaveAttribute('title', '2 unresolved schema changes');
+    expect(nonBreakingBadge.tagName).toBe('BUTTON');
+    expect(nonBreakingBadge).not.toHaveAttribute('title');
     expect(nonBreakingBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+
+    nonBreakingBadge.focus();
+    await user.keyboard(' ');
+    expect(
+      screen.getByRole('dialog', { name: `Schema drift details for ${nonBreakingKey}` }),
+    ).toHaveTextContent('2 unresolved schema changes');
+    await user.keyboard('{Escape}');
+    expect(nonBreakingBadge).toHaveFocus();
 
     const nonBreakingIcon = nonBreakingBadge.querySelector('svg');
     expect(nonBreakingIcon).not.toBeNull();
@@ -4410,10 +4432,18 @@ describe('PolicyEditorScreen', () => {
 
     // Breaking plural drift row
     const pluralBreakingBadge = screen.getByTestId(`table-drift-badge-${pluralBreakingKey}`);
-    expect(pluralBreakingBadge).toHaveAttribute('title', '3 unresolved schema changes (breaking)');
+    expect(pluralBreakingBadge.tagName).toBe('BUTTON');
+    expect(pluralBreakingBadge).not.toHaveAttribute('title');
     expect(pluralBreakingBadge.querySelector('.sr-only')).toHaveTextContent(
       /^unresolved schema changes \(breaking\)$/,
     );
+    pluralBreakingBadge.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: `Schema drift details for ${pluralBreakingKey}` }),
+    ).toHaveTextContent('3 unresolved schema changes (breaking)');
+    await user.keyboard('{Escape}');
+    expect(pluralBreakingBadge).toHaveFocus();
 
     // Table selection button allows wrapping when Truncate, at-risk, and drift badges appear together.
     const breakingTableButton = screen.getByRole('button', { name: breakingKey });

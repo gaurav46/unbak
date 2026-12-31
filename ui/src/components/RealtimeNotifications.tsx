@@ -29,6 +29,7 @@ import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { NavigateOptions, ScreenId } from './AppShell';
+import { DetailPopover } from './DetailPopover';
 import { ActionButton } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -391,7 +392,7 @@ export function RealtimeHeaderControls({
   };
 
   return (
-    <div ref={containerRef} className="relative flex items-center gap-1.5">
+    <div className="flex items-center gap-1.5">
       <div className="sr-only">
         <LiveStatusRegion
           message={syncAnnouncement?.message ?? null}
@@ -401,20 +402,22 @@ export function RealtimeHeaderControls({
           className="sr-only"
         />
       </div>
-      <span
-        role="group"
-        aria-label={`Live sync status: ${statusLabel} (${transportDebugLabel(transportKind)})`}
-        title={`Real-time updates: ${statusLabel} (${transportDebugLabel(transportKind)})`}
-        className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap ${
+      <DetailPopover
+        heading="Real-time updates"
+        content={`${statusLabel} (${transportDebugLabel(transportKind)})`}
+        ariaLabel="Real-time updates status details"
+        triggerAriaLabel={`Live sync status: ${statusLabel} (${transportDebugLabel(transportKind)})`}
+        resetKey={`${connectionState}:${transportKind}`}
+        triggerClassName={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
           isLive
-            ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
+            ? 'border-emerald-200 bg-emerald-50 text-emerald-800 hover:bg-emerald-100/70'
             : isSyncing
-              ? 'border-indigo-200 bg-indigo-50 text-indigo-800'
+              ? 'border-indigo-200 bg-indigo-50 text-indigo-800 hover:bg-indigo-100/70'
               : isBlocked
-                ? 'border-rose-200 bg-rose-50 text-rose-700'
+                ? 'border-rose-200 bg-rose-50 text-rose-700 hover:bg-rose-100/70'
                 : isReconnecting || isSyncFailed
-                  ? 'border-amber-200 bg-amber-50 text-amber-800'
-                  : 'border-slate-200 bg-slate-100 text-slate-600'
+                  ? 'border-amber-200 bg-amber-50 text-amber-800 hover:bg-amber-100/70'
+                  : 'border-slate-200 bg-slate-100 text-slate-600 hover:bg-slate-200/70'
         }`}
       >
         {isLive ? (
@@ -443,327 +446,336 @@ export function RealtimeHeaderControls({
                     ? 'Sync…'
                     : 'Off'}
         </span>
-      </span>
+      </DetailPopover>
 
-      <button
-        ref={bellButtonRef}
-        type="button"
-        aria-expanded={open}
-        aria-controls={open ? popoverId : undefined}
-        aria-haspopup="dialog"
-        onClick={() => {
-          if (!open) {
-            updatePopoverAlignment();
-          }
-          setOpen((prev) => !prev);
-        }}
-        className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-outline bg-white text-slate-700 hover:bg-slate-50"
-      >
-        <Bell className="h-4 w-4" aria-hidden="true" />
-        <span className="sr-only">
-          {formattedUnread
-            ? `Live notifications (${formattedUnread} unread)`
-            : 'Live notifications'}
-        </span>
-        {formattedUnread && (
-          <span
-            aria-hidden="true"
-            className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-bold text-white"
-          >
-            {formattedUnread}
-          </span>
-        )}
-      </button>
-
-      {open && (
-        <div
-          id={popoverId}
-          ref={dialogRef}
-          tabIndex={-1}
-          role="dialog"
-          aria-label="Live activity notifications"
-          className={`fixed left-3 right-3 top-16 z-50 sm:absolute sm:top-10 sm:w-[26rem] sm:max-w-[calc(100vw-2rem)] max-h-[70vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xl ${
-            alignLeft ? 'sm:left-0 sm:right-auto' : 'sm:left-auto sm:right-0'
-          }`}
+      <div ref={containerRef} className="relative">
+        <button
+          ref={bellButtonRef}
+          type="button"
+          aria-expanded={open}
+          aria-controls={open ? popoverId : undefined}
+          aria-haspopup="dialog"
+          onClick={() => {
+            if (!open) {
+              updatePopoverAlignment();
+            }
+            setOpen((prev) => !prev);
+          }}
+          className="relative inline-flex h-10 w-10 sm:h-8 sm:w-8 items-center justify-center rounded-full border border-outline bg-white text-slate-700 hover:bg-slate-50"
         >
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
-            <div>
-              <div className="flex items-center gap-2">
-                <div className="text-sm font-semibold text-slate-900">Live Activity</div>
-                {formattedUnread && (
-                  <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
-                    {formattedUnread} unread
-                  </span>
-                )}
+          <Bell className="h-4 w-4" aria-hidden="true" />
+          <span className="sr-only">
+            {formattedUnread
+              ? `Live notifications (${formattedUnread} unread)`
+              : 'Live notifications'}
+          </span>
+          {formattedUnread && (
+            <span
+              aria-hidden="true"
+              className="absolute -right-1 -top-1 flex h-4 min-w-4 items-center justify-center rounded-full bg-indigo-600 px-1 text-[10px] font-bold text-white"
+            >
+              {formattedUnread}
+            </span>
+          )}
+        </button>
+
+        {open && (
+          <div
+            id={popoverId}
+            ref={dialogRef}
+            tabIndex={-1}
+            role="dialog"
+            aria-label="Live activity notifications"
+            className={`fixed left-3 right-3 top-16 z-50 sm:absolute sm:top-10 sm:w-[26rem] sm:max-w-[calc(100vw-2rem)] max-h-[70vh] flex flex-col rounded-2xl border border-slate-200 bg-white shadow-xl ${
+              alignLeft ? 'sm:left-0 sm:right-auto' : 'sm:left-auto sm:right-0'
+            }`}
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-3">
+              <div>
+                <div className="flex items-center gap-2">
+                  <div className="text-sm font-semibold text-slate-900">Live Activity</div>
+                  {formattedUnread && (
+                    <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                      {formattedUnread} unread
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500">Live Sync · {popoverStatusLabel}</div>
               </div>
-              <div className="text-[11px] text-slate-500">Live Sync · {popoverStatusLabel}</div>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  aria-pressed={persistToasts}
+                  onClick={() => setPersistToasts(!persistToasts)}
+                  className={`rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
+                    persistToasts
+                      ? 'border-primary bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                      : 'border-outline bg-white text-slate-600 hover:bg-slate-50'
+                  }`}
+                >
+                  Keep toasts open
+                </button>
+                {feed.length > 0 && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={unreadCount === 0}
+                      onClick={handleMarkAllRead}
+                      title="Mark all read"
+                      aria-label="Mark all notifications read"
+                      className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
+                        unreadCount > 0
+                          ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                          : 'cursor-not-allowed text-slate-500 opacity-50'
+                      }`}
+                    >
+                      <CheckCheck className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      ref={clearButtonRef}
+                      type="button"
+                      onClick={handleClearFeed}
+                      title="Clear activity"
+                      aria-label="Clear live activity"
+                      className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+                    >
+                      <Trash className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                  </>
+                )}
+                <button
+                  ref={closeButtonRef}
+                  type="button"
+                  onClick={closeAndRestoreFocus}
+                  aria-label="Close notifications"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
             </div>
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                aria-pressed={persistToasts}
-                onClick={() => setPersistToasts(!persistToasts)}
-                className={`rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition-colors ${
-                  persistToasts
-                    ? 'border-primary bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
-                    : 'border-outline bg-white text-slate-600 hover:bg-slate-50'
+
+            {(isSyncing || isSyncFailed) && (
+              <div
+                className={`flex gap-3 border-b px-4 text-xs ${
+                  isSyncing
+                    ? 'items-center justify-between border-indigo-100 bg-indigo-50/70 py-2.5'
+                    : 'items-start justify-between border-amber-200/80 bg-amber-50/80 py-3'
                 }`}
               >
-                Keep toasts open
-              </button>
-              {feed.length > 0 && (
-                <>
-                  <button
-                    type="button"
-                    disabled={unreadCount === 0}
-                    onClick={handleMarkAllRead}
-                    title="Mark all read"
-                    aria-label="Mark all notifications read"
-                    className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
-                      unreadCount > 0
-                        ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                        : 'cursor-not-allowed text-slate-500 opacity-50'
-                    }`}
-                  >
-                    <CheckCheck className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                  <button
-                    ref={clearButtonRef}
-                    type="button"
-                    onClick={handleClearFeed}
-                    title="Clear activity"
-                    aria-label="Clear live activity"
-                    className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
-                  >
-                    <Trash className="h-4 w-4" aria-hidden="true" />
-                  </button>
-                </>
-              )}
-              <button
-                ref={closeButtonRef}
-                type="button"
-                onClick={closeAndRestoreFocus}
-                aria-label="Close notifications"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-full text-slate-600 hover:bg-slate-100"
-              >
-                <X className="h-4 w-4" aria-hidden="true" />
-              </button>
-            </div>
-          </div>
-
-          {(isSyncing || isSyncFailed) && (
-            <div
-              className={`flex gap-3 border-b px-4 text-xs ${
-                isSyncing
-                  ? 'items-center justify-between border-indigo-100 bg-indigo-50/70 py-2.5'
-                  : 'items-start justify-between border-amber-200/80 bg-amber-50/80 py-3'
-              }`}
-            >
-              {isSyncing ? (
-                <div className="flex items-center gap-2 min-w-0 font-medium text-indigo-800">
-                  <RefreshCw
-                    className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600"
-                    aria-hidden="true"
-                  />
-                  <span>Refreshing active views and permissions…</span>
-                </div>
-              ) : (
-                <div className="flex items-start gap-2 min-w-0">
-                  <TriangleExclamationPoint
-                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
-                    aria-hidden="true"
-                  />
-                  <div className="min-w-0 space-y-0.5">
-                    <p className="font-semibold text-slate-900">Sync incomplete</p>
-                    <p className="text-slate-600 leading-relaxed">
-                      Live updates are connected, but some views or permissions failed to refresh.
-                      Refresh now without signing out.
-                    </p>
+                {isSyncing ? (
+                  <div className="flex items-center gap-2 min-w-0 font-medium text-indigo-800">
+                    <RefreshCw
+                      className="h-3.5 w-3.5 shrink-0 animate-spin text-indigo-600"
+                      aria-hidden="true"
+                    />
+                    <span>Refreshing active views and permissions…</span>
                   </div>
-                </div>
-              )}
-              <ActionButton
-                size="sm"
-                tone={isSyncing ? 'outlined-primary' : 'primary'}
-                pending={isSyncing}
-                icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
-                onClick={handleRefreshWorkspace}
-                className="shrink-0 whitespace-nowrap"
-              >
-                Refresh now
-              </ActionButton>
-            </div>
-          )}
-
-          <ScrollableRegion
-            axis="y"
-            ariaLabel="Live activity feed"
-            className="divide-y divide-slate-100"
-          >
-            {feed.length === 0 ? (
-              <div className="flex flex-col items-center justify-center px-6 py-8 text-center">
-                <div
-                  className={`mb-3.5 flex h-11 w-11 items-center justify-center rounded-full border ${emptyState.iconWrapperClass}`}
+                ) : (
+                  <div className="flex items-start gap-2 min-w-0">
+                    <TriangleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                      aria-hidden="true"
+                    />
+                    <div className="min-w-0 space-y-0.5">
+                      <p className="font-semibold text-slate-900">Sync incomplete</p>
+                      <p className="text-slate-600 leading-relaxed">
+                        Live updates are connected, but some views or permissions failed to refresh.
+                        Refresh now without signing out.
+                      </p>
+                    </div>
+                  </div>
+                )}
+                <ActionButton
+                  size="sm"
+                  tone={isSyncing ? 'outlined-primary' : 'primary'}
+                  pending={isSyncing}
+                  icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
+                  onClick={handleRefreshWorkspace}
+                  className="shrink-0 whitespace-nowrap"
                 >
-                  <EmptyStateIcon
-                    className={`h-5 w-5 ${isSyncing ? 'animate-spin' : ''}`}
-                    aria-hidden="true"
-                  />
-                </div>
-                <p className="text-sm font-semibold text-slate-900">{emptyState.title}</p>
-                <p className="mt-1.5 max-w-[300px] text-xs leading-relaxed text-slate-500">
-                  {emptyState.description}
-                </p>
-                {isBlocked && (
-                  <p className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" aria-hidden="true" />
-                    <span>REST API reachable</span>
-                  </p>
-                )}
-                {(isBlocked || isDisconnected) && (
-                  <ActionButton
-                    tone="primary"
-                    size="md"
-                    onClick={handleRetryConnection}
-                    className="mt-4"
-                  >
-                    Retry connection
-                  </ActionButton>
-                )}
+                  Refresh now
+                </ActionButton>
               </div>
-            ) : (
-              <>
-                {isBlocked && (
-                  <div className="flex items-start justify-between gap-3 bg-rose-50/70 px-4 py-3 text-xs">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <CircleExclamationPoint
-                        className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+            )}
+
+            <ScrollableRegion
+              axis="y"
+              ariaLabel="Live activity feed"
+              className="divide-y divide-slate-100"
+            >
+              {feed.length === 0 ? (
+                <div className="flex flex-col items-center justify-center px-6 py-8 text-center">
+                  <div
+                    className={`mb-3.5 flex h-11 w-11 items-center justify-center rounded-full border ${emptyState.iconWrapperClass}`}
+                  >
+                    <EmptyStateIcon
+                      className={`h-5 w-5 ${isSyncing ? 'animate-spin' : ''}`}
+                      aria-hidden="true"
+                    />
+                  </div>
+                  <p className="text-sm font-semibold text-slate-900">{emptyState.title}</p>
+                  <p className="mt-1.5 max-w-[300px] text-xs leading-relaxed text-slate-500">
+                    {emptyState.description}
+                  </p>
+                  {isBlocked && (
+                    <p className="mt-3 inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-emerald-500"
                         aria-hidden="true"
                       />
-                      <div className="min-w-0 space-y-1">
-                        <p className="font-semibold text-slate-900">
-                          Live sync blocked by origin policy
-                        </p>
-                        <p className="text-slate-600 leading-relaxed">
-                          REST actions still work, but real-time updates were rejected. Check your
-                          server allowed origins or reverse-proxy Host header.
-                        </p>
-                        <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
-                          <span
-                            className="h-1.5 w-1.5 rounded-full bg-emerald-500"
-                            aria-hidden="true"
-                          />
-                          <span>REST API reachable</span>
-                        </p>
-                      </div>
-                    </div>
+                      <span>REST API reachable</span>
+                    </p>
+                  )}
+                  {(isBlocked || isDisconnected) && (
                     <ActionButton
                       tone="primary"
-                      size="sm"
+                      size="md"
                       onClick={handleRetryConnection}
-                      className="shrink-0"
+                      className="mt-4"
                     >
                       Retry connection
                     </ActionButton>
-                  </div>
-                )}
-                {isDisconnected && (
-                  <div className="bg-slate-50/90 px-4 py-3 text-xs">
-                    <div className="flex items-start gap-2.5">
-                      <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-200/70 text-slate-600">
-                        <WifiOff className="h-4 w-4" aria-hidden="true" />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <p className="font-semibold text-slate-900">{emptyState.title}</p>
-                        <p className="mt-0.5 text-slate-600 leading-relaxed">
-                          {emptyState.description}
-                        </p>
-                        <div className="mt-2.5 flex justify-end">
-                          <ActionButton tone="primary" size="sm" onClick={handleRetryConnection}>
-                            Retry connection
-                          </ActionButton>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                )}
-                {feed.map(({ event, read }) => {
-                  const { Icon, text } = severityStyles(event.severity);
-                  const targetRoute = routeFromRealtimeEvent(event);
-                  const destinationLabel = targetRoute ? routeDestinationLabel(targetRoute) : null;
-                  const unreadIndex = unreadIndexByEventId.get(event.id);
-                  return (
-                    <div
-                      key={event.id}
-                      className={`px-4 py-3 text-xs space-y-1.5 ${read ? 'bg-white' : 'bg-indigo-50/40'}`}
-                    >
-                      <div className="flex items-start gap-2.5">
-                        <span
+                  )}
+                </div>
+              ) : (
+                <>
+                  {isBlocked && (
+                    <div className="flex items-start justify-between gap-3 bg-rose-50/70 px-4 py-3 text-xs">
+                      <div className="flex items-start gap-2 min-w-0">
+                        <CircleExclamationPoint
+                          className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
                           aria-hidden="true"
-                          className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
-                            read ? '' : 'bg-indigo-600'
-                          }`}
                         />
-                        <Icon className={`h-4 w-4 shrink-0 mt-0.5 ${text}`} aria-hidden="true" />
+                        <div className="min-w-0 space-y-1">
+                          <p className="font-semibold text-slate-900">
+                            Live sync blocked by origin policy
+                          </p>
+                          <p className="text-slate-600 leading-relaxed">
+                            REST actions still work, but real-time updates were rejected. Check your
+                            server allowed origins or reverse-proxy Host header.
+                          </p>
+                          <p className="inline-flex items-center gap-1.5 text-[11px] font-medium text-slate-600">
+                            <span
+                              className="h-1.5 w-1.5 rounded-full bg-emerald-500"
+                              aria-hidden="true"
+                            />
+                            <span>REST API reachable</span>
+                          </p>
+                        </div>
+                      </div>
+                      <ActionButton
+                        tone="primary"
+                        size="sm"
+                        onClick={handleRetryConnection}
+                        className="shrink-0"
+                      >
+                        Retry connection
+                      </ActionButton>
+                    </div>
+                  )}
+                  {isDisconnected && (
+                    <div className="bg-slate-50/90 px-4 py-3 text-xs">
+                      <div className="flex items-start gap-2.5">
+                        <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-lg bg-slate-200/70 text-slate-600">
+                          <WifiOff className="h-4 w-4" aria-hidden="true" />
+                        </div>
                         <div className="min-w-0 flex-1">
-                          <div className="flex items-start justify-between gap-2">
-                            <p
-                              className={`wrap-break-word ${
-                                read ? 'font-medium text-slate-800' : 'font-semibold text-slate-900'
-                              }`}
-                            >
-                              {event.summary}
-                            </p>
-                            {!read && unreadIndex !== undefined && (
-                              <button
-                                ref={getUnreadItemRef(unreadIndex)}
-                                type="button"
-                                onClick={() => handleMarkItemRead(event.id, unreadIndex)}
-                                aria-label={`Mark read: ${event.summary}`}
-                                className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-indigo-100/70 hover:text-indigo-800 transition-colors"
-                              >
-                                <Check className="h-3 w-3" aria-hidden="true" />
-                                <span>Mark read</span>
-                              </button>
-                            )}
-                          </div>
-                          <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
-                            <span>{formatTimestamp(event.occurred_at)}</span>
-                            {destinationLabel && (
-                              <button
-                                type="button"
-                                onClick={() => handleJump(event)}
-                                className="inline-flex items-center gap-0.5 font-semibold text-indigo-700 hover:underline"
-                              >
-                                Open {destinationLabel}
-                                <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
-                              </button>
-                            )}
+                          <p className="font-semibold text-slate-900">{emptyState.title}</p>
+                          <p className="mt-0.5 text-slate-600 leading-relaxed">
+                            {emptyState.description}
+                          </p>
+                          <div className="mt-2.5 flex justify-end">
+                            <ActionButton tone="primary" size="sm" onClick={handleRetryConnection}>
+                              Retry connection
+                            </ActionButton>
                           </div>
                         </div>
                       </div>
                     </div>
-                  );
-                })}
-              </>
-            )}
-          </ScrollableRegion>
+                  )}
+                  {feed.map(({ event, read }) => {
+                    const { Icon, text } = severityStyles(event.severity);
+                    const targetRoute = routeFromRealtimeEvent(event);
+                    const destinationLabel = targetRoute
+                      ? routeDestinationLabel(targetRoute)
+                      : null;
+                    const unreadIndex = unreadIndexByEventId.get(event.id);
+                    return (
+                      <div
+                        key={event.id}
+                        className={`px-4 py-3 text-xs space-y-1.5 ${read ? 'bg-white' : 'bg-indigo-50/40'}`}
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <span
+                            aria-hidden="true"
+                            className={`mt-1.5 h-2 w-2 shrink-0 rounded-full ${
+                              read ? '' : 'bg-indigo-600'
+                            }`}
+                          />
+                          <Icon className={`h-4 w-4 shrink-0 mt-0.5 ${text}`} aria-hidden="true" />
+                          <div className="min-w-0 flex-1">
+                            <div className="flex items-start justify-between gap-2">
+                              <p
+                                className={`wrap-break-word ${
+                                  read
+                                    ? 'font-medium text-slate-800'
+                                    : 'font-semibold text-slate-900'
+                                }`}
+                              >
+                                {event.summary}
+                              </p>
+                              {!read && unreadIndex !== undefined && (
+                                <button
+                                  ref={getUnreadItemRef(unreadIndex)}
+                                  type="button"
+                                  onClick={() => handleMarkItemRead(event.id, unreadIndex)}
+                                  aria-label={`Mark read: ${event.summary}`}
+                                  className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-indigo-100/70 hover:text-indigo-800 transition-colors"
+                                >
+                                  <Check className="h-3 w-3" aria-hidden="true" />
+                                  <span>Mark read</span>
+                                </button>
+                              )}
+                            </div>
+                            <div className="mt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500">
+                              <span>{formatTimestamp(event.occurred_at)}</span>
+                              {destinationLabel && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleJump(event)}
+                                  className="inline-flex items-center gap-0.5 font-semibold text-indigo-700 hover:underline"
+                                >
+                                  Open {destinationLabel}
+                                  <ArrowUpRight className="h-3 w-3" aria-hidden="true" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </>
+              )}
+            </ScrollableRegion>
 
-          {canManageAlerts && (
-            <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/80 px-4 py-2.5 rounded-b-2xl">
-              <span className="text-[11px] text-slate-600">Webhooks &amp; Slack dispatch</span>
-              <button
-                type="button"
-                onClick={handleOpenAlerts}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
-              >
-                <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
-                Manage alerts
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+            {canManageAlerts && (
+              <div className="flex items-center justify-between border-t border-slate-200 bg-slate-50/80 px-4 py-2.5 rounded-b-2xl">
+                <span className="text-[11px] text-slate-600">Webhooks &amp; Slack dispatch</span>
+                <button
+                  type="button"
+                  onClick={handleOpenAlerts}
+                  className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1 text-xs font-semibold text-indigo-700 hover:bg-indigo-50"
+                >
+                  <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+                  Manage alerts
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

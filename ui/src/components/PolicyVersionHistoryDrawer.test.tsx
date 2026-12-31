@@ -213,6 +213,21 @@ describe('PolicyVersionHistoryDrawer', () => {
     expect(within(v2Card).getByText('Active approved baseline')).toBeInTheDocument();
     expect(within(v3Card).getByText('Latest saved version')).toBeInTheDocument();
 
+    // Definition hash trigger is a sibling button (never nested inside the version selection button)
+    // and exposes the full hash via keyboard-accessible DetailPopover.
+    const v1HashTrigger = screen.getByTestId('version-history-hash-v1');
+    expect(v1Card.contains(v1HashTrigger)).toBe(false);
+    v1HashTrigger.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: 'Full definition hash for version v1' }),
+    ).toHaveTextContent(/^[0-9a-f]{64}$|hash/i);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'Full definition hash for version v1' }),
+    ).not.toBeInTheDocument();
+    expect(v1HashTrigger).toHaveFocus();
+
     const retiredPill = screen.getByRole('button', { name: /^retired$/i });
     await user.click(retiredPill);
 
