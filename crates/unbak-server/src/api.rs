@@ -7156,12 +7156,11 @@ async fn list_pipelines(
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
 }
 
-async fn get_pipeline(
-    user: AuthUser,
-    State(state): State<AppState>,
-    ApiPath(pipeline_id): ApiPath<Uuid>,
-) -> Result<Json<Pipeline>> {
-    user.require_permission(Permission::CatalogRead)?;
+async fn require_pipeline_in_workspace(
+    state: &AppState,
+    user: &AuthUser,
+    pipeline_id: Uuid,
+) -> Result<Pipeline> {
     let pipeline = state.store.get_pipeline(pipeline_id).await?;
     if pipeline.workspace_id != user.workspace_id {
         return Err(ServerError::NotFound {
@@ -7169,6 +7168,27 @@ async fn get_pipeline(
             id: pipeline_id.to_string(),
         });
     }
+    Ok(pipeline)
+}
+
+async fn require_run_in_workspace(state: &AppState, user: &AuthUser, run_id: Uuid) -> Result<Run> {
+    let run = state.store.get_run(run_id).await?;
+    if run.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        });
+    }
+    Ok(run)
+}
+
+async fn get_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let pipeline = require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(pipeline))
 }
 
@@ -7497,6 +7517,7 @@ async fn dry_run_pipeline(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<DryRunResponse>> {
     user.require_permission(Permission::PipelinesDryRun)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
 }
 
@@ -7513,6 +7534,7 @@ async fn get_pipeline_sync_summary(
     ApiQuery(query): ApiQuery<PipelineSyncSummaryQuery>,
 ) -> Result<Json<PipelineSyncSummaryResponse>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state
             .store
@@ -7564,6 +7586,7 @@ async fn get_pipeline_timeline(
             }
         }
     };
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state
             .store
@@ -7587,6 +7610,7 @@ async fn list_pipeline_watermarks(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<TableWatermarkListResponse>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state.store.list_pipeline_watermarks(pipeline_id).await?,
     ))
@@ -7598,6 +7622,7 @@ async fn get_pipeline_table_watermark(
     ApiPath((pipeline_id, schema_name, table_name)): ApiPath<(Uuid, String, String)>,
 ) -> Result<Json<TableWatermark>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     let Some(wm) = state
         .store
         .get_pipeline_table_watermark(pipeline_id, &schema_name, &table_name)
@@ -7737,13 +7762,7 @@ async fn get_run(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::CatalogRead)?;
-    let run = state.store.get_run(run_id).await?;
-    if run.workspace_id != user.workspace_id {
-        return Err(ServerError::NotFound {
-            resource: "run",
-            id: run_id.to_string(),
-        });
-    }
+    let run = require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(run))
 }
 
@@ -7937,6 +7956,7 @@ async fn get_compliance_report(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<ComplianceReport>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(state.store.get_compliance_report(run_id).await?))
 }
 
@@ -7999,6 +8019,7 @@ async fn get_privacy_report(
         }
     };
 
+    require_run_in_workspace(&state, &user, run_id).await?;
     let report = state.store.get_privacy_report(run_id).await?;
     if format == "csv" {
         let csv = render_privacy_report_csv(&report);
@@ -8025,6 +8046,7 @@ async fn get_run_lineage(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<LineageEdge>>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(state.store.get_lineage(run_id).await?))
 }
 
@@ -8074,6 +8096,7 @@ async fn list_run_logs(
         })?),
         None => None,
     };
+    require_run_in_workspace(&state, &user, run_id).await?;
     let resp = state
         .store
         .list_run_logs(
@@ -8220,6 +8243,7 @@ async fn download_run_logs(
         }
     };
 
+    require_run_in_workspace(&state, &user, run_id).await?;
     let download = state.store.list_run_logs_for_download(run_id, mode).await?;
     if mode == RunLogMode::Diagnostic {
         state

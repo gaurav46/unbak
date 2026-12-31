@@ -8733,6 +8733,12 @@ impl StoreInner {
     ) -> Result<(Run, AuditEvent)> {
         let (pipeline, conn_kind, pv) = {
             let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
+            if ctx.pipeline.workspace_id != actor.workspace_id {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            }
             (
                 ctx.pipeline.clone(),
                 ctx.connection.kind.clone(),
@@ -8829,6 +8835,7 @@ impl StoreInner {
         });
 
         let audit_event = AuditEvent {
+            workspace_id: actor.workspace_id,
             actor_id: Some(actor.id()),
             actor_role: actor.primary_role_label(),
             action: "pipeline.clear".to_owned(),
@@ -29355,7 +29362,11 @@ impl MetadataStore for InMemoryStore {
                 let guard = self.read()?;
                 let mut pairs = HashSet::new();
                 for &pipeline_id in &unique_ids {
-                    let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                    let Some(pipeline) = guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .filter(|p| p.workspace_id == actor.workspace_id)
+                    else {
                         continue;
                     };
                     let has_schedule =
@@ -29404,31 +29415,34 @@ impl MetadataStore for InMemoryStore {
             let mut errors = Vec::new();
 
             for pipeline_id in unique_ids {
-                let (policy_id, has_cron, all_enabled, any_enabled) =
-                    match guard.pipelines.get(&pipeline_id) {
-                        Some(p) => {
-                            let has_schedule = !p.schedules.is_empty() || p.schedule_cron.is_some();
-                            let all_en = if p.schedules.is_empty() {
-                                p.schedule_enabled
-                            } else {
-                                p.schedules.iter().all(|s| s.enabled)
-                            };
-                            let any_en = if p.schedules.is_empty() {
-                                p.schedule_enabled
-                            } else {
-                                p.schedules.iter().any(|s| s.enabled)
-                            };
-                            (p.policy_id, has_schedule, all_en, any_en)
-                        }
-                        None => {
-                            errors.push(BulkPipelineScheduleError {
-                                pipeline_id,
-                                code: "not_found".to_owned(),
-                                message: format!("pipeline `{pipeline_id}` not found"),
-                            });
-                            continue;
-                        }
-                    };
+                let (policy_id, has_cron, all_enabled, any_enabled) = match guard
+                    .pipelines
+                    .get(&pipeline_id)
+                    .filter(|p| p.workspace_id == actor.workspace_id)
+                {
+                    Some(p) => {
+                        let has_schedule = !p.schedules.is_empty() || p.schedule_cron.is_some();
+                        let all_en = if p.schedules.is_empty() {
+                            p.schedule_enabled
+                        } else {
+                            p.schedules.iter().all(|s| s.enabled)
+                        };
+                        let any_en = if p.schedules.is_empty() {
+                            p.schedule_enabled
+                        } else {
+                            p.schedules.iter().any(|s| s.enabled)
+                        };
+                        (p.policy_id, has_schedule, all_en, any_en)
+                    }
+                    None => {
+                        errors.push(BulkPipelineScheduleError {
+                            pipeline_id,
+                            code: "not_found".to_owned(),
+                            message: format!("pipeline `{pipeline_id}` not found"),
+                        });
+                        continue;
+                    }
+                };
 
                 if !has_cron {
                     skipped.push(BulkPipelineScheduleSkipped {
@@ -29516,6 +29530,7 @@ impl MetadataStore for InMemoryStore {
                 let skipped_ids: Vec<Uuid> = skipped.iter().map(|s| s.pipeline_id).collect();
                 let error_ids: Vec<Uuid> = errors.iter().map(|e| e.pipeline_id).collect();
                 Some(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "pipeline.schedule.bulk_update".to_owned(),
@@ -31102,7 +31117,11 @@ impl MetadataStore for InMemoryStore {
         let schema_owned = schema_name.to_owned();
         let table_owned = table_name.to_owned();
         self.audited_write(|guard| {
-            let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+            let Some(pipeline) = guard
+                .pipelines
+                .get(&pipeline_id)
+                .filter(|p| p.workspace_id == actor.workspace_id)
+            else {
                 return Err(ServerError::NotFound {
                     resource: "pipeline",
                     id: pipeline_id.to_string(),
@@ -31118,6 +31137,7 @@ impl MetadataStore for InMemoryStore {
             let reset_at = Timestamp::now();
             let cleared = removed.is_some();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_reset".to_owned(),
@@ -31186,6 +31206,16 @@ impl MetadataStore for InMemoryStore {
         let schema_owned = schema_name.to_owned();
         let table_owned = table_name.to_owned();
         self.audited_write(|guard| {
+            if guard
+                .pipelines
+                .get(&pipeline_id)
+                .is_none_or(|p| p.workspace_id != actor.workspace_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            }
             let target = resolve_incremental_watermark_target(
                 guard,
                 pipeline_id,
@@ -31234,6 +31264,7 @@ impl MetadataStore for InMemoryStore {
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_updated".to_owned(),
@@ -32399,18 +32430,30 @@ impl MetadataStore for InMemoryStore {
         let mut final_run = self
             .audited_write(|guard| {
                 let now = Timestamp::now();
-                let latest_partition_finished_at = if guard.runs.get(&run_id).is_some_and(|run| {
-                    run.status != RunStatus::PostJob && run.commit_started_at.is_none()
-                }) {
-                    guard.latest_partition_finished_at(run_id, now)
-                } else {
-                    None
+                let latest_partition_finished_at = {
+                    let run = guard
+                        .runs
+                        .get(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                    if run.status != RunStatus::PostJob && run.commit_started_at.is_none() {
+                        guard.latest_partition_finished_at(run_id, now)
+                    } else {
+                        None
+                    }
                 };
                 let (pipeline_id, execution, mut final_run, entered_post_job) = {
-                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get_mut(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
                         return Err(ServerError::Conflict(format!(
                             "cannot record post-job result for terminal run `{run_id}` in state {:?}",
@@ -32454,10 +32497,14 @@ impl MetadataStore for InMemoryStore {
             .audited_write(|guard| {
                 let now = Timestamp::now();
                 let was_active = {
-                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get_mut(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if run.status == RunStatus::Committed
                         || run.status == RunStatus::PostJob
                         || run.data_committed
@@ -32522,6 +32569,7 @@ impl MetadataStore for InMemoryStore {
                         id: run_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.abort".to_owned(),
@@ -32534,7 +32582,6 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({"reason": req.reason}),
-                    ..Default::default()
                 };
                 Ok((run, audit_event))
             })
@@ -32891,10 +32938,14 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
-            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
-                resource: "run",
-                id: run_id.to_string(),
-            })?;
+            let run = guard
+                .runs
+                .get(&run_id)
+                .filter(|r| r.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                })?;
             if !matches!(run.status, RunStatus::Running | RunStatus::Failed) {
                 return Err(ServerError::Conflict(format!(
                     "cannot reset partition checkpoint on run `{run_id}` with status `{:?}`",
@@ -32953,6 +33004,7 @@ impl MetadataStore for InMemoryStore {
             updated_run.partitions = guard.run_partitions_for(run_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "run.reset_partition_checkpoint".to_owned(),
@@ -41730,6 +41782,7 @@ fn post_job_execution_audit_event(
     execution: &PostJobScriptExecution,
 ) -> AuditEvent {
     AuditEvent {
+        workspace_id: actor.workspace_id,
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
         action: "run.post_job_script.executed".to_owned(),
