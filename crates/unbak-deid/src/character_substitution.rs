@@ -42,7 +42,9 @@ const DIGIT_ALPHABET: [u8; 10] = *b"0123456789";
 const MAX_CACHED_UNICODE_BLOCKS: usize = 64;
 
 /// Standard Unicode blocks (`start..=end`, each `<= 256` code points) for common scripts.
-/// Code points outside these ranges fall back to their aligned 256-codepoint block.
+/// Entries must remain strictly sorted and non-overlapping. Code points outside these ranges fall
+/// back to their aligned 256-codepoint block, clamped against adjacent explicit blocks so ranges
+/// form a disjoint partition.
 const UNICODE_BLOCKS: &[(u32, u32)] = &[
     (0x0080, 0x00FF), // Latin-1 Supplement
     (0x0100, 0x017F), // Latin Extended-A
@@ -117,13 +119,21 @@ impl UnicodeCharClass {
 
 fn unicode_block_bounds(ch: char) -> (u32, u32) {
     let cp = u32::from(ch);
-    for &(start, end) in UNICODE_BLOCKS {
-        if cp >= start && cp <= end {
-            return (start, end);
-        }
+    let idx = UNICODE_BLOCKS.partition_point(|&(_, end)| end < cp);
+    if let Some(&(start, end)) = UNICODE_BLOCKS.get(idx)
+        && cp >= start
+    {
+        return (start, end);
     }
-    let start = cp & !0xFF;
-    (start, start | 0xFF)
+    let mut lo = cp & !0xFF;
+    let mut hi = lo | 0xFF;
+    if let Some(&(_, prev_end)) = idx.checked_sub(1).and_then(|i| UNICODE_BLOCKS.get(i)) {
+        lo = lo.max(prev_end + 1);
+    }
+    if let Some(&(next_start, _)) = UNICODE_BLOCKS.get(idx) {
+        hi = hi.min(next_start - 1);
+    }
+    (lo, hi)
 }
 
 struct HmacRng {
@@ -170,7 +180,7 @@ impl HmacRng {
         if bound_u32 <= 1 {
             return 0;
         }
-        let threshold = (u32::MAX - bound_u32 + 1) % bound_u32;
+        let threshold = bound_u32.wrapping_neg() % bound_u32;
         loop {
             let v = self.next_u32();
             if v >= threshold {
@@ -549,6 +559,86 @@ mod tests {
 
         // Combining acute accent (U+0301) passes through unchanged.
         assert_eq!(compiled.substitute_char('\u{0301}'), '\u{0301}');
+    }
+
+    #[test]
+    fn unicode_block_bounds_forms_disjoint_partition() {
+        for pair in UNICODE_BLOCKS.windows(2) {
+            assert!(
+                pair[0].0 <= pair[0].1 && pair[0].1 < pair[1].0,
+                "UNICODE_BLOCKS must be strictly sorted and non-overlapping: {pair:?}"
+            );
+        }
+
+        // Verify exact clamped bounds for fallback ranges adjacent to explicit blocks.
+        assert_eq!(unicode_block_bounds('\u{0250}'), (0x0250, 0x02FF));
+        assert_eq!(unicode_block_bounds('\u{0B05}'), (0x0B00, 0x0B7F));
+        assert_eq!(unicode_block_bounds('\u{1000}'), (0x1000, 0x109F));
+        assert_eq!(unicode_block_bounds('\u{3005}'), (0x3000, 0x303F));
+        assert_eq!(unicode_block_bounds('\u{FFF0}'), (0xFFF0, 0xFFFF));
+
+        // Exhaustively verify BMP non-ASCII scalar values form a clean partition.
+        let mut prev_bounds: Option<(u32, u32)> = None;
+        for cp in 0x0080..=0xFFFF_u32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let bounds = unicode_block_bounds(ch);
+            assert!(
+                bounds.0 <= cp && cp <= bounds.1,
+                "cp {cp:#X} outside returned bounds {bounds:?}"
+            );
+            assert!(
+                bounds.1 - bounds.0 < 256,
+                "block size must remain <= 256 for {cp:#X}: {bounds:?}"
+            );
+            if let Some(prev) = prev_bounds
+                && bounds != prev
+            {
+                assert!(
+                    prev.1 < bounds.0,
+                    "overlapping bounds at {cp:#X}: prev={prev:?}, cur={bounds:?}"
+                );
+            }
+            prev_bounds = Some(bounds);
+        }
+    }
+
+    #[test]
+    fn cross_block_bijection_across_fallback_and_explicit_boundaries() {
+        let key = test_key(29);
+        let spans: &[(u32, u32)] = &[
+            (0x0180, 0x02FF), // Latin Extended-B + IPA / Spacing Modifier Letters
+            (0x0B00, 0x0BFF), // Oriya + Tamil
+            (0x1000, 0x10FF), // Myanmar + Georgian
+            (0x3000, 0x30FF), // CJK Symbols + Hiragana + Katakana
+        ];
+
+        for preserve_case in [true, false] {
+            let compiled =
+                CompiledCharacterSubstitution::compile(&EntityType::Patient, &key, preserve_case);
+            for &(span_start, span_end) in spans {
+                let mut outputs = HashSet::new();
+                for cp in span_start..=span_end {
+                    let Some(ch) = char::from_u32(cp) else {
+                        continue;
+                    };
+                    let mapped = compiled.substitute_char(ch);
+                    assert!(
+                        outputs.insert(mapped),
+                        "bijection broken in {span_start:#X}..={span_end:#X} (preserve_case={preserve_case}): {ch:?} ({cp:#X}) collided on {mapped:?}"
+                    );
+                    if UnicodeCharClass::classify(ch, preserve_case).is_some() {
+                        let (lo, hi) = unicode_block_bounds(ch);
+                        let mapped_cp = u32::from(mapped);
+                        assert!(
+                            (lo..=hi).contains(&mapped_cp),
+                            "mapped char {mapped:?} ({mapped_cp:#X}) escaped block {lo:#X}..={hi:#X} for {ch:?} ({cp:#X})"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

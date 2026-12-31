@@ -227,6 +227,7 @@ describe('LeafTransformParamsEditor', () => {
       const preserveCase = screen.getByLabelText('Preserve case');
       expect(preserveCase).toBeChecked();
       expect(screen.getByText(/Safe for primary keys and unique columns/i)).toBeInTheDocument();
+      expect(screen.getByText(/preserves character frequencies/i)).toBeInTheDocument();
 
       await user.click(preserveCase);
       expect(onChange).toHaveBeenLastCalledWith({ preserve_case: false });

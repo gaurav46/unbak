@@ -433,7 +433,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `PATCH /api/transform-presets/{id}`, and `DELETE /api/transform-presets/{id}` (`policies:author`)
   create, update, and delete presets and emit realtime events. Presets and column rules carry typed
   `TransformParams` fields scoped by transform action: `redact` (`mask_char`, `keep_last`),
-  `character_scramble` (`preserve_case`, `consistent`, `consistent_with`), `tokenize`
+  `character_scramble` (`preserve_case`, `consistent`, `consistent_with`),
+  `character_substitution` (`preserve_case`, required `key_name`), `tokenize`
   (`format_preserving`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
   `generalize_over_89`, `consistent_with`), `generalize` (`mode`), `cast` (`target_type`),
   `json_mask` / `xml_mask` / `html_mask` (`path_rules`, `on_parse_error`), `csv_mask` (`delimiter`,
@@ -455,7 +456,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `on_null_reference`), `algebraic` (`expression`,
   `algebraic_on_null`, `on_divide_by_zero`), `cross_table_sum` (`child_table`, `child_column`,
   `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`), and `array_map`
-  (`ColumnAction::ArrayMap` — the 31st action in `ColumnAction::ALL`, applying an inner element
+  (`ColumnAction::ArrayMap` — the 32nd action in `ColumnAction::ALL`, applying an inner element
   transform with `preserve_null_elements` and element-error fallback over 1D `LogicalType::List` columns).
   Workspace transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).

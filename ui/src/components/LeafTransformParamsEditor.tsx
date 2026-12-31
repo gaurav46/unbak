@@ -2162,7 +2162,8 @@ export function LeafTransformParamsEditor({
             <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
             <p className="leading-snug">
               Maps each character consistently within its Unicode block while preserving punctuation
-              and spaces. Safe for primary keys and unique columns.
+              and spaces. Safe for primary keys and unique columns, though monoalphabetic
+              substitution preserves character frequencies (avoid for natural-language text).
             </p>
           </div>
         )}
