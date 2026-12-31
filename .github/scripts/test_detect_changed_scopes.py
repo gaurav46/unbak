@@ -216,9 +216,12 @@ class ClassifyPathsTest(unittest.TestCase):
 
     def test_openapi_spec_edits_enable_openapi_without_rust_or_fallback(self) -> None:
         cases = (
-            (["docs/api/openapi.json"], {"docs", "openapi"}),
+            (["docs/api/openapi.json"], {"docs", "openapi", "python_sdk"}),
             (["ui/src/api/openapi.json"], {"ui", "openapi"}),
-            (["docs/api/openapi.json", "ui/src/api/openapi.json"], {"ui", "docs", "openapi"}),
+            (
+                ["docs/api/openapi.json", "ui/src/api/openapi.json"],
+                {"ui", "docs", "openapi", "python_sdk"},
+            ),
         )
         for paths, expected in cases:
             with self.subTest(paths=paths):
