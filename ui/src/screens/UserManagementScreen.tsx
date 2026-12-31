@@ -210,6 +210,8 @@ export function UserManagementScreen({
                       <ApplicationsTab
                         callerPermissions={currentUser.permissions}
                         permissions={permissions}
+                        permissionsLoading={permissionsQuery.isLoading}
+                        onRegisterDirtyGuard={onRegisterDirtyGuard}
                       />
                     </LazyInlineSection>
                   );
