@@ -4,11 +4,10 @@ import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
 import { server } from '../../mocks/server';
+import { API_BASE } from '../../api/client';
 import type { RunPrivacyReport } from '../../api/types';
 import { RunPrivacyReportPanel } from './RunPrivacyReportPanel';
 import * as exportLib from '../../lib/export';
-
-const API_BASE = '/api';
 
 const samplePrivacyReport: RunPrivacyReport = {
   id: '11111111-1111-4111-8111-111111111111',

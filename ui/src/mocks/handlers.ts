@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
+import { formatRunPrivacyReportCsv } from '../lib/export';
 import { fkColumnKey, resolvePolicyFkInheritance } from '../lib/fkInheritance';
 import {
   defaultNamespaceModeForSink,
@@ -15404,27 +15405,7 @@ export const handlers: HttpHandler[] = [
       const report = state.privacyReports.find((r) => r.run_id === runId);
       if (!report) throw notFound('privacy report', runId);
       if (formatRaw === 'csv') {
-        const header =
-          'table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id\r\n';
-        const rows = report.columns
-          .map((c) =>
-            [
-              c.table,
-              c.column,
-              c.classification,
-              c.privacy_status,
-              c.action,
-              String(c.privacy_rank),
-              c.rationale,
-              report.report_hash,
-              String(report.policy_version),
-              report.run_id,
-            ]
-              .map((cell) => `"${cell.replaceAll('"', '""')}"`)
-              .join(','),
-          )
-          .join('\r\n');
-        return new HttpResponse(`${header}${rows}${rows ? '\r\n' : ''}`, {
+        return new HttpResponse(formatRunPrivacyReportCsv(report), {
           status: 200,
           headers: {
             'Content-Type': 'text/csv; charset=utf-8',

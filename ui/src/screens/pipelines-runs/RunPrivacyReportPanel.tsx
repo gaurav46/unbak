@@ -63,9 +63,9 @@ const RANK_META: Record<
   },
   5: {
     label: 'Rank 5',
-    barClass: 'bg-orange-600',
-    dotClass: 'bg-orange-600',
-    textClass: 'text-orange-800',
+    barClass: 'bg-violet-600',
+    dotClass: 'bg-violet-600',
+    textClass: 'text-violet-800',
     cellLabel: '5/6',
   },
   6: {
