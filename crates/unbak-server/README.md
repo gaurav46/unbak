@@ -384,14 +384,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `entity_type`), and subsetting `virtual_foreign_keys` integrity (unique edge names, selected
   child/parent tables, and equal-length non-empty column lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
-  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
+  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_options`,
   `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array` for
   `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for `csv_mask`, `character_scramble_array`,
   `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
   `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
   `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
-  `random_boolean_array`,
-  `event_timestamps_sequence_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
+  `random_boolean_array`, `random_timestamp_array`, `event_timestamps_sequence_arrays`,
+  `geo_pair_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
   while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
   pipeline execution time) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
@@ -447,9 +447,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `consistent`, `consistent_with`), `custom_categorical` (`values`, `consistent`,
   `consistent_with`), `sequential_integer` (`start`, `step`, `preserve_nulls`), `random_number`
   (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `random_boolean`
-  (`percent_true`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
-  (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`, `consistent_with`),
-  `template` (`template`, `preserve_nulls`, `on_null_reference`), `algebraic` (`expression`,
+  (`percent_true`, `preserve_nulls`, `consistent`, `consistent_with`), `random_timestamp`
+  (`start_timestamp`, `end_timestamp`, `preserve_nulls`, `consistent`, `consistent_with`),
+  `event_timestamps` (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`,
+  `consistent_with`), `geo` (`role`, `geo_group`, `grid_size_km`, `min_cell_count`,
+  `preserve_nulls`, `consistent`, `consistent_with`), `template` (`template`, `preserve_nulls`,
+  `on_null_reference`), `algebraic` (`expression`,
   `algebraic_on_null`, `on_divide_by_zero`), `cross_table_sum` (`child_table`, `child_column`,
   `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`), and `array_map`
   (`ColumnAction::ArrayMap` — the 31st action in `ColumnAction::ALL`, applying an inner element
