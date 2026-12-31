@@ -9,6 +9,7 @@ import type {
   ComplianceReport,
   LineageEdge,
   Pipeline,
+  PipelineHealthStatus,
   Run,
   RunLogEntry,
   RunPartition,
@@ -17556,5 +17557,88 @@ describe('PipelinesRunsScreen', () => {
       'aria-describedby',
       'clone-pipeline-freshness-limit-help',
     );
+  });
+
+  it('renders a visible icon-and-text PipelineHealthBadge without title tooltips for all 5 health statuses', async () => {
+    const basePipeline = createInitialMockState().pipelines[0];
+    if (!basePipeline) {
+      throw new Error('Expected at least one initial mock pipeline');
+    }
+
+    const cases: readonly { status: PipelineHealthStatus; label: string }[] = [
+      { status: 'failing', label: 'Failing' },
+      { status: 'running', label: 'Running' },
+      { status: 'healthy', label: 'Healthy' },
+      { status: 'paused', label: 'Paused' },
+      { status: 'never_run', label: 'Never run' },
+    ];
+
+    const pipelines: Pipeline[] = [
+      ...cases.map(({ status }) => ({
+        ...basePipeline,
+        id: `pipe-health-${status}`,
+        name: `pipeline-${status}`,
+      })),
+      {
+        ...basePipeline,
+        id: 'pipe-health-omitted',
+        name: 'pipeline-omitted',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelines)),
+      http.get(`${API_BASE}/pipelines/health-summary`, () =>
+        HttpResponse.json({
+          counts: {
+            total: 5,
+            failing: 1,
+            running: 1,
+            healthy: 1,
+            paused: 1,
+            never_run: 1,
+          },
+          pipelines: cases.map(({ status }) => ({
+            pipeline_id: `pipe-health-${status}`,
+            health_status: status,
+            recent_runs: [],
+            latest_run_at: null,
+            latest_run_status: null,
+            consecutive_failures: status === 'failing' ? 2 : 0,
+          })),
+        }),
+      ),
+    );
+
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const iconMarkups = new Set<string>();
+    for (const { status, label } of cases) {
+      const pipelineId = `pipe-health-${status}`;
+      const badge = await screen.findByTestId(`pipeline-health-badge-${pipelineId}`);
+      expect(badge).toHaveTextContent(`Health status: ${label}`);
+      expect(badge).not.toHaveAttribute('title');
+      expect(badge).not.toHaveAttribute('role');
+
+      const srPrefix = badge.querySelector('.sr-only');
+      expect(srPrefix).not.toBeNull();
+      expect(srPrefix).toHaveTextContent('Health status:');
+
+      const svg = badge.querySelector('svg');
+      expect(svg).not.toBeNull();
+      expect(svg).toHaveAttribute('aria-hidden', 'true');
+      expect(svg?.getAttribute('class') ?? '').not.toMatch(/animate-(spin|pulse|ping)/);
+      iconMarkups.add(svg?.innerHTML ?? '');
+
+      expect(screen.queryByTestId(`pipeline-health-dot-${pipelineId}`)).not.toBeInTheDocument();
+    }
+
+    expect(iconMarkups.size).toBe(cases.length);
+
+    // When healthItem is absent, no badge is rendered.
+    await screen.findByRole('heading', { name: 'pipeline-omitted' });
+    expect(
+      screen.queryByTestId('pipeline-health-badge-pipe-health-omitted'),
+    ).not.toBeInTheDocument();
   });
 });
