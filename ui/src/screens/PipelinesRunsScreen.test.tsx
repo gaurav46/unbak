@@ -17794,4 +17794,83 @@ describe('PipelinesRunsScreen', () => {
       screen.queryByTestId('pipeline-health-badge-pipe-health-omitted'),
     ).not.toBeInTheDocument();
   });
+
+  it('formats backend rejection_reasons slugs in RunDetail compliance report badges with raw slug tooltips', async () => {
+    const runId = '00000000-0000-4000-8000-000000000971';
+    const completedRun: Run = {
+      id: runId,
+      pipeline_id: '00000000-0000-4000-8000-000000000010',
+      policy_version_id: '00000000-0000-4000-8000-000000000020',
+      status: 'committed',
+      read_mode: 'streaming',
+      partitions_total: 1,
+      partitions_completed: 1,
+      partitions: [],
+      rows_in: 1000,
+      rows_out: 964,
+      rows_rejected: 36,
+      rejection_reasons: {
+        'transform:invalid_date': 31,
+        'other:additional_reasons': 5,
+      },
+      bytes_written: 8192,
+      key_versions: { 'patients-kek': 1 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-dlq-report-1',
+      stage_id: 'stage-dlq-report-1',
+      data_committed: true,
+      post_job_results: [],
+      destination_targets: [],
+    };
+
+    const report: ComplianceReport = {
+      id: '00000000-0000-4000-8000-000000000972',
+      run_id: runId,
+      policy_version_id: completedRun.policy_version_id,
+      snapshot_hash: 'a'.repeat(64),
+      report_hash: 'b'.repeat(64),
+      created_at: '2026-12-06T02:01:00Z',
+      leak_scan_passed: true,
+      fuzzy_pages_measured: 4,
+      rows_in: 1000,
+      rows_out: 964,
+      rows_rejected: 36,
+      rejection_reasons: {
+        'transform:invalid_date': 31,
+        'other:additional_reasons': 5,
+      },
+      dead_letter_artifacts: [
+        {
+          uri: 's3://clinical-dlq-prod/unbak/run-971/part-01.parquet',
+          row_count: 36,
+          byte_size: 4096,
+        },
+      ],
+      approver_ids: ['approver-1'],
+      key_versions: { 'patients-kek': 1 },
+      row_rule_hits: {},
+      column_summary: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([completedRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(completedRun)),
+      http.get(`${API_BASE}/runs/${runId}/compliance-report`, () => HttpResponse.json(report)),
+      http.get(`${API_BASE}/runs/${runId}/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('article', { name: `Run ${runId}` });
+    const complianceSection = await screen.findByRole('region', { name: /compliance report/i });
+
+    const invalidDateLabel = await within(complianceSection).findByText('Transform: Invalid date');
+    expect(invalidDateLabel).toHaveAttribute('title', 'transform:invalid_date');
+    expect(invalidDateLabel.parentElement).toHaveTextContent('Transform: Invalid date: 31');
+
+    const overflowLabel = within(complianceSection).getByText('Other: Additional reasons');
+    expect(overflowLabel).toHaveAttribute('title', 'other:additional_reasons');
+    expect(overflowLabel.parentElement).toHaveTextContent('Other: Additional reasons: 5');
+  });
 });
