@@ -40902,6 +40902,12 @@ fn normalize_external_claim(raw: Option<&str>) -> Result<Option<String>> {
 fn validate_unique_overrides(overrides: &[PermissionOverride]) -> Result<()> {
     let mut seen = BTreeSet::new();
     for ov in overrides {
+        if ov.permission.is_platform_only() {
+            return Err(ServerError::Validation(format!(
+                "platform-scoped permission `{}` cannot be assigned via permission overrides",
+                ov.permission.as_str()
+            )));
+        }
         if !seen.insert(ov.permission) {
             return Err(ServerError::Validation(format!(
                 "duplicate permission override for `{}`",

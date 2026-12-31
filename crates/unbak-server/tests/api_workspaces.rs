@@ -5049,6 +5049,28 @@ async fn worker_execute_permission_blocks_workspace_operators_and_routes_events_
         "oauth app with worker:execute: {body}"
     );
 
+    // User permission override granting worker:execute is rejected
+    let (st, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/users/{}", op_b.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "permission_overrides": [{
+                "permission": "worker:execute",
+                "effect": "grant",
+                "reason": "must be rejected"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "permission override with worker:execute: {body}"
+    );
+
     // Workspace-pinned PAT with explicit worker:execute scope is rejected
     let (st, body) = send_json(
         &app,
