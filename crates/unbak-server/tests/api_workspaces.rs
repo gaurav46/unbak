@@ -22,10 +22,12 @@ use tokio::time::timeout;
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::Message;
 use tower::ServiceExt as _;
-use unbak_server::auth::WORKSPACE_HEADER;
+use unbak_server::auth::{AuthUser, WORKSPACE_HEADER};
+use unbak_server::error::ServerError;
 use unbak_server::models::{
     DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_SLUG, Permission, PermissionEffect, PermissionOverride,
-    Role, Workspace, WorkspaceSummary,
+    Role, RotatePqcKeysRequest, SmtpTlsMode, UpdateWorkspaceSignupSettingsRequest,
+    UpdateWorkspaceSmtpSettingsRequest, Workspace, WorkspaceSummary,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, WsClientFrame, WsServerFrame,
@@ -920,4 +922,480 @@ async fn cross_workspace_mutations_and_token_pinning_fail_closed() {
         StatusCode::FORBIDDEN,
         "expected 403 when pinning token to inaccessible workspace: {resp}"
     );
+}
+
+#[tokio::test]
+async fn workspace_only_admin_cannot_access_global_settings_smtp_or_pqc_rotation() {
+    let fx = setup_fixture().await;
+
+    // Platform admin creates Tenant B and grants Alice (global viewer, is_platform_admin=false)
+    // the workspace-scoped `admin` role in Tenant B.
+    let (status, ws_b) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "tenant-b",
+            "display_name": "Tenant B"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create tenant-b: {ws_b}");
+    let ws_b_id = ws_b["id"].as_str().expect("ws_b id").to_owned();
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", fx.alice_id),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "assign alice tenant-b admin: {body}"
+    );
+
+    // Capture baseline global state before the workspace-only admin attempts mutations.
+    let (status, initial_pqc) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/crypto/pqc-keys",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let initial_kem_id = initial_pqc["credential_kem"]["key_id"]
+        .as_str()
+        .expect("initial kem key_id")
+        .to_owned();
+    let initial_audit_id = initial_pqc["audit_signing"]["key_id"]
+        .as_str()
+        .expect("initial audit key_id")
+        .to_owned();
+
+    let (status, initial_sys) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/system/settings",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "platform admin GET system settings: {initial_sys}"
+    );
+    let initial_probe_private = initial_sys["settings"]
+        .as_array()
+        .expect("settings array")
+        .iter()
+        .find(|entry| entry["key"] == "probe_allow_private_networks")
+        .expect("probe_allow_private_networks entry")["effective_value"]
+        .clone();
+
+    // Workspace-only admin sending X-Unbak-Workspace for Tenant B must receive 403 Forbidden
+    // on every global runtime setting, SMTP setting, PQC rotation, and signup setting endpoint.
+    let forbidden_cases = [
+        (Method::GET, "/api/system/settings", None),
+        (
+            Method::PUT,
+            "/api/system/settings/probe_allow_private_networks",
+            Some(json!({ "value": true })),
+        ),
+        (
+            Method::DELETE,
+            "/api/system/settings/probe_allow_private_networks",
+            None,
+        ),
+        (Method::GET, "/api/notifications/smtp", None),
+        (
+            Method::PUT,
+            "/api/notifications/smtp",
+            Some(json!({
+                "host": "smtp.example.invalid",
+                "port": 587,
+                "tls_mode": "starttls",
+                "from_address": "alerts@example.invalid"
+            })),
+        ),
+        (Method::DELETE, "/api/notifications/smtp", None),
+        (
+            Method::POST,
+            "/api/notifications/smtp/test",
+            Some(json!({
+                "host": "smtp.example.invalid",
+                "port": 587,
+                "tls_mode": "starttls",
+                "from_address": "alerts@example.invalid"
+            })),
+        ),
+        (
+            Method::POST,
+            "/api/crypto/pqc-keys/rotate",
+            Some(json!({
+                "reason": "workspace-admin-authz-check",
+                "rotate_kem": true,
+                "rotate_signing": false
+            })),
+        ),
+        (Method::GET, "/api/settings/signup", None),
+        (
+            Method::PUT,
+            "/api/settings/signup",
+            Some(json!({
+                "enabled": true,
+                "allowed_domains": ["example.invalid"],
+                "default_role": "viewer"
+            })),
+        ),
+    ];
+
+    for (method, path, body) in forbidden_cases {
+        let (status, resp) = send_json(
+            &fx.app,
+            method.clone(),
+            path,
+            Some(&fx.alice_token),
+            Some(&ws_b_id),
+            body,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "workspace-only admin must get 403 on {method} {path}, got {status}: {resp}"
+        );
+    }
+
+    // Confirm platform-wide state was not modified by any rejected request.
+    let (status, after_pqc) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/crypto/pqc-keys",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_pqc["credential_kem"]["key_id"], initial_kem_id);
+    assert_eq!(after_pqc["audit_signing"]["key_id"], initial_audit_id);
+
+    let (status, after_sys) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/system/settings",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let after_probe_private = after_sys["settings"]
+        .as_array()
+        .expect("settings array")
+        .iter()
+        .find(|entry| entry["key"] == "probe_allow_private_networks")
+        .expect("probe_allow_private_networks entry")["effective_value"]
+        .clone();
+    assert_eq!(after_probe_private, initial_probe_private);
+
+    let (status, after_smtp) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/notifications/smtp",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_smtp["configured"], false);
+
+    let (status, after_signup) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/settings/signup",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(after_signup["enabled"], false);
+
+    // Workspace-scoped notification channels remain accessible to the workspace admin.
+    let (status, channels) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/notifications/channels",
+        Some(&fx.alice_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "workspace admin must keep access to /api/notifications/channels: {channels}"
+    );
+
+    // Platform administrator retains full read and write access to all global endpoints.
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        "/api/system/settings/probe_allow_private_networks",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "value": true })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "platform admin PUT system setting: {body}"
+    );
+    assert_eq!(body["effective_value"], true);
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::DELETE,
+        "/api/system/settings/probe_allow_private_networks",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "platform admin DELETE system setting: {body}"
+    );
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        "/api/notifications/smtp",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "host": "smtp.example.invalid",
+            "port": 587,
+            "tls_mode": "starttls",
+            "from_address": "alerts@example.invalid"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "platform admin PUT smtp: {body}");
+    assert_eq!(body["configured"], true);
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::DELETE,
+        "/api/notifications/smtp",
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "platform admin DELETE smtp: {body}");
+    assert_eq!(body["configured"], false);
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/crypto/pqc-keys/rotate",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "reason": "platform-admin-rotation",
+            "rotate_kem": true,
+            "rotate_signing": false
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "platform admin rotate PQC keys: {body}"
+    );
+    assert_ne!(
+        body["credential_kem"]["key_id"].as_str(),
+        Some(initial_kem_id.as_str())
+    );
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        "/api/settings/signup",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "enabled": true,
+            "allowed_domains": ["example.invalid"],
+            "default_role": "viewer"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "platform admin PUT signup: {body}");
+    assert_eq!(body["enabled"], true);
+
+    // Explicit permission deny overrides must still apply to a platform administrator.
+    let denied_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let (status, created_admin) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "username": "admin-restricted",
+            "display_name": "Restricted Platform Admin",
+            "password": denied_admin_pw,
+            "roles": ["admin"],
+            "permission_overrides": [
+                { "permission": "system:settings_manage", "effect": "deny" },
+                { "permission": "notifications:manage", "effect": "deny" },
+                { "permission": "keys:manage", "effect": "deny" }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create restricted admin: {created_admin}"
+    );
+    let denied_admin_token = login(&fx.app, "admin-restricted", &denied_admin_pw).await;
+
+    for (method, path, body) in [
+        (Method::GET, "/api/system/settings", None),
+        (
+            Method::PUT,
+            "/api/system/settings/probe_allow_private_networks",
+            Some(json!({ "value": true })),
+        ),
+        (Method::GET, "/api/notifications/smtp", None),
+        (
+            Method::POST,
+            "/api/crypto/pqc-keys/rotate",
+            Some(json!({
+                "reason": "denied-override-check",
+                "rotate_kem": true,
+                "rotate_signing": false
+            })),
+        ),
+    ] {
+        let (status, resp) = send_json(
+            &fx.app,
+            method.clone(),
+            path,
+            Some(&denied_admin_token),
+            None,
+            body,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "explicit deny override must still block platform admin on {method} {path}: {resp}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
+    let store = InMemoryStore::new();
+    let pw = format!("Pw-{}!", Uuid::new_v4());
+    let viewer = store
+        .create_user(NewUser {
+            username: "ws.only.admin".to_owned(),
+            display_name: "Workspace Only Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create viewer");
+
+    // Simulate a workspace-only admin AuthUser: `is_platform_admin` is false even though
+    // workspace-resolved `profile.permissions` includes the privileged permissions.
+    let mut profile = viewer;
+    profile.is_platform_admin = false;
+    profile.permissions = vec![
+        Permission::SystemSettingsManage,
+        Permission::NotificationsManage,
+        Permission::KeysManage,
+        Permission::UsersManage,
+    ];
+    let mut actor = AuthUser::interactive(profile);
+    actor.is_platform_admin = false;
+
+    let smtp_err = store
+        .update_smtp_settings(
+            &actor,
+            UpdateWorkspaceSmtpSettingsRequest {
+                host: "smtp.example.invalid".to_owned(),
+                port: 587,
+                tls_mode: SmtpTlsMode::StartTls,
+                from_address: "alerts@example.invalid".to_owned(),
+                username: None,
+                secret_id: None,
+            },
+        )
+        .await
+        .expect_err("update_smtp_settings must reject non-platform-admin");
+    assert!(matches!(smtp_err, ServerError::Forbidden(_)));
+
+    let clear_smtp_err = store
+        .clear_smtp_settings(&actor)
+        .await
+        .expect_err("clear_smtp_settings must reject non-platform-admin");
+    assert!(matches!(clear_smtp_err, ServerError::Forbidden(_)));
+
+    let upsert_sys_err = store
+        .upsert_runtime_setting_override(&actor, "probe_allow_private_networks", json!(true))
+        .await
+        .expect_err("upsert_runtime_setting_override must reject non-platform-admin");
+    assert!(matches!(upsert_sys_err, ServerError::Forbidden(_)));
+
+    let delete_sys_err = store
+        .delete_runtime_setting_override(&actor, "probe_allow_private_networks")
+        .await
+        .expect_err("delete_runtime_setting_override must reject non-platform-admin");
+    assert!(matches!(delete_sys_err, ServerError::Forbidden(_)));
+
+    let rotate_pqc_err = store
+        .rotate_pqc_keys(
+            &actor,
+            RotatePqcKeysRequest {
+                rotate_kem: true,
+                rotate_signing: false,
+                reason: "store-defense-in-depth".to_owned(),
+            },
+        )
+        .await
+        .expect_err("rotate_pqc_keys must reject non-platform-admin");
+    assert!(matches!(rotate_pqc_err, ServerError::Forbidden(_)));
+
+    let signup_err = store
+        .update_signup_settings(
+            &actor,
+            UpdateWorkspaceSignupSettingsRequest {
+                enabled: true,
+                allowed_domains: vec!["example.invalid".to_owned()],
+                default_role: "viewer".to_owned(),
+            },
+        )
+        .await
+        .expect_err("update_signup_settings must reject non-platform-admin");
+    assert!(matches!(signup_err, ServerError::Forbidden(_)));
 }
