@@ -28,6 +28,7 @@ struct TestHarness {
     approver_tok: String,
     dual_tok: String,
     operator_tok: String,
+    worker_tok: String,
     admin_tok: String,
 }
 
@@ -101,6 +102,46 @@ async fn create_and_login(
     parsed.access_token
 }
 
+async fn create_and_login_worker(
+    app: &Router,
+    store: &InMemoryStore,
+    username: &str,
+    password: &str,
+) -> String {
+    let pw = secret_string(password);
+    let hash = hash_password_async(pw).await.expect("hash password");
+    let user = store
+        .create_user(NewUser {
+            username: username.to_owned(),
+            display_name: format!("Synthetic {username}"),
+            password_hash: hash,
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create worker user");
+    store
+        .mark_service_account(user.id)
+        .await
+        .expect("mark worker service account");
+
+    let (status, body) = send_json(
+        app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": username, "password": password })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "login failed for {username}: {body}"
+    );
+    let parsed: LoginResponse = serde_json::from_value(body).expect("parse login response");
+    assert_eq!(parsed.token_type, "Bearer");
+    parsed.access_token
+}
+
 async fn setup_harness() -> TestHarness {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
@@ -139,6 +180,7 @@ async fn setup_harness() -> TestHarness {
         vec![Role::Operator],
     )
     .await;
+    let worker_tok = create_and_login_worker(&app, &store, "worker", "pw-worker-7").await;
     let admin_tok = create_and_login(&app, &store, "admin", "pw-admin-6", vec![Role::Admin]).await;
 
     TestHarness {
@@ -149,6 +191,7 @@ async fn setup_harness() -> TestHarness {
         approver_tok,
         dual_tok,
         operator_tok,
+        worker_tok,
         admin_tok,
     }
 }
@@ -996,7 +1039,7 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     let run_id: Uuid = serde_json::from_value(run["id"].clone()).expect("run id");
     assert_eq!(run["partitions"].as_array().expect("parts").len(), 2);
 
-    // Worker lease API: Viewer -> 403; Operator -> leases, heartbeats, completes both partitions!
+    // Worker lease API: Viewer and non-worker Operator -> 403; Worker service account -> leases, heartbeats, completes both partitions!
     let (st, _) = send_json(
         &h.app,
         Method::POST,
@@ -1007,12 +1050,22 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&h.operator_tok),
+        Some(json!({ "worker_id": "w-rogue-op", "run_id": run_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     for idx in 0..2 {
         let (st, lease_resp) = send_json(
             &h.app,
             Method::POST,
             "/api/worker/lease",
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({ "worker_id": format!("worker-{idx}"), "run_id": run_id, "lease_ttl_secs": 30 })),
         )
         .await;
@@ -1028,7 +1081,7 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
             &h.app,
             Method::POST,
             &format!("/api/worker/partitions/{part_row_id}/heartbeat"),
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({ "worker_id": format!("worker-{idx}"), "checkpoint": { "batch": 1 } })),
         )
         .await;
@@ -1038,7 +1091,7 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
             &h.app,
             Method::POST,
             &format!("/api/worker/partitions/{part_row_id}/complete"),
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({
                 "worker_id": format!("worker-{idx}"),
                 "write_manifest": {
@@ -1351,6 +1404,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     let approver_tok =
         create_and_login(&app, &store, "ap_edge", "pw-ap-1", vec![Role::Approver]).await;
     let op_tok = create_and_login(&app, &store, "op_edge", "pw-op-1", vec![Role::Operator]).await;
+    let worker_tok = create_and_login_worker(&app, &store, "worker_edge", "pw-wk-1").await;
     let admin_tok = create_and_login(&app, &store, "ad_edge", "pw-ad-1", vec![Role::Admin]).await;
 
     assert!(
@@ -1943,7 +1997,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         &app,
         Method::POST,
         "/api/worker/lease",
-        Some(&op_tok),
+        Some(&worker_tok),
         Some(json!({ "worker_id": "w-fail", "run_id": run_b_id })),
     )
     .await;
@@ -1966,7 +2020,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         &app,
         Method::POST,
         &format!("/api/worker/partitions/{part_id}/fail"),
-        Some(&op_tok),
+        Some(&worker_tok),
         Some(json!({ "worker_id": "wrong-worker", "error_kind": "transient", "error_detail": "io", "retryable": true })),
     )
     .await;
@@ -1977,7 +2031,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         &app,
         Method::POST,
         &format!("/api/worker/partitions/{part_id}/fail"),
-        Some(&op_tok),
+        Some(&worker_tok),
         Some(json!({ "worker_id": "w-fail", "error_kind": "transient", "error_detail": "net", "retryable": true })),
     )
     .await;
@@ -1992,7 +2046,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
             &app,
             Method::POST,
             "/api/worker/lease",
-            Some(&op_tok),
+            Some(&worker_tok),
             Some(json!({ "worker_id": "w-other", "run_id": run_b_id })),
         )
         .await;
@@ -2027,7 +2081,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         &app,
         Method::POST,
         "/api/worker/lease",
-        Some(&op_tok),
+        Some(&worker_tok),
         Some(json!({ "worker_id": "w-fail-2", "run_id": run_b_id })),
     )
     .await;
@@ -2037,7 +2091,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         &app,
         Method::POST,
         &format!("/api/worker/partitions/{part_id}/fail"),
-        Some(&op_tok),
+        Some(&worker_tok),
         Some(json!({ "worker_id": "w-fail-2", "error_kind": "data", "error_detail": "corrupt", "retryable": false })),
     )
     .await;
@@ -2140,7 +2194,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
             &app,
             Method::POST,
             "/api/worker/lease",
-            Some(&op_tok),
+            Some(&worker_tok),
             Some(json!({ "worker_id": "w-c", "run_id": run_c_id })),
         )
         .await;
@@ -2154,7 +2208,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
             &app,
             Method::POST,
             &format!("/api/worker/partitions/{pid}/complete"),
-            Some(&op_tok),
+            Some(&worker_tok),
             Some(json!({
                 "worker_id": "w-c",
                 "write_manifest": {
@@ -2874,7 +2928,7 @@ async fn get_run_lineage_deduplicates_multi_partition_edges_with_stable_schema()
             &h.app,
             Method::POST,
             "/api/worker/lease",
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({
                 "worker_id": format!("worker-{idx}"),
                 "run_id": run_id,
@@ -2894,7 +2948,7 @@ async fn get_run_lineage_deduplicates_multi_partition_edges_with_stable_schema()
             &h.app,
             Method::POST,
             &format!("/api/worker/partitions/{part_id}/complete"),
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({
                 "worker_id": format!("worker-{idx}"),
                 "write_manifest": {
@@ -3297,7 +3351,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "worker-1", "run_id": run_2_id })),
     )
     .await;
@@ -3308,7 +3362,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         &h.app,
         Method::POST,
         &format!("/api/worker/partitions/{part_row_id}/fail"),
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({
             "worker_id": "worker-1",
             "retryable": false,
@@ -3553,7 +3607,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "worker-2", "run_id": rerun_id })),
     )
     .await;
@@ -3570,7 +3624,7 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
         &h.app,
         Method::POST,
         &format!("/api/worker/partitions/{rerun_part_id}/fail"),
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({
             "worker_id": "worker-2",
             "retryable": false,
@@ -4729,7 +4783,7 @@ async fn pipeline_active_run_guards_and_delete_preserves_history() {
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "worker-guard", "run_id": run_id })),
     )
     .await;
@@ -4759,7 +4813,7 @@ async fn pipeline_active_run_guards_and_delete_preserves_history() {
         &h.app,
         Method::POST,
         &format!("/api/worker/partitions/{part_row_id}/complete"),
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({
             "worker_id": "worker-guard",
             "write_manifest": {
@@ -6103,7 +6157,7 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
             &h.app,
             Method::POST,
             "/api/worker/lease",
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({ "worker_id": "worker-summary-1", "lease_secs": 60 })),
         )
         .await;
@@ -6120,7 +6174,7 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
             &h.app,
             Method::POST,
             &format!("/api/worker/partitions/{part_row_id}/complete"),
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({
                 "worker_id": "worker-summary-1",
                 "write_manifest": {
@@ -6168,7 +6222,7 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
             &h.app,
             Method::POST,
             "/api/worker/lease",
-            Some(&h.operator_tok),
+            Some(&h.worker_tok),
             Some(json!({ "worker_id": "worker-summary-1", "lease_secs": 60 })),
         )
         .await;
@@ -6181,7 +6235,7 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
                 &h.app,
                 Method::POST,
                 &format!("/api/worker/partitions/{part_row_id}/complete"),
-                Some(&h.operator_tok),
+                Some(&h.worker_tok),
                 Some(json!({
                     "worker_id": "worker-summary-1",
                     "write_manifest": {
@@ -6201,7 +6255,7 @@ async fn pipeline_sync_summary_enforces_rbac_computes_trends_and_deduplicates_ta
                 &h.app,
                 Method::POST,
                 &format!("/api/worker/partitions/{part_row_id}/fail"),
-                Some(&h.operator_tok),
+                Some(&h.worker_tok),
                 Some(json!({
                     "worker_id": "worker-summary-1",
                     "error_kind": "data",
@@ -6491,7 +6545,7 @@ async fn pipeline_clear_endpoint_rbac_validation_audit_and_post_job_guard() {
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "worker-clear-1", "run_id": single_run_id })),
     )
     .await;
@@ -6504,7 +6558,7 @@ async fn pipeline_clear_endpoint_rbac_validation_audit_and_post_job_guard() {
         &h.app,
         Method::POST,
         &format!("/api/worker/partitions/{part_row_id}/complete"),
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({
             "worker_id": "worker-clear-1",
             "write_manifest": {
@@ -6734,7 +6788,7 @@ async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_au
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "timeline-worker-1", "lease_secs": 120 })),
     )
     .await;
@@ -6778,7 +6832,7 @@ async fn pipeline_timeline_enforces_rbac_merges_sources_filters_and_preserves_au
         &h.app,
         Method::POST,
         "/api/worker/lease",
-        Some(&h.operator_tok),
+        Some(&h.worker_tok),
         Some(json!({ "worker_id": "timeline-worker-1", "lease_secs": 120 })),
     )
     .await;
