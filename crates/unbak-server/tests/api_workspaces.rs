@@ -921,3 +921,231 @@ async fn cross_workspace_mutations_and_token_pinning_fail_closed() {
         "expected 403 when pinning token to inaccessible workspace: {resp}"
     );
 }
+
+struct PlatformReadFixture {
+    workspace_b_id: String,
+    ws_b_admin_token: String,
+    group_id: String,
+}
+
+async fn create_platform_read_markers(fx: &Fixture) -> String {
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/applications",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "name": "platform-ci-marker-app", "scopes": ["catalog:read"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create oauth app: {body}");
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/scim/tokens",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "name": "platform-idp-marker-token" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create scim token: {body}");
+
+    let (status, group) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/groups",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "platform-marker-group",
+            "display_name": "Platform Marker Group",
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create group: {group}");
+    group["id"].as_str().expect("group_id").to_owned()
+}
+
+async fn setup_platform_read_fixture(fx: &Fixture) -> PlatformReadFixture {
+    let victim_pw = format!("Pw-{}!", Uuid::new_v4());
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "username": "tenant-a-victim",
+            "display_name": "Tenant A Victim",
+            "password": victim_pw,
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create victim: {body}");
+
+    let (status, ws_b) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "slug": "workspace-b", "display_name": "Workspace B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create workspace-b: {ws_b}");
+    let workspace_b_id = ws_b["id"].as_str().expect("workspace_b_id").to_owned();
+
+    let ws_b_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let (status, ws_b_admin) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "username": "ws-b-admin",
+            "display_name": "Workspace B Admin",
+            "password": ws_b_admin_pw,
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create ws-b-admin: {ws_b_admin}"
+    );
+    let ws_b_admin_id = ws_b_admin["id"].as_str().expect("ws_b_admin_id");
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/workspaces/{workspace_b_id}/members/{ws_b_admin_id}"),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "assign ws-b-admin role: {body}");
+
+    let group_id = create_platform_read_markers(fx).await;
+    let ws_b_admin_token = login(&fx.app, "ws-b-admin", &ws_b_admin_pw).await;
+    PlatformReadFixture {
+        workspace_b_id,
+        ws_b_admin_token,
+        group_id,
+    }
+}
+
+#[tokio::test]
+async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
+    let fx = setup_fixture().await;
+    let pfx = setup_platform_read_fixture(&fx).await;
+
+    let group_path = format!("/api/groups/{}", pfx.group_id);
+    let endpoints = [
+        "/api/users",
+        "/api/auth/applications",
+        "/api/scim/tokens",
+        "/api/scim/groups",
+        "/api/scim/activity",
+        "/api/roles",
+        "/api/groups",
+        group_path.as_str(),
+        "/api/settings/signup",
+        "/api/notifications/smtp",
+    ];
+
+    // Workspace-scoped admin in Workspace B must receive 403 on all ten endpoints.
+    for path in endpoints {
+        let (status, body) = send_json(
+            &fx.app,
+            Method::GET,
+            path,
+            Some(&pfx.ws_b_admin_token),
+            Some(&pfx.workspace_b_id),
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "expected 403 on {path}: {body}"
+        );
+        let serialized = body.to_string();
+        assert!(
+            serialized.contains("endpoint requires platform administrator role"),
+            "expected platform-admin error on {path}, got: {body}"
+        );
+        for marker in [
+            "tenant-a-victim",
+            "platform-ci-marker-app",
+            "platform-idp-marker-token",
+            "platform-marker-group",
+        ] {
+            assert!(
+                !serialized.contains(marker),
+                "403 on {path} leaked {marker}: {body}"
+            );
+        }
+    }
+
+    // Platform administrator continues to read all ten endpoints with 200 OK.
+    for path in endpoints {
+        let (status, body) = send_json(
+            &fx.app,
+            Method::GET,
+            path,
+            Some(&fx.admin_token),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "expected 200 for platform admin on {path}: {body}"
+        );
+        let serialized = body.to_string();
+        if path == "/api/users" {
+            assert!(serialized.contains("tenant-a-victim"));
+        } else if path == "/api/auth/applications" {
+            assert!(serialized.contains("platform-ci-marker-app"));
+        } else if path == "/api/scim/tokens" {
+            assert!(serialized.contains("platform-idp-marker-token"));
+        } else if path == "/api/groups" || path == group_path.as_str() {
+            assert!(serialized.contains("platform-marker-group"));
+        }
+    }
+
+    // Interactive session guard remains enforced on GET /api/auth/applications for platform admins.
+    let (status, pat_resp) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "name": "platform-admin-pat", "expires_in_days": 7 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create admin PAT: {pat_resp}");
+    let pat = pat_resp["access_token"].as_str().expect("access_token");
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/applications",
+        Some(pat),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "PAT must be blocked on GET /api/auth/applications: {body}"
+    );
+}

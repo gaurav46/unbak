@@ -3092,6 +3092,7 @@ async fn list_oauth_applications(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<OAuthApplicationSummary>>> {
     user.require_interactive_session()?;
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_oauth_applications().await?))
 }
@@ -3518,6 +3519,7 @@ async fn list_users(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UserProfile>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_users().await?))
 }
@@ -4197,6 +4199,7 @@ async fn list_scim_tokens(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ScimTokenSummary>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_scim_tokens().await?))
 }
@@ -4227,6 +4230,7 @@ async fn list_scim_groups(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ScimGroupSummary>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_scim_group_summaries().await?))
 }
@@ -4266,6 +4270,7 @@ async fn list_scim_activity(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<ScimActivityQuery>,
 ) -> Result<Json<Vec<ScimActivityEntry>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let limit = query.limit.unwrap_or(50);
     Ok(Json(state.store.list_scim_activity(limit).await?))
@@ -4275,6 +4280,7 @@ async fn list_roles(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<RoleRecord>>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.list_roles().await?))
 }
@@ -4369,6 +4375,7 @@ async fn list_groups(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UserGroupRecord>>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.list_groups().await?))
 }
@@ -4378,6 +4385,7 @@ async fn get_group(
     State(state): State<AppState>,
     ApiPath(group_id): ApiPath<Uuid>,
 ) -> Result<Json<UserGroupRecord>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.get_group(group_id).await?))
 }
@@ -9666,6 +9674,7 @@ async fn get_workspace_signup_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let mut settings = state.store.get_signup_settings().await?;
     settings.overridden_by_sso = state
@@ -9693,6 +9702,7 @@ async fn get_workspace_smtp_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     Ok(Json(state.store.get_smtp_settings().await?))
 }
