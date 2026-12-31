@@ -24,6 +24,7 @@ import {
 import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { PermissionNotice } from '../../components/PermissionNotice';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
@@ -83,6 +84,18 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
   const [tokenFeedback, setTokenFeedback] = useState<SectionFeedback | null>(null);
   const [mappingFeedback, setMappingFeedback] = useState<SectionFeedback | null>(null);
   const [updatingGroupId, setUpdatingGroupId] = useState<string | null>(null);
+  const [prevCanManageRoles, setPrevCanManageRoles] = useState(canManageRoles);
+
+  if (prevCanManageRoles !== canManageRoles) {
+    setPrevCanManageRoles(canManageRoles);
+    if (!canManageRoles) {
+      setShowCreateForm(false);
+      setTokenName('');
+      setTokenNameError(null);
+      setCreateTokenError(null);
+      setConfirmRevokeId(null);
+    }
+  }
 
   const endpointHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const copyBaseUrlBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -347,14 +360,12 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
               </div>
 
               {!canManageRoles && (
-                <p
-                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600"
-                  data-testid="scim-tokens-permission-notice"
-                >
+                <PermissionNotice compact>
                   Managing SCIM bearer tokens requires the{' '}
-                  <code className="font-mono text-slate-800">roles:manage</code> permission. You can
-                  still view existing tokens, map IdP groups, and inspect SCIM activity.
-                </p>
+                  <code className="font-mono font-semibold text-indigo-950">roles:manage</code>{' '}
+                  permission. You can still view existing tokens, map IdP groups, and inspect SCIM
+                  activity.
+                </PermissionNotice>
               )}
 
               {open && (

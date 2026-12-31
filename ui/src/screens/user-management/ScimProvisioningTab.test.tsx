@@ -384,7 +384,7 @@ describe('SCIM 2.0 Provisioning UI', () => {
     const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
 
     // Permission notice explains roles:manage requirement
-    const notice = within(tokensSection).getByTestId('scim-tokens-permission-notice');
+    const notice = within(tokensSection).getByRole('note');
     expect(notice).toHaveTextContent(/roles:manage/i);
 
     // Generate Token button is soft-disabled with roles:manage reason and does not open form
@@ -470,31 +470,70 @@ describe('SCIM 2.0 Provisioning UI', () => {
     expect(tokenNameInput).not.toHaveAttribute('aria-invalid', 'true');
   });
 
-  it('closes the open token creation form if roles:manage is revoked while open', async () => {
+  it('closes and clears open token form and revoke confirmation if roles:manage is revoked while open', async () => {
     const user = userEvent.setup();
     const session = issueMockSession('casey.admin');
     setBearerToken(session.accessToken);
-    const queryClient = new QueryClient({
-      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-    });
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
 
-    const { rerender } = render(
-      <QueryClientProvider client={queryClient}>
-        <ScimProvisioningTab canManageRoles={true} />
-      </QueryClientProvider>,
-    );
+      const { rerender } = render(
+        <QueryClientProvider client={queryClient}>
+          <ScimProvisioningTab canManageRoles={true} />
+        </QueryClientProvider>,
+      );
 
-    await screen.findByText('IdP Production');
-    await user.click(screen.getByRole('button', { name: /generate token/i }));
-    expect(screen.getByLabelText(/token name/i)).toBeInTheDocument();
+      await screen.findByText('IdP Production');
 
-    rerender(
-      <QueryClientProvider client={queryClient}>
-        <ScimProvisioningTab canManageRoles={false} />
-      </QueryClientProvider>,
-    );
+      // Open the create form, type a draft name, and open inline revoke confirmation
+      await user.click(screen.getByRole('button', { name: /generate token/i }));
+      const tokenNameInput = screen.getByLabelText(/token name/i);
+      await user.type(tokenNameInput, 'Stale Draft Token');
+      expect(tokenNameInput).toHaveValue('Stale Draft Token');
 
-    expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
-    expect(screen.getByTestId('scim-tokens-permission-notice')).toHaveTextContent(/roles:manage/i);
+      const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+      const prodRow = within(tokensSection)
+        .getByText('IdP Production')
+        .closest('tr') as HTMLTableRowElement;
+      await user.click(
+        within(prodRow).getByRole('button', { name: /^revoke for idp production$/i }),
+      );
+      expect(
+        within(prodRow).getByRole('group', { name: /confirm revoke token idp production/i }),
+      ).toBeInTheDocument();
+
+      // Drop roles:manage -> form and revoke confirmation close and PermissionNotice appears
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ScimProvisioningTab canManageRoles={false} />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+      expect(
+        within(prodRow).queryByRole('group', { name: /confirm revoke token idp production/i }),
+      ).not.toBeInTheDocument();
+      expect(within(tokensSection).getByRole('note')).toHaveTextContent(/roles:manage/i);
+
+      // Re-grant roles:manage -> neither the form nor revoke confirmation pops back open,
+      // and reopening the form starts with a clean input
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ScimProvisioningTab canManageRoles={true} />
+        </QueryClientProvider>,
+      );
+
+      expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+      expect(
+        within(prodRow).queryByRole('group', { name: /confirm revoke token idp production/i }),
+      ).not.toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /generate token/i }));
+      expect(screen.getByLabelText(/token name/i)).toHaveValue('');
+    } finally {
+      setBearerToken(null);
+    }
   });
 });
