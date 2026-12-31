@@ -18,8 +18,8 @@ propose* a change read [CONTRIBUTING.md](../CONTRIBUTING.md).
 | Node.js | 26 (with npm; CI and the compose `ui` service use 26, and 22 LTS also works) | `ui/` (`npm run format:check`, `lint`, `check:unused`, `typecheck`, `test`, `build`, `test:e2e`) |
 | Playwright Chromium | installed via `cd ui && npx playwright install --with-deps chromium` | Running the CI-enforced Playwright E2E suite (`npm run test:e2e`) locally |
 | Docker | recent, with Compose v2 | Local Postgres/ClickHouse/object store, the backup factory and `smoke_*` integration tests |
-| Python | 3.10 or newer (standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks; `pytest`, `pytest-asyncio`, and `ruff` for `python/`) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, `.github/scripts/`, and `python/` SDK & orchestrator checks (`pytest -v`, `ruff check .`) |
-| Go | 1.25.0 (declared in `terraform-provider-unbak/go.mod`) | `terraform-provider-unbak/` (`go vet ./...`, `go test -v -count=1 ./...`, and `TestAcc` acceptance tests) |
+| Python | 3.10 or newer for local scripts (`3.14` pinned in CI for `python-sdk` with hash-pinned `python/requirements-ci.txt`; standard library for factory/deck; PyYAML / `python3-yaml` for Helm & workflow checks; `pytest`, `pytest-asyncio`, and `ruff` for `python/`) | The backup factory (`testdata/factory/generate.py`), deck build, `deploy/helm/verify_render.py`, `.github/scripts/`, and `python/` SDK & orchestrator checks (`pytest -v`, `ruff check .`) |
+| Go | 1.26.12 (declared in `terraform-provider-unbak/go.mod`) | `terraform-provider-unbak/` (`go vet ./...`, `go test -v -count=1 ./...`, and `TestAcc` acceptance tests) |
 | Helm | 3.x (`v3.17.2` in CI) | Chart lint and render contract checks (`python3 deploy/helm/verify_render.py`) |
 | `lychee` | 0.24.x (installed by `.agents/install.sh`) | Required for offline Markdown link checks (`lychee --offline --no-progress`, enforced by `.githooks/pre-commit` on staged `.md` files and by CI) |
 | `curl`, `jq`, `openssl` | any | The local run examples below (health checks, login, generating dev secrets) |
