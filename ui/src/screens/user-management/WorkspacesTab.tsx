@@ -365,7 +365,7 @@ export function WorkspacesTab() {
                 }}
                 className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                   isSelected
-                    ? 'border-emerald-600/60 bg-emerald-50/60'
+                    ? 'border-emerald-600 bg-emerald-50/60'
                     : 'border-outline bg-white hover:border-primary hover:bg-slate-50/60'
                 }`}
               >
@@ -598,7 +598,7 @@ export function WorkspacesTab() {
                             type="button"
                             aria-label={`Remove ${m.username} from workspace`}
                             onClick={() => void handleRemoveMember(m.user_id, index)}
-                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
@@ -702,7 +702,7 @@ export function WorkspacesTab() {
                             type="button"
                             aria-label={`Remove group ${g.group_slug} from workspace`}
                             onClick={() => void handleRemoveGroup(g.group_id, index)}
-                            className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
+                            className="inline-flex min-h-6 min-w-6 items-center justify-center rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                           </button>
