@@ -59,7 +59,7 @@ fn build_active_run(
         } else if idx < completed_count + PENDING_COUNT + DELAYED_COUNT {
             (
                 PartitionStatus::Pending,
-                Some(started_at + SignedDuration::from_secs(300)),
+                Some(started_at + SignedDuration::from_mins(5)),
                 3,
             )
         } else {
@@ -97,7 +97,7 @@ fn build_active_run(
             spec: json!({"partition": idx, "range": [idx * 1000, (idx + 1) * 1000]}),
             status,
             lease_owner: is_leased.then(|| format!("worker-{}", idx % 4)),
-            lease_expires_at: is_leased.then(|| started_at + SignedDuration::from_secs(600)),
+            lease_expires_at: is_leased.then(|| started_at + SignedDuration::from_mins(10)),
             next_attempt_at,
             attempts: u32::from(is_leased || is_completed),
             max_attempts,
