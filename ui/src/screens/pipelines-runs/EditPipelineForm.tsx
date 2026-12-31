@@ -149,10 +149,7 @@ export function EditPipelineForm({
   );
   const [workerZone, setWorkerZone] = useState<string | null>(initialBaseline.workerZone);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
-<<<<<<< HEAD
-=======
   const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
->>>>>>> 2465847c (fix(ui): propagate raw worker zone drafts and unify form validation)
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
     () => initialBaseline.executionLimits,
   );
