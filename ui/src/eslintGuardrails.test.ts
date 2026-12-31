@@ -1251,6 +1251,27 @@ describe('ESLint interactive control border-slate-300 guardrails', () => {
             <button type="button" className="rounded-full border border-rose-600 bg-rose-50 px-2.5 py-0.5">
               Danger
             </button>
+            <button type="button" className="rounded-full border border-sky-600 bg-white px-2.5 py-0.5">
+              Info
+            </button>
+            <button type="button" className="rounded-full border border-violet-600 bg-violet-50 px-2.5 py-0.5">
+              Virtual
+            </button>
+            <div>
+              <button type="button" aria-pressed={true} className="rounded-lg bg-indigo-50 ring-1 ring-primary">
+                Selected
+              </button>
+            </div>
+            <div className="inline-flex rounded-lg border border-outline bg-slate-100/90 p-0.5">
+              <button type="button" aria-pressed={true} className="rounded-md bg-white ring-1 ring-outline">
+                Source
+              </button>
+            </div>
+            <article className="rounded-xl border border-indigo-500 ring-2 ring-indigo-200">
+              <button type="button" aria-pressed={true} className="w-full text-left">
+                Audit row
+              </button>
+            </article>
             <DetailPopover
               heading="Info"
               content="Details"
@@ -1265,5 +1286,56 @@ describe('ESLint interactive control border-slate-300 guardrails', () => {
     `);
 
     expect(violations).toEqual([]);
+  });
+
+  it('rejects sky, violet, indigo-300/400, and ring-200 tokens on interactive controls and pressed-button div wrappers', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      export function ExpandedLowContrastControls({ active }: { active: boolean }) {
+        return (
+          <div>
+            <button type="button" className="rounded-lg border border-sky-200 bg-white">
+              Sky 200
+            </button>
+            <button type="button" className="rounded-lg border border-sky-300 bg-white">
+              Sky 300
+            </button>
+            <button type="button" className="rounded-lg border border-violet-200 bg-violet-50/70">
+              Virtual FK
+            </button>
+            <button type="button" aria-pressed={active} className={\`rounded-full border \${active ? 'border-indigo-300' : 'border-outline'}\`}>
+              Filter chip
+            </button>
+            <button type="button" aria-pressed={active} className={\`rounded-full border \${active ? 'border-indigo-400' : 'border-outline'}\`}>
+              Linked group
+            </button>
+            <button type="button" aria-pressed={active} className={active ? 'bg-indigo-50 ring-1 ring-indigo-200' : ''}>
+              Sidebar item
+            </button>
+            <div className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5">
+              <button type="button" aria-pressed={active} className={active ? 'bg-white ring-1 ring-slate-200/80' : ''}>
+                Source
+              </button>
+            </div>
+            <div className={\`rounded-xl border \${active ? 'border-primary' : 'border-slate-200 bg-white'}\`}>
+              <button type="button" aria-pressed={active} className="w-full text-left">
+                Version card
+              </button>
+            </div>
+            <a href="#details" className="rounded-full border border-indigo-300 bg-white px-2 py-0.5">
+              Usage link
+            </a>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(10);
+    for (const v of violations) {
+      expect(v.message).toContain('border-sky-600');
+      expect(v.message).toContain('border-violet-600');
+      expect(v.message).toContain('ring-outline');
+      expect(v.message).toContain('ring-primary');
+      expect(v.message).toContain('WCAG 2.2 SC 1.4.11');
+    }
   });
 });

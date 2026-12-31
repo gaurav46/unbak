@@ -122,7 +122,7 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
           onBeforeNavigate?.();
           onNavigate(target.route);
         }}
-        className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap transition-colors"
+        className="inline-flex items-center gap-1 rounded-full border border-primary bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap transition-colors"
       >
         <span>{label}</span>
         <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />

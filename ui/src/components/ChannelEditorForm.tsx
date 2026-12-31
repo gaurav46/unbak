@@ -1842,7 +1842,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                         <div
                           role="group"
                           aria-label="Payload format"
-                          className="inline-flex rounded-lg border border-slate-200 bg-slate-100/90 p-0.5"
+                          className="inline-flex rounded-lg border border-outline bg-slate-100/90 p-0.5"
                         >
                           <button
                             type="button"
@@ -1857,7 +1857,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                             }}
                             className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
                               payloadMode === 'default'
-                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-outline'
                                 : 'text-slate-600 hover:text-slate-900'
                             }`}
                           >
@@ -1874,7 +1874,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                             }}
                             className={`rounded-md px-3 py-1 text-xs font-semibold transition-colors focus-ring-visible ${
                               payloadMode === 'custom'
-                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-slate-200/80'
+                                ? 'bg-white text-slate-900 shadow-xs ring-1 ring-outline'
                                 : 'text-slate-600 hover:text-slate-900'
                             }`}
                           >

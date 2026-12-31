@@ -822,7 +822,7 @@ export function PolicyEditorScreen({
                         onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
                         className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
                           selected
-                            ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                            ? 'bg-indigo-50 text-indigo-950 ring-1 ring-primary'
                             : archived
                               ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
                               : 'hover:bg-slate-50 text-slate-800'
@@ -862,7 +862,7 @@ export function PolicyEditorScreen({
                                 }
                                 className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
                                   childSelected
-                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-primary'
                                     : childArchived
                                       ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
                                       : 'hover:bg-slate-50 text-slate-800'
