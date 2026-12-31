@@ -6260,11 +6260,14 @@ impl StoreInner {
         let group_roles = self.workspace_group_inherited_roles(workspace_id, user.id);
         let direct_perms = self.collect_role_permissions(&direct_roles, None);
         let group_perms = self.collect_role_permissions(&group_roles, None);
-        let platform_perms = if is_platform_admin {
+        let mut platform_perms = if is_platform_admin {
             self.collect_role_permissions(&[Role::Admin.as_str().to_owned()], None)
         } else {
             Vec::new()
         };
+        if is_platform_admin || user.is_service_account {
+            platform_perms.push(Permission::WorkerExecute);
+        }
         let ws_overrides = self
             .workspace_permission_overrides
             .get(&(workspace_id, user.id))
@@ -6395,7 +6398,14 @@ impl StoreInner {
         override_role_perms: Option<(Uuid, &[Permission])>,
         override_group_roles: Option<(Uuid, &[String])>,
     ) -> Vec<Permission> {
-        let direct_perms = self.collect_role_permissions(direct_roles, override_role_perms);
+        let mut direct_perms = self.collect_role_permissions(direct_roles, override_role_perms);
+        let is_platform_admin = direct_roles.iter().any(|r| r == Role::Admin.as_str());
+        let is_service_account = user_id
+            .and_then(|uid| self.users.get(&uid))
+            .is_some_and(|u| u.is_service_account);
+        if is_platform_admin || is_service_account {
+            direct_perms.push(Permission::WorkerExecute);
+        }
         let mut group_perms = Vec::new();
         if let Some(uid) = user_id
             && let Some(group_ids) = self.group_ids_by_user.get(&uid)
@@ -20605,6 +20615,9 @@ impl MetadataStore for InMemoryStore {
                     .get(&tok.user_id)
                     .map(|u| guard.user_profile(u))
                     .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
+                if tok.workspace_id.is_some() {
+                    profile.permissions.retain(|p| !p.is_platform_only());
+                }
                 if let Some(scopes) = &tok.scopes {
                     profile.permissions.retain(|p| scopes.contains(p));
                 }
@@ -34787,6 +34800,14 @@ impl MetadataStore for InMemoryStore {
         let user_id = actor.id();
 
         let requested_scopes = req.scopes.as_deref();
+        if req.workspace_id.is_some()
+            && requested_scopes.is_some_and(|scopes| scopes.iter().any(|p| p.is_platform_only()))
+        {
+            return Err(ServerError::Validation(
+                "platform-scoped permission `worker:execute` cannot be granted to a workspace-pinned personal API token"
+                    .to_owned(),
+            ));
+        }
         {
             let guard = self.read()?;
             let _ = guard.validate_personal_api_token_creation_locked(
@@ -38310,6 +38331,12 @@ impl MetadataStore for InMemoryStore {
                 "role must grant at least one permission".to_owned(),
             ));
         }
+        if perms.iter().any(|p| p.is_platform_only()) {
+            return Err(ServerError::Validation(
+                "platform-scoped permission `worker:execute` cannot be assigned to roles"
+                    .to_owned(),
+            ));
+        }
 
         self.audited_write(|guard| {
                 let (_, actor_perms) =
@@ -38393,6 +38420,12 @@ impl MetadataStore for InMemoryStore {
                     if next_perms.is_empty() {
                         return Err(ServerError::Validation(
                             "role must retain at least one permission".to_owned(),
+                        ));
+                    }
+                    if next_perms.iter().any(|p| p.is_platform_only()) {
+                        return Err(ServerError::Validation(
+                            "platform-scoped permission `worker:execute` cannot be assigned to roles"
+                                .to_owned(),
                         ));
                     }
                     if actor_roles.iter().any(|r| r == &role_name) {
@@ -40214,11 +40247,14 @@ impl MetadataStore for InMemoryStore {
             guard.workspace_effective_roles(target_id, user.id, is_platform_admin);
         let direct_perms = guard.collect_role_permissions(&direct_roles, None);
         let group_perms = guard.collect_role_permissions(&group_roles, None);
-        let platform_perms = if is_platform_admin {
+        let mut platform_perms = if is_platform_admin {
             guard.collect_role_permissions(&[Role::Admin.as_str().to_owned()], None)
         } else {
             Vec::new()
         };
+        if (is_platform_admin || user.is_service_account) && caller.pinned_workspace_id.is_none() {
+            platform_perms.push(Permission::WorkerExecute);
+        }
         let ws_overrides = guard
             .workspace_permission_overrides
             .get(&(target_id, user.id))
@@ -40231,6 +40267,9 @@ impl MetadataStore for InMemoryStore {
             &user.permission_overrides,
             ws_overrides,
         );
+        if caller.pinned_workspace_id.is_some() {
+            effective_perms.retain(|p| !p.is_platform_only());
+        }
         if let Some(scopes) = &caller.explicit_scopes {
             effective_perms.retain(|p| scopes.contains(p));
         }

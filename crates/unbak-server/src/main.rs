@@ -1413,10 +1413,15 @@ mod tests {
                 "pipelines:manage",
                 "runs:diagnostic_logs",
                 "runs:execute",
+                "worker:execute",
             ]
         );
+        assert_eq!(
+            login_json["user"]["is_platform_admin"],
+            serde_json::json!(false)
+        );
 
-        // Worker account holds Permission::RunsExecute and can lease partitions.
+        // Worker service account holds platform-scoped Permission::WorkerExecute and can lease partitions.
         let lease_resp = app
             .clone()
             .oneshot(

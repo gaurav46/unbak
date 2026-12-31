@@ -71,7 +71,8 @@ async fn create_and_login(
     let hash = hash_password_async(secret_string(password))
         .await
         .expect("hash password");
-    store
+    let is_worker = roles.contains(&Role::Operator);
+    let user = store
         .create_user(NewUser {
             username: username.to_owned(),
             display_name: format!("Synthetic {username}"),
@@ -80,6 +81,12 @@ async fn create_and_login(
         })
         .await
         .expect("create user");
+    if is_worker {
+        store
+            .mark_service_account(user.id)
+            .await
+            .expect("mark worker service account");
+    }
 
     let (status, body) = send_json(
         app,
@@ -2783,6 +2790,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
             let hash = hash_password_async(secret_string(&password))
                 .await
                 .expect("hash password");
+            let is_worker = roles.contains(&Role::Operator);
             let profile = store
                 .create_user(NewUser {
                     username: username.to_owned(),
@@ -2792,6 +2800,12 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                 })
                 .await
                 .expect("create user");
+            if is_worker {
+                store
+                    .mark_service_account(profile.id)
+                    .await
+                    .expect("mark worker service account");
+            }
             let (status, body) = send_json(
                 &app,
                 Method::POST,

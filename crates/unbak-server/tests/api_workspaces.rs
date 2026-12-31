@@ -4041,6 +4041,7 @@ async fn catalog_discovery_schema_drift_classification_sample_and_sink_workspace
     let complete_scan = |tables: Vec<CatalogTableDto>, key: &str| {
         let app = app.clone();
         let wsa_tok = wsa_tok.clone();
+        let admin_tok = admin_tok.clone();
         let conn_a2_id = conn_a2_id.clone();
         let key = key.to_owned();
         async move {
@@ -4060,7 +4061,7 @@ async fn catalog_discovery_schema_drift_classification_sample_and_sink_workspace
                 &app,
                 Method::POST,
                 "/api/worker/discovery/lease",
-                Some(&wsa_tok),
+                Some(&admin_tok),
                 Some(&DEFAULT_WORKSPACE_ID.to_string()),
                 Some(json!({ "worker_id": "worker-iso-1", "lease_ttl_secs": 60 })),
             )
@@ -4089,7 +4090,7 @@ async fn catalog_discovery_schema_drift_classification_sample_and_sink_workspace
                 &app,
                 Method::POST,
                 &format!("/api/worker/discovery/{job_id}/complete"),
-                Some(&wsa_tok),
+                Some(&admin_tok),
                 Some(&DEFAULT_WORKSPACE_ID.to_string()),
                 Some(serde_json::to_value(&req).expect("serialize")),
             )
@@ -4637,4 +4638,539 @@ async fn catalog_discovery_schema_drift_classification_sample_and_sink_workspace
     assert!(actions_a.contains(&"sample.unmask"));
     assert!(actions_a.contains(&"classification.review"));
     assert!(actions_a.contains(&"schema_change.acknowledge"));
+}
+
+#[tokio::test]
+async fn worker_execute_permission_blocks_workspace_operators_and_routes_events_to_job_workspace() {
+    let store = Arc::new(InMemoryStore::new());
+    let events = EventHub::new();
+    let mut rx = events.subscribe();
+    let state = AppState::new(store.clone()).with_events(events);
+    let app = build_router(state);
+
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let ws_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let op_b_pw = format!("Pw-{}!", Uuid::new_v4());
+    let worker_pw = format!("Pw-{}!", Uuid::new_v4());
+
+    store
+        .create_user(NewUser {
+            username: "platform-admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("admin");
+
+    let ws_admin = store
+        .create_user(NewUser {
+            username: "ws-admin-a".to_owned(),
+            display_name: "Workspace Admin A".to_owned(),
+            password_hash: hash_password(&secret_string(&ws_admin_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("ws_admin");
+
+    let op_b = store
+        .create_user(NewUser {
+            username: "operator-b".to_owned(),
+            display_name: "Operator B".to_owned(),
+            password_hash: hash_password(&secret_string(&op_b_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("op_b");
+
+    let worker = store
+        .create_user(NewUser {
+            username: "worker-svc".to_owned(),
+            display_name: "Worker Service Account".to_owned(),
+            password_hash: hash_password(&secret_string(&worker_pw)).expect("hash"),
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("worker");
+    store
+        .mark_service_account(worker.id)
+        .await
+        .expect("mark_service_account");
+
+    let admin_tok = login(&app, "platform-admin", &admin_pw).await;
+    let ws_admin_tok = login(&app, "ws-admin-a", &ws_admin_pw).await;
+    let op_b_tok = login(&app, "operator-b", &op_b_pw).await;
+    let worker_tok = login(&app, "worker-svc", &worker_pw).await;
+
+    // Create Workspace A and Workspace B
+    let (st, ws_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "display_name": "Worker Tenant A", "slug": "worker-tenant-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "ws_a: {ws_a}");
+    let ws_a_id = Uuid::parse_str(ws_a["id"].as_str().expect("ws_a id")).expect("uuid");
+
+    let (st, ws_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "display_name": "Worker Tenant B", "slug": "worker-tenant-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "ws_b: {ws_b}");
+    let ws_b_id = Uuid::parse_str(ws_b["id"].as_str().expect("ws_b id")).expect("uuid");
+
+    // Assign workspace-only Admin in Workspace A and workspace-only Operator in Workspace B
+    let (st, body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_a_id}/members/{}", ws_admin.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "assign ws_admin: {body}");
+
+    let (st, body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", op_b.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "assign op_b: {body}");
+
+    // Verify worker service account has worker:execute, is NOT platform_admin, and cannot access /api/users
+    let (st, me_worker) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&worker_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "me worker: {me_worker}");
+    assert_eq!(me_worker["is_platform_admin"], json!(false));
+    let worker_perms: Vec<&str> = me_worker["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        worker_perms.contains(&"worker:execute"),
+        "worker perms: {worker_perms:?}"
+    );
+
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/users",
+        Some(&worker_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "worker must not access /api/users"
+    );
+
+    // Verify Operator in Workspace B does NOT have worker:execute, and Workspace-only Admin in Workspace A does NOT have worker:execute
+    let (st, me_op_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&op_b_tok),
+        Some(&ws_b_id.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let op_b_perms: Vec<&str> = me_op_b["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(op_b_perms.contains(&"runs:execute"));
+    assert!(!op_b_perms.contains(&"worker:execute"));
+
+    let (st, me_ws_admin) = send_json(
+        &app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&ws_admin_tok),
+        Some(&ws_a_id.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ws_admin_perms: Vec<&str> = me_ws_admin["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(ws_admin_perms.contains(&"runs:execute"));
+    assert!(!ws_admin_perms.contains(&"worker:execute"));
+
+    // Create a connection and discovery job in Workspace A
+    let (st, conn_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(&ws_a_id.to_string()),
+        Some(json!({
+            "name": "ws-a-backup",
+            "kind": "postgres"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "conn_a: {conn_a}");
+    let conn_a_id = conn_a["id"].as_str().expect("conn_a_id").to_owned();
+
+    let (st, disc_a) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_a_id}/discover"),
+        Some(&admin_tok),
+        Some(&ws_a_id.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::ACCEPTED, "disc_a: {disc_a}");
+    let job_a_id = disc_a["id"].as_str().expect("job_a_id").to_owned();
+
+    // All 14 /api/worker/* endpoints MUST return 403 for both Workspace B Operator AND Workspace A Admin
+    let fake_id = Uuid::new_v4();
+    let worker_requests: Vec<(String, Value)> = vec![
+        (
+            "/api/worker/work/lease".to_owned(),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            "/api/worker/lease".to_owned(),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            format!("/api/worker/partitions/{fake_id}/logs"),
+            json!({ "worker_id": "attacker", "entries": [] }),
+        ),
+        (
+            format!("/api/worker/partitions/{fake_id}/heartbeat"),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            format!("/api/worker/partitions/{fake_id}/complete"),
+            json!({
+                "worker_id": "attacker",
+                "write_manifest": {
+                    "partition_id": "p0",
+                    "rows_in": 0,
+                    "rows_out": 0,
+                    "bytes_written": 0,
+                    "artifact_ids": []
+                }
+            }),
+        ),
+        (
+            format!("/api/worker/partitions/{fake_id}/fail"),
+            json!({ "worker_id": "attacker", "error_kind": "data", "error_detail": "x", "retryable": false }),
+        ),
+        (
+            "/api/worker/discovery/lease".to_owned(),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            format!("/api/worker/discovery/{job_a_id}/heartbeat"),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            format!("/api/worker/discovery/{job_a_id}/complete"),
+            json!({
+                "worker_id": "attacker",
+                "snapshot_key": "k",
+                "tables": [],
+                "suggestions": []
+            }),
+        ),
+        (
+            format!("/api/worker/discovery/{job_a_id}/fail"),
+            json!({ "worker_id": "attacker", "error_detail": "poisoned" }),
+        ),
+        (
+            "/api/worker/probes/lease".to_owned(),
+            json!({ "worker_id": "attacker" }),
+        ),
+        (
+            format!("/api/worker/probes/{fake_id}/progress"),
+            json!({ "worker_id": "attacker", "steps": [] }),
+        ),
+        (
+            format!("/api/worker/probes/{fake_id}/complete"),
+            json!({ "worker_id": "attacker", "steps": [], "total_latency_ms": 1 }),
+        ),
+        (
+            format!("/api/worker/probes/{fake_id}/fail"),
+            json!({ "worker_id": "attacker", "error_detail": "x" }),
+        ),
+    ];
+    assert_eq!(worker_requests.len(), 14);
+
+    for (path, payload) in &worker_requests {
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            path,
+            Some(&op_b_tok),
+            Some(&ws_b_id.to_string()),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "op_b on {path} should be 403, got {st}: {body}"
+        );
+
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            path,
+            Some(&ws_admin_tok),
+            Some(&ws_a_id.to_string()),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "ws_admin on {path} should be 403, got {st}: {body}"
+        );
+    }
+
+    // Drain any prior events before testing worker realtime event routing
+    while rx.try_recv().is_ok() {}
+
+    // Bootstrapped worker service account (whose own workspace_id is DEFAULT_WORKSPACE_ID)
+    // leases Workspace A's discovery job and fails it; events MUST be published to ws_a_id.
+    let (st, leased) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(&worker_tok),
+        None,
+        Some(json!({ "worker_id": "fleet-worker-1", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "worker lease: {leased}");
+    assert_eq!(leased["kind"], "discovery");
+    assert_eq!(leased["lease"]["job"]["id"], job_a_id);
+
+    let (st, failed) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/worker/discovery/{job_a_id}/fail"),
+        Some(&worker_tok),
+        None,
+        Some(json!({
+            "worker_id": "fleet-worker-1",
+            "error_detail": "simulated worker error"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "worker fail: {failed}");
+
+    let mut saw_ws_a_event = false;
+    while let Ok(env) = rx.try_recv() {
+        assert_ne!(
+            env.event.workspace_id,
+            Some(DEFAULT_WORKSPACE_ID),
+            "worker event must not leak to default workspace: {env:?}"
+        );
+        if env.event.workspace_id == Some(ws_a_id) {
+            saw_ws_a_event = true;
+        }
+    }
+    assert!(
+        saw_ws_a_event,
+        "expected discovery worker events routed to ws_a_id"
+    );
+
+    // Verify worker:execute cannot be granted via custom roles, OAuth2 apps, or workspace-pinned PATs
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/roles",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "rogue-worker-role",
+            "description": "attempt to grant worker:execute",
+            "permissions": ["worker:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "custom role with worker:execute: {body}"
+    );
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/applications",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "rogue-oauth-app",
+            "scopes": ["worker:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "oauth app with worker:execute: {body}"
+    );
+
+    // Workspace-pinned PAT with explicit worker:execute scope is rejected
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "pinned-worker-pat",
+            "expires_in_days": 7,
+            "workspace_id": ws_a_id,
+            "scopes": ["worker:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "pinned PAT with worker:execute: {body}"
+    );
+
+    // Workspace-pinned unscoped PAT for platform admin MUST NOT inherit worker:execute
+    let (st, pinned_pat) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "pinned-unscoped-pat",
+            "expires_in_days": 7,
+            "workspace_id": ws_a_id
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "pinned unscoped PAT: {pinned_pat}");
+    let pinned_tok = pinned_pat["access_token"].as_str().expect("pinned token");
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(pinned_tok),
+        Some(&ws_a_id.to_string()),
+        Some(json!({ "worker_id": "pinned-attempt" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "pinned PAT must not call /api/worker/*: {body}"
+    );
+
+    // Unpinned scoped PAT with scopes: ["worker:execute"] succeeds; scopes: ["catalog:read"] gets 403
+    let (st, scoped_worker_pat) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "scoped-worker-pat",
+            "expires_in_days": 7,
+            "scopes": ["worker:execute"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "scoped worker PAT: {scoped_worker_pat}"
+    );
+    let scoped_worker_tok = scoped_worker_pat["access_token"]
+        .as_str()
+        .expect("scoped worker token");
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(scoped_worker_tok),
+        None,
+        Some(json!({ "worker_id": "scoped-worker" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "scoped worker:execute PAT should succeed: {body}"
+    );
+
+    let (st, scoped_read_pat) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/tokens",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "name": "scoped-read-pat",
+            "expires_in_days": 7,
+            "scopes": ["catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "scoped read PAT: {scoped_read_pat}"
+    );
+    let scoped_read_tok = scoped_read_pat["access_token"]
+        .as_str()
+        .expect("scoped read token");
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/worker/work/lease",
+        Some(scoped_read_tok),
+        None,
+        Some(json!({ "worker_id": "scoped-read" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "scoped catalog:read PAT should get 403: {body}"
+    );
 }
