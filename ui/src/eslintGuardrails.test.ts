@@ -286,9 +286,8 @@ describe('ESLint button primitive guardrails', () => {
     expect(violations).toEqual([]);
   });
 
-  it('rejects raw <button> elements pairing disabled with title outside FormControls.tsx and exempt legacy files', async () => {
-    const violations = await lintSnippet(
-      `
+  it('rejects raw <button> elements pairing disabled with title outside FormControls.tsx', async () => {
+    const snippet = `
       export function BadRawDisabledTitleButton({ blocked }: { blocked: boolean }) {
         return (
           <button type="button" disabled={blocked} title={blocked ? 'Limit reached' : undefined}>
@@ -296,12 +295,19 @@ describe('ESLint button primitive guardrails', () => {
           </button>
         );
       }
-    `,
-      'src/components/JsonDocumentViewModal.tsx',
-    );
+    `;
 
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.message).toContain('disabledReason');
+    for (const filePath of [
+      'src/components/JsonDocumentViewModal.tsx',
+      'src/components/IncrementalTableModeConfig.tsx',
+      'src/components/RealtimeNotifications.tsx',
+      'src/components/SubsettingPanelBody.tsx',
+      'src/screens/PolicyColumnGrid.tsx',
+    ]) {
+      const violations = await lintSnippet(snippet, filePath);
+      expect(violations).toHaveLength(1);
+      expect(violations[0]?.message).toContain('disabledReason');
+    }
 
     const allowedInFormControls = await lintSnippet(
       `

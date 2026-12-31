@@ -1491,7 +1491,9 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
       { sourceConnection: MSSQL_SOURCE },
     );
 
-    expect(screen.getByRole('button', { name: 'WAL CDC (pgoutput)' })).toBeDisabled();
+    const walCdcBtn = screen.getByRole('button', { name: 'WAL CDC (pgoutput)' });
+    expect(walCdcBtn).not.toBeDisabled();
+    expect(walCdcBtn).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByTestId('wal-cdc-postgres-required-note')).toHaveTextContent(
       /WAL CDC \(pgoutput\) requires a PostgreSQL source connection/i,
     );
@@ -2166,7 +2168,9 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
 
     const panel = await screen.findByTestId('incremental-config-panel');
     await waitFor(() => {
-      expect(within(panel).getByRole('button', { name: 'WAL CDC (pgoutput)' })).toBeDisabled();
+      const walBtn = within(panel).getByRole('button', { name: 'WAL CDC (pgoutput)' });
+      expect(walBtn).not.toBeDisabled();
+      expect(walBtn).toHaveAttribute('aria-disabled', 'true');
     });
     expect(within(panel).getByTestId('wal-cdc-postgres-required-note')).toHaveTextContent(
       /WAL CDC \(pgoutput\) requires a PostgreSQL source connection/i,
@@ -2387,6 +2391,64 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
       const helperParagraph = document.getElementById(describedById!);
       expect(helperParagraph).not.toBeNull();
       expect(helperParagraph).toHaveTextContent('Overlap window to re-read late-arriving updates');
+    });
+
+    it('keeps WAL CDC (pgoutput) keyboard-focusable via SoftDisabledButton with tooltip, Escape dismissal, and blocked activation', async () => {
+      const user = userEvent.setup();
+      server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+
+      const { onChange, unmount } = renderBoundIncrementalConfig(
+        'policy-wal-soft-disabled',
+        SAMPLE_INCREMENTAL_RULE,
+        SAMPLE_INCREMENTAL_CATALOG,
+        { sourceConnection: MSSQL_SOURCE },
+      );
+
+      const walBtn = screen.getByRole('button', { name: 'WAL CDC (pgoutput)' });
+      expect(walBtn).not.toBeDisabled();
+      expect(walBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(walBtn).toHaveAttribute('aria-describedby');
+      expect(walBtn).toHaveAccessibleDescription(
+        'WAL CDC (pgoutput) requires a PostgreSQL source connection.',
+      );
+
+      act(() => {
+        walBtn.focus();
+      });
+      expect(walBtn).toHaveFocus();
+      const tooltip = screen.getByRole('tooltip');
+      expect(tooltip).toHaveTextContent(
+        'WAL CDC (pgoutput) requires a PostgreSQL source connection.',
+      );
+
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+      expect(walBtn).toHaveFocus();
+
+      await user.keyboard('{Enter}');
+      await user.keyboard(' ');
+      await user.click(walBtn);
+      expect(onChange).not.toHaveBeenCalled();
+      unmount();
+
+      // Read-only PostgreSQL source also exposes a soft-disabled reason.
+      const readOnly = renderBoundIncrementalConfig(
+        'policy-wal-readonly',
+        SAMPLE_INCREMENTAL_RULE,
+        SAMPLE_INCREMENTAL_CATALOG,
+        { sourceConnection: CONFIGURED_PG_SOURCE, editable: false },
+      );
+      const readOnlyWalBtn = screen.getByRole('button', { name: 'WAL CDC (pgoutput)' });
+      expect(readOnlyWalBtn).not.toBeDisabled();
+      expect(readOnlyWalBtn).toHaveAttribute('aria-disabled', 'true');
+      act(() => {
+        readOnlyWalBtn.focus();
+      });
+      expect(screen.getByRole('tooltip')).toHaveTextContent('Policy version is read-only.');
+      await user.keyboard('{Enter}');
+      await user.keyboard(' ');
+      await user.click(readOnlyWalBtn);
+      expect(readOnly.onChange).not.toHaveBeenCalled();
     });
   });
 });
