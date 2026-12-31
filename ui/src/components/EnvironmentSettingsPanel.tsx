@@ -120,6 +120,46 @@ function reloadBadgeMeta(reloadMode: RuntimeEnvironmentSettingReloadMode): {
   };
 }
 
+function formatDurationSecondsHint(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const seconds = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(seconds) || !Number.isInteger(seconds) || seconds < 60) return null;
+  const hours = Math.floor(seconds / 3600);
+  const minutes = Math.floor((seconds % 3600) / 60);
+  const remSecs = seconds % 60;
+  const parts: string[] = [];
+  if (hours > 0) parts.push(`${hours}h`);
+  if (minutes > 0) parts.push(`${minutes}m`);
+  if (remSecs > 0) parts.push(`${remSecs}s`);
+  return parts.join(' ');
+}
+
+function formatDurationHoursHint(raw: unknown): string | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const hours = typeof raw === 'number' ? raw : Number(raw);
+  if (!Number.isFinite(hours) || !Number.isInteger(hours) || hours < 24 || hours % 24 !== 0) {
+    return null;
+  }
+  return `${hours / 24}d`;
+}
+
+function formatInlineEditHint(entry: RuntimeEnvironmentSettingEntry, draft: string): string | null {
+  if (entry.value_type !== 'integer') return null;
+  const trimmed = draft.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (entry.key === 'session_inactivity_timeout_secs' && parsed === 0) {
+    return 'Disabled';
+  }
+  if (entry.unit === 'seconds') {
+    return formatDurationSecondsHint(parsed);
+  }
+  if (entry.unit === 'hours') {
+    return formatDurationHoursHint(parsed);
+  }
+  return null;
+}
+
 function formatEffectiveValue(entry: RuntimeEnvironmentSettingEntry): {
   primary: string;
   hint: string | null;
@@ -135,8 +175,24 @@ function formatEffectiveValue(entry: RuntimeEnvironmentSettingEntry): {
     return { primary: 'Unset', hint: null, isUnset: true };
   }
   const text = stringifySettingValue(value);
+  if (entry.key === 'session_inactivity_timeout_secs' && Number(value) === 0) {
+    return { primary: 'Disabled', hint: null, isUnset: false };
+  }
   if (entry.unit === 'seconds') {
-    return { primary: `${text}s`, hint: null, isUnset: false };
+    const durationHint = formatDurationSecondsHint(value);
+    return {
+      primary: `${text}s`,
+      hint: durationHint ? `(${durationHint})` : null,
+      isUnset: false,
+    };
+  }
+  if (entry.unit === 'hours') {
+    const durationHint = formatDurationHoursHint(value);
+    return {
+      primary: `${text}h`,
+      hint: durationHint ? `(${durationHint})` : null,
+      isUnset: false,
+    };
   }
   if (entry.unit === 'bytes') {
     return {
@@ -799,33 +855,40 @@ export function EnvironmentSettingsPanel({
                                       <option value="true">true</option>
                                     </Select>
                                   ) : (
-                                    <TextInput
-                                      id={editorFieldId}
-                                      type={entry.value_type === 'integer' ? 'number' : 'text'}
-                                      inputMode={
-                                        entry.value_type === 'integer' ? 'numeric' : undefined
-                                      }
-                                      value={draftValue}
-                                      onChange={(event) => {
-                                        if (isSavingThis) return;
-                                        setDraftValue(event.target.value);
-                                        setInlineError(null);
-                                      }}
-                                      onKeyDown={(event) =>
-                                        handleEditKeyDown(event, entry, isSavingThis)
-                                      }
-                                      aria-label={`Edit ${entry.key}`}
-                                      invalid={Boolean(inlineError)}
-                                      aria-describedby={inlineError ? errorFieldId : undefined}
-                                      placeholder={
-                                        entry.key === 'public_url'
-                                          ? 'https://console.example.com'
-                                          : undefined
-                                      }
-                                      readOnly={isSavingThis}
-                                      aria-disabled={isSavingThis || undefined}
-                                      className="font-mono text-sm w-full max-w-[280px] aria-disabled:bg-slate-100 aria-disabled:text-slate-500 aria-disabled:cursor-not-allowed"
-                                    />
+                                    <div className="flex items-center gap-2">
+                                      <TextInput
+                                        id={editorFieldId}
+                                        type={entry.value_type === 'integer' ? 'number' : 'text'}
+                                        inputMode={
+                                          entry.value_type === 'integer' ? 'numeric' : undefined
+                                        }
+                                        value={draftValue}
+                                        onChange={(event) => {
+                                          if (isSavingThis) return;
+                                          setDraftValue(event.target.value);
+                                          setInlineError(null);
+                                        }}
+                                        onKeyDown={(event) =>
+                                          handleEditKeyDown(event, entry, isSavingThis)
+                                        }
+                                        aria-label={`Edit ${entry.key}`}
+                                        invalid={Boolean(inlineError)}
+                                        aria-describedby={inlineError ? errorFieldId : undefined}
+                                        placeholder={
+                                          entry.key === 'public_url'
+                                            ? 'https://console.example.com'
+                                            : undefined
+                                        }
+                                        readOnly={isSavingThis}
+                                        aria-disabled={isSavingThis || undefined}
+                                        className="font-mono text-sm w-full max-w-[280px] aria-disabled:bg-slate-100 aria-disabled:text-slate-500 aria-disabled:cursor-not-allowed"
+                                      />
+                                      {formatInlineEditHint(entry, draftValue) && (
+                                        <span className="font-sans text-xs text-slate-500 whitespace-nowrap">
+                                          {formatInlineEditHint(entry, draftValue)}
+                                        </span>
+                                      )}
+                                    </div>
                                   )}
                                   <FieldError id={errorFieldId} error={inlineError} />
                                 </div>

@@ -54,7 +54,8 @@ use crate::models::{
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
     CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     CreateUserInvitationRequest, CreateUserInvitationResponse, CreateUserRequest,
-    DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
+    DEFAULT_INVITATION_EXPIRY_HOURS, DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECS,
+    DEFAULT_SESSION_MAX_LENGTH_HOURS, DeleteClassificationRulePackResponse,
     DeleteConnectionResponse, DeleteGroupResponse, DeleteNotificationChannelResponse,
     DeletePipelineResponse, DeletePipelineTagResponse, DeleteRoleResponse,
     DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
@@ -65,7 +66,8 @@ use crate::models::{
     KeyMetadataResponse, LeaseDiscoveryJobRequest, LeaseDiscoveryJobResponse,
     LeasePartitionRequest, LeasePartitionResponse, LeaseProbeJobRequest, LeaseProbeJobResponse,
     LeaseWorkRequest, LeasedWork, LineageEdge, ListUserInvitationsResponse, LoginRequest,
-    LoginResponse, LogoutOtherSessionsResponse, LogoutResponse, NotificationChannel,
+    LoginResponse, LogoutOtherSessionsResponse, LogoutResponse,
+    MAX_SESSION_INACTIVITY_TIMEOUT_SECS, MAX_SESSION_MAX_LENGTH_HOURS, NotificationChannel,
     NotificationDelivery, OAuthApplicationSummary, OAuthTokenRequest, OidcAdminConfigResponse,
     OidcExchangeRequest, OidcStatusResponse, PIPELINE_EXPORT_VERSION, PartitionStatus,
     PasswordResetStatusResponse, Permission, PermissionInfo, Pipeline, PipelineExport,
@@ -138,7 +140,6 @@ use crate::store::{
     parse_ssh_tunnel_config, validate_email_address, validate_password_strength, validate_username,
 };
 
-const SESSION_TTL_HOURS: i64 = 12;
 const PLAINTEXT_TRANSPORT_LABEL: &str = "plaintext-over-tls";
 const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_MAX_REQUESTS: u32 = 30;
 const DEFAULT_OAUTH_TOKEN_RATE_LIMIT_WINDOW: Duration = Duration::from_secs(60);
@@ -550,6 +551,8 @@ impl AppState {
                 audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
                 usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
                 probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
+                session_inactivity_timeout_secs: DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECS,
+                session_max_length_hours: DEFAULT_SESSION_MAX_LENGTH_HOURS,
             })),
             startup_settings: Arc::new(RuntimeEnvironmentStartupConfig {
                 public_url: None,
@@ -563,6 +566,10 @@ impl AppState {
                 usage_export_max_bytes_from_startup: false,
                 probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
                 probe_long_poll_timeout_from_startup: false,
+                session_inactivity_timeout_secs: DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECS,
+                session_inactivity_timeout_secs_from_startup: false,
+                session_max_length_hours: DEFAULT_SESSION_MAX_LENGTH_HOURS,
+                session_max_length_hours_from_startup: false,
                 bind: "127.0.0.1:8080".to_owned(),
                 bind_from_startup: false,
                 cors_origins: Vec::new(),
@@ -668,6 +675,42 @@ impl AppState {
         startup.probe_allow_private_networks_from_startup = policy.allow_private_networks;
         startup.probe_allow_loopback = policy.allow_loopback;
         startup.probe_allow_loopback_from_startup = policy.allow_loopback;
+        self.startup_settings = Arc::new(startup);
+        self
+    }
+
+    /// Configure the startup interactive session inactivity timeout in seconds (`0` disables idle logoff).
+    #[must_use]
+    pub fn with_session_inactivity_timeout_secs(mut self, secs: u64) -> Self {
+        let clamped = secs.min(MAX_SESSION_INACTIVITY_TIMEOUT_SECS);
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.session_inactivity_timeout_secs = clamped;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.session_inactivity_timeout_secs = clamped;
+        startup.session_inactivity_timeout_secs_from_startup = true;
+        self.startup_settings = Arc::new(startup);
+        self
+    }
+
+    /// Configure the startup maximum interactive session lifetime in hours (`1..=168`).
+    #[must_use]
+    pub fn with_session_max_length_hours(mut self, hours: u64) -> Self {
+        let clamped = hours.clamp(1, MAX_SESSION_MAX_LENGTH_HOURS);
+        {
+            let mut live = self
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            live.session_max_length_hours = clamped;
+        }
+        let mut startup = (*self.startup_settings).clone();
+        startup.session_max_length_hours = clamped;
+        startup.session_max_length_hours_from_startup = true;
         self.startup_settings = Arc::new(startup);
         self
     }
@@ -1585,6 +1628,8 @@ const KNOWN_RUNTIME_SETTING_KEYS: &[&str] = &[
     "audit_export_max_bytes",
     "usage_export_max_bytes",
     "probe_long_poll_timeout_secs",
+    "session_inactivity_timeout_secs",
+    "session_max_length_hours",
     "bind",
     "cors_origins",
     "allowed_backup_dir",
@@ -1750,6 +1795,56 @@ fn build_runtime_settings_entries(
                 updated_by: override_entry.and_then(|o| o.updated_by),
             }
         },
+        {
+            let override_entry = ov("session_inactivity_timeout_secs");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.session_inactivity_timeout_secs_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "session_inactivity_timeout_secs".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Security,
+                description: "Idle timeout in seconds before interactive user sessions expire automatically (0 disables idle logoff).".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Integer,
+                effective_value: serde_json::json!(live.session_inactivity_timeout_secs),
+                default_value: serde_json::json!(DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECS),
+                startup_value: serde_json::json!(startup.session_inactivity_timeout_secs),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: Some("seconds".to_owned()),
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
+        {
+            let override_entry = ov("session_max_length_hours");
+            let source = if override_entry.is_some() {
+                RuntimeEnvironmentSettingSource::Override
+            } else if startup.session_max_length_hours_from_startup {
+                RuntimeEnvironmentSettingSource::Startup
+            } else {
+                RuntimeEnvironmentSettingSource::Default
+            };
+            RuntimeEnvironmentSettingEntry {
+                key: "session_max_length_hours".to_owned(),
+                category: RuntimeEnvironmentSettingCategory::Security,
+                description: "Maximum absolute lifetime in hours for newly minted interactive user sessions.".to_owned(),
+                value_type: RuntimeEnvironmentSettingValueType::Integer,
+                effective_value: serde_json::json!(live.session_max_length_hours),
+                default_value: serde_json::json!(DEFAULT_SESSION_MAX_LENGTH_HOURS),
+                startup_value: serde_json::json!(startup.session_max_length_hours),
+                source,
+                reload_mode: RuntimeEnvironmentSettingReloadMode::Live,
+                dev_only: false,
+                unit: Some("hours".to_owned()),
+                updated_at: override_entry.map(|o| o.updated_at),
+                updated_by: override_entry.and_then(|o| o.updated_by),
+            }
+        },
         RuntimeEnvironmentSettingEntry {
             key: "cors_origins".to_owned(),
             category: RuntimeEnvironmentSettingCategory::Security,
@@ -1857,6 +1952,8 @@ enum ValidatedRuntimeSettingValue {
     AuditExportMaxBytes(usize),
     UsageExportMaxBytes(usize),
     ProbeLongPollTimeoutSecs(u64),
+    SessionInactivityTimeoutSecs(u64),
+    SessionMaxLengthHours(u64),
 }
 
 impl ValidatedRuntimeSettingValue {
@@ -1867,7 +1964,9 @@ impl ValidatedRuntimeSettingValue {
                 serde_json::json!(v)
             }
             Self::AuditExportMaxBytes(v) | Self::UsageExportMaxBytes(v) => serde_json::json!(v),
-            Self::ProbeLongPollTimeoutSecs(v) => serde_json::json!(v),
+            Self::ProbeLongPollTimeoutSecs(v)
+            | Self::SessionInactivityTimeoutSecs(v)
+            | Self::SessionMaxLengthHours(v) => serde_json::json!(v),
         }
     }
 
@@ -1881,6 +1980,8 @@ impl ValidatedRuntimeSettingValue {
             Self::ProbeLongPollTimeoutSecs(v) => {
                 live.probe_long_poll_timeout = Duration::from_secs(*v);
             }
+            Self::SessionInactivityTimeoutSecs(v) => live.session_inactivity_timeout_secs = *v,
+            Self::SessionMaxLengthHours(v) => live.session_max_length_hours = *v,
         }
     }
 }
@@ -1965,6 +2066,30 @@ fn validate_live_runtime_setting_update(
                 })?;
             Ok(ValidatedRuntimeSettingValue::ProbeLongPollTimeoutSecs(secs))
         }
+        "session_inactivity_timeout_secs" => {
+            let secs = value
+                .as_u64()
+                .filter(|&n| n <= MAX_SESSION_INACTIVITY_TIMEOUT_SECS)
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "session_inactivity_timeout_secs must be an integer between 0 and {MAX_SESSION_INACTIVITY_TIMEOUT_SECS} seconds (0 disables idle logoff)"
+                    ))
+                })?;
+            Ok(ValidatedRuntimeSettingValue::SessionInactivityTimeoutSecs(
+                secs,
+            ))
+        }
+        "session_max_length_hours" => {
+            let hours = value
+                .as_u64()
+                .filter(|&n| (1..=MAX_SESSION_MAX_LENGTH_HOURS).contains(&n))
+                .ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "session_max_length_hours must be an integer between 1 and {MAX_SESSION_MAX_LENGTH_HOURS} hours"
+                    ))
+                })?;
+            Ok(ValidatedRuntimeSettingValue::SessionMaxLengthHours(hours))
+        }
         "bind"
         | "cors_origins"
         | "allowed_backup_dir"
@@ -1986,7 +2111,9 @@ fn ensure_live_setting_key(key: &str) -> Result<()> {
         | "probe_allow_loopback"
         | "audit_export_max_bytes"
         | "usage_export_max_bytes"
-        | "probe_long_poll_timeout_secs" => Ok(()),
+        | "probe_long_poll_timeout_secs"
+        | "session_inactivity_timeout_secs"
+        | "session_max_length_hours" => Ok(()),
         k if KNOWN_RUNTIME_SETTING_KEYS.contains(&k) => Err(ServerError::BadRequest(format!(
             "setting `{key}` is restart-only and cannot be reset at runtime"
         ))),
@@ -2012,6 +2139,12 @@ fn restore_live_setting_from_startup(
         "usage_export_max_bytes" => live.usage_export_max_bytes = startup.usage_export_max_bytes,
         "probe_long_poll_timeout_secs" => {
             live.probe_long_poll_timeout = startup.probe_long_poll_timeout;
+        }
+        "session_inactivity_timeout_secs" => {
+            live.session_inactivity_timeout_secs = startup.session_inactivity_timeout_secs;
+        }
+        "session_max_length_hours" => {
+            live.session_max_length_hours = startup.session_max_length_hours;
         }
         _ => {}
     }
@@ -2311,7 +2444,9 @@ async fn login(
         .store
         .authenticate_password(&req.username, password)
         .await?;
-    let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let ttl_hours = i64::try_from(state.runtime_settings_snapshot().session_max_length_hours)
+        .unwrap_or(i64::try_from(DEFAULT_SESSION_MAX_LENGTH_HOURS).unwrap_or(12));
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store
@@ -2659,8 +2794,33 @@ async fn oidc_callback(
         }
     };
 
-    let ttl_hours = i64::try_from(oidc.config.session_ttl_hours).unwrap_or(8);
-    let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
+    let has_runtime_max_length_override = match state.store.list_runtime_setting_overrides().await {
+        Ok(overrides) => overrides.contains_key("session_max_length_hours"),
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                effective_public_url,
+                OidcErrorCode::ProviderError,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
+    let effective_ttl_hours = if has_runtime_max_length_override {
+        state.runtime_settings_snapshot().session_max_length_hours
+    } else {
+        oidc.config.session_ttl_hours
+    };
+    let ttl_hours = i64::try_from(effective_ttl_hours).unwrap_or(8);
+    let expires_at = Timestamp::now()
+        .checked_add(SignedDuration::from_hours(ttl_hours))
+        .unwrap_or(Timestamp::MAX);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = match state
         .store
@@ -3190,7 +3350,9 @@ async fn change_password(
         )
         .await?;
 
-    let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
+    let ttl_hours = i64::try_from(state.runtime_settings_snapshot().session_max_length_hours)
+        .unwrap_or(i64::try_from(DEFAULT_SESSION_MAX_LENGTH_HOURS).unwrap_or(12));
+    let expires_at = Timestamp::now() + SignedDuration::from_hours(ttl_hours);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
         .store

@@ -42,6 +42,13 @@ Remote control-plane commands (aligned with `docs/api/openapi.json`; configure v
   `--secret-stdin` (sealed client-side with ML-KEM-768 before upload) or an external
   `--storage-backend` with `--external-ref`.
 - `unbak system status|readiness` — inspect live server status and governance readiness.
+- `unbak mcp [--read-only] [--allow-tools ...] [--deny-tools ...] [--allow-destructive]` — run the
+  built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents (Claude Desktop,
+  Claude Code, Cursor, VS Code Copilot) using the active CLI profile or `UNBAK_TOKEN`. Destructive
+  (`delete_*`) tools are disabled by default, every tool carries MCP safety annotations
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), high-risk identity/role/
+  secret-mutation/unmask/approval endpoints are excluded, and `unbak-server` RBAC is enforced on
+  every request.
 
 ## Invariants
 

@@ -56,6 +56,16 @@ export {
   type ExecutionLimitsDraft,
 } from '../../components/PipelineExecutionLimitsSection';
 
+export {
+  areDeadLetterPolicyDraftsEqual,
+  createDeadLetterPolicyDraft,
+  getFirstDeadLetterErrorFieldId,
+  PipelineDeadLetterPolicySection,
+  serializeDeadLetterPolicy,
+  validateDeadLetterPolicyDraft,
+  type DeadLetterPolicyDraft,
+} from '../../components/PipelineDeadLetterPolicySection';
+
 export const DestinationNamingSection = lazyWithRetry(
   () =>
     import('../../components/DestinationNamingSection').then((m) => ({
