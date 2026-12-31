@@ -1,10 +1,17 @@
 import { useId, useMemo, useRef, useState, type KeyboardEvent, type Ref } from 'react';
-import { X } from 'lucide-react';
+import { RefreshCw, X } from 'lucide-react';
 import { useKeyMetadata, useKeys } from '../api/hooks';
 import type { DeadLetterMode, DeadLetterPolicy } from '../api/types';
 import { useSession } from '../context/SessionContext';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { FieldError, FormField, Select, TextInput, mergeDescribedBy } from './FormControls';
+import {
+  FieldError,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+  mergeDescribedBy,
+} from './FormControls';
 
 const DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION = 500;
 const MAX_REJECTED_ROWS_PER_PARTITION_LIMIT = 1_000_000;
@@ -452,13 +459,18 @@ export function PipelineDeadLetterPolicySection({
     return options;
   }, [keysQuery.data, keyMetadataQuery.data?.active_kek_id]);
 
-  const hasCurrentKeyInOptions =
-    draft.encryptionKeyIdInput.trim() === '' ||
-    keyOptions.some((opt) => opt.value === draft.encryptionKeyIdInput.trim());
+  const trimmedEncryptionKeyId = draft.encryptionKeyIdInput.trim();
+  const hasUnlistedCurrentKey =
+    trimmedEncryptionKeyId.length > 0 &&
+    trimmedEncryptionKeyId !== CUSTOM_KEY_SENTINEL &&
+    !keyOptions.some((opt) => opt.value === trimmedEncryptionKeyId);
 
-  const showKeySelect =
-    !useManualKeyInput && canReadKeyMetadata && keyOptions.length > 0 && hasCurrentKeyInOptions;
+  const showKeySelect = !useManualKeyInput && canReadKeyMetadata && keyOptions.length > 0;
   const showChooseFromListButton = !showKeySelect && canReadKeyMetadata && keyOptions.length > 0;
+  const hasKeyQueryError = Boolean(
+    canReadKeyMetadata && (keysQuery.error || keyMetadataQuery.error),
+  );
+  const isRetryingKeys = Boolean(keysQuery.isFetching || keyMetadataQuery.isFetching);
 
   const { armRemovalFocus: armAllowedColumnRemovalFocus, getItemRef: getAllowedColumnRemoveRef } =
     useListRemovalFocus({
@@ -479,6 +491,22 @@ export function PipelineDeadLetterPolicySection({
     returnFocusRef: encryptionKeyInputRef,
     fallbackToMainContent: false,
   });
+
+  const armRetryKeysFocusRestore = useDismissFocusRestore({
+    isVisible: hasKeyQueryError,
+    returnFocusRef: encryptionKeySelectRef,
+    fallbackRef: encryptionKeyInputRef,
+    fallbackToMainContent: false,
+  });
+
+  const handleRetryKeyQueries = () => {
+    if (disabled || isRetryingKeys) return;
+    armRetryKeysFocusRestore();
+    if (canReadKeys) {
+      void keysQuery.refetch();
+    }
+    void keyMetadataQuery.refetch();
+  };
 
   const commitAllowedColumnInput = (rawText: string) => {
     const tokens = splitPendingAllowedColumns(rawText);
@@ -654,7 +682,7 @@ export function PipelineDeadLetterPolicySection({
                         ref={encryptionKeySelectRef}
                         required
                         disabled={disabled}
-                        value={draft.encryptionKeyIdInput.trim()}
+                        value={trimmedEncryptionKeyId}
                         onChange={(e) => {
                           if (e.target.value === CUSTOM_KEY_SENTINEL) {
                             armManualKeyFocusRestore();
@@ -666,6 +694,11 @@ export function PipelineDeadLetterPolicySection({
                         className="w-full rounded-md px-2.5 py-1.5 text-xs"
                       >
                         <option value="">Select encryption key…</option>
+                        {hasUnlistedCurrentKey && (
+                          <option value={trimmedEncryptionKeyId}>
+                            {trimmedEncryptionKeyId} (unlisted)
+                          </option>
+                        )}
                         {keyOptions.map((opt) => (
                           <option key={opt.value} value={opt.value}>
                             {opt.label}
@@ -688,7 +721,7 @@ export function PipelineDeadLetterPolicySection({
                     )}
                     <div
                       id={encryptionKeyHintId}
-                      className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 text-[11px] text-slate-500"
+                      className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-500"
                     >
                       <span>
                         {!canReadKeyMetadata
@@ -701,23 +734,39 @@ export function PipelineDeadLetterPolicySection({
                                 ? 'Some key metadata could not be loaded; verify or enter a KEK ID directly.'
                                 : 'Required to encrypt quarantined records.'}
                       </span>
-                      {showChooseFromListButton && (
-                        <button
-                          type="button"
-                          disabled={disabled}
-                          onClick={() => {
-                            if (!hasCurrentKeyInOptions) {
-                              setUseManualKeyInput(false);
-                              encryptionKeyInputRef.current?.focus();
-                              return;
-                            }
-                            armChooseFromListFocusRestore();
-                            setUseManualKeyInput(false);
-                          }}
-                          className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
-                        >
-                          Choose from list
-                        </button>
+                      {(hasKeyQueryError || showChooseFromListButton) && (
+                        <div className="flex items-center gap-2 shrink-0">
+                          {hasKeyQueryError && (
+                            <OutlinedButton
+                              tone="warning"
+                              size="sm"
+                              disabled={disabled}
+                              pending={isRetryingKeys}
+                              data-testid={`${idPrefix}-dlq-keys-retry`}
+                              onClick={handleRetryKeyQueries}
+                              className="shrink-0"
+                            >
+                              <RefreshCw
+                                className={`h-3 w-3 ${isRetryingKeys ? 'animate-spin' : ''}`}
+                                aria-hidden="true"
+                              />
+                              <span>{isRetryingKeys ? 'Retrying…' : 'Retry'}</span>
+                            </OutlinedButton>
+                          )}
+                          {showChooseFromListButton && (
+                            <button
+                              type="button"
+                              disabled={disabled}
+                              onClick={() => {
+                                armChooseFromListFocusRestore();
+                                setUseManualKeyInput(false);
+                              }}
+                              className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                            >
+                              Choose from list
+                            </button>
+                          )}
+                        </div>
                       )}
                     </div>
                   </>
