@@ -397,6 +397,9 @@ pub const PRIVACY_SUMMARY_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/policies/{id}/subset-estimate` (1 MiB).
 pub const SUBSET_ESTIMATE_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/policies/validate-predicate` (128 KiB).
+pub const VALIDATE_PREDICATE_MAX_BODY_BYTES: usize = 128 * 1024;
+
 /// Maximum JSON request body size accepted by `POST /api/pipelines/import` (1 MiB).
 pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
@@ -1240,6 +1243,20 @@ pub fn build_router(mut state: AppState) -> Router {
             state.request_timeout,
         ));
 
+    let validate_predicate_route = Router::new()
+        .route(
+            "/api/policies/validate-predicate",
+            post(validate_policy_predicate),
+        )
+        .layer(DefaultBodyLimit::max(VALIDATE_PREDICATE_MAX_BODY_BYTES))
+        .layer(RequestBodyLimitLayer::new(
+            VALIDATE_PREDICATE_MAX_BODY_BYTES,
+        ))
+        .layer(TimeoutLayer::with_status_code(
+            StatusCode::REQUEST_TIMEOUT,
+            state.request_timeout,
+        ));
+
     let pipeline_import_route = Router::new()
         .route("/api/pipelines/import", post(import_pipeline))
         .layer(DefaultBodyLimit::max(PIPELINE_IMPORT_MAX_BODY_BYTES))
@@ -1673,6 +1690,7 @@ pub fn build_router(mut state: AppState) -> Router {
         .merge(preview_route)
         .merge(privacy_summary_route)
         .merge(subset_estimate_route)
+        .merge(validate_predicate_route)
         .merge(pipeline_import_route)
         .merge(transform_preset_import_route)
         .merge(pqc_challenge_route)
@@ -5418,6 +5436,7 @@ async fn execute_probe(
                 state.store.as_ref(),
                 &req,
                 state.effective_probe_policy(),
+                user.workspace_id,
                 can_read_keys,
             )
             .await;
@@ -5447,6 +5466,7 @@ async fn execute_probe(
                 state.store.as_ref(),
                 &req,
                 state.effective_probe_policy(),
+                user.workspace_id,
                 can_read_keys,
             )
             .await;
@@ -7152,6 +7172,79 @@ async fn policy_subset_estimate(
     .await
     .map_err(|err| ServerError::Internal(format!("subset estimate task failed: {err}")))??;
     Ok(Json(resp))
+}
+
+async fn validate_policy_predicate(
+    user: AuthUser,
+    ApiJson(req): ApiJson<crate::models::ValidatePredicateRequest>,
+) -> Result<Json<crate::models::ValidatePredicateResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let trimmed = req.predicate.trim();
+    if trimmed.is_empty() {
+        return Ok(Json(crate::models::ValidatePredicateResponse {
+            valid: false,
+            error: Some("Predicate must not be empty.".to_owned()),
+            referenced_columns: Vec::new(),
+        }));
+    }
+
+    let owned = trimmed.to_owned();
+    let parsed =
+        match tokio::task::spawn_blocking(move || unbak_policy::RowPredicate::parse(&owned))
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("predicate validation task failed: {err}"))
+            })? {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                return Ok(Json(crate::models::ValidatePredicateResponse {
+                    valid: false,
+                    error: Some(err.to_string()),
+                    referenced_columns: Vec::new(),
+                }));
+            }
+        };
+
+    let referenced_columns: Vec<String> = parsed.referenced_columns().into_iter().collect();
+    if !req.columns.is_empty() {
+        let allowed: std::collections::HashSet<&str> =
+            req.columns.iter().map(String::as_str).collect();
+        let unknown: Vec<&str> = referenced_columns
+            .iter()
+            .map(String::as_str)
+            .filter(|col| !allowed.contains(col))
+            .collect();
+        if !unknown.is_empty() {
+            let target = req
+                .table_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map(|name| format!(" in {name}"))
+                .unwrap_or_default();
+            let error = if unknown.len() == 1 {
+                format!("Unknown column \"{}\"{target}.", unknown[0])
+            } else {
+                let joined = unknown
+                    .iter()
+                    .map(|col| format!("\"{col}\""))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("Unknown columns {joined}{target}.")
+            };
+            return Ok(Json(crate::models::ValidatePredicateResponse {
+                valid: false,
+                error: Some(error),
+                referenced_columns,
+            }));
+        }
+    }
+
+    Ok(Json(crate::models::ValidatePredicateResponse {
+        valid: true,
+        error: None,
+        referenced_columns,
+    }))
 }
 
 async fn list_pipeline_tags(
@@ -12873,5 +12966,517 @@ mod draft_probe_mtls_binding_tests {
             .await
             .expect("connections response");
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn validate_policy_predicate_enforces_rust_regex_and_column_rules() {
+        let store = Arc::new(InMemoryStore::new());
+        let pass = format!("Pw-{}!", uuid::Uuid::new_v4());
+        let hash = hash_password(&secret_string(&pass)).expect("hash");
+        store
+            .create_user(NewUser {
+                username: "pred.viewer".to_owned(),
+                display_name: "Predicate Viewer".to_owned(),
+                password_hash: hash.clone(),
+                roles: vec![Role::Viewer],
+            })
+            .await
+            .expect("create viewer");
+        store
+            .create_user(NewUser {
+                username: "pred.nocat".to_owned(),
+                display_name: "No Catalog".to_owned(),
+                password_hash: hash,
+                roles: vec![],
+            })
+            .await
+            .expect("create no-catalog user");
+        let app = build_router(AppState::new(store));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            let pass = pass.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": pass }).to_string(),
+                    ))
+                    .expect("login req");
+                let resp = app.oneshot(req).await.expect("login resp");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("body"),
+                )
+                .expect("json");
+                val["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+
+        let viewer_token = login("pred.viewer").await;
+        let nocat_token = login("pred.nocat").await;
+
+        let post_validate = |token: Option<&str>, payload: Value| {
+            let app = app.clone();
+            let token = token.map(str::to_owned);
+            async move {
+                let mut builder = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/policies/validate-predicate")
+                    .header(header::CONTENT_TYPE, "application/json");
+                if let Some(tok) = token {
+                    builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+                }
+                let resp = app
+                    .oneshot(
+                        builder
+                            .body(Body::from(payload.to_string()))
+                            .expect("validate req"),
+                    )
+                    .await
+                    .expect("validate resp");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("resp bytes");
+                let body: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+                (status, body)
+            }
+        };
+
+        // Unauthenticated requests are rejected with 401.
+        let (status, _) = post_validate(None, json!({ "predicate": "status = 'active'" })).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+        // Callers without catalog:read are rejected with 403.
+        let (status, _) = post_validate(
+            Some(&nocat_token),
+            json!({ "predicate": "status = 'active'" }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        // Valid Rust regex inline flag (?i) passes.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE '(?i)^active$'",
+                "columns": ["status", "region_code"],
+                "table_name": "public.orders"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(true));
+        assert!(body.get("error").is_none());
+        assert_eq!(body["referenced_columns"], json!(["status"]));
+
+        // JS-only lookahead (?=foo)bar is rejected by Rust regex::RegexBuilder.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE '(?=foo)bar'",
+                "columns": ["status"]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        let err_msg = body["error"].as_str().expect("error string");
+        assert!(
+            err_msg.to_lowercase().contains("look-around")
+                || err_msg.to_lowercase().contains("invalid rlike"),
+            "unexpected lookahead error: {err_msg}"
+        );
+
+        // MAX_RLIKE_REGEX_BYTES is enforced for oversized compiled regex automata.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "status RLIKE 'a{100000}'"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        let size_err = body["error"].as_str().expect("size error string");
+        assert!(
+            size_err.to_lowercase().contains("size limit")
+                || size_err.to_lowercase().contains("exceeds"),
+            "unexpected regex size limit error: {size_err}"
+        );
+
+        // Unknown columns are reported when columns list is provided.
+        let (status, body) = post_validate(
+            Some(&viewer_token),
+            json!({
+                "predicate": "ghost_col RLIKE '(?i)^active$'",
+                "columns": ["status"],
+                "table_name": "public.orders"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        assert_eq!(
+            body["error"],
+            json!("Unknown column \"ghost_col\" in public.orders.")
+        );
+        assert_eq!(body["referenced_columns"], json!(["ghost_col"]));
+
+        // Empty predicates are rejected.
+        let (status, body) =
+            post_validate(Some(&viewer_token), json!({ "predicate": "   " })).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["valid"], json!(false));
+        assert_eq!(body["error"], json!("Predicate must not be empty."));
+    }
+
+    async fn send_ws_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        workspace: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(ws) = workspace {
+            builder = builder.header(crate::auth::WORKSPACE_HEADER, ws);
+        }
+        let req = builder.body(Body::from(body.to_string())).expect("request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let json_val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json_val)
+    }
+
+    struct CrossWorkspaceKeyFixture {
+        app: Router,
+        admin_tok: String,
+        op_tok: String,
+        wsb_admin_tok: String,
+        ws_a_ssh_id: String,
+        ws_a_tls_id: String,
+        base_conn_id: String,
+        base_sink_id: String,
+    }
+
+    async fn setup_cross_workspace_key_fixture() -> CrossWorkspaceKeyFixture {
+        use crate::auth::{hash_password, secret_string};
+        use crate::store::NewUser;
+        use uuid::Uuid;
+
+        let store = Arc::new(InMemoryStore::new());
+        let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+        let op_pw = format!("Pw-{}!", Uuid::new_v4());
+        let wsb_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+
+        for (user, pw, role) in [
+            ("platform_admin", &admin_pw, Role::Admin),
+            ("ws_b_operator", &op_pw, Role::Viewer),
+            ("ws_b_admin", &wsb_admin_pw, Role::Viewer),
+        ] {
+            store
+                .create_user(NewUser {
+                    username: user.to_owned(),
+                    display_name: user.to_owned(),
+                    password_hash: hash_password(&secret_string(pw)).expect("hash"),
+                    roles: vec![role],
+                })
+                .await
+                .expect("create user");
+        }
+        let op_uid = store
+            .list_users()
+            .await
+            .expect("users")
+            .into_iter()
+            .find(|u| u.username == "ws_b_operator")
+            .expect("op")
+            .id;
+        let wsb_admin_uid = store
+            .list_users()
+            .await
+            .expect("users")
+            .into_iter()
+            .find(|u| u.username == "ws_b_admin")
+            .expect("wsb_admin")
+            .id;
+
+        let app = build_router(AppState::new(store));
+        let login = |u: &'static str, p: String| {
+            let r = app.clone();
+            async move {
+                let (st, body) = send_ws_json(
+                    &r,
+                    Method::POST,
+                    "/api/auth/login",
+                    None,
+                    None,
+                    json!({ "username": u, "password": p }),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                body["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+        let admin_tok = login("platform_admin", admin_pw).await;
+        let op_tok = login("ws_b_operator", op_pw).await;
+        let wsb_admin_tok = login("ws_b_admin", wsb_admin_pw).await;
+
+        let (st, _) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/workspaces",
+            Some(&admin_tok),
+            None,
+            json!({ "slug": "ws-alpha", "display_name": "Workspace Alpha" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, ws_b) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/workspaces",
+            Some(&admin_tok),
+            None,
+            json!({ "slug": "ws-beta", "display_name": "Workspace Beta" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let ws_b_id = ws_b["id"].as_str().expect("ws_b id");
+
+        for (uid, role) in [(op_uid, "operator"), (wsb_admin_uid, "admin")] {
+            let (st, _) = send_ws_json(
+                &app,
+                Method::PUT,
+                &format!("/api/workspaces/{ws_b_id}/members/{uid}"),
+                Some(&admin_tok),
+                None,
+                json!({ "roles": [role] }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        let (st, ssh_key) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-alpha-ssh",
+                "purpose": "ssh_tunnel_credential",
+                "storage_backend": "aws_secrets_manager",
+                "external_ref": "alpha/ssh"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, tls_key) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-alpha-tls",
+                "purpose": "tls_client_cert",
+                "storage_backend": "aws_secrets_manager",
+                "external_ref": "alpha/tls"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, base_conn) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            Some(&op_tok),
+            Some("ws-beta"),
+            json!({
+                "name": "ws-b-pg-base",
+                "kind": "postgres",
+                "config": { "host": "db.synthetic.example", "port": 5432, "database": "beta", "sslmode": "require" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, base_sink) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            Some(&op_tok),
+            Some("ws-beta"),
+            json!({
+                "name": "ws-b-ch-base",
+                "kind": "clickhouse",
+                "config": { "endpoint": "https://ch.synthetic.example:8443", "database": "beta" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        CrossWorkspaceKeyFixture {
+            app,
+            admin_tok,
+            op_tok,
+            wsb_admin_tok,
+            ws_a_ssh_id: ssh_key["id"].as_str().expect("ssh id").to_owned(),
+            ws_a_tls_id: tls_key["id"].as_str().expect("tls id").to_owned(),
+            base_conn_id: base_conn["id"].as_str().expect("conn id").to_owned(),
+            base_sink_id: base_sink["id"].as_str().expect("sink id").to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_ssh_and_tls_secret_attachment_returns_422_and_preserves_binding() {
+        let fx = setup_cross_workspace_key_fixture().await;
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        for (idx, tok) in [fx.op_tok.as_str(), fx.wsb_admin_tok.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            let ssh_conn = json!({
+                "name": format!("ws-b-ssh-conn-{idx}"),
+                "kind": "postgres",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "host": "db.synthetic.example",
+                    "port": 5432,
+                    "database": "beta",
+                    "sslmode": "require",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/connections".to_owned()),
+                (
+                    Method::PATCH,
+                    format!("/api/connections/{}", fx.base_conn_id),
+                ),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    ssh_conn.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+
+            let tls_conn = json!({
+                "name": format!("ws-b-tls-conn-{idx}"),
+                "kind": "postgres",
+                "config": {
+                    "host": "db.synthetic.example",
+                    "port": 5432,
+                    "database": "beta",
+                    "sslmode": "require",
+                    "tls_client_secret_id": fx.ws_a_tls_id
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/connections".to_owned()),
+                (
+                    Method::PATCH,
+                    format!("/api/connections/{}", fx.base_conn_id),
+                ),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    tls_conn.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+
+            let ssh_sink = json!({
+                "name": format!("ws-b-ssh-sink-{idx}"),
+                "kind": "clickhouse",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "endpoint": "https://ch.synthetic.example:8443",
+                    "database": "beta",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/sinks".to_owned()),
+                (Method::PATCH, format!("/api/sinks/{}", fx.base_sink_id)),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    ssh_sink.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        // Workspace A can still bind its untouched keys to its own connection.
+        let (st, _) = send_ws_json(
+            &fx.app,
+            Method::POST,
+            "/api/connections",
+            Some(&fx.admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-a-pg-valid",
+                "kind": "postgres",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "host": "alpha-db.synthetic.example",
+                    "port": 5432,
+                    "database": "alpha",
+                    "sslmode": "require",
+                    "tls_client_secret_id": fx.ws_a_tls_id,
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "alpha-bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
     }
 }

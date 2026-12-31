@@ -1,8 +1,9 @@
-import { useId, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
 import { ClearableTextInput } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
-import { validateRowPredicate } from '../lib/rowPredicate';
+import { ApiClientError, validatePolicyPredicate } from '../api/client';
+import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 
 export interface TableFilterPanelProps {
   tableName: string;
@@ -11,12 +12,30 @@ export interface TableFilterPanelProps {
   sourceConnection?: IncrementalSourceConnection | null;
   editable: boolean;
   onChange: (next: string | undefined) => void;
+  inputRef?: Ref<HTMLInputElement>;
 }
 
-type ValidationState =
+const RLIKE_VALIDATION_DEBOUNCE_MS = 250;
+const SERVER_UNREACHABLE_WARNING =
+  'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.';
+
+type ServerValidationState =
   | { status: 'idle' }
-  | { status: 'valid'; predicate: string }
-  | { status: 'invalid'; predicate: string; message: string };
+  | { status: 'checking'; key: string }
+  | { status: 'valid'; key: string }
+  | { status: 'invalid'; key: string; message: string }
+  | { status: 'warning'; key: string; message: string };
+
+type ActiveValidationState =
+  | { status: 'idle' }
+  | { status: 'checking' }
+  | { status: 'valid' }
+  | { status: 'invalid'; message: string }
+  | { status: 'warning'; message: string };
+
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
+}
 
 export function TableFilterPanel({
   tableName,
@@ -25,52 +44,155 @@ export function TableFilterPanel({
   sourceConnection = null,
   editable,
   onChange,
+  inputRef,
 }: TableFilterPanelProps) {
   const inputId = useId();
   const errorId = useId();
   const currentValue = value ?? '';
   const trimmed = currentValue.trim();
 
-  const [validation, setValidation] = useState<ValidationState>(() => {
-    if (!trimmed) return { status: 'idle' };
-    const result = validateRowPredicate(
+  const catalogColumnsKey = catalogColumnNames.join('\0');
+  const stableCatalogColumns = useMemo(
+    () => (catalogColumnsKey ? catalogColumnsKey.split('\0') : []),
+    [catalogColumnsKey],
+  );
+
+  const localValidation = useMemo(() => {
+    if (!trimmed) return null;
+    return validateRowPredicate(
       trimmed,
-      catalogColumnNames.length > 0 ? catalogColumnNames : undefined,
+      stableCatalogColumns.length > 0 ? stableCatalogColumns : undefined,
       tableName,
     );
-    return result.ok
-      ? { status: 'valid', predicate: trimmed }
-      : { status: 'invalid', predicate: trimmed, message: result.error };
+  }, [trimmed, stableCatalogColumns, tableName]);
+
+  const needsServerValidation = Boolean(
+    trimmed && localValidation?.ok && predicateContainsRlike(trimmed),
+  );
+  const validationKey = `${tableName}\0${catalogColumnsKey}\0${trimmed}`;
+
+  const [serverValidation, setServerValidation] = useState<ServerValidationState>({
+    status: 'idle',
   });
 
-  // Only show validation feedback that matches the current predicate text.
-  const activeValidation: ValidationState =
-    validation.status !== 'idle' && validation.predicate === trimmed
-      ? validation
-      : { status: 'idle' };
+  const debounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const cancelPendingServerCheck = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (abortControllerRef.current !== null) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    requestSeqRef.current += 1;
+  }, []);
+
+  const runServerValidation = useCallback(
+    (key: string, predicate: string, columns: readonly string[], targetTable: string) => {
+      cancelPendingServerCheck();
+      const seq = requestSeqRef.current;
+      const controller = new AbortController();
+      abortControllerRef.current = controller;
+      setServerValidation({ status: 'checking', key });
+
+      void validatePolicyPredicate(
+        {
+          predicate,
+          columns: columns.length > 0 ? [...columns] : undefined,
+          table_name: targetTable,
+        },
+        controller.signal,
+      )
+        .then((res) => {
+          if (controller.signal.aborted || seq !== requestSeqRef.current) {
+            return;
+          }
+          if (res.valid) {
+            setServerValidation({ status: 'valid', key });
+          } else {
+            setServerValidation({
+              status: 'invalid',
+              key,
+              message: res.error?.trim() || 'Invalid RLIKE predicate.',
+            });
+          }
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || seq !== requestSeqRef.current || isAbortError(err)) {
+            return;
+          }
+          const isHttpClientError =
+            err instanceof ApiClientError && err.status >= 400 && err.status < 500;
+          setServerValidation({
+            status: 'warning',
+            key,
+            message: isHttpClientError ? err.message : SERVER_UNREACHABLE_WARNING,
+          });
+        });
+    },
+    [cancelPendingServerCheck],
+  );
+
+  useEffect(() => {
+    if (!needsServerValidation) {
+      cancelPendingServerCheck();
+      return undefined;
+    }
+    cancelPendingServerCheck();
+    debounceTimerRef.current = setTimeout(() => {
+      debounceTimerRef.current = null;
+      runServerValidation(validationKey, trimmed, stableCatalogColumns, tableName);
+    }, RLIKE_VALIDATION_DEBOUNCE_MS);
+
+    return () => {
+      cancelPendingServerCheck();
+    };
+  }, [
+    needsServerValidation,
+    validationKey,
+    trimmed,
+    stableCatalogColumns,
+    tableName,
+    cancelPendingServerCheck,
+    runServerValidation,
+  ]);
+
+  const activeValidation: ActiveValidationState =
+    !trimmed || !localValidation
+      ? { status: 'idle' }
+      : !localValidation.ok
+        ? { status: 'invalid', message: localValidation.error }
+        : !needsServerValidation
+          ? { status: 'valid' }
+          : serverValidation.status !== 'idle' && serverValidation.key === validationKey
+            ? serverValidation.status === 'invalid'
+              ? { status: 'invalid', message: serverValidation.message }
+              : serverValidation.status === 'warning'
+                ? { status: 'warning', message: serverValidation.message }
+                : { status: serverValidation.status }
+            : { status: 'checking' };
 
   const isPostgresPushdown = sourceConnection?.kind === 'postgres';
 
   const handleValidate = () => {
     if (!trimmed) {
-      setValidation({ status: 'idle' });
+      cancelPendingServerCheck();
+      setServerValidation({ status: 'idle' });
       return;
     }
-    const result = validateRowPredicate(
-      trimmed,
-      catalogColumnNames.length > 0 ? catalogColumnNames : undefined,
-      tableName,
-    );
-    if (result.ok) {
-      setValidation({ status: 'valid', predicate: trimmed });
-    } else {
-      setValidation({ status: 'invalid', predicate: trimmed, message: result.error });
+    if (needsServerValidation) {
+      runServerValidation(validationKey, trimmed, stableCatalogColumns, tableName);
     }
   };
 
   const handleClear = () => {
+    cancelPendingServerCheck();
+    setServerValidation({ status: 'idle' });
     onChange(undefined);
-    setValidation({ status: 'idle' });
   };
 
   const isInvalid = activeValidation.status === 'invalid';
@@ -102,10 +224,22 @@ export function TableFilterPanel({
             bannerTestId: 'table-filter-error-banner',
             id: errorId,
           }
-        : {
-            tone: 'info',
-            message: null,
-          };
+        : activeValidation.status === 'checking'
+          ? {
+              tone: 'neutral',
+              message: 'Validating RLIKE pattern…',
+              bannerTestId: 'table-filter-checking-banner',
+            }
+          : activeValidation.status === 'warning'
+            ? {
+                tone: 'warning',
+                message: activeValidation.message,
+                bannerTestId: 'table-filter-warning-banner',
+              }
+            : {
+                tone: 'info',
+                message: null,
+              };
 
   return (
     <div
@@ -130,6 +264,7 @@ export function TableFilterPanel({
             WHERE
           </span>
           <ClearableTextInput
+            ref={inputRef}
             id={inputId}
             type="text"
             value={currentValue}

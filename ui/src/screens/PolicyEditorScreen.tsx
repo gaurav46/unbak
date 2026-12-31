@@ -44,7 +44,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { errorMessage } from '../api/client';
+import { errorMessage, validatePolicyPredicate } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import {
   restoreFocusOrFallback,
@@ -102,6 +102,7 @@ import type {
   TableMode,
   TargetMode,
   TransformPresetRecord,
+  ValidatePredicateResponse,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
@@ -135,6 +136,7 @@ import {
   type IncrementalSourceConnection,
 } from '../components/IncrementalTableModeConfig';
 import { TableFilterPanel } from '../components/TableFilterPanel';
+import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
   LiveStatusRegion,
@@ -3681,6 +3683,11 @@ function PolicyVersionEditor({
         ? `Select a tokenization key for ${missingRequiredKeyIssues[0]} before saving.`
         : `Select a tokenization key for ${missingRequiredKeyIssues.length} rules before saving (for example, ${missingRequiredKeyIssues[0]}).`;
 
+  const [pendingFilterFocus, setPendingFilterFocus] = useState<{
+    tableKey: string;
+    token: number;
+  } | null>(null);
+
   const saveVersionAsync = useCallback(
     async (options?: {
       restoreFocusOnSuccess?: boolean;
@@ -3692,6 +3699,87 @@ function PolicyVersionEditor({
             setMessage({ tone: 'error', text: missingRequiredKeyReason });
           }
           return undefined;
+        }
+        for (const tableRule of draft.tables) {
+          const rawWhere = tableRule.where_filter;
+          if (rawWhere === undefined || rawWhere === null) continue;
+          const trimmedWhere = rawWhere.trim();
+          if (!trimmedWhere) continue;
+
+          const tKey = tableKey(tableRule);
+          if (tableRule.mode === 'truncate' || tableRule.mode === 'preserve_destination') {
+            if (!options?.silent) {
+              setMessage({
+                tone: 'error',
+                text: `Table ${tKey} cannot set a table filter when mode is "${tableRule.mode}".`,
+              });
+            }
+            handleSelectTable(tKey);
+            return undefined;
+          }
+
+          const catalog = catalogTableByKey.get(tKey);
+          const availableColumns = catalog
+            ? catalog.columns.map((c) => c.name)
+            : tableRule.columns.map((c) => c.column);
+          const localResult = validateRowPredicate(
+            trimmedWhere,
+            availableColumns.length > 0 ? availableColumns : undefined,
+            tKey,
+          );
+          if (!localResult.ok) {
+            if (!options?.silent) {
+              setMessage({
+                tone: 'error',
+                text: `Invalid table filter for ${tKey}: ${localResult.error}`,
+              });
+            }
+            handleSelectTable(tKey);
+            setPendingFilterFocus((prev) => ({
+              tableKey: tKey,
+              token: (prev?.token ?? 0) + 1,
+            }));
+            return undefined;
+          }
+
+          if (predicateContainsRlike(trimmedWhere)) {
+            let serverResult: ValidatePredicateResponse;
+            try {
+              serverResult = await validatePolicyPredicate({
+                predicate: trimmedWhere,
+                columns: availableColumns.length > 0 ? availableColumns : undefined,
+                table_name: tKey,
+              });
+            } catch {
+              if (!options?.silent) {
+                setMessage({
+                  tone: 'error',
+                  text: `Could not verify RLIKE table filter for ${tKey} because the validation endpoint is unreachable. Try again before saving.`,
+                });
+              }
+              handleSelectTable(tKey);
+              setPendingFilterFocus((prev) => ({
+                tableKey: tKey,
+                token: (prev?.token ?? 0) + 1,
+              }));
+              return undefined;
+            }
+
+            if (!serverResult.valid) {
+              if (!options?.silent) {
+                setMessage({
+                  tone: 'error',
+                  text: `Invalid table filter for ${tKey}: ${serverResult.error?.trim() || 'Invalid RLIKE predicate.'}`,
+                });
+              }
+              handleSelectTable(tKey);
+              setPendingFilterFocus((prev) => ({
+                tableKey: tKey,
+                token: (prev?.token ?? 0) + 1,
+              }));
+              return undefined;
+            }
+          }
         }
         const normalizedDraft = draft.subsetting
           ? {
@@ -3723,6 +3811,8 @@ function PolicyVersionEditor({
     [
       runSaveVersion,
       missingRequiredKeyReason,
+      catalogTableByKey,
+      handleSelectTable,
       createVersion,
       draft,
       armSaveFocusRestore,
@@ -6010,6 +6100,9 @@ function PolicyVersionEditor({
             <TableRuleEditor
               key={activeKey}
               policyId={policy.id}
+              whereFilterFocusToken={
+                pendingFilterFocus?.tableKey === activeKey ? pendingFilterFocus.token : 0
+              }
               snapshotId={snapshot?.id ?? null}
               sourceConnection={sourceConnection}
               onOpenConnection={handleOpenSourceConnection}
@@ -6442,6 +6535,7 @@ function PolicyVersionEditor({
 
 interface TableRuleEditorProps {
   policyId: string;
+  whereFilterFocusToken?: number;
   snapshotId: string | null;
   sourceConnection?: IncrementalSourceConnection | null;
   onOpenConnection?: () => void;
@@ -6948,6 +7042,7 @@ const TABLE_RULE_TABS: readonly TabItem<TableRuleTabId>[] = [
 
 function TableRuleEditor({
   policyId,
+  whereFilterFocusToken = 0,
   snapshotId,
   sourceConnection = null,
   onOpenConnection,
@@ -6994,11 +7089,24 @@ function TableRuleEditor({
   const { hasPermission } = useSession();
   const keysQuery = useKeys(hasPermission('keys:read'));
   const filterInputRef = useRef<HTMLInputElement | null>(null);
+  const whereFilterInputRef = useRef<HTMLInputElement | null>(null);
   const presetsById = useMemo(
     () => new Map(transformPresets.map((p) => [p.id, p])),
     [transformPresets],
   );
   const [activeSubTab, setActiveSubTab] = useState<TableRuleTabId>('rules');
+  const [prevWhereFilterFocusToken, setPrevWhereFilterFocusToken] = useState(whereFilterFocusToken);
+  if (whereFilterFocusToken !== prevWhereFilterFocusToken) {
+    setPrevWhereFilterFocusToken(whereFilterFocusToken);
+    if (whereFilterFocusToken && activeSubTab !== 'rules') {
+      setActiveSubTab('rules');
+    }
+  }
+
+  useEffect(() => {
+    if (!whereFilterFocusToken || activeSubTab !== 'rules') return;
+    whereFilterInputRef.current?.focus();
+  }, [whereFilterFocusToken, activeSubTab]);
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
@@ -7788,6 +7896,7 @@ function TableRuleEditor({
               {rule.mode !== 'truncate' && !isPreserved && (
                 <TableFilterPanel
                   key={`where:${policyId}:${tableKey(rule)}`}
+                  inputRef={whereFilterInputRef}
                   tableName={tableKey(rule)}
                   value={rule.where_filter}
                   catalogColumnNames={

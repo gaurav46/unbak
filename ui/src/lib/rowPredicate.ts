@@ -160,6 +160,7 @@ class PredicateParser {
   private pos = 0;
   private depth = 0;
   readonly columns = new Set<string>();
+  readonly rlikePatterns: string[] = [];
 
   constructor(private readonly tokens: readonly Token[]) {}
 
@@ -289,11 +290,9 @@ class PredicateParser {
       if (!pat || pat.kind !== 'string') {
         return `RLIKE on "${colTok.value}" requires a single-quoted regex string literal.`;
       }
-      try {
-        new RegExp(pat.value);
-      } catch {
-        return `Invalid RLIKE regular expression "${pat.value}".`;
-      }
+      // Authoritative Rust regex compilation (including inline flags like (?i),
+      // lookaround rejection, and MAX_RLIKE_REGEX_BYTES) is performed by the server.
+      this.rlikePatterns.push(pat.value);
       return null;
     }
 
@@ -375,4 +374,28 @@ export function validateRowPredicate(
   }
 
   return { ok: true, referencedColumns };
+}
+
+/**
+ * Return `true` when `raw` contains an `RLIKE` operator token outside string literals.
+ */
+export function predicateContainsRlike(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  const tokenized = tokenize(trimmed);
+  if (!tokenized.ok) return false;
+  return tokenized.tokens.some((tok) => tok.kind === 'rlike');
+}
+
+/**
+ * Extract all `RLIKE` regex pattern string literals from a syntactically valid predicate.
+ */
+export function extractRlikePatterns(raw: string): string[] {
+  const trimmed = raw.trim();
+  if (!trimmed) return [];
+  const tokenized = tokenize(trimmed);
+  if (!tokenized.ok) return [];
+  const parser = new PredicateParser(tokenized.tokens);
+  if (parser.parse()) return [];
+  return [...parser.rlikePatterns];
 }

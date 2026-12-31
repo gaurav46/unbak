@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateRowPredicate } from './rowPredicate';
+import { extractRlikePatterns, predicateContainsRlike, validateRowPredicate } from './rowPredicate';
 
 describe('validateRowPredicate', () => {
   it('accepts valid RowPredicate expressions and extracts referenced columns', () => {
@@ -21,6 +21,22 @@ describe('validateRowPredicate', () => {
     expect(res.ok).toBe(true);
   });
 
+  it('accepts Rust inline regex flags locally instead of rejecting via JS RegExp', () => {
+    const res = validateRowPredicate("status RLIKE '(?i)^active$'", ['status'], 'public.orders');
+    expect(res).toEqual({
+      ok: true,
+      referencedColumns: ['status'],
+    });
+  });
+
+  it('still requires a single-quoted string literal after RLIKE', () => {
+    const res = validateRowPredicate('status RLIKE 123', ['status'], 'public.orders');
+    expect(res).toEqual({
+      ok: false,
+      error: 'RLIKE on "status" requires a single-quoted regex string literal.',
+    });
+  });
+
   it('rejects unknown columns with an actionable error message', () => {
     const res = validateRowPredicate(
       "status = 'active' AND ghost_col = 1",
@@ -40,5 +56,23 @@ describe('validateRowPredicate', () => {
     expect(validateRowPredicate("status = 'active'; DROP TABLE orders").ok).toBe(false);
     expect(validateRowPredicate('status = (SELECT max(status) FROM orders)').ok).toBe(false);
     expect(validateRowPredicate('status IN ()').ok).toBe(false);
+  });
+});
+
+describe('predicateContainsRlike & extractRlikePatterns', () => {
+  it('detects RLIKE operators case-insensitively and ignores RLIKE inside string literals', () => {
+    expect(predicateContainsRlike("status RLIKE '(?i)^active$'")).toBe(true);
+    expect(predicateContainsRlike("status rlike '^foo$'")).toBe(true);
+    expect(predicateContainsRlike("status = 'RLIKE'")).toBe(false);
+    expect(predicateContainsRlike("status = 'active'")).toBe(false);
+    expect(predicateContainsRlike('   ')).toBe(false);
+  });
+
+  it('extracts all RLIKE pattern strings from valid predicates', () => {
+    expect(extractRlikePatterns("status RLIKE '(?i)^active$' AND tag RLIKE '^[a-z]+$'")).toEqual([
+      '(?i)^active$',
+      '^[a-z]+$',
+    ]);
+    expect(extractRlikePatterns("status = 'active'")).toEqual([]);
   });
 });

@@ -346,6 +346,13 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
   };
 }
 
+export function validatePolicyPredicate(
+  body: RequestBodyOf<Operation<'/policies/validate-predicate', 'post'>>,
+  signal?: AbortSignal,
+): Promise<SuccessBody<Operation<'/policies/validate-predicate', 'post'>>> {
+  return apiCall('post', '/policies/validate-predicate', { body, signal });
+}
+
 export function errorMessage(error: unknown, fallback = 'Request failed.'): string {
   if (isFetchNetworkError(error)) {
     return SERVER_UNREACHABLE_MESSAGE;
