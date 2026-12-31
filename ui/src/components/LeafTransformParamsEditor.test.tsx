@@ -2072,6 +2072,7 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({ min_int: 1000, max_int: 9999 });
 
       const resetBtn = screen.getByRole('button', { name: /reset bounds/i });
+      expect(resetBtn).toHaveClass('min-h-6', 'focus-ring-visible');
       await user.tab();
       expect(resetBtn).toHaveFocus();
       await user.click(resetBtn);

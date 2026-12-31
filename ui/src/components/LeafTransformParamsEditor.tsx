@@ -1395,6 +1395,7 @@ export function LeafTransformParamsEditor({
   const armIntKeyResetFocusRestore = useDismissFocusRestore({
     isVisible: action === 'integer_key' && editable && hasAnyIntKeyBounds,
     returnFocusRef: intKeyMinInputRef,
+    fallbackToMainContent: false,
   });
   const displayedRandTsStart =
     randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
@@ -1833,7 +1834,7 @@ export function LeafTransformParamsEditor({
                 setIntKeyMaxDraft(null);
                 onChange(null);
               }}
-              className="shrink-0 text-[11px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-indigo-500 rounded"
+              className="inline-flex min-h-6 shrink-0 items-center rounded text-[11px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline focus-ring-visible"
             >
               Reset bounds
             </button>
