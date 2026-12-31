@@ -25,12 +25,19 @@ import type {
   Policy,
   PolicyEnvironment,
   SchemaChange,
+  SecretRef,
 } from '../api/types';
+import { useOptionalSession } from '../context/SessionContext';
 import {
   formatChangeKindLabel,
   formatClassificationLabel,
   formatColumnAction,
 } from '../lib/presentation';
+import {
+  actionRequiresKeyName,
+  actionSupportsKeyName,
+  getIntegerKeyNativeRange,
+} from '../lib/transformParams';
 import {
   buildPolicyInheritanceOriginMap,
   formatSkippedLockedColumnsPhrase,
@@ -41,8 +48,11 @@ import {
   isTableLockedByParent,
 } from '../lib/policyInheritanceGuards';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import { ActionButton, FormField, OutlinedButton, Select, Heading } from './FormControls';
+import { KeyReferenceField } from './LeafTransformParamsEditor';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import type { PickerQueryStatus } from './PickerQueryState';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { VirtualizedList } from './VirtualizedList';
 
@@ -50,6 +60,7 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'drop',
   'redact',
   'tokenize',
+  'character_substitution',
   'integer_key',
   'fake',
   'date_shift',
@@ -73,6 +84,7 @@ function formatActionOptionLabel(action: ColumnAction): string {
 }
 
 const PREVIEW_ROW_ESTIMATE_PX = 80;
+const PREVIEW_ROW_KEY_PICKER_ESTIMATE_PX = 168;
 const PREVIEW_LIST_OVERSCAN = 6;
 const PREVIEW_LIST_INITIAL_RECT = { width: 400, height: 360 } as const;
 
@@ -174,22 +186,32 @@ interface ApplyDriftPreviewRowProps {
   row: ConsolidatedDriftPreviewRow;
   rowKey: string;
   currentValue: ColumnAction;
+  currentKeyName: string | null;
+  tokenizationKeys: readonly SecretRef[];
+  canReadKeys: boolean;
+  keysQueryStatus?: PickerQueryStatus;
   environment: PolicyEnvironment;
   disabled: boolean;
   isParentLocked: boolean;
   parentLockReason?: string;
   onActionChange: (rowKey: string, action: ColumnAction) => void;
+  onKeyNameChange: (rowKey: string, nextKey: string | null) => void;
 }
 
 const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
   row,
   rowKey,
   currentValue,
+  currentKeyName,
+  tokenizationKeys,
+  canReadKeys,
+  keysQueryStatus,
   environment,
   disabled,
   isParentLocked,
   parentLockReason,
   onActionChange,
+  onKeyNameChange,
 }: ApplyDriftPreviewRowProps) {
   const actionSelectId = useId();
   const isRemoval = row.change_kind === 'column_removed' || row.change_kind === 'table_removed';
@@ -198,11 +220,38 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
     ? `${row.schema_name}.${row.table_name}.${row.column_name}`
     : `${row.schema_name}.${row.table_name}`;
   const labelText = isAddition ? 'Default transform' : 'Transform action';
+  const normalizedTypeHint = row.type_hint?.trim().toLowerCase() ?? '';
+  const logicalTypeHint =
+    normalizedTypeHint === 'tinyint' || normalizedTypeHint === 'uint8'
+      ? 'UInt8'
+      : normalizedTypeHint === 'smallint' ||
+          normalizedTypeHint === 'int2' ||
+          normalizedTypeHint === 'smallserial'
+        ? 'Int16'
+        : normalizedTypeHint === 'int' ||
+            normalizedTypeHint === 'integer' ||
+            normalizedTypeHint === 'int4' ||
+            normalizedTypeHint === 'serial'
+          ? 'Int32'
+          : normalizedTypeHint === 'bigint' ||
+              normalizedTypeHint === 'int8' ||
+              normalizedTypeHint === 'bigserial'
+            ? 'Int64'
+            : row.type_hint;
+  const supportsIntegerKey = getIntegerKeyNativeRange(logicalTypeHint) !== null;
+  const availableActions = supportsIntegerKey
+    ? DRIFT_TRANSFORM_ACTIONS
+    : DRIFT_TRANSFORM_ACTIONS.filter((action) => action !== 'integer_key');
   const selectOptions =
-    row.default_action && !DRIFT_TRANSFORM_ACTIONS.includes(row.default_action)
-      ? [row.default_action, ...DRIFT_TRANSFORM_ACTIONS]
-      : DRIFT_TRANSFORM_ACTIONS;
+    row.default_action && !availableActions.includes(row.default_action)
+      ? [row.default_action, ...availableActions]
+      : availableActions;
   const forbiddenSet = new Set<ColumnAction>(row.forbidden_actions);
+  const requiresKey = row.editable && !isParentLocked && actionRequiresKeyName(currentValue);
+  const missingKeyError =
+    requiresKey && !currentKeyName?.trim()
+      ? `Select a tokenization key for ${formatColumnAction(currentValue)}.`
+      : null;
 
   return (
     <div
@@ -287,42 +336,63 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
               : 'Removes stale column rule from the staged draft policy.'}
         </p>
       ) : row.editable ? (
-        <FormField
-          id={actionSelectId}
-          layout="row"
-          className="space-y-1.5 pl-5"
-          label={labelText}
-          hint={
-            isParentLocked
-              ? (parentLockReason ??
-                'Locked by parent policy — mandatory parent rule cannot be overridden.')
-              : row.forbidden_actions.length > 0
-                ? `Blocked in lower-env: ${row.forbidden_actions.map(formatColumnAction).join(', ')}`
-                : environment === 'lower-env' && isSensitiveLabel(row.classification)
-                  ? 'All transforms allowed in lower-env'
-                  : undefined
-          }
-          hintTestId={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
-        >
-          {(controlProps) => (
-            <Select
-              {...controlProps}
-              aria-label={`${labelText} for ${identifier}`}
-              value={currentValue}
-              disabled={disabled || isParentLocked}
-              onChange={(e) => {
-                if (!isParentLocked) onActionChange(rowKey, e.target.value as ColumnAction);
-              }}
-              className="rounded-md px-2 py-1 text-xs font-medium"
-            >
-              {selectOptions.map((action) => (
-                <option key={action} value={action} disabled={forbiddenSet.has(action)}>
-                  {formatActionOptionLabel(action)}
-                </option>
-              ))}
-            </Select>
+        <div className="space-y-2">
+          <FormField
+            id={actionSelectId}
+            layout="row"
+            className="space-y-1.5 pl-5"
+            label={labelText}
+            hint={
+              isParentLocked
+                ? (parentLockReason ??
+                  'Locked by parent policy — mandatory parent rule cannot be overridden.')
+                : row.forbidden_actions.length > 0
+                  ? `Blocked in lower-env: ${row.forbidden_actions.map(formatColumnAction).join(', ')}`
+                  : environment === 'lower-env' && isSensitiveLabel(row.classification)
+                    ? 'All transforms allowed in lower-env'
+                    : undefined
+            }
+            hintTestId={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
+          >
+            {(controlProps) => (
+              <Select
+                {...controlProps}
+                aria-label={`${labelText} for ${identifier}`}
+                value={currentValue}
+                disabled={disabled || isParentLocked}
+                onChange={(e) => {
+                  if (!isParentLocked) onActionChange(rowKey, e.target.value as ColumnAction);
+                }}
+                className="rounded-md px-2 py-1 text-xs font-medium"
+              >
+                {selectOptions.map((action) => (
+                  <option key={action} value={action} disabled={forbiddenSet.has(action)}>
+                    {formatActionOptionLabel(action)}
+                  </option>
+                ))}
+              </Select>
+            )}
+          </FormField>
+          {requiresKey && (
+            <div className="pl-5">
+              <KeyReferenceField
+                testId={`apply-drift-key-input-${row.column_name ?? row.table_name}`}
+                label={`Key name for ${identifier}`}
+                emptyOptionLabel="Select key…"
+                placeholder="patient-token-key"
+                value={currentKeyName}
+                tokenizationKeys={tokenizationKeys}
+                canReadKeys={canReadKeys}
+                keysQueryStatus={keysQueryStatus}
+                editable={!disabled && !isParentLocked}
+                compact
+                required
+                error={missingKeyError}
+                onChange={(nextKey) => onKeyNameChange(rowKey, nextKey)}
+              />
+            </div>
           )}
-        </FormField>
+        </div>
       ) : (
         <p className="pl-5 text-xs text-slate-600">
           {isParentLocked
@@ -459,6 +529,12 @@ function ApplyDriftToDraftDrawerContent({
   const selectedChangesHeadingId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
 
+  const session = useOptionalSession();
+  const canReadKeys = session ? session.hasPermission('keys:read') : false;
+  const { tokenizationKeys, keysQueryStatus } = useTokenizationKeyPicker({
+    enabled: canReadKeys,
+  });
+
   const [selectedPolicyId, setSelectedPolicyId] = useState<string>(
     () =>
       (defaultPolicyId && candidatePolicies.some((p) => p.id === defaultPolicyId)
@@ -466,6 +542,7 @@ function ApplyDriftToDraftDrawerContent({
         : candidatePolicies[0]?.id) ?? '',
   );
   const [actionOverrides, setActionOverrides] = useState<Record<string, ColumnAction>>({});
+  const [keyNameOverrides, setKeyNameOverrides] = useState<Record<string, string | null>>({});
   const [submitError, setSubmitError] = useState<string | null>(null);
 
   const targetPolicy = useMemo(
@@ -543,6 +620,24 @@ function ApplyDriftToDraftDrawerContent({
     [previewRows, isDriftTargetParentLocked],
   );
 
+  const missingRequiredKeyCount = useMemo(() => {
+    let count = 0;
+    for (const row of previewRows) {
+      if (!row.editable || isDriftTargetParentLocked(row)) continue;
+      const rowKey = previewRowKey(row);
+      const effectiveAction = actionOverrides[rowKey] ?? row.default_action ?? 'drop';
+      if (!actionRequiresKeyName(effectiveAction)) continue;
+      const effectiveKey =
+        keyNameOverrides[rowKey] !== undefined
+          ? keyNameOverrides[rowKey]
+          : (row.existing_rule?.key_name ?? null);
+      if (!effectiveKey?.trim()) {
+        count += 1;
+      }
+    }
+    return count;
+  }, [previewRows, isDriftTargetParentLocked, actionOverrides, keyNameOverrides]);
+
   const hasPreviewError =
     previewQuery.isError ||
     (previewQuery.isPending && previewQuery.errorUpdateCount > 0 && !previewQuery.data);
@@ -559,7 +654,8 @@ function ApplyDriftToDraftDrawerContent({
     !previewQuery.isFetching &&
     !inheritanceEditBlocked &&
     !inheritanceQuery.isFetching &&
-    eligibleSchemaChangeIds.length > 0;
+    eligibleSchemaChangeIds.length > 0 &&
+    missingRequiredKeyCount === 0;
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: hasPreviewError,
@@ -577,7 +673,37 @@ function ApplyDriftToDraftDrawerContent({
       ...prev,
       [rowKey]: action,
     }));
+    if (!actionSupportsKeyName(action)) {
+      setKeyNameOverrides((prev) => {
+        if (!(rowKey in prev)) return prev;
+        const next = { ...prev };
+        delete next[rowKey];
+        return next;
+      });
+    }
   }, []);
+
+  const handleKeyNameOverrideChange = useCallback((rowKey: string, nextKey: string | null) => {
+    setKeyNameOverrides((prev) => ({
+      ...prev,
+      [rowKey]: nextKey,
+    }));
+  }, []);
+
+  const estimatePreviewRowSize = useCallback(
+    (index: number) => {
+      const row = previewRows[index];
+      if (!row || !row.editable || isDriftTargetParentLocked(row)) {
+        return PREVIEW_ROW_ESTIMATE_PX;
+      }
+      const rowKey = previewRowKey(row);
+      const effectiveAction = actionOverrides[rowKey] ?? row.default_action ?? 'drop';
+      return actionRequiresKeyName(effectiveAction)
+        ? PREVIEW_ROW_KEY_PICKER_ESTIMATE_PX
+        : PREVIEW_ROW_ESTIMATE_PX;
+    },
+    [previewRows, isDriftTargetParentLocked, actionOverrides],
+  );
 
   const handleStageDraft = () => {
     if (!previewQuery.data || !canSubmit || applyMutation.isPending) return;
@@ -588,17 +714,26 @@ function ApplyDriftToDraftDrawerContent({
       if (!row.editable || !row.column_name) continue;
       if (isDriftTargetParentLocked(row)) continue;
       const key = previewRowKey(row);
-      const chosenAction = actionOverrides[key];
+      const hasActionOverride = actionOverrides[key] !== undefined;
+      const hasKeyOverride = keyNameOverrides[key] !== undefined;
+      if (!hasActionOverride && !hasKeyOverride) continue;
+      const chosenAction = actionOverrides[key] ?? row.default_action;
       if (!chosenAction) continue;
       const overrideKey = `${row.schema_name}\0${row.table_name}\0${row.column_name}`;
       if (seenOverrideKeys.has(overrideKey)) continue;
       seenOverrideKeys.add(overrideKey);
+      const effectiveKey =
+        keyNameOverrides[key] !== undefined
+          ? keyNameOverrides[key]
+          : (row.existing_rule?.key_name ?? null);
+      const trimmedKey = effectiveKey?.trim() || undefined;
       columnOverrides.push({
         schema_name: row.schema_name,
         table_name: row.table_name,
         column_name: row.column_name,
         action: chosenAction,
         classification: row.classification ?? undefined,
+        ...(actionSupportsKeyName(chosenAction) && trimmedKey ? { key_name: trimmedKey } : {}),
       });
     }
 
@@ -636,7 +771,9 @@ function ApplyDriftToDraftDrawerContent({
               ? 'Waiting for authoritative drift preview from server.'
               : eligibleSchemaChangeIds.length === 0
                 ? 'All selected schema changes target parent-locked rules and cannot be modified in this child policy.'
-                : undefined;
+                : missingRequiredKeyCount > 0
+                  ? 'Select a tokenization key for each column using Character Substitution or Integer Key before staging.'
+                  : undefined;
 
   return (
     <SlideOverDrawer
@@ -722,6 +859,7 @@ function ApplyDriftToDraftDrawerContent({
               onChange={(e) => {
                 setSelectedPolicyId(e.target.value);
                 setActionOverrides({});
+                setKeyNameOverrides({});
                 setSubmitError(null);
               }}
               className="w-full rounded-md px-2.5 py-1.5 text-xs font-medium"
@@ -932,7 +1070,7 @@ function ApplyDriftToDraftDrawerContent({
           <VirtualizedList
             ariaLabelledBy={selectedChangesHeadingId}
             items={previewRows}
-            estimateSize={PREVIEW_ROW_ESTIMATE_PX}
+            estimateSize={estimatePreviewRowSize}
             overscan={PREVIEW_LIST_OVERSCAN}
             initialRect={PREVIEW_LIST_INITIAL_RECT}
             measureElement={true}
@@ -948,16 +1086,25 @@ function ApplyDriftToDraftDrawerContent({
                 rowParentLocked && !row.column_name && row.change_kind === 'table_removed'
                   ? (getTableExcludeLockReason(inheritanceOrigins, rowTableKey) ?? undefined)
                   : undefined;
+              const currentKeyName =
+                keyNameOverrides[rowKey] !== undefined
+                  ? keyNameOverrides[rowKey]
+                  : (row.existing_rule?.key_name ?? null);
               return (
                 <ApplyDriftPreviewRow
                   row={row}
                   rowKey={rowKey}
                   currentValue={actionOverrides[rowKey] ?? row.default_action ?? 'drop'}
+                  currentKeyName={currentKeyName}
+                  tokenizationKeys={tokenizationKeys}
+                  canReadKeys={canReadKeys}
+                  keysQueryStatus={keysQueryStatus}
                   environment={effectiveEnvironment}
                   disabled={applyMutation.isPending}
                   isParentLocked={rowParentLocked}
                   parentLockReason={rowParentLockReason}
                   onActionChange={handleActionOverrideChange}
+                  onKeyNameChange={handleKeyNameOverrideChange}
                 />
               );
             }}

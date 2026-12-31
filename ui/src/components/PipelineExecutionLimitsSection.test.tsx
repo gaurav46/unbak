@@ -128,6 +128,109 @@ describe('validateExecutionLimitsDraft', () => {
     expect(result.error).toBeNull();
     expect(result.parsedRunTimeoutSecs).toBe(180);
   });
+
+  it('parses valid stall_timeout_secs and formats single and combined timeout previews', () => {
+    const allThree = createExecutionLimitsDraft({
+      max_concurrent_partitions: 4,
+      memory_limit_bytes: 512 * 1024 * 1024,
+      run_timeout_secs: 3600,
+      partition_timeout_secs: 600,
+      stall_timeout_secs: 300,
+    });
+    expect(allThree.stallTimeoutSecsInput).toBe('300');
+
+    const resAll = validateExecutionLimitsDraft(allThree, 512 * 1024 * 1024, 3600);
+    expect(resAll.error).toBeNull();
+    expect(resAll.stallTimeoutInvalid).toBe(false);
+    expect(resAll.parsedStallTimeoutSecs).toBe(300);
+    expect(resAll.preview).toBe(
+      'Up to 4 workers · 512 MiB memory · 60m run / 10m partition / 5m stall',
+    );
+
+    const stallOnly = {
+      ...createExecutionLimitsDraft(null),
+      stallTimeoutSecsInput: '120',
+    };
+    const resOnly = validateExecutionLimitsDraft(stallOnly, null);
+    expect(resOnly.error).toBeNull();
+    expect(resOnly.parsedStallTimeoutSecs).toBe(120);
+    expect(resOnly.preview).toBe('Unlimited workers · 2m stall timeout');
+  });
+
+  it('rejects out-of-range and non-integer stall_timeout_secs values', () => {
+    const base = createExecutionLimitsDraft(null);
+    for (const invalid of ['0', '29', '86401', 'abc', '-30', '45.5']) {
+      const result = validateExecutionLimitsDraft(
+        { ...base, stallTimeoutSecsInput: invalid },
+        null,
+      );
+      expect(result.stallTimeoutInvalid).toBe(true);
+      expect(result.parsedStallTimeoutSecs).toBeNull();
+      expect(result.stallTimeoutError).toBe(
+        'Stall timeout must be between 30 and 86400 seconds (24 hours).',
+      );
+      expect(result.error).toBe('Stall timeout must be between 30 and 86400 seconds (24 hours).');
+    }
+  });
+
+  it('rejects stall timeout exceeding partition timeout or run timeout and clears cleanly', () => {
+    const base = createExecutionLimitsDraft({
+      max_concurrent_partitions: 4,
+      memory_limit_bytes: null,
+      run_timeout_secs: 600,
+      partition_timeout_secs: 600,
+      stall_timeout_secs: 300,
+    });
+
+    const loweredPartition = validateExecutionLimitsDraft(
+      { ...base, partitionTimeoutSecsInput: '180' },
+      null,
+      600,
+    );
+    expect(loweredPartition.stallTimeoutInvalid).toBe(true);
+    expect(loweredPartition.parsedStallTimeoutSecs).toBeNull();
+    expect(loweredPartition.stallTimeoutError).toBe(
+      'Stall timeout must not exceed partition timeout.',
+    );
+    expect(loweredPartition.error).toBe('Stall timeout must not exceed partition timeout.');
+
+    const loweredRun = validateExecutionLimitsDraft(
+      { ...base, partitionTimeoutSecsInput: '', runTimeoutMinsInput: '2' },
+      null,
+      600,
+    );
+    expect(loweredRun.stallTimeoutInvalid).toBe(true);
+    expect(loweredRun.parsedStallTimeoutSecs).toBeNull();
+    expect(loweredRun.stallTimeoutError).toBe('Stall timeout must not exceed run timeout.');
+
+    const untouchedRunConflict = validateExecutionLimitsDraft(
+      {
+        ...createExecutionLimitsDraft({
+          max_concurrent_partitions: null,
+          memory_limit_bytes: null,
+          run_timeout_secs: 80,
+          partition_timeout_secs: null,
+          stall_timeout_secs: 85,
+        }),
+      },
+      null,
+      80,
+    );
+    expect(untouchedRunConflict.stallTimeoutInvalid).toBe(true);
+    expect(untouchedRunConflict.stallTimeoutError).toBe(
+      'Stall timeout must not exceed run timeout.',
+    );
+
+    const cleared = validateExecutionLimitsDraft(
+      { ...base, partitionTimeoutSecsInput: '180', stallTimeoutSecsInput: '' },
+      null,
+      600,
+    );
+    expect(cleared.error).toBeNull();
+    expect(cleared.stallTimeoutInvalid).toBe(false);
+    expect(cleared.parsedStallTimeoutSecs).toBeNull();
+    expect(cleared.parsedPartitionTimeoutSecs).toBe(180);
+  });
 });
 
 function createWorkerMemory(
@@ -181,6 +284,51 @@ describe('PipelineExecutionLimitsSection accessibility', () => {
     expect(within(group).getByLabelText(/memory budget \(mib\)/i)).toBeInTheDocument();
     expect(within(group).getByLabelText(/run timeout \(min\)/i)).toBeInTheDocument();
     expect(within(group).getByLabelText(/partition timeout \(sec\)/i)).toBeInTheDocument();
+    const stallInput = within(group).getByLabelText(/stall timeout \(sec\)/i);
+    expect(stallInput).toBeInTheDocument();
+    expect(stallInput).toHaveAttribute('min', '30');
+    expect(stallInput).toHaveAttribute('max', '86400');
+    expect(stallInput).toHaveAttribute('placeholder', 'Unlimited');
+    expect(stallInput).toHaveAttribute('aria-describedby', 'test-limits-stall-timeout-secs-hint');
+    expect(document.getElementById('test-limits-stall-timeout-secs-hint')).toHaveTextContent(
+      '30 to 86,400 sec. Must not exceed partition or run timeout.',
+    );
+  });
+
+  it('immediately flags Stall timeout (sec) with polite inline error when lowering Partition timeout below it', async () => {
+    const user = userEvent.setup();
+    render(
+      <ExecutionLimitsHarness
+        initialDraft={createExecutionLimitsDraft({
+          max_concurrent_partitions: 4,
+          memory_limit_bytes: null,
+          run_timeout_secs: 3600,
+          partition_timeout_secs: 600,
+          stall_timeout_secs: 300,
+        })}
+      />,
+    );
+
+    const partitionInput = screen.getByLabelText(/partition timeout \(sec\)/i);
+    const stallInput = screen.getByLabelText(/stall timeout \(sec\)/i);
+    expect(stallInput).toHaveValue(300);
+    expect(stallInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    await user.clear(partitionInput);
+    await user.type(partitionInput, '180');
+
+    expect(stallInput).toHaveAttribute('aria-invalid', 'true');
+    expect(stallInput).toHaveAttribute(
+      'aria-describedby',
+      'test-limits-stall-timeout-secs-hint test-limits-stall-timeout-secs-error',
+    );
+    const stallErrorEl = document.getElementById('test-limits-stall-timeout-secs-error');
+    expect(stallErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(stallErrorEl).toHaveTextContent('Stall timeout must not exceed partition timeout.');
+
+    await user.clear(stallInput);
+    expect(stallInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(stallInput).toHaveAttribute('aria-describedby', 'test-limits-stall-timeout-secs-hint');
   });
 
   it('keeps an empty role="status" node mounted before clamp, updates the same node on clamp, and clears on reset', async () => {

@@ -1172,6 +1172,43 @@ describe('TransformPresetDrawer', () => {
     const defaultCall = onUpdateColumn.mock.calls.at(-1)?.[0] as
       Partial<PolicyColumnRule> | undefined;
     expect(defaultCall?.transform_params?.default_rule?.action).toBe('tokenize');
+    const defaultSelectOptions = Array.from(
+      screen.getByTestId<HTMLSelectElement>('csv-default-rule-select').options,
+    ).map((opt) => opt.value);
+    expect(defaultSelectOptions).not.toContain('integer_key');
+  });
+
+  it('surfaces a disabled legacy option and inline alert for a loaded csv_mask default_rule with integer_key without mutating it', () => {
+    const { onUpdateColumn } = renderDrawer({
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: ',',
+        quote_char: '"',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'redact' }],
+        default_rule: { action: 'integer_key' },
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    const defaultSelect = screen.getByTestId<HTMLSelectElement>('csv-default-rule-select');
+    expect(defaultSelect.value).toBe('integer_key');
+    expect(defaultSelect).toHaveAttribute('aria-invalid', 'true');
+    const legacyOption = Array.from(defaultSelect.options).find(
+      (opt) => opt.value === 'integer_key',
+    );
+    expect(legacyOption?.disabled).toBe(true);
+    expect(legacyOption?.textContent).toBe('integer_key (not supported in composite rules)');
+
+    const alert = screen.getByTestId('csv-default-rule-blocked-warning');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert.textContent).toContain(
+      'Default rule action integer_key is not supported inside composite transforms.',
+    );
   });
 
   it('persists disabled quoting as empty string, stays disabled across re-render, and disables preserve_quotes with helper note', async () => {
@@ -8111,5 +8148,298 @@ describe('TransformPresetDrawer', () => {
     // Launch Document View modal
     fireEvent.click(within(drawer).getByTestId('open-document-view-button'));
     expect(await screen.findByTestId('doc-view-tree')).toBeInTheDocument();
+  });
+
+  describe('integer_key bounds validation and native column bounds', () => {
+    it('displays inline alert, disables Apply override and Save preset on inverted bounds (min=50, max=10), and never submits stale bounds', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const columnRule: PolicyColumnRule = {
+        column: 'patient_id',
+        action: 'integer_key',
+        classification: 'public',
+        key_name: 'patient-key',
+        transform_params: { min_int: 1, max_int: 100 },
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'patient_id', dataType: 'Int64' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'status = "active"',
+                  override: {
+                    action: 'integer_key',
+                    key_name: 'patient-key',
+                    transform_params: { min_int: 1, max_int: 100 },
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      const minInput = within(drawer).getByLabelText(/minimum value/i);
+      const maxInput = within(drawer).getByLabelText(/maximum value/i);
+      expect(minInput).toHaveAttribute('placeholder', 'Default: 1');
+
+      await user.clear(minInput);
+      await user.type(minInput, '50');
+      await user.clear(maxInput);
+      await user.type(maxInput, '10');
+
+      const alert = within(drawer).getByRole('alert');
+      expect(alert).toHaveTextContent(/minimum value must be less than or equal to maximum value/i);
+
+      const applyBtn = within(drawer).getByRole('button', { name: /apply override/i });
+      expect(applyBtn).toBeDisabled();
+      expect(onApply).not.toHaveBeenCalled();
+
+      // Open "Save as preset" form and verify Create preset button is also disabled.
+      await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+      const createPresetBtn = within(drawer).getByRole('button', { name: /create preset/i });
+      expect(createPresetBtn).toBeDisabled();
+
+      // Draft text stays preserved in the inputs.
+      expect(minInput).toHaveValue(50);
+      expect(maxInput).toHaveValue(10);
+    });
+
+    it('shows native UInt8 range error when max=300 and blocks Apply override', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const columnRule: PolicyColumnRule = {
+        column: 'age_bucket',
+        action: 'integer_key',
+        classification: 'public',
+        key_name: 'age-key',
+        transform_params: null,
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'age_bucket', dataType: 'UInt8' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'active = true',
+                  override: {
+                    action: 'integer_key',
+                    key_name: 'age-key',
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      expect(within(drawer).getByText(/\[0, 255\]/)).toBeInTheDocument();
+
+      const maxInput = within(drawer).getByLabelText(/maximum value/i);
+      await user.type(maxInput, '300');
+
+      const alert = within(drawer).getByRole('alert');
+      expect(alert).toHaveTextContent(
+        /maximum value \(300\) is outside native uint8 range \[0, 255\]/i,
+      );
+      expect(within(drawer).getByRole('button', { name: /apply override/i })).toBeDisabled();
+      expect(onApply).not.toHaveBeenCalled();
+    });
+
+    it('shows a clear column-type warning when integer_key is selected on a non-integer column', () => {
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const columnRule: PolicyColumnRule = {
+        column: 'patient_name',
+        action: 'integer_key',
+        classification: 'public',
+        key_name: 'name-key',
+        transform_params: null,
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'patient_name', dataType: 'Utf8' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const warning = screen.getByTestId('integer-key-column-type-warning');
+      expect(warning).toHaveAttribute('role', 'alert');
+      expect(warning).toHaveTextContent(/column type utf8 is not supported by integer_key/i);
+    });
+
+    it('blocks Apply Override and Create Preset when character_substitution or integer_key has a blank key_name and unblocks once selected', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const columnRule: PolicyColumnRule = {
+        column: 'mrn',
+        action: 'character_substitution',
+        classification: 'phi.direct',
+        key_name: null,
+        transform_params: null,
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'mrn', dataType: 'Utf8' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'status = 1',
+                  override: {
+                    action: 'character_substitution',
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      const keySelect = await within(drawer).findByLabelText(/Key name\*\s*\(required\)/i);
+      expect(keySelect).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        within(drawer).getByText(/Select a tokenization key for Character Substitution\./i),
+      ).toBeInTheDocument();
+
+      const applyBtn = within(drawer).getByTestId('apply-override-button');
+      expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+
+      // Preset creation is also blocked while key_name is blank.
+      await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+      const saveForm = within(drawer).getByTestId('preset-save-form');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+
+      // Selecting a key clears the inline error and unblocks both Apply Override and Create Preset.
+      await waitFor(() => {
+        expect(within(keySelect).getAllByRole('option').length).toBeGreaterThan(1);
+      });
+      const firstKeyOption = within(keySelect)
+        .getAllByRole('option')
+        .find((opt) => (opt as HTMLOptionElement).value !== '') as HTMLOptionElement;
+      await user.selectOptions(keySelect, firstKeyOption.value);
+
+      expect(keySelect).not.toHaveAttribute('aria-invalid');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(applyBtn).not.toHaveAttribute('aria-disabled', 'true');
+
+      await user.click(applyBtn);
+      expect(onApply).toHaveBeenCalledWith(
+        'status = 1',
+        expect.objectContaining({
+          action: 'character_substitution',
+          key_name: firstKeyOption.value,
+        }),
+      );
+    });
   });
 });

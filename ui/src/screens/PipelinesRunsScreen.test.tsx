@@ -17889,4 +17889,181 @@ describe('PipelinesRunsScreen', () => {
       }),
     ).toBeNull();
   });
+
+  it('supports stall_timeout_secs in CreatePipelineForm, EditPipelineForm, InlineScheduleEditor, summary badges, and ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    const createdBodies: Array<Record<string, unknown>> = [];
+    const updatedBodies: Array<Record<string, unknown>> = [];
+    const scheduleBodies: Array<Record<string, unknown>> = [];
+
+    let clinicalPipeline: ReturnType<typeof createInitialMockState>['pipelines'][number] = {
+      ...createInitialMockState().pipelines.find((p) => p.id === PIPELINE_CLINICAL)!,
+      run_timeout_secs: 3600,
+      partition_timeout_secs: 600,
+      stall_timeout_secs: 300,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          createInitialMockState().pipelines.map((p) =>
+            p.id === PIPELINE_CLINICAL ? clinicalPipeline : p,
+          ),
+        ),
+      ),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createdBodies.push(body);
+        return HttpResponse.json(
+          {
+            ...clinicalPipeline,
+            id: '00000000-0000-4000-8000-000000009991',
+            name: typeof body.name === 'string' ? body.name : 'new-stall-pipeline',
+            run_timeout_secs:
+              typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
+            partition_timeout_secs:
+              typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
+            stall_timeout_secs:
+              typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        updatedBodies.push(body);
+        clinicalPipeline = {
+          ...clinicalPipeline,
+          run_timeout_secs:
+            typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
+          partition_timeout_secs:
+            typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
+          stall_timeout_secs:
+            typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
+        };
+        return HttpResponse.json(clinicalPipeline);
+      }),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        scheduleBodies.push(body);
+        clinicalPipeline = {
+          ...clinicalPipeline,
+          run_timeout_secs:
+            typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
+          partition_timeout_secs:
+            typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
+          stall_timeout_secs:
+            typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
+        };
+        return HttpResponse.json(clinicalPipeline);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Pipeline summary badge surfaces configured stall_timeout_secs.
+    expect(
+      screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
+    ).toHaveTextContent('Cap: 4 · Timeout: 60m · Stall: 5m');
+
+    // 2. ClonePipelineModal displays inherited stall timeout.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const inheritedLimits = await screen.findByTestId('clone-pipeline-inherited-limits');
+    const cloneDialog = screen.getByRole('dialog', { name: /clone pipeline/i });
+    expect(inheritedLimits).toHaveTextContent('Inherited execution limits');
+    expect(inheritedLimits).toHaveTextContent('60m run / 10m partition / 5m stall');
+    await user.click(within(cloneDialog).getByRole('button', { name: /cancel/i }));
+
+    // 3. EditPipelineForm: lowering partition timeout below 300s stall timeout flags stall timeout,
+    // blocks save, and lets operator clear stall timeout and save null.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const editPartitionInput = within(editForm).getByLabelText(/partition timeout \(sec\)/i);
+    const editStallInput = within(editForm).getByLabelText(/stall timeout \(sec\)/i);
+    expect(editStallInput).toHaveValue(300);
+    expect(
+      within(editForm).getByTestId(`edit-pipeline-execution-limits-preview-${PIPELINE_CLINICAL}`),
+    ).toHaveTextContent('60m run / 10m partition / 5m stall');
+
+    await user.clear(editPartitionInput);
+    await user.type(editPartitionInput, '180');
+    expect(editStallInput).toHaveAttribute('aria-invalid', 'true');
+    expect(editForm).toHaveTextContent('Stall timeout must not exceed partition timeout.');
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeDisabled();
+
+    // Clear stall timeout -> save becomes enabled and submits stall_timeout_secs: null.
+    await user.clear(editStallInput);
+    const editSaveBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(editSaveBtn).toBeEnabled();
+    await user.click(editSaveBtn);
+
+    await waitFor(() => {
+      expect(updatedBodies).toHaveLength(1);
+    });
+    expect(updatedBodies[0]?.partition_timeout_secs).toBe(180);
+    expect(updatedBodies[0]?.stall_timeout_secs).toBeNull();
+
+    // 4. InlineScheduleEditor: set stall timeout to 120s and submit.
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const scheduleForm = await screen.findByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const scheduleStallInput = within(scheduleForm).getByLabelText(/stall timeout \(sec\)/i);
+    expect(scheduleStallInput).toHaveValue(null);
+    await user.type(scheduleStallInput, '120');
+    expect(
+      within(scheduleForm).getByTestId(
+        `inline-schedule-execution-limits-preview-${PIPELINE_CLINICAL}`,
+      ),
+    ).toHaveTextContent('2m stall');
+    await user.click(within(scheduleForm).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(scheduleBodies).toHaveLength(1);
+    });
+    expect(scheduleBodies[0]?.stall_timeout_secs).toBe(120);
+
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const scheduleForm2 = await screen.findByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const scheduleStallInput2 = within(scheduleForm2).getByLabelText(/stall timeout \(sec\)/i);
+    expect(scheduleStallInput2).toHaveValue(120);
+    await user.clear(scheduleStallInput2);
+    await user.click(within(scheduleForm2).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(scheduleBodies).toHaveLength(2);
+    });
+    expect(scheduleBodies[1]?.stall_timeout_secs).toBeNull();
+
+    // 5. CreatePipelineForm: validates stall timeout and submits valid stall_timeout_secs.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'stall-check-pipeline');
+    const createStallInput = within(createForm).getByLabelText(/stall timeout \(sec\)/i);
+    await user.type(createStallInput, '20');
+    expect(createStallInput).toHaveAttribute('aria-invalid', 'true');
+    expect(createForm).toHaveTextContent(
+      'Stall timeout must be between 30 and 86400 seconds (24 hours).',
+    );
+    await user.clear(createStallInput);
+    await user.type(createStallInput, '120');
+    expect(createStallInput).not.toHaveAttribute('aria-invalid', 'true');
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+
+    await waitFor(() => {
+      expect(createdBodies).toHaveLength(1);
+    });
+    expect(createdBodies[0]?.stall_timeout_secs).toBe(120);
+  });
 });

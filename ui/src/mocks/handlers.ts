@@ -12295,7 +12295,18 @@ export const handlers: HttpHandler[] = [
         if (overridesByCol.has(key)) {
           throw validation(`duplicate column override for \`${key}\``);
         }
-        overridesByCol.set(key, ov);
+        if (
+          (ov.action === 'character_substitution' || ov.action === 'integer_key') &&
+          !ov.key_name?.trim()
+        ) {
+          throw validation(
+            `column \`${key}\` action \`${ov.action}\` requires a non-empty \`key_name\``,
+          );
+        }
+        overridesByCol.set(key, {
+          ...ov,
+          key_name: ov.key_name?.trim() || undefined,
+        });
       }
 
       const resolveMockDefaultAction = (
@@ -12912,6 +12923,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: pipe.max_concurrent_partitions ?? null,
         run_timeout_secs: pipe.run_timeout_secs ?? null,
         partition_timeout_secs: pipe.partition_timeout_secs ?? null,
+        stall_timeout_secs: pipe.stall_timeout_secs ?? null,
         memory_limit_bytes: pipe.memory_limit_bytes ?? null,
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
@@ -13153,6 +13165,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: cfg.max_concurrent_partitions ?? null,
         run_timeout_secs: cfg.run_timeout_secs ?? null,
         partition_timeout_secs: cfg.partition_timeout_secs ?? null,
+        stall_timeout_secs: cfg.stall_timeout_secs ?? null,
         memory_limit_bytes: cfg.memory_limit_bytes ?? null,
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
@@ -13427,6 +13440,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: source.max_concurrent_partitions ?? null,
         run_timeout_secs: source.run_timeout_secs ?? null,
         partition_timeout_secs: source.partition_timeout_secs ?? null,
+        stall_timeout_secs: source.stall_timeout_secs ?? null,
         memory_limit_bytes: source.memory_limit_bytes ?? null,
         dead_letter_policy: body.dead_letter_policy ??
           source.dead_letter_policy ?? { mode: 'fail_partition' },
@@ -13546,6 +13560,7 @@ export const handlers: HttpHandler[] = [
       const maxConcurrentPartitions = body.max_concurrent_partitions ?? null;
       const runTimeoutSecs = body.run_timeout_secs ?? null;
       const partitionTimeoutSecs = body.partition_timeout_secs ?? null;
+      const stallTimeoutSecs = body.stall_timeout_secs ?? null;
       const memoryLimitBytes = body.memory_limit_bytes ?? null;
       if (
         maxConcurrentPartitions !== null &&
@@ -13575,6 +13590,26 @@ export const handlers: HttpHandler[] = [
         partitionTimeoutSecs > runTimeoutSecs
       ) {
         throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+      }
+      if (
+        stallTimeoutSecs !== null &&
+        (!Number.isInteger(stallTimeoutSecs) || stallTimeoutSecs < 30 || stallTimeoutSecs > 86400)
+      ) {
+        throw validation('stall_timeout_secs must be between 30 and 86400');
+      }
+      if (
+        partitionTimeoutSecs !== null &&
+        stallTimeoutSecs !== null &&
+        stallTimeoutSecs > partitionTimeoutSecs
+      ) {
+        throw validation('stall_timeout_secs must not exceed partition_timeout_secs');
+      }
+      if (
+        runTimeoutSecs !== null &&
+        stallTimeoutSecs !== null &&
+        stallTimeoutSecs > runTimeoutSecs
+      ) {
+        throw validation('stall_timeout_secs must not exceed run_timeout_secs');
       }
       if (
         memoryLimitBytes !== null &&
@@ -13664,6 +13699,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: maxConcurrentPartitions,
         run_timeout_secs: runTimeoutSecs,
         partition_timeout_secs: partitionTimeoutSecs,
+        stall_timeout_secs: stallTimeoutSecs,
         memory_limit_bytes: memoryLimitBytes,
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
@@ -13917,6 +13953,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (existing.partition_timeout_secs ?? null);
+    const nextStallTimeoutSecs = Object.hasOwn(body, 'stall_timeout_secs')
+      ? (body.stall_timeout_secs ?? null)
+      : (existing.stall_timeout_secs ?? null);
     const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
       ? (body.memory_limit_bytes ?? null)
       : (existing.memory_limit_bytes ?? null);
@@ -13950,6 +13989,28 @@ export const handlers: HttpHandler[] = [
       nextPartitionTimeoutSecs > nextRunTimeoutSecs
     ) {
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
+    if (
+      nextStallTimeoutSecs !== null &&
+      (!Number.isInteger(nextStallTimeoutSecs) ||
+        nextStallTimeoutSecs < 30 ||
+        nextStallTimeoutSecs > 86400)
+    ) {
+      throw validation('stall_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      nextStallTimeoutSecs !== null &&
+      nextStallTimeoutSecs > nextPartitionTimeoutSecs
+    ) {
+      throw validation('stall_timeout_secs must not exceed partition_timeout_secs');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextStallTimeoutSecs !== null &&
+      nextStallTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('stall_timeout_secs must not exceed run_timeout_secs');
     }
     if (
       nextMemoryLimitBytes !== null &&
@@ -14020,6 +14081,7 @@ export const handlers: HttpHandler[] = [
     existing.max_concurrent_partitions = nextMaxConcurrentPartitions;
     existing.run_timeout_secs = nextRunTimeoutSecs;
     existing.partition_timeout_secs = nextPartitionTimeoutSecs;
+    existing.stall_timeout_secs = nextStallTimeoutSecs;
     existing.memory_limit_bytes = nextMemoryLimitBytes;
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
@@ -14463,6 +14525,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (pipe.partition_timeout_secs ?? null);
+    const nextStallTimeoutSecs = Object.hasOwn(body, 'stall_timeout_secs')
+      ? (body.stall_timeout_secs ?? null)
+      : (pipe.stall_timeout_secs ?? null);
     const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
       ? (body.memory_limit_bytes ?? null)
       : (pipe.memory_limit_bytes ?? null);
@@ -14498,6 +14563,28 @@ export const handlers: HttpHandler[] = [
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
     }
     if (
+      nextStallTimeoutSecs !== null &&
+      (!Number.isInteger(nextStallTimeoutSecs) ||
+        nextStallTimeoutSecs < 30 ||
+        nextStallTimeoutSecs > 86400)
+    ) {
+      throw validation('stall_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      nextStallTimeoutSecs !== null &&
+      nextStallTimeoutSecs > nextPartitionTimeoutSecs
+    ) {
+      throw validation('stall_timeout_secs must not exceed partition_timeout_secs');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextStallTimeoutSecs !== null &&
+      nextStallTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('stall_timeout_secs must not exceed run_timeout_secs');
+    }
+    if (
       nextMemoryLimitBytes !== null &&
       (!Number.isInteger(nextMemoryLimitBytes) ||
         nextMemoryLimitBytes < 1_048_576 ||
@@ -14525,6 +14612,7 @@ export const handlers: HttpHandler[] = [
     pipe.max_concurrent_partitions = nextMaxConcurrentPartitions;
     pipe.run_timeout_secs = nextRunTimeoutSecs;
     pipe.partition_timeout_secs = nextPartitionTimeoutSecs;
+    pipe.stall_timeout_secs = nextStallTimeoutSecs;
     pipe.memory_limit_bytes = nextMemoryLimitBytes;
 
     if (nextCron === null) {

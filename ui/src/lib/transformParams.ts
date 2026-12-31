@@ -350,6 +350,25 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
 ];
 
 /**
+ * Leaf actions permitted inside semi-structured (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`)
+ * and `regex_mask` capture-group sub-rules. Excludes `integer_key`, which the backend forbids
+ * inside nested composite rules while permitting on top-level columns and inside `array_map`.
+ */
+export const COMPOSITE_LEAF_ACTIONS: readonly ColumnAction[] = LEAF_COLUMN_ACTIONS.filter(
+  (action) => action !== 'integer_key',
+);
+
+const COMPOSITE_LEAF_ACTION_SET: ReadonlySet<ColumnAction> = new Set(COMPOSITE_LEAF_ACTIONS);
+
+/**
+ * Return true when `action` is permitted as a nested leaf action inside semi-structured
+ * (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`) and `regex_mask` composite rules.
+ */
+export function isCompositeLeafActionSupported(action: ColumnAction): boolean {
+  return COMPOSITE_LEAF_ACTION_SET.has(action);
+}
+
+/**
  * Single-pass element actions allowed inside `array_map.element_rule`.
  * Excludes nested `array_map` and cross-element / two-pass generators.
  */
@@ -564,7 +583,7 @@ export function isLowerEnvLeafActionBlocked(
  * given the column's environment and classification.
  */
 export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): ColumnAction[] {
-  return LEAF_COLUMN_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
+  return COMPOSITE_LEAF_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
 }
 
 function sensitivityPriority(hint: string | null | undefined): number {
@@ -1467,6 +1486,10 @@ export function actionSupportsKeyName(
     return params?.consistent === true;
   }
   return false;
+}
+
+export function actionRequiresKeyName(action: ColumnAction): boolean {
+  return action === 'character_substitution' || action === 'integer_key';
 }
 
 export function formatFakeKind(kind: FakeKind): string {
@@ -3303,4 +3326,151 @@ export function validateRandomTimestampBounds(startRaw: string, endRaw: string):
     return 'Start (inclusive) must be strictly earlier than End (exclusive).';
   }
   return null;
+}
+
+export type IntegerKeyColumnType = 'Int8' | 'Int16' | 'Int32' | 'Int64' | 'UInt8';
+
+export interface IntegerKeyNativeRange {
+  readonly type: IntegerKeyColumnType;
+  readonly min: bigint;
+  readonly max: bigint;
+}
+
+const INT64_NATIVE_RANGE: IntegerKeyNativeRange = {
+  type: 'Int64',
+  min: -9223372036854775808n,
+  max: 9223372036854775807n,
+};
+
+const INTEGER_KEY_NATIVE_RANGES: Readonly<Record<IntegerKeyColumnType, IntegerKeyNativeRange>> = {
+  Int8: { type: 'Int8', min: -128n, max: 127n },
+  Int16: { type: 'Int16', min: -32768n, max: 32767n },
+  Int32: { type: 'Int32', min: -2147483648n, max: 2147483647n },
+  Int64: INT64_NATIVE_RANGE,
+  UInt8: { type: 'UInt8', min: 0n, max: 255n },
+};
+
+const INTEGER_KEY_TYPE_BY_LOWER: ReadonlyMap<string, IntegerKeyColumnType> = new Map([
+  ['int8', 'Int8'],
+  ['int16', 'Int16'],
+  ['int32', 'Int32'],
+  ['int64', 'Int64'],
+  ['uint8', 'UInt8'],
+]);
+
+const WHOLE_INTEGER_RE = /^-?\d+$/;
+
+function parseBigIntWholeInteger(raw: string): bigint | null {
+  const trimmed = raw.trim();
+  if (!WHOLE_INTEGER_RE.test(trimmed)) return null;
+  try {
+    return BigInt(trimmed);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Resolve the native integer range for a supported `integer_key` column logical type
+ * (`Int8`, `Int16`, `Int32`, `Int64`, or `UInt8`), matching `crates/unbak-policy/src/compiler.rs`.
+ */
+export function getIntegerKeyNativeRange(
+  columnLogicalType: string | null | undefined,
+): IntegerKeyNativeRange | null {
+  const normalized = columnLogicalType?.trim().toLowerCase();
+  if (!normalized) return null;
+  const canonical = INTEGER_KEY_TYPE_BY_LOWER.get(normalized);
+  return canonical ? INTEGER_KEY_NATIVE_RANGES[canonical] : null;
+}
+
+export interface IntegerKeyBoundsValidationOptions {
+  minDraft: string;
+  maxDraft: string;
+  columnLogicalType?: string | null;
+}
+
+export interface IntegerKeyValidationResult {
+  /** Actionable bounds error that should block Save/Apply when non-null. */
+  error: string | null;
+  /** Warning when column logical type is provided and unsupported by `integer_key`. */
+  columnTypeWarning: string | null;
+  /** Native integer range when `columnLogicalType` is a supported integer type. */
+  nativeRange: IntegerKeyNativeRange | null;
+  /** Lossless `BigInt` value of `minDraft` when syntactically a whole integer. */
+  parsedMin: bigint | null;
+  /** Lossless `BigInt` value of `maxDraft` when syntactically a whole integer. */
+  parsedMax: bigint | null;
+}
+
+/**
+ * Shared validation for `integer_key` bounds drafts, mirroring `crates/unbak-server/src/store.rs`
+ * and `crates/unbak-policy/src/compiler.rs`:
+ * - parses whole-integer strings with `BigInt` to avoid JS precision loss on `Int64` values,
+ * - defaults blank `min` to `1` and enforces `effMin <= max`,
+ * - checks native bit-width limits (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`) and warns on
+ *   unsupported column types when `columnLogicalType` metadata is provided.
+ */
+export function validateIntegerKeyBounds({
+  minDraft,
+  maxDraft,
+  columnLogicalType,
+}: IntegerKeyBoundsValidationOptions): IntegerKeyValidationResult {
+  const trimmedColumnType = columnLogicalType?.trim() ?? '';
+  const nativeRange = trimmedColumnType ? getIntegerKeyNativeRange(trimmedColumnType) : null;
+  const columnTypeWarning =
+    trimmedColumnType && !nativeRange
+      ? `Column type ${trimmedColumnType} is not supported by integer_key. Supported integer types: Int8, Int16, Int32, Int64, UInt8.`
+      : null;
+
+  const trimmedMin = minDraft.trim();
+  const trimmedMax = maxDraft.trim();
+  const parsedMin = trimmedMin === '' ? null : parseBigIntWholeInteger(trimmedMin);
+  const parsedMax = trimmedMax === '' ? null : parseBigIntWholeInteger(trimmedMax);
+
+  let error: string | null = null;
+  if (trimmedMin !== '' && parsedMin === null) {
+    error = 'Minimum value must be a whole integer.';
+  } else if (trimmedMax !== '' && parsedMax === null) {
+    error = 'Maximum value must be a whole integer.';
+  } else {
+    const activeRange = nativeRange ?? INT64_NATIVE_RANGE;
+    if (parsedMin !== null && (parsedMin < activeRange.min || parsedMin > activeRange.max)) {
+      error = `Minimum value (${parsedMin.toString()}) is outside native ${activeRange.type} range [${activeRange.min.toString()}, ${activeRange.max.toString()}].`;
+    } else if (parsedMax !== null && (parsedMax < activeRange.min || parsedMax > activeRange.max)) {
+      error = `Maximum value (${parsedMax.toString()}) is outside native ${activeRange.type} range [${activeRange.min.toString()}, ${activeRange.max.toString()}].`;
+    } else if (parsedMin !== null && parsedMax !== null && parsedMin > parsedMax) {
+      error = 'Minimum value must be less than or equal to maximum value.';
+    } else if (trimmedMin === '' && parsedMax !== null && parsedMax < 1n) {
+      error = 'Blank minimum defaults to 1, so maximum value must be at least 1.';
+    }
+  }
+
+  return {
+    error,
+    columnTypeWarning,
+    nativeRange,
+    parsedMin,
+    parsedMax,
+  };
+}
+
+/**
+ * Validate committed `integer_key` transform parameters (`min_int`, `max_int`) against syntax,
+ * effective minimum (`1` when blank), `effMin <= max`, and optional native column bounds.
+ */
+export function getIntegerKeyValidationError(
+  action: ColumnAction,
+  params: TransformParams | null | undefined,
+  columnLogicalType?: string | null,
+): string | null {
+  if (action !== 'integer_key') return null;
+  const minDraft =
+    params?.min_int !== undefined && params?.min_int !== null ? String(params.min_int) : '';
+  const maxDraft =
+    params?.max_int !== undefined && params?.max_int !== null ? String(params.max_int) : '';
+  return validateIntegerKeyBounds({
+    minDraft,
+    maxDraft,
+    columnLogicalType,
+  }).error;
 }

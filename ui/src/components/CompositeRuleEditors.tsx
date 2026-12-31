@@ -35,8 +35,9 @@ import {
   defaultRegexRules,
   formatNoMatchFallback,
   inspectRegexPattern,
+  COMPOSITE_LEAF_ACTIONS,
+  isCompositeLeafActionSupported,
   isLowerEnvLeafActionBlocked,
-  LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   MAX_PATH_RULES,
   NO_MATCH_FALLBACKS,
@@ -585,6 +586,18 @@ export function useCsvMaskEditorState({
     active && activeCsvQuoteDraft === ''
       ? 'Must be a single non-control character.'
       : (csvValidation?.quoteError ?? null);
+  const unsupportedCsvIndexRule = active
+    ? currentCsvIndexRules.find((rule) => !isCompositeLeafActionSupported(rule.action))
+    : undefined;
+  const unsupportedCsvDefaultRule =
+    active && currentCsvDefaultRule && !isCompositeLeafActionSupported(currentCsvDefaultRule.action)
+      ? currentCsvDefaultRule
+      : null;
+  const unsupportedCsvActionError = unsupportedCsvIndexRule
+    ? `CSV index rule action "${unsupportedCsvIndexRule.action}" is not supported inside csv_mask. Replace it before saving.`
+    : unsupportedCsvDefaultRule
+      ? `CSV default rule action "${unsupportedCsvDefaultRule.action}" is not supported inside csv_mask. Replace it before saving.`
+      : null;
   const csvMaskError =
     csvDelimiterError ??
     csvQuoteError ??
@@ -593,6 +606,7 @@ export function useCsvMaskEditorState({
       ? (csvValidation.indexErrors[csvValidation.firstInvalidIndexPos] ?? null)
       : null) ??
     csvValidation?.rulesError ??
+    unsupportedCsvActionError ??
     null;
   const hasInvalidCsvMask = active && csvMaskError !== null;
 
@@ -1212,10 +1226,14 @@ export function CsvMaskRulesEditor({
       {/* Default Rule for Unmapped Fields */}
       <div className="space-y-2.5 border-t border-slate-200 pt-3">
         {(() => {
+          const isDefaultRuleUnsupported =
+            currentCsvDefaultRule !== null &&
+            !isCompositeLeafActionSupported(currentCsvDefaultRule.action);
           const isDefaultRuleBlocked =
             (isLowerEnvSensitive && !currentCsvDefaultRule) ||
             (currentCsvDefaultRule !== null &&
               isLowerEnvLeafActionBlocked(currentCsvDefaultRule.action, columnContext));
+          const hasDefaultRuleError = isDefaultRuleUnsupported || isDefaultRuleBlocked;
           const defaultRuleBlockedId = `${csvRuleIdPrefix}-default-blocked-action`;
           return (
             <>
@@ -1224,8 +1242,8 @@ export function CsvMaskRulesEditor({
                 <Select
                   data-testid="csv-default-rule-select"
                   disabled={!editable}
-                  aria-invalid={isDefaultRuleBlocked || undefined}
-                  aria-describedby={isDefaultRuleBlocked ? defaultRuleBlockedId : undefined}
+                  aria-invalid={hasDefaultRuleError || undefined}
+                  aria-describedby={hasDefaultRuleError ? defaultRuleBlockedId : undefined}
                   value={currentCsvDefaultRule ? currentCsvDefaultRule.action : '__none__'}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -1241,7 +1259,12 @@ export function CsvMaskRulesEditor({
                     Keep (unmasked)
                     {isLowerEnvSensitive ? ' (blocked in lower-env)' : ''}
                   </option>
-                  {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                  {isDefaultRuleUnsupported && currentCsvDefaultRule && (
+                    <option value={currentCsvDefaultRule.action} disabled>
+                      {currentCsvDefaultRule.action} (not supported in composite rules)
+                    </option>
+                  )}
+                  {COMPOSITE_LEAF_ACTIONS.map((leaf) => {
                     const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
                     return (
                       <option key={leaf} value={leaf} disabled={disabledOption}>
@@ -1253,7 +1276,25 @@ export function CsvMaskRulesEditor({
                 </Select>
               </label>
 
-              {isDefaultRuleBlocked && (
+              {isDefaultRuleUnsupported && currentCsvDefaultRule ? (
+                <p
+                  id={defaultRuleBlockedId}
+                  role="alert"
+                  data-testid="csv-default-rule-blocked-warning"
+                  className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+                >
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Default rule action{' '}
+                    <span className="font-mono">{currentCsvDefaultRule.action}</span> is not
+                    supported inside composite transforms. Choose a supported composite leaf action
+                    before saving.
+                  </span>
+                </p>
+              ) : isDefaultRuleBlocked ? (
                 <p
                   id={defaultRuleBlockedId}
                   role="alert"
@@ -1285,7 +1326,7 @@ export function CsvMaskRulesEditor({
                     )}
                   </span>
                 </p>
-              )}
+              ) : null}
             </>
           );
         })()}

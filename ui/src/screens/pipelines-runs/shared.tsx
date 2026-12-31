@@ -140,6 +140,9 @@ export function formatPipelineExecutionLimitsBadge(
   } else if (pipe.partition_timeout_secs != null) {
     parts.push(`Part timeout: ${formatExecutionTimeoutCompact(pipe.partition_timeout_secs)}`);
   }
+  if (pipe.stall_timeout_secs != null) {
+    parts.push(`Stall: ${formatExecutionTimeoutCompact(pipe.stall_timeout_secs)}`);
+  }
   return {
     limitsLabel: parts.length > 0 ? parts.join(' · ') : null,
     clampedMemoryLabel,

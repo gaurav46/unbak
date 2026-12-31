@@ -358,15 +358,253 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(restoredSelect.tagName).toBe('SELECT');
     expect(restoredSelect).toHaveFocus();
 
-    // Edge case: custom unlisted key keeps manual input mounted and focuses it on "Choose from list"
+    // Custom unlisted key switches back to Select with synthetic "(unlisted)" option and focuses Select
     await user.selectOptions(restoredSelect, '__custom_key_id__');
     const customInput = screen.getByLabelText(/^encryption key$/i);
     await user.clear(customInput);
     await user.type(customInput, 'unlisted-custom-kek');
     await user.click(screen.getByRole('button', { name: 'Choose from list' }));
-    const fallbackInput = screen.getByLabelText(/^encryption key$/i);
-    expect(fallbackInput.tagName).toBe('INPUT');
-    expect(fallbackInput).toHaveFocus();
+    const selectWithUnlisted = screen.getByLabelText(/^encryption key$/i);
+    expect(selectWithUnlisted.tagName).toBe('SELECT');
+    expect(selectWithUnlisted).toHaveValue('unlisted-custom-kek');
+    expect(
+      screen.getByRole('option', { name: 'unlisted-custom-kek (unlisted)' }),
+    ).toBeInTheDocument();
+    expect(selectWithUnlisted).toHaveFocus();
+  });
+
+  it('renders unlisted key ID in dropdown by default, preserves value across mode toggles, and removes synthetic option when picking a listed KEK', async () => {
+    const user = userEvent.setup();
+    const onDraftChange = vi.fn<(draft: DeadLetterPolicyDraft) => void>();
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: 'rotated-kek-2025',
+        }}
+        onDraftChange={onDraftChange}
+      />,
+    );
+
+    // Dropdown renders by default with the unlisted key pre-selected
+    const keySelect = screen.getByLabelText(/^encryption key$/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    expect(keySelect).toHaveValue('rotated-kek-2025');
+    expect(screen.getByRole('option', { name: 'rotated-kek-2025 (unlisted)' })).toBeInTheDocument();
+
+    // Switching to manual input preserves the draft value without firing onChange
+    await user.selectOptions(keySelect, '__custom_key_id__');
+    const manualInput = screen.getByLabelText(/^encryption key$/i);
+    expect(manualInput.tagName).toBe('INPUT');
+    expect(manualInput).toHaveValue('rotated-kek-2025');
+    expect(onDraftChange).not.toHaveBeenCalled();
+
+    // Clicking "Choose from list" returns to dropdown with the unlisted value preserved
+    await user.click(screen.getByRole('button', { name: 'Choose from list' }));
+    const restoredSelect = screen.getByLabelText(/^encryption key$/i);
+    expect(restoredSelect.tagName).toBe('SELECT');
+    expect(restoredSelect).toHaveValue('rotated-kek-2025');
+    expect(screen.getByRole('option', { name: 'rotated-kek-2025 (unlisted)' })).toBeInTheDocument();
+    expect(onDraftChange).not.toHaveBeenCalled();
+
+    // Selecting a listed KEK updates the draft and removes the synthetic "(unlisted)" option
+    await user.selectOptions(restoredSelect, 'server-kek-v1');
+    expect(restoredSelect).toHaveValue('server-kek-v1');
+    expect(
+      screen.queryByRole('option', { name: 'rotated-kek-2025 (unlisted)' }),
+    ).not.toBeInTheDocument();
+    expect(onDraftChange).toHaveBeenLastCalledWith(
+      expect.objectContaining({ encryptionKeyIdInput: 'server-kek-v1' }),
+    );
+  });
+
+  it('shows inline Retry button on key-list error, refetches queries, displays busy state, and restores dropdown on recovery', async () => {
+    const user = userEvent.setup();
+    const refetchKeys = vi.fn();
+    const refetchMetadata = vi.fn();
+
+    mockUseKeys.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('network error'),
+      refetch: refetchKeys,
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('metadata error'),
+      refetch: refetchMetadata,
+    });
+
+    const { rerender } = render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: '',
+        }}
+      />,
+    );
+
+    expect(screen.getByLabelText(/^encryption key$/i).tagName).toBe('INPUT');
+    expect(
+      screen.getByText(/could not load key list; enter a key id directly\./i),
+    ).toBeInTheDocument();
+
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    expect(retryButton).toHaveAttribute('data-testid', 'test-dlq-keys-retry');
+
+    await user.click(retryButton);
+    expect(refetchKeys).toHaveBeenCalledTimes(1);
+    expect(refetchMetadata).toHaveBeenCalledTimes(1);
+
+    // Busy/fetching state renders Retrying… with aria-busy and aria-disabled and blocks duplicate clicks
+    mockUseKeys.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: true,
+      error: new Error('network error'),
+      refetch: refetchKeys,
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('metadata error'),
+      refetch: refetchMetadata,
+    });
+
+    rerender(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: '',
+        }}
+      />,
+    );
+
+    const retryingButton = screen.getByRole('button', { name: /retrying/i });
+    expect(retryingButton).toHaveAttribute('aria-busy', 'true');
+    expect(retryingButton).toHaveAttribute('aria-disabled', 'true');
+    await user.click(retryingButton);
+    expect(refetchKeys).toHaveBeenCalledTimes(1);
+    expect(refetchMetadata).toHaveBeenCalledTimes(1);
+
+    // Recovery restores the dropdown and removes the Retry button
+    mockUseKeys.mockReturnValue({
+      data: [
+        {
+          id: 'key-1',
+          name: 'kms-dlq-prod',
+          kek_id: 'dlq-kek',
+          version: 3,
+          purpose: 'tokenization',
+        },
+      ],
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      refetch: refetchKeys,
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: { active_kek_id: 'server-kek-v1', external_backends: [] },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      refetch: refetchMetadata,
+    });
+
+    rerender(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: '',
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+    const recoveredSelect = screen.getByLabelText(/^encryption key$/i);
+    expect(recoveredSelect.tagName).toBe('SELECT');
+    expect(screen.getByRole('option', { name: 'server-kek-v1 (active KEK)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'dlq-kek (KEK)' })).toBeInTheDocument();
+  });
+
+  it('only refetches keyMetadataQuery on Retry when the user has keys:manage without keys:read', async () => {
+    const user = userEvent.setup();
+    const refetchKeys = vi.fn();
+    const refetchMetadata = vi.fn();
+
+    mockHasPermission.mockImplementation((perm) => perm === 'keys:manage');
+    mockUseKeys.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      refetch: refetchKeys,
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('metadata error'),
+      refetch: refetchMetadata,
+    });
+
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: '',
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(refetchKeys).not.toHaveBeenCalled();
+    expect(refetchMetadata).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not render Retry button when the user lacks key metadata permissions', () => {
+    mockHasPermission.mockReturnValue(false);
+    mockUseKeys.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('forbidden'),
+      refetch: vi.fn(),
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      isFetching: false,
+      error: new Error('forbidden'),
+      refetch: vi.fn(),
+    });
+
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: '',
+        }}
+      />,
+    );
+
+    expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
   });
 
   it('renders high-contrast focus-within outlines on the allowed-columns wrapper in valid and error states', async () => {
