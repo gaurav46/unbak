@@ -181,6 +181,23 @@ const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
   message: `Do not use bare focus:outline-hidden (or focus:${LEGACY_OUTLINE_NONE}) on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).`,
 };
 
+const LOW_OPACITY_FOCUS_RING_REGEX =
+  '(?:^|[\\s:])(?:focus|focus-visible|focus-within):!?(?:inset-)?ring-[a-zA-Z0-9_\\-[\\]().,#]+[/](?:(?:[0-3]?[0-9]|40)|\\[(?:0?\\.(?:[0-3]\\d*|40*)|(?:[0-3]?[0-9]|40)%)\\])(?=$|\\s|!)';
+
+const LOW_OPACITY_FOCUS_RING_MESSAGE =
+  'Do not use low-opacity (<= 40%) focus, focus-visible, or focus-within ring utilities (e.g. focus:ring-*/20, focus-within:ring-*/25); translucent focus rings fail WCAG 2.2 SC 1.4.11 (>= 3:1) and SC 2.4.7. Use the global :focus-visible solid outline, the focus-ring-visible utility, or solid focus-within:outline-2 focus-within:outline-offset-2 instead.';
+
+const NO_LOW_OPACITY_FOCUS_RING_RULES = [
+  {
+    selector: `${CLASS_NAME_ATTR_SELECTOR} Literal[value=/${LOW_OPACITY_FOCUS_RING_REGEX}/]`,
+    message: LOW_OPACITY_FOCUS_RING_MESSAGE,
+  },
+  {
+    selector: `${CLASS_NAME_ATTR_SELECTOR} TemplateElement[value.raw=/${LOW_OPACITY_FOCUS_RING_REGEX}/]`,
+    message: LOW_OPACITY_FOCUS_RING_MESSAGE,
+  },
+];
+
 const NO_LEGACY_LAST_ELEMENT_INDEXING_RULE = {
   selector:
     'MemberExpression[computed=true][property.type="BinaryExpression"][property.operator="-"][property.left.type="MemberExpression"][property.left.computed=false][property.left.property.name="length"][property.right.type="Literal"][property.right.value=1]:not(AssignmentExpression > .left):not(UpdateExpression > .argument):not(UnaryExpression[operator="delete"] > .argument)',
@@ -565,6 +582,7 @@ function buildRestrictedSyntaxRules({
     ...(includeUnconditionalAriaControls ? [NO_UNCONDITIONAL_ARIA_CONTROLS_RULE] : []),
     ...(includeAriaExpandedWithoutControls ? [NO_ARIA_EXPANDED_WITHOUT_CONTROLS_RULE] : []),
     NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+    ...NO_LOW_OPACITY_FOCUS_RING_RULES,
     NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
     NO_LEGACY_CONTEXT_PROVIDER_RULE,
     NO_DEPRECATED_REACT_FORM_EVENT_RULE,

@@ -536,14 +536,14 @@ function OutputNameCell({
           const next = !trimmed || trimmed === sourceName ? undefined : trimmed;
           onChangeOutputName(next);
         }}
-        className={`h-7 rounded-md px-2 font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
+        className={`h-7 rounded-md px-2 font-mono text-[11px] transition-colors ${
           errorMessage
-            ? 'bg-rose-50/70! text-rose-950 focus:ring-rose-600/20'
+            ? 'bg-rose-50/70! text-rose-950'
             : !editable
               ? 'bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
               : isRenamed
-                ? 'border-primary bg-indigo-50/40! text-slate-900 focus:border-primary focus:ring-indigo-500/25'
-                : 'focus:border-primary focus:ring-indigo-500/25'
+                ? 'border-primary bg-indigo-50/40! text-slate-900 focus:border-primary'
+                : 'focus:border-primary'
         }`}
       />
       <FieldError id={errorId} live="polite" compact>
