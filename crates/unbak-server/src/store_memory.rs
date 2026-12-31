@@ -10938,12 +10938,51 @@ impl StoreInner {
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
     }
 
+    #[cfg(test)]
     fn get_policy(&self, policy_id: Uuid) -> Result<&Policy> {
         self.policies
             .get(&policy_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "policy",
                 id: policy_id.to_string(),
+            })
+    }
+
+    fn get_policy_in_workspace(&self, policy_id: Uuid, workspace_id: Uuid) -> Result<&Policy> {
+        self.policies
+            .get(&policy_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })
+    }
+
+    fn get_custom_rule_pack_in_workspace(
+        &self,
+        pack_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&ClassificationRulePackRecord> {
+        self.custom_rule_packs
+            .get(&pack_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "classification_rule_pack",
+                id: pack_id.to_string(),
+            })
+    }
+
+    fn get_custom_transform_preset_in_workspace(
+        &self,
+        preset_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&TransformPresetRecord> {
+        self.custom_transform_presets
+            .get(&preset_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "transform_preset",
+                id: preset_id.to_string(),
             })
     }
 
@@ -15557,13 +15596,20 @@ struct PrecomputedPresetPropagation {
 
 fn capture_preset_propagation_snapshot(
     guard: &StoreInner,
+    workspace_id: Uuid,
     preset_id: Uuid,
     deduped_policy_ids: &[Uuid],
 ) -> Result<PresetPropagationSnapshot> {
     let preset = builtin_transform_presets()
         .into_iter()
         .find(|p| p.id == preset_id)
-        .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
+        .or_else(|| {
+            guard
+                .custom_transform_presets
+                .get(&preset_id)
+                .filter(|p| p.workspace_id == workspace_id)
+                .cloned()
+        })
         .ok_or_else(|| ServerError::NotFound {
             resource: "transform_preset",
             id: preset_id.to_string(),
@@ -15591,13 +15637,7 @@ fn capture_preset_propagation_snapshot(
     let mut lower_env_classifications: LowerEnvClassificationSnapshot = BTreeMap::new();
 
     for &policy_id in deduped_policy_ids {
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or_else(|| ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         if policy.archived_at.is_some() {
             return Err(ServerError::Conflict(format!(
                 "archived policy `{}` cannot be modified",
@@ -15986,12 +16026,17 @@ fn precompute_preset_propagation(
 
 fn preset_propagation_snapshot_is_fresh(
     guard: &StoreInner,
+    workspace_id: Uuid,
     preset_fp: &PresetPropagationFingerprint,
     target_fps: &[TargetPolicyFingerprint],
     lower_env_classifications: &LowerEnvClassificationSnapshot,
 ) -> bool {
     if !preset_fp.built_in {
-        let Some(current) = guard.custom_transform_presets.get(&preset_fp.preset_id) else {
+        let Some(current) = guard
+            .custom_transform_presets
+            .get(&preset_fp.preset_id)
+            .filter(|p| p.workspace_id == workspace_id)
+        else {
             return false;
         };
         if current.name != preset_fp.preset_name
@@ -16013,7 +16058,11 @@ fn preset_propagation_snapshot_is_fresh(
     }
 
     for target in target_fps {
-        let Some(policy) = guard.policies.get(&target.policy_id) else {
+        let Some(policy) = guard
+            .policies
+            .get(&target.policy_id)
+            .filter(|p| p.workspace_id == workspace_id)
+        else {
             return false;
         };
         if policy.archived_at.is_some()
@@ -16122,6 +16171,7 @@ fn commit_precomputed_preset_propagation(
     let audit_event = AuditEvent {
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
+        workspace_id: actor.workspace_id,
         action: "transform_preset.propagate".to_owned(),
         resource_kind: "transform_preset".to_owned(),
         resource_id: preset_id.to_string(),
@@ -16728,8 +16778,12 @@ impl InMemoryStore {
                 // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
                 // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
                 // column classifications, capturing concurrency fingerprints for Phase 3 validation.
-                let snapshot =
-                    capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                let snapshot = capture_preset_propagation_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    preset_id,
+                    &deduped_policy_ids,
+                )?;
                 let meta = (
                     snapshot.preset_fingerprint.clone(),
                     snapshot.target_fingerprints.clone(),
@@ -16751,6 +16805,7 @@ impl InMemoryStore {
                 // atomically.
                 let is_fresh = preset_propagation_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     &preset_fingerprint,
                     &target_fingerprints,
                     &lower_env_classifications,
@@ -16760,8 +16815,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                    let fresh_snapshot = capture_preset_propagation_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        preset_id,
+                        &deduped_policy_ids,
+                    )?;
                     let fresh_preset_name = fresh_snapshot.preset.name.clone();
                     let fresh_precomputed =
                         precompute_preset_propagation(fresh_snapshot, actor_id, include_overrides)?;
@@ -16851,6 +16910,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: actor.workspace_id,
                 action: "policy.version.draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: enriched_pv.id.to_string(),
@@ -16891,13 +16951,7 @@ impl InMemoryStore {
 
                 // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short
                 // read lock.
-                let policy = guard
-                    .policies
-                    .get(&policy_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                 if policy.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -17035,7 +17089,8 @@ impl InMemoryStore {
                 // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
                 let is_fresh =
                     guard.policies.get(&policy_id).is_some_and(|policy| {
-                        policy.archived_at.is_none()
+                        policy.workspace_id == actor.workspace_id
+                            && policy.archived_at.is_none()
                             && policy.connection_id == fingerprint.connection_id
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
@@ -17056,13 +17111,7 @@ impl InMemoryStore {
                     }
                     let (fresh_connection_id, fresh_environment) = {
                         let policy =
-                            guard
-                                .policies
-                                .get(&policy_id)
-                                .ok_or(ServerError::NotFound {
-                                    resource: "policy",
-                                    id: policy_id.to_string(),
-                                })?;
+                            guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                         if policy.archived_at.is_some() {
                             return Err(ServerError::Conflict(format!(
                                 "archived policy `{}` cannot be modified",
@@ -18111,22 +18160,15 @@ impl InMemoryStore {
 
         fn capture_clone_policy_snapshot(
             guard: &StoreInner,
+            workspace_id: Uuid,
             source_policy_id: Uuid,
             req: &ClonePolicyRequest,
         ) -> Result<ClonePolicySnapshot> {
-            let source = guard
-                .policies
-                .get(&source_policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: source_policy_id.to_string(),
-                })?;
+            let source = guard.get_policy_in_workspace(source_policy_id, workspace_id)?;
 
-            if guard
-                .policies
-                .values()
-                .any(|p| p.archived_at.is_none() && p.name == req.name)
-            {
+            if guard.policies.values().any(|p| {
+                p.workspace_id == workspace_id && p.archived_at.is_none() && p.name == req.name
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` already exists",
                     req.name
@@ -18134,7 +18176,11 @@ impl InMemoryStore {
             }
 
             let target_sink_id = req.sink_id.unwrap_or(source.sink_id);
-            if !guard.sinks.contains_key(&target_sink_id) {
+            if !guard
+                .sinks
+                .get(&target_sink_id)
+                .is_some_and(|s| s.workspace_id == workspace_id)
+            {
                 return Err(ServerError::NotFound {
                     resource: "sink",
                     id: target_sink_id.to_string(),
@@ -18306,11 +18352,16 @@ impl InMemoryStore {
 
         fn clone_policy_snapshot_is_fresh(
             guard: &StoreInner,
+            workspace_id: Uuid,
             source_policy_id: Uuid,
             fp: &ClonePolicyFingerprint,
             lower_env_classifications: &LowerEnvClassificationSnapshot,
         ) -> bool {
-            let Some(source) = guard.policies.get(&source_policy_id) else {
+            let Some(source) = guard
+                .policies
+                .get(&source_policy_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if source.connection_id != fp.source_connection_id
@@ -18324,7 +18375,11 @@ impl InMemoryStore {
             {
                 return false;
             }
-            if !guard.sinks.contains_key(&fp.target_sink_id) {
+            if !guard
+                .sinks
+                .get(&fp.target_sink_id)
+                .is_some_and(|s| s.workspace_id == workspace_id)
+            {
                 return false;
             }
             if let Some(ref expected_pv) = fp.source_pv {
@@ -18413,6 +18468,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: cloned.workspace_id,
                 action: "policy.clone".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: cloned.id.to_string(),
@@ -18438,7 +18494,12 @@ impl InMemoryStore {
             |guard| {
                 // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
                 // LowerEnv classifications under a short read lock.
-                let snapshot = capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                let snapshot = capture_clone_policy_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    source_policy_id,
+                    &req,
+                )?;
                 let meta = (
                     snapshot.fingerprint.clone(),
                     snapshot.lower_env_classifications.clone(),
@@ -18451,11 +18512,11 @@ impl InMemoryStore {
             |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
                 // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints
                 // under the write lock and commit atomically.
-                if guard
-                    .policies
-                    .values()
-                    .any(|p| p.archived_at.is_none() && p.name == req.name)
-                {
+                if guard.policies.values().any(|p| {
+                    p.workspace_id == actor.workspace_id
+                        && p.archived_at.is_none()
+                        && p.name == req.name
+                }) {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` already exists",
                         req.name
@@ -18464,6 +18525,7 @@ impl InMemoryStore {
 
                 let is_fresh = clone_policy_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     source_policy_id,
                     &fingerprint,
                     &lower_env_classifications,
@@ -18473,8 +18535,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                    let fresh_snapshot = capture_clone_policy_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        source_policy_id,
+                        &req,
+                    )?;
                     let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
                     let (cloned, audit_event) =
                         commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
@@ -18586,16 +18652,11 @@ impl InMemoryStore {
 
         fn capture_sync_policy_with_parent_snapshot(
             guard: &StoreInner,
+            workspace_id: Uuid,
             policy_id: Uuid,
             req: &SyncPolicyWithParentRequest,
         ) -> Result<SyncPolicyWithParentSnapshot> {
-            let child = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
+            let child = guard.get_policy_in_workspace(policy_id, workspace_id)?;
             if child.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "archived policy `{}` cannot be synced with parent",
@@ -18608,13 +18669,7 @@ impl InMemoryStore {
                     child.name
                 ))
             })?;
-            let parent = guard
-                .policies
-                .get(&parent_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: parent_id.to_string(),
-                })?;
+            let parent = guard.get_policy_in_workspace(parent_id, workspace_id)?;
 
             let target_parent_ver = match req.parent_version {
                 Some(v) => v,
@@ -18894,12 +18949,17 @@ impl InMemoryStore {
 
         fn sync_policy_with_parent_snapshot_is_fresh(
             guard: &StoreInner,
+            workspace_id: Uuid,
             policy_id: Uuid,
             req_parent_version: Option<u32>,
             fp: &SyncPolicyWithParentFingerprint,
             lower_env_classifications: &LowerEnvClassificationSnapshot,
         ) -> bool {
-            let Some(child) = guard.policies.get(&policy_id) else {
+            let Some(child) = guard
+                .policies
+                .get(&policy_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if child.archived_at.is_some()
@@ -18912,7 +18972,11 @@ impl InMemoryStore {
             {
                 return false;
             }
-            let Some(parent) = guard.policies.get(&fp.parent_id) else {
+            let Some(parent) = guard
+                .policies
+                .get(&fp.parent_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if parent.latest_approved_version != fp.parent_latest_approved_version {
@@ -18996,6 +19060,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated_policy.workspace_id,
                 action: "policy.sync_parent".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy_id.to_string(),
@@ -19038,7 +19103,12 @@ impl InMemoryStore {
                 // Phase 1: Validate child/parent preconditions, resolve target parent version,
                 // clone inputs, and capture fingerprints and LowerEnv classifications under a
                 // short read lock.
-                let snapshot = capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                let snapshot = capture_sync_policy_with_parent_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    policy_id,
+                    &req,
+                )?;
                 let meta = (
                     snapshot.fingerprint.clone(),
                     snapshot.lower_env_classifications.clone(),
@@ -19054,6 +19124,7 @@ impl InMemoryStore {
                 // atomically, retrying or falling back synchronously if concurrent writes raced.
                 let is_fresh = sync_policy_with_parent_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     policy_id,
                     req.parent_version,
                     &fingerprint,
@@ -19064,8 +19135,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                    let fresh_snapshot = capture_sync_policy_with_parent_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        policy_id,
+                        &req,
+                    )?;
                     let fresh_ready = precompute_sync_policy_with_parent(fresh_snapshot)?;
                     let (resp, audit_event) =
                         commit_sync_policy_with_parent(guard, actor, policy_id, fresh_ready)?;
@@ -19241,6 +19316,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: actor.workspace_id,
                 action: "policy.version.approve".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: pv_id.to_string(),
@@ -19273,13 +19349,7 @@ impl InMemoryStore {
             |guard| {
                 // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications
                 // under a short read lock, enforcing four-eyes and InReview state checks.
-                let policy = guard
-                    .policies
-                    .get(&policy_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                 if policy.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -19347,7 +19417,8 @@ impl InMemoryStore {
             |guard, (fingerprint, lower_env_classifications), response_definition, can_retry| {
                 // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
                 let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
-                    policy.archived_at.is_none()
+                    policy.workspace_id == actor.workspace_id
+                        && policy.archived_at.is_none()
                         && policy.connection_id == fingerprint.connection_id
                         && policy.environment == fingerprint.environment
                         && policy.latest_version == fingerprint.latest_version
@@ -19369,13 +19440,7 @@ impl InMemoryStore {
                     }
                     let (fresh_connection_id, fresh_environment) = {
                         let policy =
-                            guard
-                                .policies
-                                .get(&policy_id)
-                                .ok_or(ServerError::NotFound {
-                                    resource: "policy",
-                                    id: policy_id.to_string(),
-                                })?;
+                            guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                         if policy.archived_at.is_some() {
                             return Err(ServerError::Conflict(format!(
                                 "archived policy `{}` cannot be modified",
@@ -24457,19 +24522,27 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_CUSTOM_RULE_PACKS} custom rule packs reached"
                 )));
             }
-            if guard
-                .custom_rule_packs
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
-            {
+            if guard.custom_rule_packs.values().any(|existing| {
+                existing.workspace_id == actor.workspace_id
+                    && existing.name.eq_ignore_ascii_case(&name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom rule pack `{name}` already exists"
                 )));
             }
-            validate_rule_pack_preset_references(
-                &mut candidate.rules,
-                &guard.custom_transform_presets,
-            )?;
+            if candidate
+                .rules
+                .iter()
+                .any(|r| r.recommended_preset_id.is_some())
+            {
+                let workspace_presets: BTreeMap<Uuid, TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .iter()
+                    .filter(|(_, p)| p.workspace_id == actor.workspace_id)
+                    .map(|(&id, p)| (id, p.clone()))
+                    .collect();
+                validate_rule_pack_preset_references(&mut candidate.rules, &workspace_presets)?;
+            }
             let now = Timestamp::now();
             let id = Uuid::new_v4();
             let record = ClassificationRulePackRecord {
@@ -24490,6 +24563,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: record.workspace_id,
                 action: "classification_rule_pack.create".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: id.to_string(),
@@ -24523,13 +24597,8 @@ impl MetadataStore for InMemoryStore {
         let existing = {
             let guard = self.read()?;
             guard
-                .custom_rule_packs
-                .get(&pack_id)
-                .cloned()
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "classification_rule_pack",
-                    id: pack_id.to_string(),
-                })?
+                .get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?
+                .clone()
         };
 
         let next_name = req
@@ -24556,25 +24625,29 @@ impl MetadataStore for InMemoryStore {
         validate_custom_rule_pack(&candidate)?;
 
         self.audited_write(|guard| {
-            if !guard.custom_rule_packs.contains_key(&pack_id) {
-                return Err(ServerError::NotFound {
-                    resource: "classification_rule_pack",
-                    id: pack_id.to_string(),
-                });
-            }
-            if guard
-                .custom_rule_packs
-                .values()
-                .any(|other| other.id != pack_id && other.name.eq_ignore_ascii_case(&next_name))
-            {
+            let _ = guard.get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?;
+            if guard.custom_rule_packs.values().any(|other| {
+                other.workspace_id == actor.workspace_id
+                    && other.id != pack_id
+                    && other.name.eq_ignore_ascii_case(&next_name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom rule pack `{next_name}` already exists"
                 )));
             }
-            validate_rule_pack_preset_references(
-                &mut candidate.rules,
-                &guard.custom_transform_presets,
-            )?;
+            if candidate
+                .rules
+                .iter()
+                .any(|r| r.recommended_preset_id.is_some())
+            {
+                let workspace_presets: BTreeMap<Uuid, TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .iter()
+                    .filter(|(_, p)| p.workspace_id == actor.workspace_id)
+                    .map(|(&id, p)| (id, p.clone()))
+                    .collect();
+                validate_rule_pack_preset_references(&mut candidate.rules, &workspace_presets)?;
+            }
             let entry =
                 guard
                     .custom_rule_packs
@@ -24595,6 +24668,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "classification_rule_pack.update".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: pack_id.to_string(),
@@ -24623,6 +24697,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
+            let _ = guard.get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?;
             let removed =
                 guard
                     .custom_rule_packs
@@ -24634,6 +24709,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: removed.workspace_id,
                 action: "classification_rule_pack.delete".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: pack_id.to_string(),
@@ -24696,11 +24772,10 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} custom transform presets reached"
                 )));
             }
-            if guard
-                .custom_transform_presets
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
-            {
+            if guard.custom_transform_presets.values().any(|existing| {
+                existing.workspace_id == actor.workspace_id
+                    && existing.name.eq_ignore_ascii_case(&name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom transform preset `{name}` already exists"
                 )));
@@ -24725,6 +24800,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: record.workspace_id,
                 action: "transform_preset.create".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: id.to_string(),
@@ -24756,13 +24832,8 @@ impl MetadataStore for InMemoryStore {
 
         self.audited_write(|guard| {
             let existing = guard
-                .custom_transform_presets
-                .get(&preset_id)
-                .cloned()
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "transform_preset",
-                    id: preset_id.to_string(),
-                })?;
+                .get_custom_transform_preset_in_workspace(preset_id, actor.workspace_id)?
+                .clone();
 
             let prev_config = (
                 existing.action,
@@ -24803,11 +24874,11 @@ impl MetadataStore for InMemoryStore {
                 next_params.as_ref(),
             )?;
 
-            if guard
-                .custom_transform_presets
-                .values()
-                .any(|other| other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name))
-            {
+            if guard.custom_transform_presets.values().any(|other| {
+                other.workspace_id == actor.workspace_id
+                    && other.id != preset_id
+                    && other.name.eq_ignore_ascii_case(&next_name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom transform preset `{next_name}` already exists"
                 )));
@@ -24850,6 +24921,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "transform_preset.update".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: preset_id.to_string(),
@@ -24879,6 +24951,8 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let audit_rx = {
             let mut guard = self.write()?;
+            let _ =
+                guard.get_custom_transform_preset_in_workspace(preset_id, actor.workspace_id)?;
             let removed = guard
                 .custom_transform_presets
                 .remove(&preset_id)
@@ -24890,6 +24964,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: removed.workspace_id,
                 action: "transform_preset.delete".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: preset_id.to_string(),
@@ -24910,6 +24985,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_transform_preset_usage(
         &self,
+        workspace_id: Uuid,
         params: TransformPresetUsageParams,
     ) -> Result<Vec<TransformPresetUsage>> {
         let include_occurrences = params.include_occurrences.unwrap_or(true);
@@ -24921,15 +24997,23 @@ impl MetadataStore for InMemoryStore {
                     .find(|p| p.id == target_id)
                 {
                     vec![builtin]
-                } else if let Some(custom) = guard.custom_transform_presets.get(&target_id) {
+                } else if let Some(custom) = guard
+                    .custom_transform_presets
+                    .get(&target_id)
+                    .filter(|p| p.workspace_id == workspace_id)
+                {
                     vec![custom.clone()]
                 } else {
                     return Ok(Vec::new());
                 }
             } else {
                 let mut presets = builtin_transform_presets();
-                let mut custom: Vec<TransformPresetRecord> =
-                    guard.custom_transform_presets.values().cloned().collect();
+                let mut custom: Vec<TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .values()
+                    .filter(|p| p.workspace_id == workspace_id)
+                    .cloned()
+                    .collect();
                 custom.sort_by(|a, b| {
                     cmp_ascii_case_insensitive(&a.name, &b.name).then_with(|| a.id.cmp(&b.id))
                 });
@@ -24949,7 +25033,10 @@ impl MetadataStore for InMemoryStore {
                         let Some(policy) = guard.policies.get(&policy_id) else {
                             continue;
                         };
-                        if policy.archived_at.is_some() || policy.latest_version == 0 {
+                        if policy.workspace_id != workspace_id
+                            || policy.archived_at.is_some()
+                            || policy.latest_version == 0
+                        {
                             continue;
                         }
                         let Some(pv) = guard
@@ -25075,6 +25162,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn export_transform_presets(
         &self,
+        workspace_id: Uuid,
         ids: Option<Vec<Uuid>>,
     ) -> Result<TransformPresetExportBundle> {
         let guard = self.read()?;
@@ -25083,9 +25171,10 @@ impl MetadataStore for InMemoryStore {
             .custom_transform_presets
             .values()
             .filter(|preset| {
-                filter_set
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&preset.id))
+                preset.workspace_id == workspace_id
+                    && filter_set
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&preset.id))
             })
             .collect();
         custom.sort_by(|a, b| {
@@ -25426,6 +25515,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy.workspace_id,
                 action: "policy.create".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy.id.to_string(),
@@ -25451,16 +25541,9 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-                let existing =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .filter(|p| p.workspace_id == actor.workspace_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
+                let existing = guard
+                    .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                    .clone();
                 if existing.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -25472,7 +25555,10 @@ impl MetadataStore for InMemoryStore {
                     match req.name {
                         Some(name) => {
                             if guard.policies.values().any(|p| {
-                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                                p.workspace_id == actor.workspace_id
+                                    && p.id != policy_id
+                                    && p.archived_at.is_none()
+                                    && p.name == name
                             }) {
                                 return Err(ServerError::Conflict(format!(
                                     "policy `{name}` already exists"
@@ -25512,13 +25598,21 @@ impl MetadataStore for InMemoryStore {
                             existing.name, pipeline.name
                         )));
                     }
-                    if !guard.connections.contains_key(&next_connection_id) {
+                    if !guard
+                        .connections
+                        .get(&next_connection_id)
+                        .is_some_and(|c| c.workspace_id == actor.workspace_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "connection",
                             id: next_connection_id.to_string(),
                         });
                     }
-                    if !guard.sinks.contains_key(&next_sink_id) {
+                    if !guard
+                        .sinks
+                        .get(&next_sink_id)
+                        .is_some_and(|s| s.workspace_id == actor.workspace_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "sink",
                             id: next_sink_id.to_string(),
@@ -25539,6 +25633,7 @@ impl MetadataStore for InMemoryStore {
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: updated.workspace_id,
                     action: "policy.update".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -25565,16 +25660,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .policies
-                    .get(&policy_id)
-                    .filter(|p| p.workspace_id == actor.workspace_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+            let existing = guard
+                .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                .clone();
             if existing.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` is already archived",
@@ -25645,15 +25733,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-                let existing =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
+                let existing = guard
+                    .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                    .clone();
                 if existing.archived_at.is_none() {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` is not archived",
@@ -25661,7 +25743,10 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 if guard.policies.values().any(|p| {
-                    p.id != policy_id && p.archived_at.is_none() && p.name == existing.name
+                    p.workspace_id == actor.workspace_id
+                        && p.id != policy_id
+                        && p.archived_at.is_none()
+                        && p.name == existing.name
                 }) {
                     return Err(ServerError::Conflict(format!(
                         "cannot restore policy `{}` because an active policy with the same name already exists",
@@ -25690,6 +25775,7 @@ impl MetadataStore for InMemoryStore {
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: restored.workspace_id,
                     action: "policy.restore".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -25702,16 +25788,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn get_policy_inheritance(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
     ) -> Result<PolicyInheritanceStatusResponse> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let Some(parent_id) = policy.parent_policy_id else {
             return Ok(PolicyInheritanceStatusResponse {
                 policy_id,
@@ -25727,13 +25808,7 @@ impl MetadataStore for InMemoryStore {
                 column_origins: Vec::new(),
             });
         };
-        let parent = guard
-            .policies
-            .get(&parent_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: parent_id.to_string(),
-            })?;
+        let parent = guard.get_policy_in_workspace(parent_id, workspace_id)?;
         let parent_latest_approved_version = guard
             .policy_versions
             .range((parent_id, 0)..=(parent_id, u32::MAX))
@@ -25837,15 +25912,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .policies
-                    .get(&policy_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+            let existing = guard
+                .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                .clone();
             if existing.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "archived policy `{}` cannot be detached",
@@ -25872,6 +25941,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: detached.workspace_id,
                 action: "policy.detach".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy_id.to_string(),
@@ -25904,14 +25974,16 @@ impl MetadataStore for InMemoryStore {
         version: u32,
     ) -> Result<PolicyVersion> {
         self.audited_write(|guard| {
-            if let Some(policy) = guard.policies.get(&policy_id)
-                && policy.archived_at.is_some()
-            {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be modified",
-                    policy.name
-                )));
-            }
+            let policy_workspace_id = {
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                policy.workspace_id
+            };
             let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                 ServerError::NotFound {
                     resource: "policy_version",
@@ -25936,6 +26008,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy_workspace_id,
                 action: "policy.version.submit".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: updated.id.to_string(),
@@ -25966,14 +26039,16 @@ impl MetadataStore for InMemoryStore {
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
         self.audited_write(|guard| {
-            if let Some(policy) = guard.policies.get(&policy_id)
-                && policy.archived_at.is_some()
-            {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be modified",
-                    policy.name
-                )));
-            }
+            let policy_workspace_id = {
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                policy.workspace_id
+            };
             let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                 ServerError::NotFound {
                     resource: "policy_version",
@@ -26017,6 +26092,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy_workspace_id,
                 action: "policy.version.reject".to_owned(),
                 status: AuditStatus::Failed,
                 error_message: Some(if approval.comment.trim().is_empty() {
@@ -26031,7 +26107,6 @@ impl MetadataStore for InMemoryStore {
                     "version": version,
                     "approval_id": approval.id
                 }),
-                ..Default::default()
             };
             Ok((
                 PolicyDecisionResponse {
@@ -26046,17 +26121,13 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_policy_versions(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         state: Option<PolicyVersionState>,
         include_definition: bool,
     ) -> Result<Vec<PolicyVersionSummary>> {
         let guard = self.read()?;
-        if !guard.policies.contains_key(&policy_id) {
-            return Err(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            });
-        }
+        let _ = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let versions = guard
             .policy_versions
             .range((policy_id, 0)..=(policy_id, u32::MAX))
@@ -26067,16 +26138,16 @@ impl MetadataStore for InMemoryStore {
         Ok(versions)
     }
 
-    async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport> {
+    async fn export_policy(
+        &self,
+        workspace_id: Uuid,
+        policy_id: Uuid,
+        version: Option<u32>,
+    ) -> Result<PolicyExport> {
         let guard = self.read()?;
         let policy = guard
-            .policies
-            .get(&policy_id)
-            .cloned()
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+            .get_policy_in_workspace(policy_id, workspace_id)?
+            .clone();
         let target_ver = match version {
             Some(v) => v,
             None => guard
@@ -26097,6 +26168,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_approval_queue(
         &self,
+        workspace_id: Uuid,
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
@@ -26114,7 +26186,7 @@ impl MetadataStore for InMemoryStore {
         // historical matched_ver_for_policy preserves descending version order per policy.
         let mut candidates: Vec<(Uuid, u32)> = Vec::new();
         for policy in guard.policies.values() {
-            if policy.latest_version == 0 {
+            if policy.workspace_id != workspace_id || policy.latest_version == 0 {
                 continue;
             }
             let matched_ver_for_policy =
@@ -26229,6 +26301,7 @@ impl MetadataStore for InMemoryStore {
         );
 
         let (
+            policy_workspace_id,
             environment,
             snapshot_id,
             catalog_columns,
@@ -26238,7 +26311,7 @@ impl MetadataStore for InMemoryStore {
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
-            let policy = guard.get_policy(policy_id)?;
+            let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
             let snapshot_id = guard.resolve_snapshot_id_for_connection(
                 req.snapshot_id,
                 policy.connection_id,
@@ -26386,6 +26459,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             (
+                policy.workspace_id,
                 policy.environment,
                 snapshot_id,
                 catalog_columns,
@@ -26410,6 +26484,7 @@ impl MetadataStore for InMemoryStore {
                 .append_audit_event(AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: policy_workspace_id,
                     action: "sample.preview_unmasked".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -26442,11 +26517,12 @@ impl MetadataStore for InMemoryStore {
 
     async fn load_policy_privacy_summary_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext> {
         let guard = self.read()?;
-        let policy = guard.get_policy(policy_id)?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let environment = policy.environment;
 
         let snapshot_id = guard.resolve_snapshot_id_for_connection(
@@ -26500,7 +26576,7 @@ impl MetadataStore for InMemoryStore {
         let mut custom_rule_packs: Vec<ClassificationRulePackRecord> = guard
             .custom_rule_packs
             .values()
-            .filter(|pack| pack.enabled)
+            .filter(|pack| pack.enabled && pack.workspace_id == workspace_id)
             .cloned()
             .collect();
         custom_rule_packs.sort_by(|a, b| {
@@ -26511,7 +26587,13 @@ impl MetadataStore for InMemoryStore {
         });
 
         let mut transform_presets = builtin_transform_presets();
-        transform_presets.extend(guard.custom_transform_presets.values().cloned());
+        transform_presets.extend(
+            guard
+                .custom_transform_presets
+                .values()
+                .filter(|preset| preset.workspace_id == workspace_id)
+                .cloned(),
+        );
 
         Ok(crate::privacy::PolicyPrivacySummaryContext {
             policy_id,
@@ -26528,11 +26610,12 @@ impl MetadataStore for InMemoryStore {
 
     async fn load_policy_subset_estimate_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext> {
         let guard = self.read()?;
-        let policy = guard.get_policy(policy_id)?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let environment = policy.environment;
         let connection_id = policy.connection_id;
 
@@ -58844,10 +58927,13 @@ mod tests {
             .expect("propagate preset A");
         assert_eq!(prop.drafts_created, 1);
         let usage_after_prop = store
-            .list_transform_preset_usage(TransformPresetUsageParams {
-                include_occurrences: Some(false),
-                preset_id: Some(preset_a.id),
-            })
+            .list_transform_preset_usage(
+                DEFAULT_WORKSPACE_ID,
+                TransformPresetUsageParams {
+                    include_occurrences: Some(false),
+                    preset_id: Some(preset_a.id),
+                },
+            )
             .await
             .expect("usage after prop");
         assert_eq!(usage_after_prop[0].baseline_count, 1);
@@ -59293,10 +59379,13 @@ mod tests {
         // Usage accounts for the baseline column, baseline row override, and overridden row override,
         // while skipping RowColumnOverride::Action and unrelated preset entries.
         let usage = store
-            .list_transform_preset_usage(TransformPresetUsageParams {
-                include_occurrences: Some(true),
-                preset_id: Some(target_preset.id),
-            })
+            .list_transform_preset_usage(
+                DEFAULT_WORKSPACE_ID,
+                TransformPresetUsageParams {
+                    include_occurrences: Some(true),
+                    preset_id: Some(target_preset.id),
+                },
+            )
             .await
             .expect("usage");
         assert_eq!(usage.len(), 1);
@@ -59354,7 +59443,7 @@ mod tests {
         assert_eq!(prop_baseline.total_columns_updated, 2);
 
         let versions_after_baseline = store
-            .list_policy_versions(policy.id, None, true)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, true)
             .await
             .expect("versions after baseline");
         let table = &versions_after_baseline[0]
@@ -59449,7 +59538,7 @@ mod tests {
         assert_eq!(prop_overrides.total_columns_updated, 1);
 
         let versions_after_overrides = store
-            .list_policy_versions(policy.id, None, true)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, true)
             .await
             .expect("versions after overrides");
         let overrides_after = &versions_after_overrides[0]
@@ -65668,14 +65757,22 @@ mod tests {
 
         // 1. Verify export_policy (default approved version selection).
         let exported = store
-            .export_policy(target_policy_id, None)
+            .export_policy(DEFAULT_WORKSPACE_ID, target_policy_id, None)
             .await
             .expect("export_policy");
         assert_eq!(exported.version.version, 9);
 
         // 2. Verify list_approval_queue (default queue + version_id lookup).
         let queue = store
-            .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(target_v9_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("list_approval_queue");
         assert_eq!(queue.len(), 2);
@@ -65685,7 +65782,7 @@ mod tests {
 
         // 2b. Verify show_all=true full vs summary mode serialized byte reduction.
         let full_queue = store
-            .list_approval_queue(true, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, true, None, None)
             .await
             .expect("list_approval_queue show_all full");
         assert_eq!(full_queue.len(), 200);
@@ -65694,7 +65791,7 @@ mod tests {
             .len();
 
         let summary_queue = store
-            .list_approval_queue(true, &[], None, false, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, false, None, None)
             .await
             .expect("list_approval_queue show_all summary");
         assert_eq!(summary_queue.len(), 200);
@@ -66244,20 +66341,29 @@ mod tests {
             p.latest_version_state = Some(PolicyVersionState::Draft);
         }
 
-        let export_a_default = store.export_policy(pol_a, None).await.expect("export A");
+        let export_a_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_a, None)
+            .await
+            .expect("export A");
         assert_eq!(export_a_default.version.version, 2);
 
         let export_a_explicit = store
-            .export_policy(pol_a, Some(1))
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_a, Some(1))
             .await
             .expect("export A v1");
         assert_eq!(export_a_explicit.version.version, 1);
 
-        let export_b_default = store.export_policy(pol_b, None).await.expect("export B");
+        let export_b_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_b, None)
+            .await
+            .expect("export B");
         assert_eq!(export_b_default.version.version, 1);
 
         // Policy C has no Approved version -> falls back to latest_version (1).
-        let export_c_default = store.export_policy(pol_c, None).await.expect("export C");
+        let export_c_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_c, None)
+            .await
+            .expect("export C");
         assert_eq!(export_c_default.version.version, 1);
     }
 
@@ -66399,7 +66505,7 @@ mod tests {
 
         // Default queue: only active InReview policy (skips zero-version, Draft, and Archived).
         let default_q = store
-            .list_approval_queue(false, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, false, &[], None, true, None, None)
             .await
             .expect("default queue");
         assert_eq!(default_q.len(), 1);
@@ -66413,7 +66519,7 @@ mod tests {
 
         // show_all: includes active non-zero policies (pol_in_review and pol_approved_draft), still skips zero and archived.
         let show_all_q = store
-            .list_approval_queue(true, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, true, None, None)
             .await
             .expect("show_all queue");
         let show_all_ids: HashSet<Uuid> = show_all_q.iter().map(|e| e.policy.id).collect();
@@ -66424,7 +66530,15 @@ mod tests {
 
         // include_policy_ids: explicitly requested archived policy is included; zero-version policy remains skipped.
         let inc_q = store
-            .list_approval_queue(false, &[pol_archived, pol_zero], None, true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[pol_archived, pol_zero],
+                None,
+                true,
+                None,
+                None,
+            )
             .await
             .expect("include_policy_ids queue");
         let inc_ids: HashSet<Uuid> = inc_q.iter().map(|e| e.policy.id).collect();
@@ -66432,7 +66546,15 @@ mod tests {
 
         // version_id pointing to archived policy's version includes it.
         let archived_ver_q = store
-            .list_approval_queue(false, &[], Some(archived_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(archived_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("archived version_id queue");
         let archived_ver_ids: HashSet<Uuid> = archived_ver_q.iter().map(|e| e.policy.id).collect();
@@ -66443,7 +66565,15 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_approved_draft includes only v1 (not Draft v2).
         let non_latest_q = store
-            .list_approval_queue(false, &[], Some(approved_draft_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(approved_draft_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("non-latest version_id queue");
         let draft_entries: Vec<u32> = non_latest_q
@@ -66455,7 +66585,15 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_in_review includes both latest v2 and matched v1.
         let both_q = store
-            .list_approval_queue(false, &[], Some(in_review_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(in_review_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("both latest and matched version_id queue");
         let in_review_versions: Vec<u32> = both_q
@@ -66467,7 +66605,7 @@ mod tests {
 
         // Summary mode (`include_definitions = false`) omits full definitions and populates `table_count`.
         let summary_q = store
-            .list_approval_queue(true, &[], None, false, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, false, None, None)
             .await
             .expect("summary queue");
         assert_eq!(summary_q.len(), 2);
@@ -66488,15 +66626,39 @@ mod tests {
 
         // Pagination (`limit` and `offset`) slices the deterministic order cleanly.
         let page0 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(0))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(0),
+            )
             .await
             .expect("page 0");
         let page1 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(1))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(1),
+            )
             .await
             .expect("page 1");
         let page2 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(2))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(2),
+            )
             .await
             .expect("page 2");
         assert_eq!(page0.len(), 1);
@@ -80835,7 +80997,7 @@ mod tests {
         assert_eq!(decision.policy_version.version, 2);
         assert_eq!(decision.policy_version.state, PolicyVersionState::Approved);
         let v1_after = store
-            .list_policy_versions(policy.id, None, false)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, false)
             .await
             .expect("list versions")
             .into_iter()

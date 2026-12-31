@@ -6185,10 +6185,13 @@ async fn list_transform_preset_usage(
     Ok(Json(
         state
             .store
-            .list_transform_preset_usage(crate::store::TransformPresetUsageParams {
-                include_occurrences: query.include_occurrences,
-                preset_id: query.preset_id,
-            })
+            .list_transform_preset_usage(
+                user.workspace_id,
+                crate::store::TransformPresetUsageParams {
+                    include_occurrences: query.include_occurrences,
+                    preset_id: query.preset_id,
+                },
+            )
             .await?,
     ))
 }
@@ -6224,7 +6227,10 @@ async fn export_transform_presets(
         _ => None,
     };
     Ok(Json(
-        state.store.export_transform_presets(parsed_ids).await?,
+        state
+            .store
+            .export_transform_presets(user.workspace_id, parsed_ids)
+            .await?,
     ))
 }
 
@@ -6514,7 +6520,12 @@ async fn get_policy_inheritance(
     ApiPath(policy_id): ApiPath<Uuid>,
 ) -> Result<Json<PolicyInheritanceStatusResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_policy_inheritance(policy_id).await?))
+    Ok(Json(
+        state
+            .store
+            .get_policy_inheritance(user.workspace_id, policy_id)
+            .await?,
+    ))
 }
 
 async fn sync_policy_with_parent(
@@ -6641,7 +6652,12 @@ async fn list_policy_versions(
     Ok(Json(
         state
             .store
-            .list_policy_versions(policy_id, query.state, query.include_definition)
+            .list_policy_versions(
+                user.workspace_id,
+                policy_id,
+                query.state,
+                query.include_definition,
+            )
             .await?,
     ))
 }
@@ -6770,7 +6786,10 @@ async fn export_policy(
 ) -> Result<Json<PolicyExport>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
-        state.store.export_policy(policy_id, query.version).await?,
+        state
+            .store
+            .export_policy(user.workspace_id, policy_id, query.version)
+            .await?,
     ))
 }
 
@@ -6920,6 +6939,7 @@ async fn list_approval_queue(
         state
             .store
             .list_approval_queue(
+                user.workspace_id,
                 query.show_all,
                 &query.include_policy_ids,
                 query.version_id,
@@ -6970,7 +6990,7 @@ async fn policy_privacy_summary(
     user.require_permission(Permission::CatalogRead)?;
     let ctx = state
         .store
-        .load_policy_privacy_summary_context(policy_id, &req)
+        .load_policy_privacy_summary_context(user.workspace_id, policy_id, &req)
         .await?;
     let resp = tokio::task::spawn_blocking(move || {
         crate::privacy::compute_policy_privacy_summary(&ctx.as_input())
@@ -6989,7 +7009,7 @@ async fn policy_subset_estimate(
     user.require_permission(Permission::CatalogRead)?;
     let ctx = state
         .store
-        .load_policy_subset_estimate_context(policy_id, &req)
+        .load_policy_subset_estimate_context(user.workspace_id, policy_id, &req)
         .await?;
     let resp = tokio::task::spawn_blocking(move || {
         crate::subset_estimate::compute_policy_subset_estimate(&ctx.as_input())
