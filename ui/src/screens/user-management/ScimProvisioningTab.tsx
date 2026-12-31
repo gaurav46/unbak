@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { ApiClientError, errorMessage } from '../../api/client';
 import {
@@ -111,7 +111,7 @@ export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps
     }
   };
 
-  const handleCreateToken = (e: React.FormEvent) => {
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canManageRoles) {
       setCreateTokenError(CREATE_TOKEN_DISABLED_REASON);

@@ -30,7 +30,7 @@ import {
   PipelineZoneMismatchWarning,
   WorkerZoneSelector,
 } from '../../components/WorkerZoneSelector';
-import { normalizeWorkerZoneOrNull } from '../../lib/workerZone';
+import { normalizeWorkerZoneOrNull, validateWorkerZone } from '../../lib/workerZone';
 import {
   draftsToPostJobScriptInputs,
   postJobScriptsToDrafts,
@@ -158,6 +158,7 @@ export function EditPipelineForm({
     initialBaseline.preRunFreshnessLimitSecs,
   );
   const [workerZone, setWorkerZone] = useState<string | null>(initialBaseline.workerZone);
+  const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
     () => initialBaseline.executionLimits,
   );
@@ -339,6 +340,8 @@ export function EditPipelineForm({
     saveDisabledReason = 'Fix invalid schedule settings before saving.';
   } else if (requiresClearConfirmation && !confirmClearSchedules) {
     saveDisabledReason = 'Confirm clearing all schedules before saving.';
+  } else if (!workerZoneValidation.ok) {
+    saveDisabledReason = workerZoneValidation.error;
   } else if (executionLimitsValidation.error) {
     saveDisabledReason = executionLimitsValidation.error;
   } else if (deadLetterValidation.error) {
@@ -380,6 +383,10 @@ export function EditPipelineForm({
       })
     ) {
       throw new Error(saveDisabledReason ?? 'Fix validation errors before saving.');
+    }
+    if (!workerZoneValidation.ok) {
+      focusFieldById(`edit-pipeline-worker-zone-${pipeline.id}-custom`);
+      throw new Error(workerZoneValidation.error);
     }
     if (executionLimitsValidation.error) {
       const targetId = executionLimitsValidation.maxConcurrentInvalid
@@ -436,7 +443,7 @@ export function EditPipelineForm({
           include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           tag_ids: tagIds,
-          worker_zone: workerZone,
+          worker_zone: workerZoneValidation.value,
         },
       });
       onRegisterDirtyGuard?.(null);
@@ -474,7 +481,7 @@ export function EditPipelineForm({
     namingDraft,
     includeMetadataColumns,
     tagIds,
-    workerZone,
+    workerZoneValidation,
     onRegisterDirtyGuard,
     onDone,
   ]);
@@ -663,6 +670,7 @@ export function EditPipelineForm({
                 setWorkerZone(nextZone);
                 setError(null);
               }}
+              error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
               workers={workers}
               workersLoaded={workersQuery.isSuccess}
               knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}

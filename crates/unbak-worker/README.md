@@ -124,7 +124,7 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   [`UNIFORM_LOCAL_SOURCE_ERROR`] so `DiscoveryJob.error_detail` cannot act as a file-existence
   oracle.
 - **Unified work-lease loop (probes, discovery, and partitions):**
-  [`WorkerRunner::run_lease_loop_with_discovery`] polls `POST /api/worker/work/lease` first via
+  [`WorkerRunner::run_lease_loop_with_checkpoints`] polls `POST /api/worker/work/lease` first via
   `HttpLeaseClient::lease_work_with_telemetry` (sending `default_memory_limit_bytes` and
   `effective_memory_ceiling_bytes` telemetry alongside each lease request and handling tagged
   `LeasedWork::{Probe, Discovery, Partition, None}` with bounded backoff on transient control-plane
