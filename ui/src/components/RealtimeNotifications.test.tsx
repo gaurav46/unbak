@@ -228,12 +228,24 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       const user = userEvent.setup();
       renderHeaderControls(state, transport);
 
-      const badge = screen.getByRole('group', {
+      const badge = screen.getByRole('button', {
         name: `Live sync status: ${statusLabel} (${tooltipTransport})`,
       });
       expect(badge).toHaveTextContent(badgeLabel);
-      expect(badge).toHaveAttribute('title', expect.stringContaining(tooltipTransport));
+      expect(badge).not.toHaveAttribute('title');
       expect(badge.textContent).not.toMatch(/SharedWorker WS|Direct WS/i);
+
+      badge.focus();
+      await user.keyboard('{Enter}');
+      const statusDialog = screen.getByRole('dialog', {
+        name: 'Real-time updates status details',
+      });
+      expect(statusDialog).toHaveTextContent(`${statusLabel} (${tooltipTransport})`);
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: 'Real-time updates status details' }),
+      ).not.toBeInTheDocument();
+      expect(badge).toHaveFocus();
 
       const bellButton = screen.getByRole('button', { name: /^live notifications$/i });
       expect(bellButton).toHaveAttribute('aria-expanded', 'false');
@@ -269,7 +281,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', {
+    const badge = screen.getByRole('button', {
       name: 'Live sync status: Blocked (SharedWorker WS)',
     });
     expect(badge).toHaveTextContent('Sync blocked');
@@ -296,7 +308,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', {
+    const badge = screen.getByRole('button', {
       name: 'Live sync status: Offline (SharedWorker WS)',
     });
     expect(badge).toHaveTextContent('Offline');
@@ -457,7 +469,9 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       </RealtimeTestProviders>,
     );
 
-    const beforeControl = screen.getByRole('button', { name: 'Before notifications' });
+    const liveSyncBadge = screen.getByRole('button', {
+      name: 'Live sync status: Connected (SharedWorker WS)',
+    });
     const bell = screen.getByRole('button', { name: /^live notifications$/i });
 
     await user.click(bell);
@@ -470,9 +484,9 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       screen.getByRole('dialog', { name: /live activity notifications/i }),
     ).toBeInTheDocument();
 
-    // A second Shift+Tab leaves containerRef and closes the popover cleanly.
+    // A second Shift+Tab leaves containerRef onto the live-sync badge and closes the popover cleanly.
     await user.tab({ shift: true });
-    expect(beforeControl).toHaveFocus();
+    expect(liveSyncBadge).toHaveFocus();
     expect(
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
@@ -600,7 +614,8 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     markAllButton.focus();
     await user.keyboard('{Enter}');
 
-    expect(markAllButton).toBeDisabled();
+    expect(markAllButton).not.toBeDisabled();
+    expect(markAllButton).toHaveAttribute('aria-disabled', 'true');
     expect(
       screen.getByRole('dialog', { name: /live activity notifications/i }),
     ).toBeInTheDocument();
@@ -860,9 +875,11 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
     expect(markAllReadSpy).toHaveBeenCalledTimes(1);
     expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
-    expect(
-      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
-    ).toBeDisabled();
+    const markAllAfterClick = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+    expect(markAllAfterClick).not.toBeDisabled();
+    expect(markAllAfterClick).toHaveAttribute('aria-disabled', 'true');
     expect(pqcRow).toHaveClass('bg-white');
   });
 
@@ -1078,7 +1095,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
       expect(liveStatus).toBeEmptyDOMElement();
 
-      const badge = screen.getByRole('group', {
+      const badge = screen.getByRole('button', {
         name: 'Live sync status: Sync incomplete (SharedWorker WS)',
       });
       expect(badge).toHaveTextContent('Sync incomplete');
@@ -1093,7 +1110,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
 
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(
-        screen.getByRole('group', { name: 'Live sync status: Syncing… (SharedWorker WS)' }),
+        screen.getByRole('button', { name: 'Live sync status: Syncing… (SharedWorker WS)' }),
       ).toHaveTextContent('Syncing…');
       expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
       expect(refreshButton).toHaveFocus();
@@ -1113,7 +1130,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       });
 
       expect(
-        screen.getByRole('group', { name: 'Live sync status: Connected (SharedWorker WS)' }),
+        screen.getByRole('button', { name: 'Live sync status: Connected (SharedWorker WS)' }),
       ).toHaveTextContent('Live Sync');
       expect(
         within(dialog).queryByRole('button', { name: /refresh now/i }),
@@ -1182,7 +1199,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     });
 
     expect(
-      screen.getByRole('group', { name: 'Live sync status: Sync incomplete (SharedWorker WS)' }),
+      screen.getByRole('button', { name: 'Live sync status: Sync incomplete (SharedWorker WS)' }),
     ).toHaveTextContent('Sync incomplete');
     expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
     expect(refreshButton).toHaveFocus();
@@ -1259,5 +1276,52 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     expect(within(dialog).queryByRole('button', { name: /refresh now/i })).not.toBeInTheDocument();
     expect(keepToastsButton).toHaveFocus();
     expect(liveStatus).toHaveTextContent(/live sync restored/i);
+  });
+
+  it('keeps Mark all notifications read focusable with SoftDisabledButton tooltip and blocks activation when all items are read', async () => {
+    const user = userEvent.setup();
+    const markAllReadSpy = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="connected"
+        feedOverrides={{
+          feed: [{ event: SAMPLE_EVENT, read: true }],
+          unreadCount: 0,
+        }}
+        actionOverrides={{ markAllRead: markAllReadSpy }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /live notifications/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const markAllButton = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+
+    expect(markAllButton).not.toBeDisabled();
+    expect(markAllButton).toHaveAttribute('aria-disabled', 'true');
+    expect(markAllButton).toHaveAttribute('aria-describedby');
+    expect(markAllButton).toHaveAccessibleDescription('All notifications are already read.');
+
+    act(() => {
+      markAllButton.focus();
+    });
+    expect(markAllButton).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent('All notifications are already read.');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(markAllButton).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(markAllButton);
+    expect(markAllReadSpy).not.toHaveBeenCalled();
   });
 });

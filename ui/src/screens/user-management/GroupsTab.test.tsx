@@ -1,10 +1,15 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
 import { API_BASE } from '../../api/client';
+import type { UpdateGroupRequest, UserGroupRecord } from '../../api/types';
+import { LiveAnnouncerProvider } from '../../context/LiveAnnouncerContext';
+import type { WorkspaceDirtyGuard } from '../../lib/dirtyGuard';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
+import { GroupsTab } from './GroupsTab';
 
 async function openGroupsTab(user: ReturnType<typeof userEvent.setup>) {
   renderAppAs('casey.admin', 'users');
@@ -250,5 +255,358 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
 
     await user.type(searchInput, 'nonexistent-group');
     expect(statusRegion).toHaveTextContent('No groups match "nonexistent-group".');
+  });
+
+  it('pins the active group during search so unsaved edits survive filtering and switching triggers the dirty guard', async () => {
+    const user = userEvent.setup();
+    await openGroupsTab(user);
+
+    // Initially selectedGroupId is null; first seeded group (Analytics Viewers) is active.
+    await user.click(screen.getByRole('button', { name: /Edit details/i }));
+    const displayNameInput = screen.getByLabelText('Display name');
+    expect(displayNameInput).toHaveValue('Analytics Viewers');
+
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Analytics Viewers Draft');
+
+    const rolesGroup = screen.getByRole('group', { name: 'Assigned RBAC Roles' });
+    const operatorCheckbox = within(rolesGroup).getByRole('checkbox', { name: /Operator/i });
+    expect(operatorCheckbox).not.toBeChecked();
+    await user.click(operatorCheckbox);
+    expect(operatorCheckbox).toBeChecked();
+
+    // Filter the sidebar so filteredGroups[0] becomes Platform Operators.
+    const searchInput = screen.getByRole('searchbox', { name: 'Search groups' });
+    await user.type(searchInput, 'platform');
+
+    // Active GroupDetailEditor stays mounted with all unsaved edits intact.
+    expect(screen.getByLabelText('Display name')).toHaveValue('Analytics Viewers Draft');
+    expect(within(rolesGroup).getByRole('checkbox', { name: /Operator/i })).toBeChecked();
+    expect(screen.getByRole('button', { name: /^Save changes$/i })).toBeEnabled();
+
+    // Clicking Platform Operators triggers the unsaved-changes guard dialog.
+    const groupList = screen.getByRole('group', { name: 'User group list' });
+    await user.click(within(groupList).getByRole('button', { name: /Platform Operators/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Unsaved group changes/i });
+    expect(dialog).toBeVisible();
+  });
+
+  it('shows QueryErrorBanner with Retry in Assigned RBAC Roles, CreateGroupForm, and Add member on lookup failures, and conservatively blocks self-addition', async () => {
+    const user = userEvent.setup();
+    let failRoles = true;
+    let failUsers = true;
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () => {
+        if (failRoles) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Roles catalog unavailable' } },
+            { status: 500 },
+          );
+        }
+        return undefined as unknown as Response;
+      }),
+      http.get(`${API_BASE}/users`, () => {
+        if (failUsers) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Users directory unavailable' } },
+            { status: 500 },
+          );
+        }
+        return undefined as unknown as Response;
+      }),
+    );
+
+    await openGroupsTab(user);
+
+    // Assigned RBAC Roles renders QueryErrorBanner and suppresses false "No permissions inherited yet".
+    const rolesErrorBanner = await screen.findByTestId('group-roles-error-banner');
+    expect(rolesErrorBanner).toHaveAttribute('role', 'alert');
+    expect(rolesErrorBanner).toHaveTextContent(/Unable to load RBAC roles\./i);
+    expect(screen.queryByText(/No permissions inherited yet/i)).not.toBeInTheDocument();
+
+    // CreateGroupForm renders QueryErrorBanner instead of hiding initial roles silently.
+    await user.click(screen.getByRole('button', { name: /New group/i }));
+    const createRolesBanner = await screen.findByTestId('create-group-roles-error-banner');
+    expect(createRolesBanner).toHaveAttribute('role', 'alert');
+    expect(createRolesBanner).toHaveTextContent(/Unable to load RBAC roles\./i);
+    await user.click(screen.getByRole('button', { name: /Close group form/i }));
+
+    // Add member shows users error banner with Retry instead of a bare "Choose a user..." select.
+    await user.click(screen.getByRole('button', { name: /Add member/i }));
+    const usersErrorBanner = await screen.findByTestId('group-users-error-banner');
+    expect(usersErrorBanner).toHaveAttribute('role', 'alert');
+    expect(usersErrorBanner).toHaveTextContent(/Unable to load users\./i);
+    expect(screen.queryByLabelText('Select active user')).not.toBeInTheDocument();
+
+    // Recover users while roles are still failing -> self-addition is conservatively disabled with explanation.
+    failUsers = false;
+    await user.click(within(usersErrorBanner).getByRole('button', { name: /Retry/i }));
+
+    const userSelect = await screen.findByLabelText('Select active user');
+    const selfOption = within(userSelect).getByRole('option', { name: /casey\.admin/i });
+    expect(selfOption).toBeDisabled();
+    expect(selfOption).toHaveTextContent(/Unavailable until RBAC roles load/i);
+    expect(
+      screen.getByText(/Self-addition is disabled while RBAC roles are unavailable/i),
+    ).toBeVisible();
+
+    // Recover roles via Retry -> role checkboxes and inherited permissions appear.
+    failRoles = false;
+    await user.click(within(rolesErrorBanner).getByRole('button', { name: /Retry/i }));
+
+    const rolesGroup = await screen.findByRole('group', { name: 'Assigned RBAC Roles' });
+    expect(within(rolesGroup).getAllByRole('checkbox').length).toBeGreaterThan(0);
+    expect(screen.getByText(/Inherited permissions/i)).toBeVisible();
+  });
+
+  it('saves metadata and roles in a single atomic PATCH request and leaves no partial changes when rejected', async () => {
+    const user = userEvent.setup();
+    const patchBodies: UpdateGroupRequest[] = [];
+    let putRolesCalls = 0;
+    let rejectNextPatch = false;
+
+    server.use(
+      http.put(`${API_BASE}/groups/:groupId/roles`, () => {
+        putRolesCalls += 1;
+        return HttpResponse.json(
+          { error: { code: 'unexpected', message: 'Unexpected PUT' } },
+          { status: 500 },
+        );
+      }),
+      http.patch(`${API_BASE}/groups/:groupId`, async ({ request }) => {
+        const cloned = (await request.clone().json()) as UpdateGroupRequest;
+        patchBodies.push(cloned);
+        if (rejectNextPatch) {
+          rejectNextPatch = false;
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'forbidden',
+                message: 'separation-of-duties policy rejected atomic group update',
+              },
+            },
+            { status: 403 },
+          );
+        }
+        return undefined as unknown as Response;
+      }),
+    );
+
+    await openGroupsTab(user);
+
+    // 1. Atomic rejection: neither metadata nor roles persist when PATCH fails.
+    rejectNextPatch = true;
+    await user.click(screen.getByRole('button', { name: /Edit details/i }));
+    const displayNameInput = screen.getByLabelText('Display name');
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Rejected Atomic Name');
+
+    const rolesGroup = screen.getByRole('group', { name: 'Assigned RBAC Roles' });
+    const operatorCheckbox = within(rolesGroup).getByRole('checkbox', { name: /Operator/i });
+    await user.click(operatorCheckbox);
+
+    await user.click(screen.getByRole('button', { name: /^Save changes$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('groups-alert-region')).toHaveTextContent(
+        /separation-of-duties policy rejected atomic group update/i,
+      );
+    });
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]?.display_name).toBe('Rejected Atomic Name');
+    expect(patchBodies[0]?.roles).toContain('operator');
+    expect(putRolesCalls).toBe(0);
+
+    // Sidebar still reflects original unmutated group name on the server.
+    const groupList = screen.getByRole('group', { name: 'User group list' });
+    expect(within(groupList).getByRole('button', { name: /Data Stewards EMEA/i })).toBeVisible();
+    expect(
+      within(groupList).queryByRole('button', { name: /Rejected Atomic Name/i }),
+    ).not.toBeInTheDocument();
+
+    // 2. Atomic success: single PATCH updates both metadata and roles.
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Data Stewards EMEA Updated');
+    await user.click(screen.getByRole('button', { name: /^Save changes$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('groups-status-region')).toHaveTextContent(
+        /Saved changes for "Data Stewards EMEA Updated"/i,
+      );
+    });
+    expect(patchBodies).toHaveLength(2);
+    expect(patchBodies[1]?.display_name).toBe('Data Stewards EMEA Updated');
+    expect(patchBodies[1]?.roles).toContain('operator');
+    expect(putRolesCalls).toBe(0);
+    expect(
+      within(groupList).getByRole('button', { name: /Data Stewards EMEA Updated/i }),
+    ).toBeVisible();
+  });
+
+  it('validates blank display name inline, blocks PATCH, focuses the input, and sets canSave=false on dirty guard', async () => {
+    const user = userEvent.setup();
+    let patchCount = 0;
+    const guardStates: Array<{ canSave?: boolean; saveDisabledReason?: string } | null> = [];
+
+    const seededGroup: UserGroupRecord = {
+      id: 'group-validate-1',
+      slug: 'validation_group',
+      display_name: 'Validation Group',
+      description: 'Initial description',
+      external_claim: null,
+      roles: ['data_steward'],
+      effective_permissions: [],
+      members: [],
+      member_count: 0,
+      created_at: '2026-11-01T09:00:00Z',
+      updated_at: '2026-11-01T09:00:00Z',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/groups`, () => HttpResponse.json([seededGroup])),
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/users`, () => HttpResponse.json([])),
+      http.patch(`${API_BASE}/groups/:groupId`, () => {
+        patchCount += 1;
+        return undefined as unknown as Response;
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <GroupsTab
+            currentUserId="user-admin-1"
+            canManageUsers
+            canManageRoles
+            onRegisterDirtyGuard={(guard: WorkspaceDirtyGuard | null) => {
+              guardStates.push(
+                guard
+                  ? { canSave: guard.canSave, saveDisabledReason: guard.saveDisabledReason }
+                  : null,
+              );
+            }}
+          />
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await screen.findByRole('heading', { name: /User Groups & Role Inheritance/i });
+    await user.click(screen.getByRole('button', { name: /Edit details/i }));
+
+    const displayNameInput = screen.getByLabelText('Display name');
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, '   ');
+
+    expect(guardStates.at(-1)?.canSave).toBe(false);
+    expect(guardStates.at(-1)?.saveDisabledReason).toMatch(/Display name is required/i);
+
+    await user.click(screen.getByRole('button', { name: /^Save changes$/i }));
+
+    expect(patchCount).toBe(0);
+    expect(displayNameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(displayNameInput).toHaveAccessibleDescription(/Display name is required\./i);
+    expect(displayNameInput).toHaveFocus();
+
+    // Typing a valid name clears the inline error and restores canSave=true.
+    await user.clear(displayNameInput);
+    await user.type(displayNameInput, 'Valid Group Name');
+    expect(displayNameInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(guardStates.at(-1)?.canSave).toBe(true);
+  });
+
+  it('auto-syncs clean group editors on background refetch and shows a stale-data warning with Reload latest when dirty', async () => {
+    const user = userEvent.setup();
+    let currentGroups: UserGroupRecord[] = [
+      {
+        id: 'group-live-1',
+        slug: 'data_stewards_live',
+        display_name: 'Live Stewards',
+        description: 'Initial description',
+        external_claim: 'idp-live-stewards',
+        roles: ['data_steward'],
+        effective_permissions: [],
+        members: [],
+        member_count: 0,
+        created_at: '2026-11-01T09:00:00Z',
+        updated_at: '2026-11-01T09:00:00Z',
+      },
+    ];
+
+    server.use(http.get(`${API_BASE}/groups`, () => HttpResponse.json(currentGroups)));
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <GroupsTab currentUserId="user-admin-1" canManageUsers canManageRoles />
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await screen.findByRole('heading', { name: /User Groups & Role Inheritance/i });
+    await user.click(screen.getByRole('button', { name: /Edit details/i }));
+
+    const displayNameInput = screen.getByLabelText('Display name');
+    const descriptionInput = screen.getByLabelText('Description');
+    const saveBtn = screen.getByRole('button', { name: /^Save changes$/i });
+    expect(displayNameInput).toHaveValue('Live Stewards');
+    expect(descriptionInput).toHaveValue('Initial description');
+    expect(saveBtn).toBeDisabled();
+
+    // 1. Clean background refetch updates displayed inputs and keeps isDirty false.
+    currentGroups = [
+      {
+        ...currentGroups[0]!,
+        display_name: 'Live Stewards v2',
+        description: 'Updated by another admin',
+        updated_at: '2026-11-01T10:00:00Z',
+      },
+    ];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['groups'] });
+    });
+
+    await waitFor(() => {
+      expect(displayNameInput).toHaveValue('Live Stewards v2');
+    });
+    expect(descriptionInput).toHaveValue('Updated by another admin');
+    expect(saveBtn).toBeDisabled();
+    expect(screen.queryByTestId('group-conflict-banner')).not.toBeInTheDocument();
+
+    // 2. Dirty background refetch preserves local edits and shows stale-data warning banner.
+    await user.clear(descriptionInput);
+    await user.type(descriptionInput, 'My unsaved local description');
+    expect(saveBtn).toBeEnabled();
+
+    currentGroups = [
+      {
+        ...currentGroups[0]!,
+        description: 'Concurrent server description',
+        updated_at: '2026-11-01T10:05:00Z',
+      },
+    ];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['groups'] });
+    });
+
+    const conflictBanner = await screen.findByTestId('group-conflict-banner');
+    expect(conflictBanner).toHaveTextContent(/Updated by another admin/i);
+    expect(descriptionInput).toHaveValue('My unsaved local description');
+
+    // Clicking Reload latest adopts the latest server values and clears dirty state.
+    await user.click(within(conflictBanner).getByRole('button', { name: /Reload latest/i }));
+    expect(screen.queryByTestId('group-conflict-banner')).not.toBeInTheDocument();
+    expect(descriptionInput).toHaveValue('Concurrent server description');
+    expect(saveBtn).toBeDisabled();
   });
 });

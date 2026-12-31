@@ -132,13 +132,14 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
 
   if (usage.resource_kind === 'probe_job') {
     return (
-      <span
-        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-        title="Transient connection test job — no dedicated screen"
-        className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 whitespace-nowrap"
+      <DetailPopover
+        heading="Connection probe job"
+        content="Transient connection test job — no dedicated screen"
+        ariaLabel={`Details for ${label}`}
+        triggerClassName="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70 whitespace-nowrap cursor-pointer"
       >
         {label}
-      </span>
+      </DetailPopover>
     );
   }
 
@@ -876,7 +877,7 @@ export function KeysSecretsScreen({
                 />
               ) : (
                 <ScrollableRegion ref={tableScrollRef} ariaLabel="Keys and secrets table">
-                  <table className="min-w-full text-left text-xs">
+                  <table aria-label="Keys and secrets" className="min-w-full text-left text-xs">
                     <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
                       <tr>
                         <th scope="col" className="px-3 py-2.5">

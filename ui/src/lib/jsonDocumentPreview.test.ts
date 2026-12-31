@@ -186,7 +186,50 @@ describe('jsonDocumentPreview helpers', () => {
     expect(compiledOrdered.findMatchingRule('$.visit.department')).toBeUndefined();
   });
 
-  it('evaluates json_mask path rules client-side on masked sample documents', () => {
+  it('returns direct vs inherited match metadata from compileJsonPathRuleMatcher.resolveRule with exact precedence', () => {
+    const orderedRules: PathRuleParam[] = [
+      { path: '$..ssn', action: 'redact' },
+      { path: '$.items[*].email', action: 'character_scramble' },
+      { path: '$.patient.ssn', action: 'fake' },
+    ];
+    const matcher = compileJsonPathRuleMatcher(orderedRules);
+
+    // Exact path override takes precedence over earlier recursive rule.
+    expect(matcher.resolveRule('$.patient.ssn')).toEqual({
+      rule: orderedRules[2],
+      ruleIndex: 2,
+      matchKind: 'direct',
+      sourcePattern: '$.patient.ssn',
+    });
+
+    // Other leaves matched by $..ssn resolve as inherited with sourcePattern and ruleIndex.
+    expect(matcher.resolveRule('$.guarantor.ssn')).toEqual({
+      rule: orderedRules[0],
+      ruleIndex: 0,
+      matchKind: 'inherited',
+      sourcePattern: '$..ssn',
+    });
+
+    // Exact-index leaf matched by $.items[*].email resolves as inherited.
+    expect(matcher.resolveRule('$.items[0].email')).toEqual({
+      rule: orderedRules[1],
+      ruleIndex: 1,
+      matchKind: 'inherited',
+      sourcePattern: '$.items[*].email',
+    });
+
+    // Direct match on the wildcard path itself.
+    expect(matcher.resolveRule('$.items[*].email')).toEqual({
+      rule: orderedRules[1],
+      ruleIndex: 1,
+      matchKind: 'direct',
+      sourcePattern: '$.items[*].email',
+    });
+
+    expect(matcher.resolveRule('$.visit.department')).toBeUndefined();
+  });
+
+  it('evaluates json_mask path rules client-side on masked sample documents with concrete array instance paths', () => {
     const rules: PathRuleParam[] = [
       {
         path: '$.patient.ssn',
@@ -197,13 +240,42 @@ describe('jsonDocumentPreview helpers', () => {
     ];
     const result = evaluateJsonMaskPreview(SAMPLE_SCHEMA.sample_documents![0], rules);
     expect(result.matchedPaths.has('$.patient.ssn')).toBe(true);
-    expect(result.matchedPaths.has('$.patient.contacts[*].phone')).toBe(true);
+    expect(result.matchedPaths.has('$.patient.contacts[0].phone')).toBe(true);
+    expect(result.matchedPaths.has('$.patient.contacts[1].phone')).toBe(true);
+    expect(result.matchedPaths.has('$.patient.contacts[*].phone')).toBe(false);
+    expect(result.transformedPaths.has('$.patient.contacts[0].phone')).toBe(true);
+    expect(result.transformedPaths.has('$.patient.contacts[1].phone')).toBe(true);
     const transformed = result.transformed as {
       patient: { ssn: string; contacts: Array<{ phone: unknown }> };
     };
     expect(transformed.patient.ssn).toContain('#');
     expect(transformed.patient.contacts[0]!.phone).toBeNull();
     expect(transformed.patient.contacts[1]!.phone).toBeNull();
+  });
+
+  it('tracks concrete instance paths for exact-index and recursive array rules without highlighting unmasked siblings', () => {
+    const doc = {
+      items: [
+        { email: 'alice@example.com' },
+        { email: 'billing@clinic.org' },
+        { email: 'intake@clinic.org' },
+      ],
+    };
+
+    const exactIndexResult = evaluateJsonMaskPreview(doc, [
+      { path: '$.items[0].email', action: 'character_scramble' },
+    ]);
+    expect(exactIndexResult.matchedPaths).toEqual(new Set(['$.items[0].email']));
+    expect(exactIndexResult.transformedPaths).toEqual(new Set(['$.items[0].email']));
+    const exactTransformed = exactIndexResult.transformed as { items: Array<{ email: string }> };
+    expect(exactTransformed.items[0]!.email).not.toBe('alice@example.com');
+    expect(exactTransformed.items[1]!.email).toBe('billing@clinic.org');
+    expect(exactTransformed.items[2]!.email).toBe('intake@clinic.org');
+
+    const recursiveResult = evaluateJsonMaskPreview(doc, [{ path: '$..email', action: 'redact' }]);
+    expect(recursiveResult.transformedPaths).toEqual(
+      new Set(['$.items[0].email', '$.items[1].email', '$.items[2].email']),
+    );
   });
 
   it('bounds deeply nested documents and ignores prototype-pollution keys', () => {

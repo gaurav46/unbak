@@ -40,6 +40,7 @@ import type {
   Permission,
   PermissionInfo,
 } from '../api/types';
+import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -294,17 +295,18 @@ function TokenScopesBadge({
 
   if (!scopes) {
     return (
-      <span
-        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-        title="Inherits all live effective permissions"
-        className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap ${
+      <DetailPopover
+        heading="Token permissions"
+        content="Inherits all live effective permissions"
+        ariaLabel={`Permission scope details for ${tokenName}`}
+        triggerClassName={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
           isInactive
             ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
-            : 'border-amber-200 bg-amber-100 text-amber-900'
+            : 'border-amber-200 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
         }`}
       >
         All permissions
-      </span>
+      </DetailPopover>
     );
   }
   if (scopes.length === 0) {
@@ -317,8 +319,6 @@ function TokenScopesBadge({
   if (scopes.length === 1) {
     return (
       <span
-        // eslint-disable-next-line no-restricted-syntax -- pre-existing non-SSO badge title pending migration
-        title={scopes[0]}
         className={`inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 font-mono text-xs whitespace-nowrap ${
           isInactive ? 'text-slate-500' : 'text-on-surface'
         }`}
@@ -1496,9 +1496,19 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                           {session.client_ip ?? '—'}
                         </td>
                         <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
-                          <time dateTime={session.created_at} title={signedIn.exactUtc}>
-                            {signedIn.label}
-                          </time>
+                          {signedIn.exactUtc ? (
+                            <DetailPopover
+                              heading="Signed in (UTC)"
+                              content={signedIn.exactUtc}
+                              ariaLabel={`Exact sign-in timestamp: ${signedIn.exactUtc}`}
+                              contentMonospace
+                              triggerClassName="inline-flex items-center rounded px-1 py-0.5 text-xs text-on-surface-variant hover:bg-slate-100 hover:text-on-surface cursor-pointer"
+                            >
+                              <time dateTime={session.created_at}>{signedIn.label}</time>
+                            </DetailPopover>
+                          ) : (
+                            <time dateTime={session.created_at}>{signedIn.label}</time>
+                          )}
                         </td>
                         <td
                           className={`py-4 px-4 text-xs whitespace-nowrap ${
@@ -1507,14 +1517,38 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                               : 'text-on-surface-variant'
                           }`}
                         >
-                          <time dateTime={session.last_seen_at} title={lastSeen.exactUtc}>
-                            {lastSeen.label}
-                          </time>
+                          {lastSeen.exactUtc ? (
+                            <DetailPopover
+                              heading="Last active (UTC)"
+                              content={lastSeen.exactUtc}
+                              ariaLabel={`Exact last active timestamp: ${lastSeen.exactUtc}`}
+                              contentMonospace
+                              triggerClassName={`inline-flex items-center rounded px-1 py-0.5 text-xs hover:bg-slate-100 cursor-pointer ${
+                                lastSeen.isJustNow
+                                  ? 'font-medium text-on-surface'
+                                  : 'text-on-surface-variant hover:text-on-surface'
+                              }`}
+                            >
+                              <time dateTime={session.last_seen_at}>{lastSeen.label}</time>
+                            </DetailPopover>
+                          ) : (
+                            <time dateTime={session.last_seen_at}>{lastSeen.label}</time>
+                          )}
                         </td>
                         <td className="py-4 px-4 text-xs text-on-surface-variant whitespace-nowrap">
-                          <time dateTime={session.expires_at} title={expires.exactUtc}>
-                            {expires.label}
-                          </time>
+                          {expires.exactUtc ? (
+                            <DetailPopover
+                              heading="Session expires (UTC)"
+                              content={expires.exactUtc}
+                              ariaLabel={`Exact session expiration timestamp: ${expires.exactUtc}`}
+                              contentMonospace
+                              triggerClassName="inline-flex items-center rounded px-1 py-0.5 text-xs text-on-surface-variant hover:bg-slate-100 hover:text-on-surface cursor-pointer"
+                            >
+                              <time dateTime={session.expires_at}>{expires.label}</time>
+                            </DetailPopover>
+                          ) : (
+                            <time dateTime={session.expires_at}>{expires.label}</time>
+                          )}
                         </td>
                         <td className="py-4 pl-4 text-right whitespace-nowrap">
                           {session.is_current || removableIndex === null ? (
@@ -2085,13 +2119,19 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                         </td>
                         <td className="py-4 px-4 whitespace-nowrap text-xs">
                           {lastUsed.exactUtc && tok.last_used_at ? (
-                            <time
-                              dateTime={tok.last_used_at}
-                              title={lastUsed.exactUtc}
-                              className={isInactive ? 'text-slate-500' : 'text-on-surface-variant'}
+                            <DetailPopover
+                              heading="Last used (UTC)"
+                              content={lastUsed.exactUtc}
+                              ariaLabel={`Exact last used timestamp for ${tok.name}: ${lastUsed.exactUtc}`}
+                              contentMonospace
+                              triggerClassName={`inline-flex items-center rounded px-1 py-0.5 text-xs hover:bg-slate-100 cursor-pointer ${
+                                isInactive
+                                  ? 'text-slate-500'
+                                  : 'text-on-surface-variant hover:text-on-surface'
+                              }`}
                             >
-                              {lastUsed.label}
-                            </time>
+                              <time dateTime={tok.last_used_at}>{lastUsed.label}</time>
+                            </DetailPopover>
                           ) : (
                             <span
                               className={

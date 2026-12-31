@@ -112,6 +112,7 @@ impl WideWaveSource {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             });
             cls.insert(
                 tid.clone(),

@@ -86,7 +86,6 @@ import type {
   RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
-  SetGroupRolesRequest,
   SourceSnapshot,
   ClearPipelineRequest,
   StartRunRequest,
@@ -110,6 +109,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UserGroupRecord,
   UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
@@ -2355,6 +2355,21 @@ export function useComplianceReport(runId: string | null, enabled: boolean) {
   });
 }
 
+export function useRunPrivacyReport(runId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ['runs', runId, 'privacy-report'],
+    enabled: Boolean(runId) && enabled,
+    retry: (failureCount, error) => {
+      if (error && typeof error === 'object' && 'status' in error && error.status === 404) {
+        return false;
+      }
+      return shouldRetryQuery(failureCount, error);
+    },
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs/{id}/privacy-report', { path: { id: runId ?? '' }, signal }),
+  });
+}
+
 export function useRunLineage(runId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['runs', runId, 'lineage'],
@@ -2810,10 +2825,15 @@ export function useUpdateGroup() {
   return useMutation({
     mutationFn: ({ groupId, body }: { groupId: string; body: UpdateGroupRequest }) =>
       apiCall('patch', '/groups/{id}', { path: { id: groupId }, body }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      queryClient.setQueryData<UserGroupRecord[]>(['groups'], (prev) =>
+        prev?.map((g) => (g.id === updated.id ? updated : g)),
+      );
       void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -2855,21 +2875,6 @@ export function useRemoveGroupMember() {
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['groups'] });
-      void queryClient.invalidateQueries({ queryKey: ['users'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      void invalidateGovernanceReadiness(queryClient);
-    },
-  });
-}
-
-export function useSetGroupRoles() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ groupId, body }: { groupId: string; body: SetGroupRolesRequest }) =>
-      apiCall('put', '/groups/{id}/roles', { path: { id: groupId }, body }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['groups'] });
-      void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       void invalidateGovernanceReadiness(queryClient);

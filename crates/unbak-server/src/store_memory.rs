@@ -123,16 +123,16 @@ use crate::models::{
     RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
-    ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput,
-    ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult,
-    ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SetGroupRolesRequest, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    RunPartition, RunPrivacyReport, RunStatus, RuntimeEnvironmentSettingOverride,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef,
+    ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary,
+    ScimGroupWriteInput, ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput,
+    ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode,
+    TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -1437,6 +1437,8 @@ const MIN_RUN_TIMEOUT_SECS: u32 = 60;
 const MAX_RUN_TIMEOUT_SECS: u32 = 604_800;
 const MIN_PARTITION_TIMEOUT_SECS: u32 = 30;
 const MAX_PARTITION_TIMEOUT_SECS: u32 = 86_400;
+const MIN_STALL_TIMEOUT_SECS: u32 = 30;
+const MAX_STALL_TIMEOUT_SECS: u32 = 86_400;
 const MIN_MEMORY_LIMIT_BYTES: u64 = 1_048_576;
 const MAX_MEMORY_LIMIT_BYTES: u64 = unbak_core::MAX_BUDGET_CAPACITY as u64;
 
@@ -1445,6 +1447,7 @@ struct ResolvedExecutionLimits {
     max_concurrent_partitions: Option<u32>,
     run_timeout_secs: Option<u32>,
     partition_timeout_secs: Option<u32>,
+    stall_timeout_secs: Option<u32>,
     memory_limit_bytes: Option<u64>,
 }
 
@@ -1452,6 +1455,7 @@ fn resolve_execution_limits(
     max_concurrent_partitions: Option<Option<u32>>,
     run_timeout_secs: Option<Option<u32>>,
     partition_timeout_secs: Option<Option<u32>>,
+    stall_timeout_secs: Option<Option<u32>>,
     memory_limit_bytes: Option<Option<u64>>,
     existing: Option<&Pipeline>,
 ) -> Result<ResolvedExecutionLimits> {
@@ -1468,6 +1472,10 @@ fn resolve_execution_limits(
             Some(v) => v,
             None => existing.and_then(|p| p.partition_timeout_secs),
         },
+        stall_timeout_secs: match stall_timeout_secs {
+            Some(v) => v,
+            None => existing.and_then(|p| p.stall_timeout_secs),
+        },
         memory_limit_bytes: match memory_limit_bytes {
             Some(v) => v,
             None => existing.and_then(|p| p.memory_limit_bytes),
@@ -1477,6 +1485,7 @@ fn resolve_execution_limits(
         resolved.max_concurrent_partitions,
         resolved.run_timeout_secs,
         resolved.partition_timeout_secs,
+        resolved.stall_timeout_secs,
         resolved.memory_limit_bytes,
     )?;
     Ok(resolved)
@@ -1486,6 +1495,7 @@ fn validate_execution_limits(
     max_concurrent_partitions: Option<u32>,
     run_timeout_secs: Option<u32>,
     partition_timeout_secs: Option<u32>,
+    stall_timeout_secs: Option<u32>,
     memory_limit_bytes: Option<u64>,
 ) -> Result<()> {
     if let Some(cap) = max_concurrent_partitions
@@ -1514,6 +1524,27 @@ fn validate_execution_limits(
     {
         return Err(ServerError::Validation(
             "partition_timeout_secs must not exceed run_timeout_secs".to_owned(),
+        ));
+    }
+    if let Some(stall_timeout) = stall_timeout_secs
+        && !(MIN_STALL_TIMEOUT_SECS..=MAX_STALL_TIMEOUT_SECS).contains(&stall_timeout)
+    {
+        return Err(ServerError::Validation(format!(
+            "stall_timeout_secs must be between {MIN_STALL_TIMEOUT_SECS} and {MAX_STALL_TIMEOUT_SECS}"
+        )));
+    }
+    if let (Some(stall_timeout), Some(part_timeout)) = (stall_timeout_secs, partition_timeout_secs)
+        && stall_timeout > part_timeout
+    {
+        return Err(ServerError::Validation(
+            "stall_timeout_secs must not exceed partition_timeout_secs".to_owned(),
+        ));
+    }
+    if let (Some(stall_timeout), Some(run_timeout)) = (stall_timeout_secs, run_timeout_secs)
+        && stall_timeout > run_timeout
+    {
+        return Err(ServerError::Validation(
+            "stall_timeout_secs must not exceed run_timeout_secs".to_owned(),
         ));
     }
     if let Some(memory_limit) = memory_limit_bytes
@@ -1866,6 +1897,7 @@ struct PipelineSchedulePolicyOverrides {
     max_concurrent_partitions: Option<Option<u32>>,
     run_timeout_secs: Option<Option<u32>>,
     partition_timeout_secs: Option<Option<u32>>,
+    stall_timeout_secs: Option<Option<u32>>,
     memory_limit_bytes: Option<Option<u64>>,
 }
 
@@ -1941,6 +1973,7 @@ fn validate_pipeline_schedule_policies(
         overrides.max_concurrent_partitions,
         overrides.run_timeout_secs,
         overrides.partition_timeout_secs,
+        overrides.stall_timeout_secs,
         overrides.memory_limit_bytes,
         Some(pipeline),
     )?;
@@ -4714,6 +4747,7 @@ struct StoreInner {
     leased_partitions_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    privacy_reports: BTreeMap<Uuid, RunPrivacyReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
     runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
@@ -5218,6 +5252,7 @@ impl StoreInner {
             leased_partitions_by_run: BTreeMap::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            privacy_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
             runtime_setting_overrides: BTreeMap::new(),
@@ -8135,6 +8170,7 @@ impl StoreInner {
             wave_index,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             dead_letter_policy: None,
             rows_rejected: 0,
             rejection_reasons: BTreeMap::new(),
@@ -10088,12 +10124,15 @@ impl StoreInner {
             self.set_run_status(leased.run_id, RunStatus::Running);
         }
 
-        leased.memory_limit_bytes = self
+        let leased_pipeline = self
             .runs
             .get(&leased.run_id)
             .and_then(|run| run.pipeline_id)
-            .and_then(|pid| self.pipelines.get(&pid))
-            .and_then(|pipeline| pipeline.memory_limit_bytes);
+            .and_then(|pid| self.pipelines.get(&pid));
+        leased.memory_limit_bytes =
+            leased_pipeline.and_then(|pipeline| pipeline.memory_limit_bytes);
+        leased.stall_timeout_secs =
+            leased_pipeline.and_then(|pipeline| pipeline.stall_timeout_secs);
         leased.dead_letter_policy = self
             .runs
             .get(&leased.run_id)
@@ -12226,6 +12265,26 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Backdate a stored token's `last_seen_at` timestamp for idle-timeout and throttling tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_token_last_seen_at_for_test(
+        &self,
+        token_hash: &[u8; 32],
+        last_seen_at: Timestamp,
+    ) -> Result<bool> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.tokens_by_hash.get_mut(&TokenHashKey(*token_hash)) {
+            tok.last_seen_at = last_seen_at;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Acquire and hold the global `StoreInner` read lock for concurrency tests.
     ///
     /// # Errors
@@ -13309,6 +13368,7 @@ impl InMemoryStore {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -13419,6 +13479,7 @@ impl InMemoryStore {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 worker_zone: None,
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
@@ -17044,6 +17105,7 @@ impl InMemoryStore {
                 entity_key_column: Option<String>,
                 columns: DraftTableColumns,
                 rows: Vec<PolicyRowRule>,
+                where_filter: Option<String>,
             }
 
             impl IndexedDraftTable {
@@ -17057,6 +17119,7 @@ impl InMemoryStore {
                         entity_key_column: table.entity_key_column,
                         columns: DraftTableColumns::Plain(table.columns),
                         rows: table.rows,
+                        where_filter: table.where_filter,
                     }
                 }
 
@@ -17101,6 +17164,7 @@ impl InMemoryStore {
                         entity_key_column: self.entity_key_column,
                         columns: self.columns.into_vec(),
                         rows: self.rows,
+                        where_filter: self.where_filter,
                     }
                 }
             }
@@ -17146,6 +17210,7 @@ impl InMemoryStore {
                                     entity_key_column: None,
                                     columns: vec![new_rule],
                                     rows: Vec::new(),
+                                    where_filter: None,
                                 },
                             )));
                         }
@@ -17215,6 +17280,7 @@ impl InMemoryStore {
                                     entity_key_column: None,
                                     columns: new_cols,
                                     rows: Vec::new(),
+                                    where_filter: None,
                                 },
                             )));
                         }
@@ -19785,12 +19851,23 @@ impl MetadataStore for InMemoryStore {
         }
     }
 
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
+    async fn authenticate_token(
+        &self,
+        token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
+        touch_activity: bool,
+    ) -> Result<AuthenticatedToken> {
         #[cfg(any(test, feature = "test-support"))]
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
-        let (authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
+        let effective_session_throttle_secs = if inactivity_timeout_secs > 0 {
+            let quarter = i64::try_from(inactivity_timeout_secs / 4).unwrap_or(i64::MAX);
+            SESSION_LAST_SEEN_THROTTLE_SECS.min(quarter).max(1)
+        } else {
+            SESSION_LAST_SEEN_THROTTLE_SECS
+        };
+        let (mut authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
             let guard = self.read()?;
             let tok = guard
                 .tokens_by_hash
@@ -19817,9 +19894,26 @@ impl MetadataStore for InMemoryStore {
                     oauth_application_id: Some(app_id),
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (authenticated, None, needs_touch.then_some(app_id), false)
             } else {
+                let is_interactive = tok.personal_token_id.is_none();
+                if is_interactive && inactivity_timeout_secs > 0 {
+                    let expired = i64::try_from(inactivity_timeout_secs)
+                        .ok()
+                        .and_then(|secs| {
+                            tok.last_seen_at
+                                .checked_add(SignedDuration::from_secs(secs))
+                                .ok()
+                        })
+                        .is_none_or(|deadline| deadline <= now);
+                    if expired {
+                        return Err(ServerError::Unauthorized(
+                            "invalid or expired bearer token".to_owned(),
+                        ));
+                    }
+                }
                 let mut profile = guard
                     .users
                     .get(&tok.user_id)
@@ -19835,15 +19929,17 @@ impl MetadataStore for InMemoryStore {
                     });
                     needs_update.then_some(pid)
                 });
-                let should_touch_session = tok.personal_token_id.is_none()
+                let should_touch_session = touch_activity
+                    && is_interactive
                     && (now.as_second() - tok.last_seen_at.as_second()
-                        >= SESSION_LAST_SEEN_THROTTLE_SECS);
+                        >= effective_session_throttle_secs);
                 let authenticated = AuthenticatedToken {
                     profile,
                     personal_token_id: tok.personal_token_id,
                     oauth_application_id: None,
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (
                     authenticated,
@@ -19883,9 +19979,10 @@ impl MetadataStore for InMemoryStore {
             && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
             && tok.personal_token_id.is_none()
             && tok.oauth_application_id.is_none()
-            && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
+            && now.as_second() - tok.last_seen_at.as_second() >= effective_session_throttle_secs
         {
             tok.last_seen_at = now;
+            authenticated.last_activity_at = now;
             #[cfg(any(test, feature = "test-support"))]
             self.token_last_used_write_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -21235,6 +21332,11 @@ impl MetadataStore for InMemoryStore {
             }
 
             let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let challenge = envelope
                     .challenge
                     .as_deref()
@@ -21270,6 +21372,11 @@ impl MetadataStore for InMemoryStore {
                 StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
             } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
             {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let ciphertext =
                     Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
                         ServerError::Validation("invalid hex ciphertext".to_owned())
@@ -21285,6 +21392,11 @@ impl MetadataStore for InMemoryStore {
                 }
                 StoredSecretMaterial::PreWrapped
             } else {
+                if !is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` with `internal_envelope` storage requires secret material; supply `pqc_encrypted_secret` (encrypted via GET /api/crypto/pqc-keys and POST /api/crypto/pqc-challenge) or use an external `storage_backend` with `external_ref`",
+                    )));
+                }
                 let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                     inner: Arc::clone(&self.kek_provider),
                     kek_id: kek_id.clone(),
@@ -26232,6 +26344,7 @@ impl MetadataStore for InMemoryStore {
             Some(req.max_concurrent_partitions),
             Some(req.run_timeout_secs),
             Some(req.partition_timeout_secs),
+            Some(req.stall_timeout_secs),
             Some(req.memory_limit_bytes),
             None,
         )?;
@@ -26459,6 +26572,7 @@ impl MetadataStore for InMemoryStore {
                             max_concurrent_partitions: execution_limits.max_concurrent_partitions,
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            stall_timeout_secs: execution_limits.stall_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
                             worker_zone: pipeline_worker_zone_ref.clone(),
                             destination_namespace_mode: naming.namespace_mode,
@@ -26504,6 +26618,7 @@ impl MetadataStore for InMemoryStore {
                                 "max_concurrent_partitions": pipeline.max_concurrent_partitions,
                                 "run_timeout_secs": pipeline.run_timeout_secs,
                                 "partition_timeout_secs": pipeline.partition_timeout_secs,
+                                "stall_timeout_secs": pipeline.stall_timeout_secs,
                                 "memory_limit_bytes": pipeline.memory_limit_bytes,
                                 "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                                 "destination_namespace_format": pipeline.destination_namespace_format,
@@ -26872,6 +26987,7 @@ impl MetadataStore for InMemoryStore {
                         max_concurrent_partitions: source.max_concurrent_partitions,
                         run_timeout_secs: source.run_timeout_secs,
                         partition_timeout_secs: source.partition_timeout_secs,
+                        stall_timeout_secs: source.stall_timeout_secs,
                         memory_limit_bytes: source.memory_limit_bytes,
                         worker_zone: source.worker_zone.clone(),
                         destination_namespace_mode: naming.namespace_mode,
@@ -26965,6 +27081,7 @@ impl MetadataStore for InMemoryStore {
         let req_max_concurrent_partitions = req.max_concurrent_partitions;
         let req_run_timeout_secs = req.run_timeout_secs;
         let req_partition_timeout_secs = req.partition_timeout_secs;
+        let req_stall_timeout_secs = req.stall_timeout_secs;
         let req_memory_limit_bytes = req.memory_limit_bytes;
         let next_worker_zone_patch = match req.worker_zone {
             Some(opt) => Some(
@@ -27086,6 +27203,7 @@ impl MetadataStore for InMemoryStore {
                         req_max_concurrent_partitions,
                         req_run_timeout_secs,
                         req_partition_timeout_secs,
+                        req_stall_timeout_secs,
                         req_memory_limit_bytes,
                         Some(existing),
                     )?;
@@ -27257,6 +27375,7 @@ impl MetadataStore for InMemoryStore {
                             req_max_concurrent_partitions,
                             req_run_timeout_secs,
                             req_partition_timeout_secs,
+                            req_stall_timeout_secs,
                             req_memory_limit_bytes,
                             Some(&existing),
                         )?;
@@ -27439,6 +27558,7 @@ impl MetadataStore for InMemoryStore {
                             max_concurrent_partitions: execution_limits.max_concurrent_partitions,
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            stall_timeout_secs: execution_limits.stall_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
                             worker_zone: match next_worker_zone_patch_ref {
                                 Some(zone) => zone.clone(),
@@ -27495,6 +27615,7 @@ impl MetadataStore for InMemoryStore {
                                 "max_concurrent_partitions": updated.max_concurrent_partitions,
                                 "run_timeout_secs": updated.run_timeout_secs,
                                 "partition_timeout_secs": updated.partition_timeout_secs,
+                                "stall_timeout_secs": updated.stall_timeout_secs,
                                 "memory_limit_bytes": updated.memory_limit_bytes,
                                 "include_destination_metadata_columns": updated.include_destination_metadata_columns,
                                 "post_job_script_count": updated.post_job_scripts.len(),
@@ -27597,6 +27718,7 @@ impl MetadataStore for InMemoryStore {
                 max_concurrent_partitions: pipeline.max_concurrent_partitions,
                 run_timeout_secs: pipeline.run_timeout_secs,
                 partition_timeout_secs: pipeline.partition_timeout_secs,
+                stall_timeout_secs: pipeline.stall_timeout_secs,
                 memory_limit_bytes: pipeline.memory_limit_bytes,
                 worker_zone: pipeline.worker_zone.clone(),
                 destination_namespace_mode: pipeline.destination_namespace_mode,
@@ -27706,6 +27828,7 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.max_concurrent_partitions),
             Some(cfg.run_timeout_secs),
             Some(cfg.partition_timeout_secs),
+            Some(cfg.stall_timeout_secs),
             Some(cfg.memory_limit_bytes),
             None,
         )?;
@@ -28058,6 +28181,7 @@ impl MetadataStore for InMemoryStore {
                                         .max_concurrent_partitions,
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    stall_timeout_secs: execution_limits.stall_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
                                     worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
@@ -28124,6 +28248,7 @@ impl MetadataStore for InMemoryStore {
                                         .max_concurrent_partitions,
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    stall_timeout_secs: execution_limits.stall_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
                                     worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
@@ -28297,6 +28422,7 @@ impl MetadataStore for InMemoryStore {
             max_concurrent_partitions: req.max_concurrent_partitions,
             run_timeout_secs: req.run_timeout_secs,
             partition_timeout_secs: req.partition_timeout_secs,
+            stall_timeout_secs: req.stall_timeout_secs,
             memory_limit_bytes: req.memory_limit_bytes,
         };
         let incoming_schedules_ref = &incoming_schedules;
@@ -28420,6 +28546,8 @@ impl MetadataStore for InMemoryStore {
                             pipeline.run_timeout_secs = policies.execution_limits.run_timeout_secs;
                             pipeline.partition_timeout_secs =
                                 policies.execution_limits.partition_timeout_secs;
+                            pipeline.stall_timeout_secs =
+                                policies.execution_limits.stall_timeout_secs;
                             pipeline.memory_limit_bytes =
                                 policies.execution_limits.memory_limit_bytes;
 
@@ -28461,6 +28589,7 @@ impl MetadataStore for InMemoryStore {
                             "max_concurrent_partitions": updated.max_concurrent_partitions,
                             "run_timeout_secs": updated.run_timeout_secs,
                             "partition_timeout_secs": updated.partition_timeout_secs,
+                            "stall_timeout_secs": updated.stall_timeout_secs,
                             "memory_limit_bytes": updated.memory_limit_bytes,
                         }),
                         ..Default::default()
@@ -31259,6 +31388,47 @@ impl MetadataStore for InMemoryStore {
                 }
                 let report_hash = hex::encode(report_hasher.finalize());
 
+                let mut snapshot_classifications: BTreeMap<(String, String), ClassificationLabel> =
+                    BTreeMap::new();
+                if let Some(sid) = snapshot_id
+                    && let Some(tables) = inner.catalog_tables.get(&sid)
+                {
+                    for table in tables.iter() {
+                        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                        for col in &table.columns {
+                            let label = inner
+                                .latest_classification_label_for_column(col.id)
+                                .or_else(|| {
+                                    col.classification_label
+                                        .as_deref()
+                                        .and_then(|s| s.parse::<ClassificationLabel>().ok())
+                                });
+                            if let Some(lbl) = label {
+                                snapshot_classifications
+                                    .insert((table_ref.clone(), col.name.clone()), lbl);
+                            }
+                        }
+                    }
+                }
+                let policy_environment = inner
+                    .policies
+                    .get(&pv.policy_id)
+                    .map_or(PolicyEnvironment::ProdAnalytics, |p| p.environment);
+                let privacy_report_created_at = Timestamp::now();
+                let privacy_report = crate::privacy::build_run_privacy_report(
+                    &crate::privacy::RunPrivacyReportInput {
+                        run_id,
+                        policy_id: pv.policy_id,
+                        policy_version_id,
+                        policy_version: pv.version,
+                        environment: policy_environment,
+                        snapshot_hash: snapshot_hash.clone(),
+                        definition: &pv.definition,
+                        snapshot_classifications: &snapshot_classifications,
+                        created_at: privacy_report_created_at,
+                    },
+                );
+
                 let report = ComplianceReport {
                     id: Uuid::new_v4(),
                     run_id,
@@ -31276,9 +31446,10 @@ impl MetadataStore for InMemoryStore {
                     rejection_reasons: rejection_reasons_total,
                     dead_letter_artifacts: dead_letter_artifacts_total,
                     report_hash,
-                    created_at: Timestamp::now(),
+                    created_at: privacy_report_created_at,
                 };
                 guard.compliance_reports.insert(run_id, report.clone());
+                guard.privacy_reports.insert(run_id, privacy_report);
 
                 let final_run = guard
                     .runs
@@ -32016,6 +32187,18 @@ impl MetadataStore for InMemoryStore {
             .cloned()
             .ok_or(ServerError::NotFound {
                 resource: "compliance_report",
+                id: run_id.to_string(),
+            })
+    }
+
+    async fn get_privacy_report(&self, run_id: Uuid) -> Result<RunPrivacyReport> {
+        let guard = self.read()?;
+        guard
+            .privacy_reports
+            .get(&run_id)
+            .cloned()
+            .ok_or(ServerError::NotFound {
+                resource: "privacy_report",
                 id: run_id.to_string(),
             })
     }
@@ -40209,6 +40392,7 @@ mod tests {
                                 },
                             ],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -40264,6 +40448,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -42661,6 +42846,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -42715,6 +42901,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -42803,6 +42990,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -42878,6 +43066,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 })
                 .collect(),
             virtual_foreign_keys: Vec::new(),
@@ -43191,7 +43380,7 @@ mod tests {
             .expect("store token");
 
         let authed = store
-            .authenticate_token(&valid_hash)
+            .authenticate_token(&valid_hash, 0, true)
             .await
             .expect("valid token should authenticate");
         assert_eq!(authed.profile.id, user.id());
@@ -43201,7 +43390,7 @@ mod tests {
         assert_eq!(authed.expires_at, expires);
 
         let err = store
-            .authenticate_token(&near_miss)
+            .authenticate_token(&near_miss, 0, true)
             .await
             .expect_err("near-miss token hash must be rejected");
         assert!(matches!(err, ServerError::Unauthorized(_)));
@@ -43250,12 +43439,12 @@ mod tests {
             .expect("revoke");
         assert_eq!(revoked.revoked_count, 2);
 
-        assert!(store.authenticate_token(&h1).await.is_err());
-        assert!(store.authenticate_token(&h2).await.is_err());
-        assert!(store.authenticate_token(&h_expired).await.is_err());
+        assert!(store.authenticate_token(&h1, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h2, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h_expired, 0, true).await.is_err());
         assert_eq!(
             store
-                .authenticate_token(&h_other)
+                .authenticate_token(&h_other, 0, true)
                 .await
                 .expect("other token unaffected")
                 .profile
@@ -43294,7 +43483,12 @@ mod tests {
             .expect("store expired");
 
         // Even before a pruning write occurs, expired tokens are rejected and not counted.
-        assert!(store.authenticate_token(&expired_hash).await.is_err());
+        assert!(
+            store
+                .authenticate_token(&expired_hash, 0, true)
+                .await
+                .is_err()
+        );
         assert_eq!(
             store.get_user(u1.id()).await.expect("u1").active_sessions,
             0
@@ -43340,7 +43534,7 @@ mod tests {
             .expect("replacement");
 
         let authed = store
-            .authenticate_token(&dup_hash)
+            .authenticate_token(&dup_hash, 0, true)
             .await
             .expect("replacement authenticates as u2");
         assert_eq!(authed.profile.id, u2.id());
@@ -43495,7 +43689,7 @@ mod tests {
 
         // Verify token authentication and listing before pruning (5,000 expired tokens resident).
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth before prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -43520,7 +43714,7 @@ mod tests {
 
         // Verify token authentication and listing after pruning.
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth after prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -43952,6 +44146,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -43990,6 +44185,7 @@ mod tests {
                 entity_key_column: None,
                 columns,
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -44219,6 +44415,7 @@ mod tests {
                         },
                     ],
                     rows: vec![],
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
@@ -44241,6 +44438,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 },
             ],
         )
@@ -44418,6 +44616,136 @@ mod tests {
         assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
     }
 
+    #[tokio::test]
+    async fn create_secret_rejects_empty_internal_envelope_for_credential_purposes_and_allows_server_generated()
+     {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "key-gate-admin", vec![Role::Admin]).await;
+
+        // Non-server-generated credential purposes must be rejected when payload fields are omitted.
+        for purpose in [
+            "connection_credential",
+            "sink_credential",
+            "ssh_tunnel_credential",
+        ] {
+            let err = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("empty-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect_err("empty internal_envelope credential secret must be rejected");
+            match err {
+                ServerError::Validation(msg) => {
+                    assert!(
+                        msg.contains("pqc_encrypted_secret") && msg.contains("external_ref"),
+                        "validation message for `{purpose}` should name remedies, got: {msg}"
+                    );
+                }
+                other => panic!("expected ServerError::Validation for `{purpose}`, got {other:?}"),
+            }
+        }
+
+        // Server-generated purposes continue generating random 32-byte keys when payload fields are omitted.
+        for purpose in ["tokenization", "date_shift", "fake_seed"] {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("generated-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("server-generated purpose should succeed with empty payload");
+            let raw = store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap generated key");
+            assert_eq!(
+                raw.expose_secret().len(),
+                32,
+                "generated key for `{purpose}` must be 32 bytes"
+            );
+        }
+
+        // Server-generated purposes must reject uploaded pqc_encrypted_secret payloads.
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:bad-tok:tokenization:{}", challenge.challenge);
+        let mut env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            b"user-supplied-key-material",
+        )
+        .expect("seal");
+        env.challenge = Some(challenge.challenge);
+        let upload_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pqc_encrypted_secret");
+        assert!(
+            matches!(upload_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {upload_err:?}"
+        );
+
+        // Server-generated purposes must also reject pre-wrapped ciphertext/wrapped_dek payloads.
+        let prewrapped_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok-prewrapped".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("aabbccdd".to_owned()),
+                    wrapped_dek_hex: Some("11223344".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pre-wrapped payload");
+        assert!(
+            matches!(prewrapped_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {prewrapped_err:?}"
+        );
+    }
+
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
@@ -44440,6 +44768,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         }]
     }
 
@@ -45240,6 +45569,7 @@ mod tests {
                             wave_index: None,
                             attempt_history: Vec::new(),
                             memory_limit_bytes: None,
+                            stall_timeout_secs: None,
                             rows_rejected: 0,
                             rejection_reasons: std::collections::BTreeMap::new(),
                             dead_letter_artifacts: Vec::new(),
@@ -45719,6 +46049,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -46662,6 +46993,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -46887,6 +47219,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -48692,6 +49025,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
@@ -49165,6 +49499,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
@@ -49864,6 +50199,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -52769,6 +53105,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -53481,6 +53818,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -53535,6 +53873,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -54784,6 +55123,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -55526,6 +55866,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 }],
                 subsetting: None,
                 virtual_foreign_keys: Vec::new(),
@@ -55632,6 +55973,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -55806,8 +56148,8 @@ mod tests {
                     name: "webhook-sign-key".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -56008,6 +56350,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -56327,6 +56670,7 @@ mod tests {
                                 entity_key_column: None,
                                 columns,
                                 rows: Vec::new(),
+                                where_filter: None,
                             }
                         })
                         .collect();
@@ -56469,6 +56813,7 @@ mod tests {
                         })
                         .collect(),
                     rows: Vec::new(),
+                    where_filter: None,
                 }],
                 virtual_foreign_keys: Vec::new(),
             },
@@ -56833,6 +57178,7 @@ mod tests {
                                 when: Some("tier = 'vip'".to_owned()),
                                 column_overrides: row_overrides,
                             }],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -56890,6 +57236,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: Vec::new(),
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -57086,6 +57433,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: Vec::new(),
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -57378,6 +57726,7 @@ mod tests {
                                 when: Some("region = 'west'".to_owned()),
                                 column_overrides: row_overrides,
                             }],
+                            where_filter: None,
                         }],
 
                         virtual_foreign_keys: Vec::new(),
@@ -57756,6 +58105,7 @@ mod tests {
                                 entity_key_column: None,
                                 columns,
                                 rows: Vec::new(),
+                                where_filter: None,
                             }
                         })
                         .collect();
@@ -57878,6 +58228,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -58132,6 +58483,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -58405,6 +58757,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -59612,8 +59965,8 @@ mod tests {
                     name: "ch-tls-cred".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59628,8 +59981,8 @@ mod tests {
                     name: "pg-tls-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59814,8 +60167,8 @@ mod tests {
                     name: "pg-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59830,8 +60183,8 @@ mod tests {
                     name: "ch-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59846,8 +60199,8 @@ mod tests {
                     name: "wrong-purpose-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -61552,6 +61905,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61600,6 +61954,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61706,6 +62061,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61931,6 +62287,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -61978,6 +62335,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -62112,6 +62470,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                 },
             )
@@ -62303,6 +62662,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                     },
                 )
@@ -62470,6 +62830,7 @@ mod tests {
                     })
                     .collect(),
                 rows: Vec::new(),
+                where_filter: None,
             })
             .collect();
         PolicyDefinition {
@@ -62571,6 +62932,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 // Duplicate (schema, table) entry with a disjoint column.
                 PolicyTableRule {
@@ -62594,6 +62956,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 // Table rule with empty columns list.
                 PolicyTableRule {
@@ -62605,6 +62968,7 @@ mod tests {
                     entity_key_column: None,
                     columns: Vec::new(),
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
             virtual_foreign_keys: Vec::new(),
@@ -62967,6 +63331,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -63102,6 +63467,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63331,6 +63697,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63367,6 +63734,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63546,7 +63914,7 @@ mod tests {
 
         // Immediately authenticating within the 300s throttle window must not bump last_seen_at.
         let authed = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate within throttle window");
         assert_eq!(authed.profile.id, user_id);
@@ -63571,7 +63939,7 @@ mod tests {
         }
 
         let authed_stale = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate after throttle window");
         assert_eq!(authed_stale.profile.id, user_id);
@@ -63692,6 +64060,7 @@ mod tests {
                                 })
                                 .collect(),
                             rows: Vec::new(),
+                            where_filter: None,
                         })
                         .collect();
                     let pv_id = Uuid::from_u128(
@@ -63870,6 +64239,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -63966,6 +64336,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -64150,6 +64521,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -64644,6 +65016,7 @@ mod tests {
                             },
                         ],
                         rows: Vec::new(),
+                        where_filter: None,
                     }],
                     virtual_foreign_keys: Vec::new(),
                 },
@@ -64708,6 +65081,7 @@ mod tests {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                stall_timeout_secs: None,
                 rows_rejected: 0,
                 rejection_reasons: std::collections::BTreeMap::new(),
                 dead_letter_artifacts: Vec::new(),
@@ -65344,6 +65718,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -65462,6 +65837,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -65831,6 +66207,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66019,6 +66396,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66232,6 +66610,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66413,6 +66792,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66659,6 +67039,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66690,6 +67071,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     schema_name: "dbo".to_owned(),
@@ -66712,6 +67094,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
             virtual_foreign_keys: Vec::new(),
@@ -66957,6 +67340,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -67217,6 +67601,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -68358,6 +68743,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68427,6 +68813,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68691,6 +69078,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
                     partition_timeout_secs: Some(30),
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68949,6 +69337,7 @@ mod tests {
             max_concurrent_partitions: None,
             run_timeout_secs: None,
             partition_timeout_secs: None,
+            stall_timeout_secs: None,
             memory_limit_bytes: None,
             worker_zone: None,
         };
@@ -69243,6 +69632,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -69682,6 +70072,7 @@ mod tests {
                                 wave_index: None,
                                 attempt_history: Vec::new(),
                                 memory_limit_bytes: None,
+                                stall_timeout_secs: None,
                                 rows_rejected: 0,
                                 rejection_reasons: BTreeMap::new(),
                                 dead_letter_artifacts: Vec::new(),
@@ -69827,6 +70218,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -69859,6 +70251,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -70466,6 +70859,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -71274,6 +71668,7 @@ mod tests {
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
                                 incremental: None,
+                                where_filter: None,
                             },
                             PolicyTableRule {
                                 schema_name: "public".to_owned(),
@@ -71311,6 +71706,7 @@ mod tests {
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
                                 incremental: None,
+                                where_filter: None,
                             },
                         ],
                         subsetting: Some(PolicySubsettingConfig {
@@ -71380,6 +71776,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -71622,7 +72019,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71640,7 +72037,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71662,7 +72059,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-beta".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71864,7 +72261,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-v1".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71880,7 +72277,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-rotated".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71970,6 +72367,7 @@ mod tests {
                             },
                         ],
                         rows: vec![],
+                        where_filter: None,
                     },
                     PolicyTableRule {
                         schema_name: "dbo".to_owned(),
@@ -71992,6 +72390,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                 ],
                 subsetting: None,
@@ -72147,6 +72546,7 @@ mod tests {
                 entity_key_column: None,
                 columns,
                 rows: vec![],
+                where_filter: None,
             });
         }
 
@@ -72210,6 +72610,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -72668,6 +73069,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -73154,6 +73556,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -73370,6 +73773,7 @@ mod tests {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 worker_zone: None,
             }
@@ -73527,6 +73931,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -74062,8 +74467,8 @@ mod tests {
                     name: "wh-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -74078,8 +74483,8 @@ mod tests {
                     name: "wh-bearer-header".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -74240,6 +74645,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -74362,6 +74768,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -74750,6 +75157,7 @@ mod tests {
                     },
                 ],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -74882,6 +75290,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -75301,6 +75710,7 @@ mod tests {
                     },
                 ],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -75592,6 +76002,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -76544,6 +76955,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -76700,6 +77112,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -76964,6 +77377,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         }];
 
         let approved_policy = store
@@ -77085,6 +77499,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 }
@@ -77384,6 +77799,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -77442,6 +77858,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -77654,6 +78071,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -77713,6 +78131,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -77876,6 +78295,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -78472,6 +78892,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -78499,6 +78920,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         });
 
         let parent = store
@@ -78903,6 +79325,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             subsetting: None,
 
@@ -79396,6 +79819,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79454,6 +79878,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79688,6 +80113,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79724,6 +80150,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79770,6 +80197,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79885,6 +80313,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79921,6 +80350,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79990,6 +80420,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -80121,6 +80552,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80157,6 +80589,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80242,6 +80675,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80408,6 +80842,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -80445,6 +80880,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -80566,6 +81002,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -80961,6 +81398,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -82881,6 +83319,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         })
         .collect();
         let pv = store
@@ -82943,6 +83382,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -83380,6 +83820,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -84153,6 +84594,7 @@ mod tests {
                     error_kind: None,
                 }],
                 memory_limit_bytes: None,
+                stall_timeout_secs: None,
                 dead_letter_policy: None,
                 rows_rejected: 0,
                 rejection_reasons: BTreeMap::new(),
@@ -84453,6 +84895,144 @@ mod tests {
             "pqc signatures invalid: {:?}",
             verify.error
         );
+    }
+
+    #[tokio::test]
+    async fn stall_timeout_secs_validation_and_lease_propagation() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-stall", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-stall", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "stall").await;
+
+        // Below minimum (30s) fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(Some(29)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs < 30 must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Above maximum (86400s) fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(Some(86_401)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > 86400 must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Exceeding partition_timeout_secs fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    partition_timeout_secs: Some(Some(60)),
+                    stall_timeout_secs: Some(Some(90)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > partition_timeout_secs must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Exceeding run_timeout_secs fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    run_timeout_secs: Some(Some(120)),
+                    stall_timeout_secs: Some(Some(180)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > run_timeout_secs must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Valid configuration persists and propagates onto leased RunPartition.
+        let updated = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    run_timeout_secs: Some(Some(300)),
+                    partition_timeout_secs: Some(Some(120)),
+                    stall_timeout_secs: Some(Some(45)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("valid stall_timeout_secs");
+        assert_eq!(updated.stall_timeout_secs, Some(45));
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start_run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-stall-test".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease_next_partition")
+            .expect("leased partition");
+        assert_eq!(leased.stall_timeout_secs, Some(45));
+
+        // Abort run so pipeline can be updated to clear stall_timeout_secs.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cleanup test run".to_owned(),
+                },
+            )
+            .await
+            .expect("abort_run");
+
+        let cleared = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clear stall_timeout_secs");
+        assert_eq!(cleared.stall_timeout_secs, None);
     }
 }
 

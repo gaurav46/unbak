@@ -78,3 +78,42 @@ export function formatRelativeTime(iso: string, options: FormatRelativeTimeOptio
   const days = Math.floor(hours / 24);
   return `${days}d ago`;
 }
+
+interface FormatFutureExpiryOptions {
+  /** Current epoch timestamp in ms. Defaults to `Date.now()`. */
+  nowMs?: number;
+  /** Prefix prepended to the remaining duration. Defaults to `'Expires in'`. */
+  prefix?: string;
+  /** Label returned once the timestamp is at or in the past. Defaults to `'Expired'`. */
+  expiredLabel?: string;
+  /** Label returned when less than 1 minute remains. Defaults to `'<1m'`. */
+  subMinuteLabel?: string;
+  /** Value returned when `iso` cannot be parsed. Defaults to `iso`. */
+  invalidFallback?: string;
+}
+
+export function formatFutureExpiry(iso: string, options: FormatFutureExpiryOptions = {}): string {
+  const {
+    nowMs,
+    prefix = 'Expires in',
+    expiredLabel = 'Expired',
+    subMinuteLabel = '<1m',
+    invalidFallback = iso,
+  } = options;
+  const ts = Date.parse(iso);
+  if (Number.isNaN(ts)) return invalidFallback;
+  const effectiveNowMs = nowMs ?? Date.now();
+  const diffMs = ts - effectiveNowMs;
+  if (diffMs <= 0) return expiredLabel;
+  if (diffMs < 60_000) return `${prefix} ${subMinuteLabel}`;
+  const totalMinutes = Math.floor(diffMs / 60_000);
+  if (totalMinutes < 60) return `${prefix} ${totalMinutes}m`;
+  const totalHours = Math.floor(totalMinutes / 60);
+  const remMinutes = totalMinutes % 60;
+  if (totalHours < 24) {
+    return remMinutes > 0 ? `${prefix} ${totalHours}h ${remMinutes}m` : `${prefix} ${totalHours}h`;
+  }
+  const days = Math.floor(totalHours / 24);
+  const remHours = totalHours % 24;
+  return remHours > 0 ? `${prefix} ${days}d ${remHours}h` : `${prefix} ${days}d`;
+}

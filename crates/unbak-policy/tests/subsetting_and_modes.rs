@@ -183,6 +183,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "orders"),
@@ -196,6 +197,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "order_items"),
@@ -210,6 +212,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "products"),
@@ -222,6 +225,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "audit_logs"),
@@ -234,6 +238,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -439,6 +444,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "beta"),
@@ -451,6 +457,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -731,6 +738,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "tenant_events"),
@@ -740,6 +748,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -1034,6 +1043,7 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             })
             .collect(),
         subsetting: Some(SubsettingConfig {
@@ -1309,6 +1319,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.tables.push(TablePolicy {
         table: TableId::new("dbo", "unrelated_logs"),
@@ -1335,6 +1346,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.tables.push(TablePolicy {
         table: TableId::new("dbo", "preserved_notes"),
@@ -1351,6 +1363,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.subsetting.as_mut().unwrap().out_of_subset_mode = OutOfSubsetTableMode::Truncate;
 
@@ -1483,6 +1496,7 @@ fn wide_table_fixture(
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     };
     (meta, policy, cls)
 }
@@ -1800,4 +1814,34 @@ fn virtual_fk_invalid_columns_rejected_for_active_and_inactive_tables() {
             "expected InvalidSubsetting for mismatched arity, got {err:?}"
         );
     }
+}
+
+#[test]
+fn full_refresh_append_mode_serializes_compiles_without_incremental_and_maps_to_full_role() {
+    let serialized = serde_json::to_string(&TableMode::FullRefreshAppend).expect("serialize");
+    assert_eq!(serialized, "\"full_refresh_append\"");
+    let round_trip: TableMode = serde_json::from_str(&serialized).expect("deserialize");
+    assert_eq!(round_trip, TableMode::FullRefreshAppend);
+    assert_eq!(
+        TableMode::FullRefreshAppend.to_string(),
+        "full_refresh_append"
+    );
+    assert!(TableMode::FullRefreshAppend.emits_source_rows());
+
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::Full);
+    policy.subsetting = None;
+    policy.tables[0].mode = TableMode::FullRefreshAppend;
+    policy.tables[0].incremental = None;
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls)
+        .expect("full_refresh_append must compile without incremental config");
+    let step = plan.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == policy.tables[0].table)
+        .expect("table step present");
+    assert_eq!(step.mode, TableMode::FullRefreshAppend);
+    assert_eq!(step.role, SubsetTableRole::Full);
 }

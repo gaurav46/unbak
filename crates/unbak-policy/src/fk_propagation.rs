@@ -1,6 +1,7 @@
 //! Primary-key generator propagation across physical and virtual foreign keys.
 //!
-//! Deterministic, key-preserving rules ([`ColumnRule::Tokenize`] and self-keyed consistent
+//! Deterministic, key-preserving rules ([`ColumnRule::Tokenize`],
+//! [`ColumnRule::CharacterSubstitution`], and self-keyed consistent
 //! [`ColumnRule::CharacterScramble`]) configured on a referenced parent column are propagated
 //! transitively to referencing child foreign-key columns across all active row-emitting tables
 //! ([`TableMode::DeIdentify`] and [`TableMode::Incremental`]), regardless of whether percentage
@@ -45,6 +46,13 @@ pub enum PropagatableGenerator {
     },
     /// Self-keyed deterministic character scramble (`consistent = true`, `consistent_with = None`).
     CharacterScramble {
+        /// Preserve uppercase/lowercase letter casing when `true`.
+        preserve_case: bool,
+        /// Logical key identifier.
+        key_ref: String,
+    },
+    /// Keyed monoalphabetic character substitution.
+    CharacterSubstitution {
         /// Preserve uppercase/lowercase letter casing when `true`.
         preserve_case: bool,
         /// Logical key identifier.
@@ -104,6 +112,17 @@ impl PropagatableGenerator {
         })
     }
 
+    /// Construct a canonical [`PropagatableGenerator::CharacterSubstitution`] generator if and
+    /// only if `key_ref` is non-empty after trimming.
+    #[must_use]
+    pub fn character_substitution(preserve_case: bool, key_ref: Option<&str>) -> Option<Self> {
+        let key_ref = key_ref.map(str::trim).filter(|s| !s.is_empty())?;
+        Some(Self::CharacterSubstitution {
+            preserve_case,
+            key_ref: key_ref.to_owned(),
+        })
+    }
+
     /// Extract a canonical [`PropagatableGenerator`] from a [`ColumnRule`] if eligible.
     #[must_use]
     pub fn from_column_rule(rule: &ColumnRule) -> Option<Self> {
@@ -126,6 +145,10 @@ impl PropagatableGenerator {
                 key_ref.as_deref(),
                 consistent_with.as_deref(),
             ),
+            ColumnRule::CharacterSubstitution {
+                key_ref,
+                preserve_case,
+            } => Self::character_substitution(*preserve_case, Some(key_ref.as_str())),
             _ => None,
         }
     }
@@ -155,6 +178,13 @@ impl PropagatableGenerator {
                 key_ref: Some(key_ref.clone()),
                 consistent_with: None,
             },
+            Self::CharacterSubstitution {
+                preserve_case,
+                key_ref,
+            } => ColumnRule::CharacterSubstitution {
+                key_ref: key_ref.clone(),
+                preserve_case: *preserve_case,
+            },
         }
     }
 
@@ -163,7 +193,8 @@ impl PropagatableGenerator {
     pub fn key_ref(&self) -> Option<&str> {
         match self {
             Self::Tokenize { key_ref, .. } | Self::IntegerKey { key_ref, .. } => key_ref.as_deref(),
-            Self::CharacterScramble { key_ref, .. } => Some(key_ref.as_str()),
+            Self::CharacterScramble { key_ref, .. }
+            | Self::CharacterSubstitution { key_ref, .. } => Some(key_ref.as_str()),
         }
     }
 
@@ -174,6 +205,7 @@ impl PropagatableGenerator {
             Self::Tokenize { .. } => "tokenize",
             Self::IntegerKey { .. } => "integer_key",
             Self::CharacterScramble { .. } => "character_scramble",
+            Self::CharacterSubstitution { .. } => "character_substitution",
         }
     }
 }
@@ -859,6 +891,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Null => "null",
         ColumnRule::Redact { .. } => "redact",
         ColumnRule::CharacterScramble { .. } => "character_scramble",
+        ColumnRule::CharacterSubstitution { .. } => "character_substitution",
         ColumnRule::Tokenize { .. } => "tokenize",
         ColumnRule::IntegerKey { .. } => "integer_key",
         ColumnRule::Fake { .. } => "fake",
@@ -1525,6 +1558,7 @@ mod tests {
             extra_entity_keys: BTreeMap::new(),
             columns,
             row_rules: vec![],
+            where_filter: None,
         };
 
         let parent_tp = make_table_policy(parent_id, parent_cols);
@@ -1749,17 +1783,19 @@ mod tests {
                 comment: None,
             }],
             row_rules: vec![],
+            where_filter: None,
+        };
+        let make_col = |name: &str, native: &str, logical_type, is_primary_key| ColumnMeta {
+            name: name.to_owned(),
+            ordinal: 0,
+            native_type: NativeType::new(native),
+            logical_type,
+            nullable: false,
+            is_primary_key,
         };
         let parent_meta = TableMeta {
             id: patients.clone(),
-            columns: vec![ColumnMeta {
-                name: "id".to_owned(),
-                ordinal: 0,
-                native_type: NativeType::new("int4"),
-                logical_type: LogicalType::Int32,
-                nullable: false,
-                is_primary_key: true,
-            }],
+            columns: vec![make_col("id", "int4", LogicalType::Int32, true)],
             primary_key: vec!["id".to_owned()],
             foreign_keys: vec![],
             estimated_rows: None,
@@ -1767,14 +1803,7 @@ mod tests {
         };
         let child_meta = TableMeta {
             id: orders.clone(),
-            columns: vec![ColumnMeta {
-                name: "patient_id".to_owned(),
-                ordinal: 0,
-                native_type: NativeType::new("int8"),
-                logical_type: LogicalType::Int64,
-                nullable: false,
-                is_primary_key: false,
-            }],
+            columns: vec![make_col("patient_id", "int8", LogicalType::Int64, false)],
             primary_key: vec![],
             foreign_keys: vec![ForeignKeyMeta {
                 name: "fk_orders_patient".to_owned(),
@@ -1835,5 +1864,57 @@ mod tests {
             })
             .is_ok()
         );
+    }
+
+    #[test]
+    fn character_substitution_propagates_from_parent_pk_to_child_fk() {
+        let parent_id = TableId::new("dbo", "customers");
+        let child_id = TableId::new("dbo", "orders");
+        let parent_rule = ColumnRule::CharacterSubstitution {
+            key_ref: "customer-id-key".to_owned(),
+            preserve_case: true,
+        };
+
+        let (parent_tp, child_tp, parent_meta, child_meta) =
+            build_wide_table_fixture(&parent_id, &child_id, 1, 1, &parent_rule);
+
+        let policy_tables = BTreeMap::from([
+            (parent_id.clone(), &parent_tp),
+            (child_id.clone(), &child_tp),
+        ]);
+        let catalog_map = BTreeMap::from([
+            (parent_id.clone(), &parent_meta),
+            (child_id.clone(), &child_meta),
+        ]);
+
+        let res = propagate_fk_rules(&policy_tables, &catalog_map, &[], &BTreeSet::new())
+            .expect("character_substitution FK propagation should succeed");
+
+        assert_eq!(res.inheritance.len(), 1);
+        let inherited = &res.inheritance[&(child_id.clone(), "fk_00".to_owned())];
+        assert_eq!(inherited.source_table, parent_id);
+        assert_eq!(inherited.source_column, "pk_00");
+        assert_eq!(inherited.rule, parent_rule);
+        let eff_child = &res.effective_tables[&child_id];
+        assert_eq!(eff_child.columns[1].rule, parent_rule);
+    }
+
+    #[test]
+    fn character_substitution_blank_key_is_not_propagatable() {
+        let blank_key = ColumnRule::CharacterSubstitution {
+            key_ref: "   ".to_owned(),
+            preserve_case: true,
+        };
+        assert_eq!(PropagatableGenerator::from_column_rule(&blank_key), None);
+
+        let valid = ColumnRule::CharacterSubstitution {
+            key_ref: "customer-id-key".to_owned(),
+            preserve_case: false,
+        };
+        let generator = PropagatableGenerator::from_column_rule(&valid)
+            .expect("non-empty key_ref should be propagatable");
+        assert_eq!(generator.rule_label(), "character_substitution");
+        assert_eq!(generator.key_ref(), Some("customer-id-key"));
+        assert_eq!(generator.to_column_rule(), valid);
     }
 }

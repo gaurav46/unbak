@@ -229,7 +229,10 @@ export const RecentDeliveriesSection = memo(function RecentDeliveriesSection({
           ariaLabel="Recent notification deliveries table"
           className="rounded-xl border border-slate-200"
         >
-          <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+          <table
+            aria-label="Recent notification deliveries"
+            className="min-w-full divide-y divide-slate-200 text-left text-xs"
+          >
             <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
               <tr>
                 <th scope="col" className="px-4 py-2.5">

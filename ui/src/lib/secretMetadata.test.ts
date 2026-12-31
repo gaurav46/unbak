@@ -3,9 +3,13 @@ import type { SecretUsageRef } from '../api/types';
 import {
   CREATABLE_SECRET_PURPOSES,
   EXTERNAL_SECRET_BACKENDS,
+  INTERNAL_ENVELOPE_BACKEND,
+  formatSecretOptionLabel,
   formatSecretPurposeLabel,
+  formatSecretResourceCardLabel,
   formatSecretUpdatedStatusMessage,
   formatUsageChipLabel,
+  getSecretBackendMetadata,
   getSecretDeleteWarningCopy,
   getSecretEditImpactCopy,
   getSecretPurposeBadgeClass,
@@ -230,5 +234,98 @@ describe('secretMetadata', () => {
       expect(externalWarning).toContain(`remote secret in ${backend.label} is not deleted`);
       expect(externalWarning.toLowerCase()).not.toContain('envelope');
     }
+  });
+
+  it('formats dropdown option labels concisely for internal secrets and appends backend short labels for external secrets', () => {
+    expect(
+      formatSecretOptionLabel(
+        {
+          name: 'billing-ro',
+          version: 2,
+          purpose: 'connection_credential',
+          storage_backend: 'internal_envelope',
+        },
+        { includePurpose: true },
+      ),
+    ).toBe('billing-ro (Connection credential · v2)');
+
+    expect(
+      formatSecretOptionLabel({
+        name: 'pagerduty-hmac',
+        version: 1,
+        purpose: 'webhook_signing',
+        storage_backend: 'internal_envelope',
+      }),
+    ).toBe('pagerduty-hmac (v1)');
+
+    const expectedShortLabels = [
+      ['aws_secrets_manager', 'AWS SM'],
+      ['gcp_secret_manager', 'GCP SM'],
+      ['azure_key_vault', 'Azure KV'],
+      ['hashicorp_vault', 'Vault'],
+    ] as const;
+
+    for (const [backend, shortLabel] of expectedShortLabels) {
+      expect(
+        formatSecretOptionLabel(
+          {
+            name: 'prod-cred',
+            version: 3,
+            purpose: 'connection_credential',
+            storage_backend: backend,
+          },
+          { includePurpose: true },
+        ),
+      ).toBe(`prod-cred (Connection credential · v3 · ${shortLabel})`);
+
+      expect(
+        formatSecretOptionLabel({
+          name: 'prod-hook',
+          version: 4,
+          purpose: 'webhook_signing',
+          storage_backend: backend,
+        }),
+      ).toBe(`prod-hook (v4 · ${shortLabel})`);
+    }
+
+    expect(
+      formatSecretOptionLabel(
+        {
+          name: 'legacy-key',
+          version: 1,
+          purpose: 'tokenization',
+          storage_backend: 'hashicorp_vault',
+        },
+        { includePurpose: true, prefix: '⚠', suffixNote: 'not allowed for connectors' },
+      ),
+    ).toBe('⚠ legacy-key (Tokenization key · v1 · Vault — not allowed for connectors)');
+
+    expect(
+      formatSecretOptionLabel(
+        {
+          name: 'legacy-hook',
+          version: 2,
+          purpose: 'tokenization',
+          storage_backend: 'aws_secrets_manager',
+        },
+        { includePurpose: true, includeVersion: false },
+      ),
+    ).toBe('legacy-hook (Tokenization key · AWS SM)');
+
+    // Missing or null storage_backend falls back safely to internal_envelope.
+    expect(
+      formatSecretOptionLabel({
+        name: 'fallback-secret',
+        version: 1,
+        purpose: 'smtp_credential',
+        storage_backend: undefined,
+      }),
+    ).toBe('fallback-secret (v1)');
+    expect(getSecretBackendMetadata(undefined)).toEqual(INTERNAL_ENVELOPE_BACKEND);
+    expect(getSecretBackendMetadata(null)).toEqual(INTERNAL_ENVELOPE_BACKEND);
+
+    expect(formatSecretResourceCardLabel({ name: 'billing-ro', version: 2 })).toBe(
+      'billing-ro (v2)',
+    );
   });
 });

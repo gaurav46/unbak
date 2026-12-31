@@ -66,6 +66,8 @@ pub enum SemiStructuredLeafAction {
     },
     /// In-place character-class scrambling.
     CharacterScramble,
+    /// Keyed monoalphabetic character substitution.
+    CharacterSubstitution,
     /// Deterministic tokenization.
     Tokenize,
     /// Bijective Feistel FPE integer key generator.
@@ -132,6 +134,7 @@ impl SemiStructuredLeafAction {
             Self::Null => "null",
             Self::Redact { .. } => "redact",
             Self::CharacterScramble => "character_scramble",
+            Self::CharacterSubstitution => "character_substitution",
             Self::Tokenize => "tokenize",
             Self::IntegerKey => "integer_key",
             Self::Fake => "fake",
@@ -186,6 +189,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
                 keep_last: *keep_last,
             },
             ColumnRule::CharacterScramble { .. } => Self::CharacterScramble,
+            ColumnRule::CharacterSubstitution { .. } => Self::CharacterSubstitution,
             ColumnRule::Tokenize { .. } => Self::Tokenize,
             ColumnRule::IntegerKey { .. } => Self::IntegerKey,
             ColumnRule::Fake { .. } => Self::Fake,

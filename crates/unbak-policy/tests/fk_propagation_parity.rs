@@ -289,7 +289,8 @@ fn rust_fk_propagation_matches_shared_parity_fixture() {
                     );
                 }
                 PropagatableGenerator::IntegerKey { .. } => {}
-                PropagatableGenerator::CharacterScramble { preserve_case, .. } => {
+                PropagatableGenerator::CharacterScramble { preserve_case, .. }
+                | PropagatableGenerator::CharacterSubstitution { preserve_case, .. } => {
                     assert_eq!(
                         Some(*preserve_case),
                         expected.preserve_case,

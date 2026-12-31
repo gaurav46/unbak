@@ -78,7 +78,7 @@ use crate::models::{
     RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
     RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunPrivacyReport, RunStatus,
     RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
     ScimFilterClause, ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord,
@@ -3153,7 +3153,19 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<UserProfile>;
 
     /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
+    ///
+    /// For interactive user sessions (`personal_token_id.is_none() && oauth_application_id.is_none()`):
+    /// - When `inactivity_timeout_secs > 0`, rejects sessions whose idle elapsed time since
+    ///   `last_seen_at` has reached or exceeded `inactivity_timeout_secs`.
+    /// - When `touch_activity` is `true`, updates `last_seen_at` using a throttled window so active
+    ///   sessions do not expire mid-throttle; when `false` (e.g. passive WebSocket rechecks), does
+    ///   not extend `last_seen_at`.
+    async fn authenticate_token(
+        &self,
+        token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
+        touch_activity: bool,
+    ) -> Result<AuthenticatedToken>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
@@ -4067,6 +4079,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
+
+    /// Fetch the immutable per-run privacy report with 1-to-6 column rankings for a committed run.
+    async fn get_privacy_report(&self, run_id: Uuid) -> Result<RunPrivacyReport>;
 
     /// Fetch lineage edges recorded for a run.
     async fn get_lineage(&self, run_id: Uuid) -> Result<Vec<LineageEdge>>;
@@ -5322,6 +5337,34 @@ pub(crate) fn validate_policy_definition_with_lookup(
             )));
         }
 
+        if let Some(raw_filter) = table.where_filter.as_deref() {
+            let trimmed = raw_filter.trim();
+            if matches!(
+                table.mode,
+                crate::models::TableMode::Truncate | crate::models::TableMode::PreserveDestination
+            ) {
+                let mode_label = match table.mode {
+                    crate::models::TableMode::Truncate => "truncate",
+                    crate::models::TableMode::PreserveDestination => "preserve_destination",
+                    _ => "non-row-emitting",
+                };
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` cannot set `where_filter` when mode is `{mode_label}`"
+                )));
+            }
+            if trimmed.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` `where_filter` must be non-empty when set"
+                )));
+            } else {
+                unbak_policy::RowPredicate::parse(trimmed).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "table `{table_key}` invalid `where_filter`: {err}"
+                    ))
+                })?;
+            }
+        }
+
         let mut seen_cols = BTreeSet::new();
         let mut seen_output_names = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
@@ -5464,6 +5507,17 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` `key_name` for `{}` requires `transform_params.consistent: true`",
                     col.column,
                     col.action.as_str()
+                )));
+            }
+            if col.action == ColumnAction::CharacterSubstitution
+                && col
+                    .key_name
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty())
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `character_substitution` requires a non-empty `key_name`",
+                    col.column,
                 )));
             }
             if col.action == ColumnAction::ArrayMap
@@ -6380,6 +6434,7 @@ pub fn validate_transform_params(
         SemiStructured,
         CsvMask,
         CharacterScramble,
+        CharacterSubstitution,
         RegexMask,
         FindAndReplace,
         Noise,
@@ -6413,6 +6468,7 @@ pub fn validate_transform_params(
         }
         ColumnAction::CsvMask => Some(ParamGroup::CsvMask),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
+        ColumnAction::CharacterSubstitution => Some(ParamGroup::CharacterSubstitution),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
         ColumnAction::FindAndReplace => Some(ParamGroup::FindAndReplace),
         ColumnAction::Noise => Some(ParamGroup::Noise),
@@ -6451,7 +6507,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 26] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 25] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -6505,10 +6561,6 @@ pub fn validate_transform_params(
                 || params.index_rules.is_some()
                 || params.default_rule.is_some())
             .then_some("delimiter/quote_char/preserve_quotes/index_rules/default_rule"),
-        ),
-        (
-            ParamGroup::CharacterScramble,
-            params.preserve_case.is_some().then_some("preserve_case"),
         ),
         (
             ParamGroup::RegexMask,
@@ -6608,6 +6660,14 @@ pub fn validate_transform_params(
         Some(allowed) => set_groups
             .into_iter()
             .find_map(|(group, field)| if group != allowed { field } else { None })
+            .or_else(|| {
+                (params.preserve_case.is_some()
+                    && !matches!(
+                        allowed,
+                        ParamGroup::CharacterScramble | ParamGroup::CharacterSubstitution
+                    ))
+                .then_some("preserve_case")
+            })
             .or_else(|| {
                 (params.differential_privacy.is_some()
                     && !matches!(allowed, ParamGroup::Categorical | ParamGroup::Continuous))
@@ -7538,6 +7598,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::HtmlMask => SemiStructuredLeafAction::HtmlMask,
         ColumnAction::CsvMask => SemiStructuredLeafAction::CsvMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
+        ColumnAction::CharacterSubstitution => SemiStructuredLeafAction::CharacterSubstitution,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
         ColumnAction::FindAndReplace => SemiStructuredLeafAction::FindAndReplace,
         ColumnAction::Noise => SemiStructuredLeafAction::Noise,
@@ -10221,7 +10282,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, `character_substitution`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -10244,7 +10305,8 @@ pub const fn action_supports_key_name_with_params(
         ColumnAction::Tokenize
         | ColumnAction::IntegerKey
         | ColumnAction::Fake
-        | ColumnAction::DateShift => true,
+        | ColumnAction::DateShift
+        | ColumnAction::CharacterSubstitution => true,
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
@@ -10962,6 +11024,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -11391,6 +11454,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                     PolicyTableRule {
                         schema_name: "dbo".to_owned(),
@@ -11413,6 +11477,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                 ],
                 subsetting: Some(PolicySubsettingConfig {
@@ -12205,6 +12270,7 @@ mod tests {
                         })
                         .collect(),
                     rows: Vec::new(),
+                    where_filter: None,
                 })
                 .collect(),
             virtual_foreign_keys: Vec::new(),
@@ -14072,6 +14138,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -14163,6 +14230,7 @@ mod tests {
                         )),
                     )]),
                 }],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -14812,6 +14880,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     schema_name: "dbo".to_owned(),
@@ -14834,6 +14903,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
         };
@@ -15244,6 +15314,100 @@ mod tests {
     }
 
     #[test]
+    fn validate_policy_definition_validates_where_filter_mode_and_syntax() {
+        let make_def =
+            |mode: crate::models::TableMode, where_filter: Option<&str>| PolicyDefinition {
+                tables: vec![PolicyTableRule {
+                    schema_name: "public".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "id".to_owned(),
+                        output_name: None,
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    }],
+                    rows: Vec::new(),
+                    incremental: if mode == crate::models::TableMode::Incremental {
+                        Some(crate::models::PolicyIncrementalConfig {
+                            replication_method:
+                                crate::models::IncrementalReplicationMethod::Watermark,
+                            watermark_column: "updated_at".to_owned(),
+                            write_strategy: crate::models::IncrementalWriteStrategy::Upsert,
+                            delete_mode: crate::models::WalDeleteMode::default(),
+                            lookback_seconds: None,
+                        })
+                    } else {
+                        None
+                    },
+                    where_filter: where_filter.map(str::to_owned),
+                }],
+                subsetting: None,
+                virtual_foreign_keys: Vec::new(),
+            };
+
+        // Valid where_filter on de_identify and incremental passes.
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::DeIdentify,
+                Some("created_at >= '2024-01-01' AND status != 'archived'"),
+            ),
+        )
+        .expect("valid where_filter on de_identify must pass");
+
+        validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::Incremental,
+                Some("region IN ('us-east', 'us-west') AND deleted_at IS NULL"),
+            ),
+        )
+        .expect("valid where_filter on incremental must pass");
+
+        // Rejected on truncate and preserve_destination.
+        for (mode, label) in [
+            (crate::models::TableMode::Truncate, "truncate"),
+            (
+                crate::models::TableMode::PreserveDestination,
+                "preserve_destination",
+            ),
+        ] {
+            let err = validate_policy_definition(
+                PolicyEnvironment::LowerEnv,
+                &make_def(mode, Some("status = 'active'")),
+            )
+            .expect_err("where_filter on non-row-emitting mode must fail")
+            .to_string();
+            assert!(
+                err.contains("cannot set `where_filter`") && err.contains(label),
+                "unexpected error: {err}"
+            );
+        }
+
+        // Rejected on invalid SQL / disallowed constructs (subquery / injection).
+        let err = validate_policy_definition(
+            PolicyEnvironment::LowerEnv,
+            &make_def(
+                crate::models::TableMode::DeIdentify,
+                Some("id IN (SELECT id FROM other_table)"),
+            ),
+        )
+        .expect_err("subquery in where_filter must fail")
+        .to_string();
+        assert!(err.contains("invalid `where_filter`"), "{err}");
+    }
+
+    #[test]
     fn validate_policy_definition_validates_output_name_identifiers_and_uniqueness() {
         let make_col =
             |column: &str, action: ColumnAction, output_name: Option<&str>| PolicyColumnRule {
@@ -15269,6 +15433,7 @@ mod tests {
                 columns,
                 rows: Vec::new(),
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),

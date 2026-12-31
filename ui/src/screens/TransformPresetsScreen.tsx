@@ -348,6 +348,7 @@ function PresetCatalogTable({
       className="max-h-[600px]"
     >
       <table
+        aria-label="Transform presets catalog"
         aria-rowcount={filteredPresets.length + 1}
         className="w-full text-left border-collapse"
       >

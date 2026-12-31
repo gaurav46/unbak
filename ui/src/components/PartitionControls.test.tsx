@@ -376,8 +376,23 @@ describe('PartitionByField', () => {
       expect(errorRegion).toHaveTextContent(/dropped_col.*dropped/i);
       expect(errorRegion).toHaveTextContent(/fake_col.*uses fake/i);
 
+      // Invalid chips expose their reason via a keyboard-accessible DetailPopover without nesting buttons.
+      const invalidDuplicateTrigger = within(items[2]!).getByRole('button', { name: 'department' });
+      invalidDuplicateTrigger.focus();
+      await user.keyboard('{Enter}');
+      expect(
+        screen.getByRole('dialog', { name: 'Invalid partition reason for department' }),
+      ).toHaveTextContent(/duplicated/i);
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: 'Invalid partition reason for department' }),
+      ).not.toBeInTheDocument();
+      expect(invalidDuplicateTrigger).toHaveFocus();
+
       // Remove all invalid chips; valid chips remain and live region/aria-invalid clear.
-      await user.click(within(items[2]!).getByRole('button'));
+      await user.click(
+        within(items[2]!).getByRole('button', { name: 'Remove partition column department' }),
+      );
       await user.click(screen.getByRole('button', { name: 'Remove partition column target_col' }));
       await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
       await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));

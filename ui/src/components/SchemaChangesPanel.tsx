@@ -2141,6 +2141,7 @@ function SchemaChangesTable({
       className="max-h-[560px]"
     >
       <table
+        aria-label="Schema changes"
         aria-rowcount={filteredChanges.length + 1}
         className="w-full min-w-[920px] border-collapse text-left"
       >

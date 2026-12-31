@@ -16,6 +16,7 @@ const CUSTOM_ZONE_OPTION = '__custom__';
 export interface WorkerZoneSelectorProps {
   value: string | null;
   onChange: (zone: string | null) => void;
+  error?: string | null;
   workers?: readonly WorkerStatus[];
   workersLoaded?: boolean;
   knownZones?: readonly (string | null | undefined)[];
@@ -23,7 +24,6 @@ export interface WorkerZoneSelectorProps {
   id?: string;
   label?: string;
   hint?: string;
-  error?: string | null;
   testIdPrefix?: string;
 }
 
@@ -35,6 +35,7 @@ export interface WorkerZoneSelectorProps {
 export function WorkerZoneSelector({
   value,
   onChange,
+  error = null,
   workers = [],
   workersLoaded = true,
   knownZones = [],
@@ -42,7 +43,6 @@ export function WorkerZoneSelector({
   id,
   label = 'Worker Zone (optional)',
   hint = 'Leave as Default (Unzoned) to run on unzoned workers, or pin to a specific zone for strict isolation.',
-  error = null,
   testIdPrefix = 'worker-zone',
 }: WorkerZoneSelectorProps) {
   const valueValidation = useMemo(() => validateWorkerZone(value ?? ''), [value]);
@@ -69,20 +69,14 @@ export function WorkerZoneSelector({
   const isCustomMode = customMode || !valueValidation.ok;
 
   const zoneOptions = useMemo(
-    () => collectKnownZones(workers, [...knownZones, validValue]),
-    [workers, knownZones, validValue],
+    () => collectKnownZones(workers, [...knownZones, ...(isCustomMode ? [] : [validValue])]),
+    [workers, knownZones, isCustomMode, validValue],
   );
 
   const customValidation = useMemo(() => validateWorkerZone(customDraft), [customDraft]);
-  const effectiveZone = isCustomMode
-    ? customValidation.ok
-      ? customValidation.value
-      : null
-    : validValue;
-
   const onlineInZone = useMemo(
-    () => countOnlineWorkersInZone(workers, effectiveZone),
-    [workers, effectiveZone],
+    () => countOnlineWorkersInZone(workers, validValue),
+    [workers, validValue],
   );
 
   const showZeroOnlineWarning =
@@ -90,14 +84,14 @@ export function WorkerZoneSelector({
     valueValidation.ok &&
     (!isCustomMode || customValidation.ok) &&
     onlineInZone === 0 &&
-    (effectiveZone !== null || workers.length > 0);
+    (validValue !== null || workers.length > 0);
 
   const selectValue = isCustomMode ? CUSTOM_ZONE_OPTION : (validValue ?? '');
-  const customError = !customValidation.ok ? customValidation.error : (error ?? null);
+  const customError = error ?? (!customValidation.ok ? customValidation.error : null);
 
   return (
     <div className="space-y-2" data-testid={`${testIdPrefix}-selector`}>
-      <FormField id={id} label={label} hint={hint} error={!isCustomMode ? (error ?? null) : null}>
+      <FormField id={id} label={label} hint={hint} error={isCustomMode ? null : (error ?? null)}>
         {(controlProps) => (
           <Select
             {...controlProps}
@@ -151,8 +145,7 @@ export function WorkerZoneSelector({
               onChange={(e) => {
                 const raw = e.target.value;
                 setCustomDraft(raw);
-                const validated = validateWorkerZone(raw);
-                onChange(validated.ok ? validated.value : raw);
+                onChange(raw ? raw : null);
               }}
               className="w-full font-mono text-xs"
             />
@@ -178,11 +171,11 @@ export function WorkerZoneSelector({
               aria-hidden="true"
             />
             <span>
-              {effectiveZone ? (
+              {validValue ? (
                 <>
                   No online workers are currently serving zone{' '}
-                  <code className="font-mono font-semibold">{effectiveZone}</code>. Jobs routed to
-                  this zone will wait until a matching worker joins.
+                  <code className="font-mono font-semibold">{validValue}</code>. Jobs routed to this
+                  zone will wait until a matching worker joins.
                 </>
               ) : (
                 <>

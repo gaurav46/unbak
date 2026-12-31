@@ -17,9 +17,10 @@ use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Signature, SigningKey,
     VerifyingKey,
 };
-#[cfg(any(test, feature = "test-support"))]
-use ml_kem::{B32, EncapsulationKey, TryKeyInit};
-use ml_kem::{Ciphertext, Decapsulate, DecapsulationKey, KeyExport, MlKem768, Seed as KemSeed};
+use ml_kem::{
+    B32, Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768,
+    Seed as KemSeed, TryKeyInit,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unbak_core::SecretBytes;
@@ -189,7 +190,6 @@ impl MlKem768Keypair {
 ///
 /// # Errors
 /// Returns [`KeyError`] if the public key is malformed, OS RNG fails, or encryption fails.
-#[cfg(any(test, feature = "test-support"))]
 pub fn encapsulate_seal(
     encapsulation_key_bytes: &[u8],
     key_id: impl Into<String>,
@@ -200,7 +200,7 @@ pub fn encapsulate_seal(
     let mut nonce = [0_u8; NONCE_LEN];
     getrandom::fill(&mut *m).map_err(|_| KeyError::RngFailed)?;
     getrandom::fill(&mut nonce).map_err(|_| KeyError::RngFailed)?;
-    encapsulate_seal_deterministic(encapsulation_key_bytes, key_id, aad, plaintext, &m, nonce)
+    encapsulate_seal_with_randomness(encapsulation_key_bytes, key_id, aad, plaintext, &m, nonce)
 }
 
 /// Deterministic variant of [`encapsulate_seal`] accepting explicit ML-KEM randomness `m` and
@@ -210,6 +210,17 @@ pub fn encapsulate_seal(
 /// Returns [`KeyError`] if `encapsulation_key_bytes` fails FIPS 203 validation or encryption fails.
 #[cfg(any(test, feature = "test-support"))]
 pub fn encapsulate_seal_deterministic(
+    encapsulation_key_bytes: &[u8],
+    key_id: impl Into<String>,
+    aad: &[u8],
+    plaintext: &[u8],
+    m: &[u8; 32],
+    nonce: [u8; NONCE_LEN],
+) -> Result<PqcEncryptedEnvelope> {
+    encapsulate_seal_with_randomness(encapsulation_key_bytes, key_id, aad, plaintext, m, nonce)
+}
+
+fn encapsulate_seal_with_randomness(
     encapsulation_key_bytes: &[u8],
     key_id: impl Into<String>,
     aad: &[u8],

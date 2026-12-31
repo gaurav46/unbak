@@ -253,7 +253,7 @@ export function ClearDestinationModal({
                     setScope('all');
                     setSubmitError(null);
                   }}
-                  className="border-slate-300 text-rose-600 focus:ring-rose-500"
+                  className="border-outline text-rose-600 focus:ring-rose-500"
                 />
                 <span className={scope === 'all' ? 'font-medium text-slate-900' : undefined}>
                   All policy tables
@@ -272,7 +272,7 @@ export function ClearDestinationModal({
                     setScope('selected');
                     setSubmitError(null);
                   }}
-                  className="border-slate-300 text-rose-600 focus:ring-rose-500"
+                  className="border-outline text-rose-600 focus:ring-rose-500"
                 />
                 <span className={scope === 'selected' ? 'font-medium text-slate-900' : undefined}>
                   Selected tables
@@ -398,7 +398,7 @@ export function ClearDestinationModal({
                 setSubmitError(null);
               }}
               data-testid="clear-destination-confirm-checkbox"
-              className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+              className="mt-0.5 rounded border-outline text-rose-600 focus:ring-rose-500"
             />
             <span className="leading-snug">
               I understand this permanently empties the selected destination tables

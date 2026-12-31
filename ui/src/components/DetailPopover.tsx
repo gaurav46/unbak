@@ -23,6 +23,8 @@ export interface DetailPopoverProps {
   triggerClassName?: string;
   /** Optional `data-testid` attribute applied to the native trigger button. */
   triggerTestId?: string;
+  /** Optional `aria-label` attribute applied to the native trigger button. */
+  triggerAriaLabel?: string;
   /** Render popover detail content in monospace (e.g. UUIDs, ARNs, column names, table lists). */
   contentMonospace?: boolean;
   /** Optional scroll container whose scroll events dismiss the open popover. */
@@ -42,6 +44,7 @@ export function DetailPopover({
   children,
   triggerClassName,
   triggerTestId,
+  triggerAriaLabel,
   contentMonospace = false,
   scrollContainerRef,
   resetKey = '',
@@ -220,6 +223,7 @@ export function DetailPopover({
         ref={triggerRef}
         type="button"
         data-testid={triggerTestId}
+        aria-label={triggerAriaLabel}
         aria-expanded={isOpen}
         aria-controls={isOpen ? popoverId : undefined}
         aria-describedby={isOpen ? popoverId : undefined}

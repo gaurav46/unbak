@@ -2993,6 +2993,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                 })
                 .collect(),
             rows: Vec::new(),
+            where_filter: None,
         })
         .collect();
 

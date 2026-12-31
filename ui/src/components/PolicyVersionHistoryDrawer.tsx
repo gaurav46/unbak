@@ -14,6 +14,7 @@ import { useCurrentUser } from '../context/SessionContext';
 import { formatShortHash, formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
 import { formatActorName } from '../lib/presentation';
+import { DetailPopover } from './DetailPopover';
 import { ActionButton, OutlinedButton, Select, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -111,6 +112,7 @@ function PolicyVersionHistoryDrawerContent({
   const titleId = useId();
   const baselineSelectId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const drawerBodyRef = useRef<HTMLDivElement | null>(null);
   const pendingFilterAnnouncementRef = useRef(false);
   const announce = useLiveAnnounce();
   const currentUser = useCurrentUser();
@@ -434,6 +436,7 @@ function PolicyVersionHistoryDrawerContent({
           </div>
         </>
       }
+      bodyRef={drawerBodyRef}
       bodyClassName="space-y-4 px-5 py-4"
       footer={
         <div className="border-t border-slate-200 bg-white px-5 py-3.5 space-y-2">
@@ -528,50 +531,62 @@ function PolicyVersionHistoryDrawerContent({
                 currentUser.id,
               );
               return (
-                <button
+                <div
                   key={v.id}
-                  type="button"
-                  aria-pressed={isSelected}
-                  data-testid={`version-history-item-v${v.version}`}
-                  onClick={() => {
-                    setSelectedVersionNumber(v.version);
-                    setSelectedBaselineOverride(null);
-                  }}
-                  className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
+                  className={`w-full rounded-xl border transition-colors ${
                     isSelected
                       ? 'border-primary bg-primary/5 shadow-xs'
                       : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
                   }`}
                 >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-sm font-semibold text-slate-900">
-                        v{v.version}
+                  <button
+                    type="button"
+                    aria-pressed={isSelected}
+                    data-testid={`version-history-item-v${v.version}`}
+                    onClick={() => {
+                      setSelectedVersionNumber(v.version);
+                      setSelectedBaselineOverride(null);
+                    }}
+                    className="w-full rounded-t-xl px-3.5 pt-3.5 pb-1.5 text-left focus-ring-visible cursor-pointer"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="font-mono text-sm font-semibold text-slate-900">
+                          v{v.version}
+                        </span>
+                        <PolicyStateBadge state={v.state} />
+                      </div>
+                      <span className="text-[11px] text-slate-600">
+                        {authorName} · {formatTimestamp(v.created_at)}
                       </span>
-                      <PolicyStateBadge state={v.state} />
                     </div>
-                    <span className="text-[11px] text-slate-600">
-                      {authorName} · {formatTimestamp(v.created_at)}
-                    </span>
-                  </div>
 
-                  <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-1 text-[11px] text-slate-600">
-                    <span className="font-mono" title={v.definition_hash}>
+                    {isActiveApproved ? (
+                      <p className="mt-1.5 text-xs font-medium text-emerald-800">
+                        Active approved baseline
+                      </p>
+                    ) : v.state === 'retired' ? (
+                      <p className="mt-1.5 text-xs text-slate-600">Previously approved (retired)</p>
+                    ) : isLatest ? (
+                      <p className="mt-1.5 text-xs text-slate-600">Latest saved version</p>
+                    ) : null}
+                  </button>
+
+                  <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 px-3.5 pb-3 text-[11px] text-slate-600">
+                    <DetailPopover
+                      heading="Definition hash"
+                      content={v.definition_hash}
+                      ariaLabel={`Full definition hash for version v${v.version}`}
+                      triggerTestId={`version-history-hash-v${v.version}`}
+                      contentMonospace
+                      scrollContainerRef={drawerBodyRef}
+                      triggerClassName="inline-flex items-center rounded font-mono text-[11px] text-slate-600 underline decoration-dotted underline-offset-2 hover:text-slate-900 cursor-pointer"
+                    >
                       Hash {formatShortHash(v.definition_hash)}
-                    </span>
+                    </DetailPopover>
                     {v.finalized_at && <span>Finalized {formatTimestamp(v.finalized_at)}</span>}
                   </div>
-
-                  {isActiveApproved ? (
-                    <p className="mt-1.5 text-xs font-medium text-emerald-800">
-                      Active approved baseline
-                    </p>
-                  ) : v.state === 'retired' ? (
-                    <p className="mt-1.5 text-xs text-slate-600">Previously approved (retired)</p>
-                  ) : isLatest ? (
-                    <p className="mt-1.5 text-xs text-slate-600">Latest saved version</p>
-                  ) : null}
-                </button>
+                </div>
               );
             })}
           </div>

@@ -417,3 +417,267 @@ async fn remote_cli_auth_tokens_crud_and_runs_against_live_server() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[tokio::test]
+async fn keys_create_enforces_secret_input_and_uploads_pqc_from_file_and_stdin() {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+
+    let (base_url, store, admin_pw, _approver_pw) = spawn_live_server().await;
+    let tmp = std::env::temp_dir().join(format!("unbak-cli-keys-pqc-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let config_path = tmp.join("config.json");
+    let pw_file = tmp.join("admin.pw");
+    let secret_file = tmp.join("ssh_key.pem");
+    let empty_file = tmp.join("empty.secret");
+
+    std::fs::write(&pw_file, format!("{admin_pw}\n")).expect("write pw");
+    let pem_secret = "-----BEGIN OPENSSH PRIVATE KEY-----\nsynthetic-pem-line-1\nsynthetic-pem-line-2\n-----END OPENSSH PRIVATE KEY-----\n";
+    std::fs::write(&secret_file, pem_secret).expect("write secret file");
+    std::fs::write(&empty_file, b"").expect("write empty file");
+
+    let cfg_str = config_path.to_string_lossy().into_owned();
+    let pw_str = pw_file.to_string_lossy().into_owned();
+    let secret_file_str = secret_file.to_string_lossy().into_owned();
+    let empty_file_str = empty_file.to_string_lossy().into_owned();
+
+    // Authenticate and mint a bearer token via login profile.
+    run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--server",
+            &base_url,
+            "--config",
+            &cfg_str,
+            "auth",
+            "login",
+            "--username",
+            "cli_admin",
+            "--password-file",
+            &pw_str,
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+
+    let run_err = |args: Vec<String>| async move {
+        let cli = Cli::try_parse_from(args).expect("parse cli args");
+        execute_with_env(cli, RemoteContextEnv::default())
+            .await
+            .expect_err("expected CLI error")
+    };
+
+    // 1. Missing secret input for non-server-generated internal_envelope purpose is rejected with clear guidance.
+    let err = run_err(vec![
+        "unbak".to_owned(),
+        "--json".to_owned(),
+        "--config".to_owned(),
+        cfg_str.clone(),
+        "keys".to_owned(),
+        "create".to_owned(),
+        "--name".to_owned(),
+        "pg-missing-secret".to_owned(),
+        "--purpose".to_owned(),
+        "connection_credential".to_owned(),
+    ])
+    .await;
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("--secret-file")
+            && err_msg.contains("--secret-stdin")
+            && err_msg.contains("--storage-backend")
+            && err_msg.contains("--external-ref"),
+        "missing-secret error must guide operators to PQC flags or external backend, got: {err_msg}"
+    );
+
+    // 2. Reject --secret-file on server-generated purposes.
+    let err = run_err(vec![
+        "unbak".to_owned(),
+        "--json".to_owned(),
+        "--config".to_owned(),
+        cfg_str.clone(),
+        "keys".to_owned(),
+        "create".to_owned(),
+        "--name".to_owned(),
+        "tok-with-file".to_owned(),
+        "--purpose".to_owned(),
+        "tokenization".to_owned(),
+        "--secret-file".to_owned(),
+        secret_file_str.clone(),
+    ])
+    .await;
+    assert!(
+        format!("{err:#}").contains("server-generated"),
+        "expected server-generated rejection, got: {err:#}"
+    );
+
+    // 3. Reject --secret-file on external storage backends.
+    let err = run_err(vec![
+        "unbak".to_owned(),
+        "--json".to_owned(),
+        "--config".to_owned(),
+        cfg_str.clone(),
+        "keys".to_owned(),
+        "create".to_owned(),
+        "--name".to_owned(),
+        "ext-with-file".to_owned(),
+        "--purpose".to_owned(),
+        "connection_credential".to_owned(),
+        "--storage-backend".to_owned(),
+        "aws_secrets_manager".to_owned(),
+        "--external-ref".to_owned(),
+        "arn:aws:secretsmanager:us-east-1:123456789012:secret:synthetic-db-cred".to_owned(),
+        "--secret-file".to_owned(),
+        secret_file_str.clone(),
+    ])
+    .await;
+    assert!(
+        format!("{err:#}").contains("external storage backend"),
+        "expected external-backend rejection, got: {err:#}"
+    );
+
+    // 4. Reject empty secret file.
+    let err = run_err(vec![
+        "unbak".to_owned(),
+        "--json".to_owned(),
+        "--config".to_owned(),
+        cfg_str.clone(),
+        "keys".to_owned(),
+        "create".to_owned(),
+        "--name".to_owned(),
+        "pg-empty-file".to_owned(),
+        "--purpose".to_owned(),
+        "connection_credential".to_owned(),
+        "--secret-file".to_owned(),
+        empty_file_str,
+    ])
+    .await;
+    assert!(
+        format!("{err:#}").contains("must not be empty"),
+        "expected empty-secret rejection, got: {err:#}"
+    );
+
+    // 5. --secret-file seals with ML-KEM-768 and preserves exact multi-line PEM bytes on the server.
+    let file_out = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "keys",
+            "create",
+            "--name",
+            "bastion-pem-file",
+            "--purpose",
+            "ssh_tunnel_credential",
+            "--secret-file",
+            &secret_file_str,
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(file_out.command, "keys.create");
+    assert_eq!(file_out.data["name"], "bastion-pem-file");
+    assert_eq!(file_out.data["purpose"], "ssh_tunnel_credential");
+    assert!(
+        !file_out.data.to_string().contains("synthetic-pem-line-1")
+            && !file_out.human_text.contains("synthetic-pem-line-1"),
+        "CLI output must never leak plaintext secret"
+    );
+    let file_key_id: Uuid = file_out.data["id"]
+        .as_str()
+        .expect("file key id")
+        .parse()
+        .expect("uuid");
+    let unwrapped_file = store
+        .unwrap_secret_bytes(file_key_id, |_| true)
+        .await
+        .expect("unwrap secret uploaded via --secret-file");
+    assert_eq!(unwrapped_file.expose_secret(), pem_secret.as_bytes());
+
+    // 6. --secret-stdin seals with ML-KEM-768 via the compiled `unbak` binary and preserves exact bytes.
+    let stdin_secret = "synthetic-pg-password-via-stdin-2026!";
+    let bin = env!("CARGO_BIN_EXE_unbak").to_owned();
+    let cfg_for_child = cfg_str.clone();
+    let stdin_bytes = stdin_secret.as_bytes().to_vec();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(bin)
+            .args([
+                "--json",
+                "--config",
+                &cfg_for_child,
+                "keys",
+                "create",
+                "--name",
+                "pg-stdin-cred",
+                "--purpose",
+                "connection_credential",
+                "--secret-stdin",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unbak binary");
+        child
+            .stdin
+            .take()
+            .expect("child stdin")
+            .write_all(&stdin_bytes)
+            .expect("write secret to stdin");
+        child.wait_with_output().expect("wait for unbak binary")
+    })
+    .await
+    .expect("join child task");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "unbak keys create --secret-stdin failed: stdout={stdout} stderr={stderr}"
+    );
+    assert!(
+        !stdout.contains(stdin_secret) && !stderr.contains(stdin_secret),
+        "binary output must never leak plaintext secret"
+    );
+    let stdin_json: serde_json::Value =
+        serde_json::from_str(&stdout).expect("parse binary json output");
+    assert_eq!(stdin_json["command"], "keys.create");
+    assert_eq!(stdin_json["data"]["name"], "pg-stdin-cred");
+    let stdin_key_id: Uuid = stdin_json["data"]["id"]
+        .as_str()
+        .expect("stdin key id")
+        .parse()
+        .expect("uuid");
+    let unwrapped_stdin = store
+        .unwrap_secret_bytes(stdin_key_id, |_| true)
+        .await
+        .expect("unwrap secret uploaded via --secret-stdin");
+    assert_eq!(unwrapped_stdin.expose_secret(), stdin_secret.as_bytes());
+
+    // 7. External storage backend with --external-ref continues to work without secret input flags.
+    let ext_out = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "keys",
+            "create",
+            "--name",
+            "aws-pg-cred",
+            "--purpose",
+            "connection_credential",
+            "--storage-backend",
+            "aws_secrets_manager",
+            "--external-ref",
+            "arn:aws:secretsmanager:us-east-1:123456789012:secret:synthetic-db-cred",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(ext_out.command, "keys.create");
+    assert_eq!(ext_out.data["storage_backend"], "aws_secrets_manager");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

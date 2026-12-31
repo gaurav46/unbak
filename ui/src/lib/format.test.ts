@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   formatBytes,
   formatDuration,
+  formatFutureExpiry,
   formatNumber,
   formatPercent,
   formatQualifiedTableName,
@@ -187,6 +188,61 @@ describe('format utilities', () => {
           invalidFallback: 'raw-fallback',
         }),
       ).toBe('raw-fallback');
+    });
+  });
+
+  describe('formatFutureExpiry', () => {
+    const baseMs = Date.parse('2026-06-15T12:00:00.000Z');
+    const baseIso = '2026-06-15T12:00:00.000Z';
+
+    it('returns Expired when the timestamp is at or in the past', () => {
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs })).toBe('Expired');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs + 1_000 })).toBe('Expired');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs + 3_600_000 })).toBe('Expired');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs, expiredLabel: 'Ended' })).toBe('Ended');
+    });
+
+    it('formats sub-minute, minute, hour, and day remaining durations', () => {
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 1 })).toBe('Expires in <1m');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 59_999 })).toBe('Expires in <1m');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 60_000 })).toBe('Expires in 1m');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - (14 * 60_000 + 30_000) })).toBe(
+        'Expires in 14m',
+      );
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 59 * 60_000 })).toBe('Expires in 59m');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 60 * 60_000 })).toBe('Expires in 1h');
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - (23 * 60 + 58) * 60_000 })).toBe(
+        'Expires in 23h 58m',
+      );
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 24 * 60 * 60_000 })).toBe(
+        'Expires in 1d',
+      );
+      expect(formatFutureExpiry(baseIso, { nowMs: baseMs - 26 * 60 * 60_000 })).toBe(
+        'Expires in 1d 2h',
+      );
+    });
+
+    it('defaults nowMs to Date.now() when omitted', () => {
+      const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(baseMs - 15 * 60_000);
+      try {
+        expect(formatFutureExpiry(baseIso)).toBe('Expires in 15m');
+      } finally {
+        nowSpy.mockRestore();
+      }
+    });
+
+    it('supports custom prefix, subMinuteLabel, and invalidFallback', () => {
+      expect(
+        formatFutureExpiry(baseIso, {
+          nowMs: baseMs - 15_000,
+          prefix: 'Ends in',
+          subMinuteLabel: 'under a minute',
+        }),
+      ).toBe('Ends in under a minute');
+      expect(formatFutureExpiry('not-a-date', { nowMs: baseMs })).toBe('not-a-date');
+      expect(formatFutureExpiry('not-a-date', { nowMs: baseMs, invalidFallback: 'Unknown' })).toBe(
+        'Unknown',
+      );
     });
   });
 });

@@ -20,12 +20,12 @@ use unbak_deid::{
     CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
     ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, GeoProfiler, MICROS_PER_DAY,
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
-    character_scramble_array, civil_from_days, constant_array, continuous_arrays_partitioned,
-    custom_categorical_array, date_shift_array, days_from_civil, evaluate_template_row,
-    event_timestamps_sequence_arrays, fake_array_with_options, generalize_array, geo_pair_arrays,
-    mask_csv_array, mask_semi_structured_array, noise_array, null_array, random_boolean_array,
-    random_number_array, random_timestamp_array, redact_array, regex_mask_array,
-    sequential_integer_array, tokenize_array,
+    character_scramble_array, character_substitution_array, civil_from_days, constant_array,
+    continuous_arrays_partitioned, custom_categorical_array, date_shift_array, days_from_civil,
+    evaluate_template_row, event_timestamps_sequence_arrays, fake_array_with_options,
+    generalize_array, geo_pair_arrays, mask_csv_array, mask_semi_structured_array, noise_array,
+    null_array, random_boolean_array, random_number_array, random_timestamp_array, redact_array,
+    regex_mask_array, sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
@@ -290,7 +290,8 @@ fn derive_sub_rule_preview_keys<'a>(
             ColumnRule::Tokenize { key_ref, .. }
             | ColumnRule::IntegerKey { key_ref, .. }
             | ColumnRule::Fake { key_ref, .. }
-            | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
+            | ColumnRule::DateShift { key_ref, .. }
+            | ColumnRule::CharacterSubstitution { key_ref, .. } => Some(key_ref.as_str()),
             ColumnRule::CharacterScramble {
                 key_ref: Some(key_ref),
                 ..
@@ -548,6 +549,17 @@ pub(crate) fn collect_preview_accessed_columns(
         let pred = RowPredicate::parse(filter_expr).map_err(|err| {
             ServerError::Validation(format!("invalid row_filter predicate: {err}"))
         })?;
+        columns.extend(pred.referenced_columns());
+    }
+
+    if let Some(wf) = req
+        .table_rule
+        .where_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && let Ok(pred) = RowPredicate::parse(wf)
+    {
         columns.extend(pred.referenced_columns());
     }
 
@@ -875,6 +887,21 @@ fn execute_row_aligned_preview(
         vec![BTreeMap::new(); matched_rows];
 
     if let Some(ref batch) = filtered_batch {
+        if let Some(wf) = table_rule
+            .where_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            && let Ok(pred) = RowPredicate::parse(wf)
+            && let Ok(mask) = pred.evaluate_mask(batch)
+        {
+            for (r, flag) in excluded_flags.iter_mut().enumerate() {
+                if mask.is_null(r) || !mask.value(r) {
+                    *flag = true;
+                }
+            }
+        }
+
         for (rule_idx, rr) in table_rule.rows.iter().enumerate() {
             if let Some(excl) = rr
                 .exclude_when
@@ -3668,7 +3695,8 @@ fn effective_key_name_for_parts(
         ColumnAction::Tokenize
         | ColumnAction::IntegerKey
         | ColumnAction::Fake
-        | ColumnAction::DateShift => true,
+        | ColumnAction::DateShift
+        | ColumnAction::CharacterSubstitution => true,
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
@@ -3925,6 +3953,10 @@ fn to_policy_scalar_rule(
                 consistent_with: if consistent { consistent_with } else { None },
             }
         }
+        ColumnAction::CharacterSubstitution => ColumnRule::CharacterSubstitution {
+            key_ref,
+            preserve_case: params.and_then(|p| p.preserve_case).unwrap_or(true),
+        },
         ColumnAction::Noise => {
             let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
             let mode = params.and_then(|p| p.noise_mode).unwrap_or_default();
@@ -4696,6 +4728,9 @@ impl PreparedTableCompilerInput {
         };
         let table_mode = match table_rule.mode {
             crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
+            crate::models::TableMode::FullRefreshAppend => {
+                unbak_policy::TableMode::FullRefreshAppend
+            }
             crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
             crate::models::TableMode::PreserveDestination => {
                 unbak_policy::TableMode::PreserveDestination
@@ -4735,6 +4770,7 @@ impl PreparedTableCompilerInput {
                 columns,
                 row_rules: compiled_row_rules,
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -5137,6 +5173,31 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview character_scramble failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::CharacterSubstitution {
+            key_ref,
+            preserve_case,
+        } => {
+            let key_name = if key_ref.trim().is_empty() {
+                effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+            } else {
+                key_ref.as_str()
+            };
+            let key = derive_ephemeral_preview_key(policy_id, table_ref, column, key_name)?;
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match character_substitution_array(
+                column,
+                arr.as_ref(),
+                *preserve_case,
+                entity_type,
+                &key,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview character_substitution failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -6754,6 +6815,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -6866,6 +6928,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 column: Some(col_name.to_owned()),
                 row_rule_index: None,
@@ -6933,6 +6996,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -6986,6 +7050,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -7025,6 +7090,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -7082,6 +7148,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 column: Some(col_name.to_owned()),
                 row_rule_index: None,
@@ -7159,6 +7226,7 @@ mod tests {
                     .map(|i| base_col(&format!("c{i}")))
                     .collect(),
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7180,6 +7248,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![base_col("mrn"), base_col("mrn")],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7201,6 +7270,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![base_col("   ")],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7222,6 +7292,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![base_col("mrn")],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -7281,6 +7352,7 @@ mod tests {
                     make_fake_col("emergency_name", FakeKind::FullName, "emergency_contact"),
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7373,6 +7445,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7437,6 +7510,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -7508,6 +7582,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("clinical_payload".to_owned()),
             row_rule_index: None,
@@ -7565,6 +7640,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("cda_document".to_owned()),
             row_rule_index: None,
@@ -7649,6 +7725,7 @@ mod tests {
                         }),
                     )]),
                 }],
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: Some(0),
@@ -7868,6 +7945,7 @@ mod tests {
                     )]),
                 },
             ],
+            where_filter: None,
         };
 
         let req = PolicyPreviewRequest {
@@ -7939,6 +8017,74 @@ mod tests {
     }
 
     #[test]
+    fn preview_executes_character_substitution_rule() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let sub_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                where_filter: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "mrn".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::CharacterSubstitution,
+                    entity_type: None,
+                    key_name: Some("patient-mrn-key".to_owned()),
+                    transform_params: Some(TransformParams {
+                        preserve_case: Some(true),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("mrn".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let first = execute_policy_preview(&sub_req, &ctx)
+            .expect("character_substitution preview succeeds");
+        let second = execute_policy_preview(&sub_req, &ctx)
+            .expect("second character_substitution preview succeeds");
+        assert!(
+            first.columns[0].warnings.is_empty(),
+            "warnings: {:?}",
+            first.columns[0].warnings
+        );
+        assert_eq!(first.columns[0].samples, second.columns[0].samples);
+        assert!(!first.columns[0].samples.is_empty());
+        for sample in &first.columns[0].samples {
+            if let Some(trans) = &sample.output {
+                let orig = &sample.input;
+                assert_eq!(orig.chars().count(), trans.chars().count());
+                for (o, t) in orig.chars().zip(trans.chars()) {
+                    if o.is_ascii_uppercase() {
+                        assert!(t.is_ascii_uppercase());
+                    } else if o.is_ascii_lowercase() {
+                        assert!(t.is_ascii_lowercase());
+                    } else if o.is_ascii_digit() {
+                        assert!(t.is_ascii_digit());
+                    } else if !o.is_alphabetic() && !o.is_numeric() {
+                        assert_eq!(o, t);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn preview_executes_character_scramble_and_regex_mask_rules() {
         use crate::models::{NoMatchFallback, RegexCaptureGroupParam, RegexRuleParam};
 
@@ -7972,6 +8118,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -8042,6 +8189,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("composite_id".to_owned()),
             row_rule_index: None,
@@ -8124,6 +8272,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("webhook_url".to_owned()),
             row_rule_index: None,
@@ -8278,6 +8427,7 @@ mod tests {
                 entity_key_column: Some("col_00".to_owned()),
                 columns,
                 rows,
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -8376,6 +8526,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -8482,6 +8633,7 @@ mod tests {
                         )]),
                     },
                 ],
+                where_filter: None,
             },
             column: None,
             row_rule_index,
@@ -8620,6 +8772,7 @@ mod tests {
                     }),
                 )]),
             }],
+            where_filter: None,
         };
 
         // Full-table preview: fast-path fails on zip_code's Drop override, fallback attributes the
@@ -8707,6 +8860,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -8819,6 +8973,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("mrn".to_owned()),
             row_rule_index: None,
@@ -8905,6 +9060,7 @@ mod tests {
                     )]),
                 },
             ],
+            where_filter: None,
         };
 
         let fallback_override_req = PolicyPreviewRequest {
@@ -9066,6 +9222,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("date_of_birth".to_owned()),
             row_rule_index: None,
@@ -9159,6 +9316,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("first_name".to_owned()),
             row_rule_index: None,
@@ -9248,6 +9406,7 @@ mod tests {
                         column_overrides: BTreeMap::new(),
                     },
                 ],
+                where_filter: None,
             },
             column: Some("patient_id".to_owned()),
             row_rule_index: None,
@@ -9395,6 +9554,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -9542,6 +9702,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -9653,6 +9814,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 column: None,
                 row_rule_index: None,
@@ -9749,6 +9911,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         };
 
         // 1. Malformed row_filter syntax -> InvalidRowFilter ("invalid_row_filter", 422).
@@ -9884,6 +10047,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         };
 
         let resolved = resolve_source_table_rows(&ctx, &table_rule, false);
@@ -9995,6 +10159,7 @@ mod tests {
                  locked_for_children: false, },
             ],
                 rows: Vec::new(),
+                where_filter: None,
             };
 
         // Preview ONLY `work_email` (which appears before `first_name` and `last_name`).
@@ -10244,6 +10409,7 @@ mod tests {
                 },
             ],
             rows: vec![],
+            where_filter: None,
         };
 
         let mut catalog_columns = BTreeMap::new();
@@ -10395,6 +10561,7 @@ mod tests {
                 },
             ],
             rows: vec![],
+            where_filter: None,
         };
 
         let mut catalog_columns = BTreeMap::new();
@@ -10560,6 +10727,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         };
 
         let mut catalog_columns = BTreeMap::new();
@@ -10735,6 +10903,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -10920,6 +11089,7 @@ mod tests {
                     make_col("bonus", 0.0, 100_000.0),
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -11147,6 +11317,7 @@ mod tests {
                     make_stage("discharged_at", 3),
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -11261,6 +11432,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -11339,6 +11511,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("diagnosis_category".to_owned()),
             row_rule_index: None,
@@ -11425,6 +11598,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("home_lat".to_owned()),
             row_rule_index: None,
@@ -11581,6 +11755,7 @@ mod tests {
                 entity_type: None,
                 columns: rule_cols,
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -11912,6 +12087,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 column: Some("email".to_owned()),
                 row_rule_index: None,
@@ -12020,6 +12196,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("contact_tags".to_owned()),
             row_rule_index: None,
@@ -12138,6 +12315,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 column: Some("payloads".to_owned()),
                 row_rule_index: None,

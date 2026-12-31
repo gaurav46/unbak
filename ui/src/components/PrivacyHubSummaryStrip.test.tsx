@@ -115,4 +115,17 @@ describe('PrivacyHubSummaryStrip', () => {
     expect(statusNode).toHaveClass('sr-only');
     expect(screen.getByTestId('privacy-hub-strip').tagName).toBe('SECTION');
   });
+
+  it('renders the Not Sensitive coverage bar segment with bg-outline instead of bg-slate-300', () => {
+    render(<PrivacyHubSummaryStrip {...makeProps({ summary: SAMPLE_SUMMARY })} />);
+
+    const coverageBar = screen.getByRole('img', {
+      name: /protection coverage: 20% at-risk, 50% protected, 30% not sensitive/i,
+    });
+    const segments = Array.from(coverageBar.children);
+    expect(segments).toHaveLength(3);
+    const notSensitiveSegment = segments[2];
+    expect(notSensitiveSegment).toHaveClass('bg-outline');
+    expect(notSensitiveSegment).not.toHaveClass('bg-slate-300');
+  });
 });

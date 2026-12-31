@@ -725,7 +725,7 @@ describe('TemplateEditorDrawer', () => {
     await user.type(editor, ' ({{{{ city }})');
 
     // Stale preview table is dimmed, marked aria-busy, shows inline updating indicator, and renders Pending… (not NULL)
-    const previewTable = screen.getByRole('table');
+    const previewTable = screen.getByRole('table', { name: 'Live row-aligned template preview' });
     expect(previewTable).toHaveAttribute('aria-busy', 'true');
     expect(previewTable.querySelector('tbody')).toHaveClass('opacity-60');
     expect(screen.getByText(/Updating preview…/i)).toBeInTheDocument();

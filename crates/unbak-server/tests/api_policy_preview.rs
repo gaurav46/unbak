@@ -843,6 +843,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         },
         column: Some("mrn".to_owned()),
         row_rule_index: None,

@@ -11,6 +11,7 @@ import {
   type ReactNode,
   type SubmitEvent,
 } from 'react';
+import { flushSync } from 'react-dom';
 import {
   ArrowRight,
   Check,
@@ -25,7 +26,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Sparkles,
-  Trash,
   TriangleExclamationPoint,
 } from 'lucide-react';
 import { useQueryClient } from '@tanstack/react-query';
@@ -45,10 +45,8 @@ import {
   usePipelines,
   usePolicies,
   usePolicyDecision,
-  usePolicyVersion,
   usePolicyVersionSummaries,
   useReviewClassifications,
-  useSiblingPolicyTables,
   useSinks,
   useSnapshots,
   useSubmitPolicyVersion,
@@ -62,7 +60,6 @@ import type {
   ConnectionTestResponse,
   DriftPolicy,
   Pipeline,
-  PipelineScheduleEntryInput,
   Policy,
   PolicyEnvironment,
   PolicyVersionSummary,
@@ -71,21 +68,25 @@ import type {
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { StatusIndicator } from './StatusIndicator';
+import {
+  createDeadLetterPolicyDraft,
+  getFirstDeadLetterErrorFieldId,
+  PipelineDeadLetterPolicySection,
+  serializeDeadLetterPolicy,
+  validateDeadLetterPolicyDraft,
+  type DeadLetterPolicyDraft,
+} from './PipelineDeadLetterPolicySection';
 import { useSession } from '../context/SessionContext';
+import { defaultNamespaceModeForSink, type DestinationNamingDraft } from '../lib/destinationNaming';
 import {
-  DEFAULT_PRESET_CRON,
-  getTimeZoneOptions,
-  SCHEDULE_INTERVAL_PRESETS,
-  validateCronExpression,
-} from '../lib/cron';
-import {
-  defaultNamespaceModeForSink,
-  sinkDefaultNamespace,
-  sinkKindFromRecord,
-  validateDestinationNamingDraft,
-  type DestinationNamingDraft,
-  type SourceTableRef,
-} from '../lib/destinationNaming';
+  evaluateScheduleRows,
+  MAX_PIPELINE_SCHEDULES,
+  MultiScheduleListEditor,
+  pickNextScheduleDefaultCron,
+  serializeScheduleRows,
+  usePipelineNamingPolicyTables,
+  type ScheduleRowDraft,
+} from '../screens/pipelines-runs/pipelineFormShared';
 import {
   applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
@@ -105,9 +106,11 @@ import {
 } from '../lib/pipelineSetupWizard';
 import { inferDefaultConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
 import {
+  CONNECTION_FIELD_ID_SUFFIX,
   creatableConnectorSecretPurposes,
   emptyConnectionForm,
   emptySinkForm,
+  SINK_FIELD_ID_SUFFIX,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
   type ConnectionFieldErrors,
@@ -135,6 +138,7 @@ import {
   OutlinedButton,
   Select,
   TextInput,
+  focusFieldById,
 } from './FormControls';
 import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
@@ -350,13 +354,18 @@ export interface GuidedPipelineSetupWizardProps {
   onCreated: (pipeline: Pipeline) => void;
 }
 
-interface WizardScheduleRow {
-  id: string;
-  label: string;
-  mode: 'manual' | 'scheduled';
-  cron: string;
-  timezone: string;
-  enabled: boolean;
+function createInitialScheduleRows(): ScheduleRowDraft[] {
+  return [
+    {
+      key: 'schedule-init-0',
+      id: null,
+      label: '',
+      mode: 'manual',
+      cron: '',
+      timezone: 'UTC',
+      enabled: true,
+    },
+  ];
 }
 
 const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
@@ -364,8 +373,6 @@ const DRIFT_POLICY_OPTIONS: readonly { value: DriftPolicy; label: string }[] = [
   { value: 'block_breaking', label: 'Block breaking changes' },
   { value: 'block_all', label: 'Block all schema changes' },
 ];
-
-const EMPTY_TABLES: readonly SourceTableRef[] = [];
 
 function formatPolicyStateLabel(state: PolicyVersionSummary['state'] | null): string {
   switch (state) {
@@ -474,9 +481,9 @@ export function GuidedPipelineSetupWizard({
   const sinksQuery = useSinks({ enabled: canReadCatalog });
   const policiesQuery = usePolicies(canReadCatalog);
   const pipelinesQuery = usePipelines(canReadCatalog);
+  const workersQuery = useSystemWorkers();
   const keysQuery = useKeys(canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canManageConnections && !canReadKeys);
-  const workersQuery = useSystemWorkers();
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
@@ -847,9 +854,25 @@ export function GuidedPipelineSetupWizard({
     () => validateWorkerZone(resolvedWorkerZone ?? ''),
     [resolvedWorkerZone],
   );
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
+  const sourceWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(sourceForm.workerZone ?? ''),
+    [sourceForm.workerZone],
+  );
+  const sinkWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(sinkForm.workerZone ?? ''),
+    [sinkForm.workerZone],
+  );
   const step5KnownZones = useMemo(
     () => [selectedConnection?.worker_zone, selectedSink?.worker_zone],
     [selectedConnection?.worker_zone, selectedSink?.worker_zone],
+  );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
+    createDeadLetterPolicyDraft(null),
+  );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
   );
   const [namingModeOverride, setNamingModeOverride] = useState<
     DestinationNamingDraft['mode'] | null
@@ -857,16 +880,9 @@ export function GuidedPipelineSetupWizard({
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
   const [includeMetadataColumns, setIncludeMetadataColumns] = useState(false);
-  const [scheduleRows, setScheduleRows] = useState<WizardScheduleRow[]>([
-    {
-      id: 'row-1',
-      label: 'Primary sync',
-      mode: 'manual',
-      cron: DEFAULT_PRESET_CRON,
-      timezone: 'UTC',
-      enabled: true,
-    },
-  ]);
+  const nextScheduleRowKeyRef = useRef(1);
+  const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(createInitialScheduleRows);
+  const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>('schedule-init-0');
   const [pipelineCreateError, setPipelineCreateError] = useState<string | null>(null);
   const createPipeline = useCreatePipeline();
 
@@ -922,32 +938,22 @@ export function GuidedPipelineSetupWizard({
     [effectiveNamingMode, namingFormat, tablePrefix],
   );
 
-  const policyVersionDetailQuery = usePolicyVersion(
-    canReadCatalog ? (selectedPolicy?.id ?? null) : null,
-    isSelectedVersionApproved ? selectedVersionNumber : null,
-  );
-  const policyTables: readonly SourceTableRef[] = useMemo(() => {
-    const tables = policyVersionDetailQuery.data?.version.definition.tables;
-    if (!tables || tables.length === 0) return EMPTY_TABLES;
-    return tables.map((t) => ({
-      schema_name: t.schema_name,
-      table_name: t.table_name,
-    }));
-  }, [policyVersionDetailQuery.data?.version.definition.tables]);
-
-  const siblingPolicyTables = useSiblingPolicyTables(selectedSink?.id ?? null, allPipelines);
-  const namingValidation = useMemo(
-    () =>
-      validateDestinationNamingDraft(
-        namingDraft,
-        policyTables,
-        sinkDefaultNamespace(selectedSink),
-        sinkKindFromRecord(selectedSink),
-      ),
-    [namingDraft, policyTables, selectedSink],
-  );
-
-  const timeZoneOptions = useMemo(() => getTimeZoneOptions(), []);
+  const {
+    policyVersionQuery: policyVersionDetailQuery,
+    siblingPolicyTables,
+    policyTables,
+    policyTablesByKey,
+    namingValidation,
+    onRetry: onNamingRetry,
+    isRetrying: isNamingRetrying,
+  } = usePipelineNamingPolicyTables({
+    policyId: canReadCatalog ? (selectedPolicy?.id ?? null) : null,
+    policyVersion: isSelectedVersionApproved ? selectedVersionNumber : null,
+    sinkId: selectedSink?.id ?? null,
+    selectedSink,
+    allPipelines,
+    namingDraft,
+  });
 
   // Copy feedback helpers for approval link & handoff link
   const approvalCopy = useCopyFeedback({ allowExecCommandFallback: true });
@@ -1022,8 +1028,9 @@ export function GuidedPipelineSetupWizard({
       namingFormat.trim().length > 0 ||
       tablePrefix.trim().length > 0 ||
       includeMetadataColumns ||
-      scheduleRows.length > 1 ||
-      scheduleRows[0]?.mode === 'scheduled'
+      scheduleRows.length !== 1 ||
+      scheduleRows[0]?.mode !== 'manual' ||
+      Boolean(scheduleRows[0]?.label.trim())
     ) {
       return true;
     }
@@ -1076,16 +1083,8 @@ export function GuidedPipelineSetupWizard({
     setNamingModeOverride(null);
     setNamingFormat('');
     setTablePrefix('');
-    setScheduleRows([
-      {
-        id: 'row-1',
-        label: 'Primary sync',
-        mode: 'manual',
-        cron: DEFAULT_PRESET_CRON,
-        timezone: 'UTC',
-        enabled: true,
-      },
-    ]);
+    setScheduleRows(createInitialScheduleRows());
+    setExpandedScheduleKey('schedule-init-0');
     setPipelineCreateError(null);
   }, []);
 
@@ -1163,6 +1162,9 @@ export function GuidedPipelineSetupWizard({
     if (built.error) {
       setSourceFormError(built.error);
       setSourceFieldErrors(built.fieldErrors ?? {});
+      if (built.firstInvalidField) {
+        focusFieldById(`wizard-source-${CONNECTION_FIELD_ID_SUFFIX[built.firstInvalidField]}`);
+      }
       return;
     }
     setSourceFormError(null);
@@ -1192,6 +1194,9 @@ export function GuidedPipelineSetupWizard({
     if (built.error) {
       setSourceFormError(built.error);
       setSourceFieldErrors(built.fieldErrors ?? {});
+      if (built.firstInvalidField) {
+        focusFieldById(`wizard-source-${CONNECTION_FIELD_ID_SUFFIX[built.firstInvalidField]}`);
+      }
       return;
     }
     setSourceFormError(null);
@@ -1234,6 +1239,9 @@ export function GuidedPipelineSetupWizard({
     if (built.error) {
       setSinkFormError(built.error);
       setSinkFieldErrors(built.fieldErrors ?? {});
+      if (built.firstInvalidField) {
+        focusFieldById(`wizard-sink-${SINK_FIELD_ID_SUFFIX[built.firstInvalidField]}`);
+      }
       return;
     }
     setSinkFormError(null);
@@ -1264,6 +1272,9 @@ export function GuidedPipelineSetupWizard({
     if (built.error) {
       setSinkFormError(built.error);
       setSinkFieldErrors(built.fieldErrors ?? {});
+      if (built.firstInvalidField) {
+        focusFieldById(`wizard-sink-${SINK_FIELD_ID_SUFFIX[built.firstInvalidField]}`);
+      }
       return;
     }
     setSinkFormError(null);
@@ -1462,20 +1473,47 @@ export function GuidedPipelineSetupWizard({
   };
 
   // Handlers: Step 5 schedule & pipeline creation
-  const scheduleErrors = useMemo(() => {
-    const errors: Record<string, string> = {};
-    for (const row of scheduleRows) {
-      if (row.mode === 'scheduled') {
-        const result = validateCronExpression(row.cron);
-        if (!result.valid) {
-          errors[row.id] = result.error;
-        }
-      }
-    }
-    return errors;
-  }, [scheduleRows]);
+  const { rowEvaluations, firstInvalidRow, scheduleCountError, scheduleListError, hasInvalidCron } =
+    useMemo(() => evaluateScheduleRows(scheduleRows), [scheduleRows]);
+  const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
 
-  const hasInvalidSchedule = Object.keys(scheduleErrors).length > 0;
+  const handleUpdateScheduleRow = (
+    key: string,
+    updater: (row: ScheduleRowDraft) => ScheduleRowDraft,
+  ) => {
+    setScheduleRows((prev) => prev.map((row) => (row.key === key ? updater(row) : row)));
+    setPipelineCreateError(null);
+  };
+
+  const handleAddScheduleRow = (): string | null => {
+    if (scheduleRows.length >= MAX_PIPELINE_SCHEDULES) return null;
+    const newKey = `schedule-new-${nextScheduleRowKeyRef.current++}`;
+    const defaultCron = pickNextScheduleDefaultCron(scheduleRows);
+    setScheduleRows((prev) => [
+      ...prev,
+      {
+        key: newKey,
+        id: null,
+        label: '',
+        mode: 'scheduled',
+        cron: defaultCron,
+        timezone: 'UTC',
+        enabled: true,
+      },
+    ]);
+    setExpandedScheduleKey(newKey);
+    setPipelineCreateError(null);
+    return newKey;
+  };
+
+  const handleRemoveScheduleRow = (key: string) => {
+    const next = scheduleRows.filter((row) => row.key !== key);
+    setScheduleRows(next);
+    if (expandedScheduleKey === key) {
+      setExpandedScheduleKey(next.at(-1)?.key ?? null);
+    }
+    setPipelineCreateError(null);
+  };
 
   const handleCreatePipeline = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -1491,8 +1529,29 @@ export function GuidedPipelineSetupWizard({
       setPipelineCreateError('Pipeline name is required.');
       return;
     }
-    if (hasInvalidSchedule) {
-      setPipelineCreateError('Fix invalid cron schedule expressions before creating the pipeline.');
+    if (isScheduleInvalid) {
+      if (firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
+        flushSync(() => {
+          setExpandedScheduleKey(firstInvalidRow.row.key);
+        });
+      }
+      setPipelineCreateError(
+        scheduleListError ??
+          firstInvalidRow?.check.cronError ??
+          'Fix invalid schedule configurations before creating the pipeline.',
+      );
+      if (firstInvalidRow) {
+        focusFieldById(
+          firstInvalidRow.row.mode === 'scheduled'
+            ? `wizard-pipeline-schedule-preset-${firstInvalidRow.row.key}`
+            : `wizard-pipeline-schedule-cron-${firstInvalidRow.row.key}`,
+        );
+      }
+      return;
+    }
+    if (!workerZoneValidation.ok) {
+      setPipelineCreateError(workerZoneValidation.error);
+      focusFieldById('wizard-pipeline-worker-zone-custom');
       return;
     }
     if (!namingValidation.isValid) {
@@ -1501,20 +1560,14 @@ export function GuidedPipelineSetupWizard({
       );
       return;
     }
-    if (!workerZoneValidation.ok) {
-      setPipelineCreateError(workerZoneValidation.error);
-      document.getElementById('wizard-pipeline-worker-zone-custom')?.focus();
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId('wizard-pipeline', deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
+      setPipelineCreateError(deadLetterValidation.error);
       return;
     }
 
-    const serializedSchedules: PipelineScheduleEntryInput[] = scheduleRows
-      .filter((row) => row.mode === 'scheduled')
-      .map((row) => ({
-        label: row.label.trim() || null,
-        cron: row.cron.trim(),
-        timezone: row.timezone || 'UTC',
-        enabled: row.enabled,
-      }));
+    const serializedSchedules = serializeScheduleRows(rowEvaluations);
     const primarySchedule =
       serializedSchedules.find((s) => s.enabled) ?? serializedSchedules[0] ?? null;
 
@@ -1528,6 +1581,11 @@ export function GuidedPipelineSetupWizard({
         sink_id: selectedPolicy.sink_id,
         target_mode: selectedPolicy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        ...(deadLetterPolicy.mode === 'quarantine_continue'
+          ? {
+              dead_letter_policy: serializeDeadLetterPolicy(deadLetterPolicy, deadLetterValidation),
+            }
+          : {}),
         schedules: serializedSchedules,
         schedule_cron: primarySchedule ? primarySchedule.cron : null,
         schedule_timezone: primarySchedule ? (primarySchedule.timezone ?? null) : null,
@@ -1558,7 +1616,6 @@ export function GuidedPipelineSetupWizard({
   const allowListWarningId = useId();
   const selectAllTablesRef = useRef<HTMLButtonElement | null>(null);
   const createPolicyDraftButtonRef = useRef<HTMLButtonElement | null>(null);
-  const addScheduleButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const { armRemovalFocus: armClassificationRemovalFocus, getItemRef: getClassificationItemRef } =
     useListRemovalFocus({
@@ -1638,12 +1695,6 @@ export function GuidedPipelineSetupWizard({
     isVisible: selectedEligibleCount > 0,
     returnFocusRef: selectAllTablesRef,
   });
-
-  const { armRemovalFocus: armScheduleRemovalFocus, getItemRef: getScheduleRemoveRef } =
-    useListRemovalFocus({
-      itemCount: scheduleRows.length,
-      fallbackRef: addScheduleButtonRef,
-    });
 
   const policyStatusLabel = selectedPolicy
     ? `${selectedPolicy.name}${selectedVersionNumber !== null ? ` v${selectedVersionNumber}` : ''}`
@@ -1883,6 +1934,17 @@ export function GuidedPipelineSetupWizard({
                     onCreateTlsSecret={() => openSecretDialog('source-tls')}
                   />
                 </LazyWizardFormFields>
+                {workersQuery.error && (
+                  <QueryErrorBanner
+                    error={workersQuery.error}
+                    title="Unable to load worker availability."
+                    onRetry={() => void workersQuery.refetch()}
+                    isRetrying={workersQuery.isFetching}
+                    tone="warning"
+                    compact
+                    testId="wizard-source-workers-error"
+                  />
+                )}
                 {sourceTestResult && (
                   <TestResultBox
                     result={sourceTestResult}
@@ -1903,6 +1965,10 @@ export function GuidedPipelineSetupWizard({
                   <ActionButton
                     type="submit"
                     size="sm"
+                    disabled={!sourceWorkerZoneValidation.ok}
+                    disabledReason={
+                      !sourceWorkerZoneValidation.ok ? sourceWorkerZoneValidation.error : undefined
+                    }
                     pending={createConnection.isPending}
                     pendingLabel="Registering…"
                   >
@@ -2162,6 +2228,17 @@ export function GuidedPipelineSetupWizard({
                     onCreateSshTunnelSecret={() => openSecretDialog('sink-ssh')}
                   />
                 </LazyWizardFormFields>
+                {workersQuery.error && (
+                  <QueryErrorBanner
+                    error={workersQuery.error}
+                    title="Unable to load worker availability."
+                    onRetry={() => void workersQuery.refetch()}
+                    isRetrying={workersQuery.isFetching}
+                    tone="warning"
+                    compact
+                    testId="wizard-sink-workers-error"
+                  />
+                )}
                 {sinkTestResult && (
                   <TestResultBox
                     result={sinkTestResult}
@@ -2182,6 +2259,10 @@ export function GuidedPipelineSetupWizard({
                   <ActionButton
                     type="submit"
                     size="sm"
+                    disabled={!sinkWorkerZoneValidation.ok}
+                    disabledReason={
+                      !sinkWorkerZoneValidation.ok ? sinkWorkerZoneValidation.error : undefined
+                    }
                     pending={createSink.isPending}
                     pendingLabel="Registering…"
                   >
@@ -3241,7 +3322,7 @@ export function GuidedPipelineSetupWizard({
                 id="wizard-pipeline-worker-zone"
                 testIdPrefix="wizard-pipeline-worker-zone"
                 value={resolvedWorkerZone}
-                error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
+                error={workerZoneError}
                 onChange={(nextZone) => {
                   setWorkerZoneTouched(true);
                   setWorkerZoneInput(nextZone);
@@ -3261,7 +3342,53 @@ export function GuidedPipelineSetupWizard({
                 targetSinkZone={selectedSink?.worker_zone}
                 testIdPrefix="wizard-pipeline-worker-zone"
               />
+              {workersQuery.error && (
+                <QueryErrorBanner
+                  error={workersQuery.error}
+                  title="Unable to load worker availability."
+                  onRetry={() => void workersQuery.refetch()}
+                  isRetrying={workersQuery.isFetching}
+                  tone="warning"
+                  compact
+                  testId="wizard-pipeline-workers-error"
+                />
+              )}
+              {connectionsQuery.error && (
+                <QueryErrorBanner
+                  error={connectionsQuery.error}
+                  title="Unable to load source connections."
+                  onRetry={() => void connectionsQuery.refetch()}
+                  isRetrying={connectionsQuery.isFetching}
+                  tone="warning"
+                  compact
+                  testId="wizard-pipeline-connections-error"
+                />
+              )}
+              {sinksQuery.error && (
+                <QueryErrorBanner
+                  error={sinksQuery.error}
+                  title="Unable to load target sinks."
+                  onRetry={() => void sinksQuery.refetch()}
+                  isRetrying={sinksQuery.isFetching}
+                  tone="warning"
+                  compact
+                  testId="wizard-pipeline-sinks-error"
+                />
+              )}
             </div>
+
+            {/* Dead-Letter Quarantine */}
+            <PipelineDeadLetterPolicySection
+              idPrefix="wizard-pipeline"
+              testId="wizard-pipeline-dead-letter-policy"
+              draft={deadLetterPolicy}
+              validation={deadLetterValidation}
+              disabled={createPipeline.isPending}
+              onChange={(patch) => {
+                setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
+                setPipelineCreateError(null);
+              }}
+            />
 
             {/* Destination Naming */}
             <LazyWizardFormFields
@@ -3291,7 +3418,7 @@ export function GuidedPipelineSetupWizard({
                 otherPipelines={allPipelines}
                 isPipelinesLoading={pipelinesQuery.isLoading}
                 pipelinesError={pipelinesQuery.error}
-                policyTablesByKey={siblingPolicyTables.policyTablesByKey}
+                policyTablesByKey={policyTablesByKey}
                 isTablesLoading={policyVersionDetailQuery.isLoading}
                 tablesError={policyVersionDetailQuery.error}
                 isSiblingTablesLoading={siblingPolicyTables.isLoading}
@@ -3299,169 +3426,35 @@ export function GuidedPipelineSetupWizard({
                 onRetry={() => {
                   if (sinksQuery.error) void sinksQuery.refetch();
                   if (pipelinesQuery.error) void pipelinesQuery.refetch();
-                  if (policyVersionDetailQuery.error) void policyVersionDetailQuery.refetch();
+                  onNamingRetry();
                 }}
-                isRetrying={
-                  sinksQuery.isFetching ||
-                  pipelinesQuery.isFetching ||
-                  policyVersionDetailQuery.isFetching
-                }
+                isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
                 disabled={createPipeline.isPending}
               />
             </LazyWizardFormFields>
 
             {/* Schedule rows */}
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
-              <div className="flex items-center justify-between gap-2">
-                <div>
-                  <h4 className="font-semibold text-slate-900">Sync schedules</h4>
-                  <p className="text-[11px] text-slate-600">
-                    Run manually on demand or configure one or more cron schedules.
-                  </p>
-                </div>
-                <OutlinedButton
-                  ref={addScheduleButtonRef}
-                  size="sm"
-                  onClick={() =>
-                    setScheduleRows((prev) => [
-                      ...prev,
-                      {
-                        id: `row-${Date.now()}`,
-                        label: `Schedule ${prev.length + 1}`,
-                        mode: 'scheduled',
-                        cron: DEFAULT_PRESET_CRON,
-                        timezone: 'UTC',
-                        enabled: true,
-                      },
-                    ])
-                  }
-                >
-                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                  Add schedule
-                </OutlinedButton>
+              <div>
+                <h4 className="font-semibold text-slate-900">Sync schedules</h4>
+                <p className="text-[11px] text-slate-600">
+                  Run manually on demand or configure one or more cron schedules.
+                </p>
               </div>
-
-              <div className="space-y-2.5">
-                {scheduleRows.map((row, rowIndex) => {
-                  const rowErr = scheduleErrors[row.id];
-                  const rowErrorId = `wizard-schedule-cron-error-${row.id}`;
-                  const rowNumber = rowIndex + 1;
-                  const multiRow = scheduleRows.length > 1;
-                  return (
-                    <div
-                      key={row.id}
-                      className="rounded-lg border border-slate-200 bg-white p-3 grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end"
-                    >
-                      <label className="block">
-                        <span className="font-medium text-slate-700">
-                          {multiRow ? `Schedule ${rowNumber} mode` : 'Mode'}
-                        </span>
-                        <Select
-                          value={row.mode}
-                          onChange={(e) =>
-                            setScheduleRows((prev) =>
-                              prev.map((r) =>
-                                r.id === row.id
-                                  ? { ...r, mode: e.target.value as 'manual' | 'scheduled' }
-                                  : r,
-                              ),
-                            )
-                          }
-                          className="mt-1 w-full rounded-md px-2 py-1"
-                        >
-                          <option value="manual">Manual only</option>
-                          <option value="scheduled">Scheduled (cron)</option>
-                        </Select>
-                      </label>
-
-                      {row.mode === 'scheduled' && (
-                        <>
-                          <label className="block">
-                            <span className="font-medium text-slate-700">
-                              {multiRow
-                                ? `Schedule ${rowNumber} cron expression`
-                                : 'Cron expression'}
-                            </span>
-                            <TextInput
-                              value={row.cron}
-                              aria-invalid={rowErr ? true : undefined}
-                              aria-describedby={rowErr ? rowErrorId : undefined}
-                              onChange={(e) =>
-                                setScheduleRows((prev) =>
-                                  prev.map((r) =>
-                                    r.id === row.id ? { ...r, cron: e.target.value } : r,
-                                  ),
-                                )
-                              }
-                              list={`wizard-cron-presets-${row.id}`}
-                              className="mt-1 w-full rounded-md px-2 py-1 font-mono"
-                            />
-                            <datalist id={`wizard-cron-presets-${row.id}`}>
-                              {SCHEDULE_INTERVAL_PRESETS.map((preset) => (
-                                <option key={preset.id} value={preset.cron}>
-                                  {preset.label}
-                                </option>
-                              ))}
-                            </datalist>
-                          </label>
-                          <label className="block">
-                            <span className="font-medium text-slate-700">
-                              {multiRow ? `Schedule ${rowNumber} timezone` : 'Timezone'}
-                            </span>
-                            <Select
-                              value={row.timezone}
-                              onChange={(e) =>
-                                setScheduleRows((prev) =>
-                                  prev.map((r) =>
-                                    r.id === row.id ? { ...r, timezone: e.target.value } : r,
-                                  ),
-                                )
-                              }
-                              className="mt-1 w-full rounded-md px-2 py-1"
-                            >
-                              {timeZoneOptions.map((tz) => (
-                                <option key={tz.value} value={tz.value}>
-                                  {tz.label}
-                                </option>
-                              ))}
-                            </Select>
-                          </label>
-                        </>
-                      )}
-
-                      {multiRow && (
-                        <div className="flex justify-end">
-                          <OutlinedButton
-                            ref={getScheduleRemoveRef(rowIndex)}
-                            size="sm"
-                            aria-label={`Remove schedule ${rowNumber}`}
-                            onClick={() => {
-                              armScheduleRemovalFocus(rowIndex);
-                              setScheduleRows((prev) => prev.filter((r) => r.id !== row.id));
-                            }}
-                          >
-                            <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                            Remove
-                          </OutlinedButton>
-                        </div>
-                      )}
-
-                      {rowErr && (
-                        <p
-                          id={rowErrorId}
-                          role="alert"
-                          className="sm:col-span-4 text-[11px] text-rose-700"
-                        >
-                          {rowErr}
-                        </p>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
+              <MultiScheduleListEditor
+                idPrefix="wizard-pipeline-schedule"
+                rows={scheduleRows}
+                rowEvaluations={rowEvaluations}
+                expandedKey={expandedScheduleKey}
+                onExpandedKeyChange={setExpandedScheduleKey}
+                onUpdateRow={handleUpdateScheduleRow}
+                onAddRow={handleAddScheduleRow}
+                onRemoveRow={handleRemoveScheduleRow}
+                disabled={createPipeline.isPending}
+              />
             </div>
 
-            <FormErrorSummary error={pipelineCreateError} />
+            <FormErrorSummary error={pipelineCreateError ?? scheduleCountError} />
           </form>
         )}
       </div>
@@ -3531,7 +3524,9 @@ export function GuidedPipelineSetupWizard({
                 !canManagePipelines ||
                 !isPolicyEndpointConsistent ||
                 !isSelectedVersionApproved ||
-                hasInvalidSchedule ||
+                isScheduleInvalid ||
+                !workerZoneValidation.ok ||
+                Boolean(deadLetterValidation.error) ||
                 !namingValidation.isValid
               }
               disabledReason={
@@ -3539,7 +3534,7 @@ export function GuidedPipelineSetupWizard({
                   ? formatRbacRequirement('pipelines:manage', 'create pipelines')
                   : !isPolicyEndpointConsistent
                     ? 'Select an approved policy matching the chosen source and target sink on Step 3.'
-                    : undefined
+                    : (workerZoneError ?? undefined)
               }
               pending={createPipeline.isPending}
               pendingLabel="Creating…"

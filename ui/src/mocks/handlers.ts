@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
+import { formatRunPrivacyReportCsv } from '../lib/export';
 import { fkColumnKey, resolvePolicyFkInheritance } from '../lib/fkInheritance';
 import {
   defaultNamespaceModeForSink,
@@ -55,6 +56,8 @@ import type {
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
+  RunPrivacyReport,
+  RunPrivacyReportColumn,
   ConfirmPasswordResetRequest,
   ConnectionTestResponse,
   CreateApiTokenRequest,
@@ -283,6 +286,7 @@ interface MockStateSyncSnapshot {
   runs: MockState['runs'];
   runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
+  privacyReports: MockState['privacyReports'];
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
   notificationDeliveries: MockState['notificationDeliveries'];
@@ -359,6 +363,11 @@ function serializeStateSync(): MockStateSyncSnapshot {
       },
     ]),
     reports: state.reports.map((r) => ({ ...r })),
+    privacyReports: state.privacyReports.map((r) => ({
+      ...r,
+      rank_counts: { ...r.rank_counts },
+      columns: r.columns.map((c) => ({ ...c })),
+    })),
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
       ...c,
@@ -419,6 +428,7 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
     state.runLogs = new Map(snap.runLogs);
   }
   state.reports = snap.reports;
+  state.privacyReports = snap.privacyReports;
   state.lineage = snap.lineage;
   if (Array.isArray(snap.notificationChannels)) {
     state.notificationChannels = snap.notificationChannels;
@@ -711,6 +721,8 @@ interface MockRuntimeSettingOverride {
 
 const MAX_MOCK_EXPORT_BYTES = 100 * 1024 * 1024;
 const MAX_MOCK_LONG_POLL_TIMEOUT_SECS = 300;
+const MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS = 86_400;
+const MAX_MOCK_SESSION_MAX_LENGTH_HOURS = 168;
 
 let mockRuntimeSettingOverrides = new Map<string, MockRuntimeSettingOverride>();
 
@@ -835,6 +847,28 @@ function buildMockRuntimeSettingsResponse(): RuntimeEnvironmentSettingsResponse 
         default_value: 30,
         startup_value: null,
       }),
+      mkLive({
+        key: 'session_inactivity_timeout_secs',
+        category: 'security',
+        description:
+          'Idle timeout in seconds before interactive user sessions expire automatically (0 disables idle logoff).',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'seconds',
+        default_value: 0,
+        startup_value: null,
+      }),
+      mkLive({
+        key: 'session_max_length_hours',
+        category: 'security',
+        description:
+          'Maximum absolute lifetime in hours for newly minted interactive user sessions.',
+        value_type: 'integer',
+        dev_only: false,
+        unit: 'hours',
+        default_value: 12,
+        startup_value: null,
+      }),
       mkStartup({
         key: 'cors_origins',
         category: 'security',
@@ -953,6 +987,42 @@ function validateAndNormalizeMockRuntimeSetting(key: string, raw: unknown): unkn
             : Number.NaN;
       if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_MOCK_LONG_POLL_TIMEOUT_SECS) {
         throw badRequest(`${key} must be between 1 and ${MAX_MOCK_LONG_POLL_TIMEOUT_SECS} seconds`);
+      }
+      return parsed;
+    }
+    case 'session_inactivity_timeout_secs': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 0 ||
+        parsed > MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS
+      ) {
+        throw badRequest(
+          `${key} must be an integer between 0 and ${MAX_MOCK_SESSION_INACTIVITY_TIMEOUT_SECS} seconds (0 disables idle logoff)`,
+        );
+      }
+      return parsed;
+    }
+    case 'session_max_length_hours': {
+      const parsed =
+        typeof raw === 'number'
+          ? raw
+          : typeof raw === 'string' && /^\d+$/.test(raw.trim())
+            ? Number(raw.trim())
+            : Number.NaN;
+      if (
+        !Number.isSafeInteger(parsed) ||
+        parsed < 1 ||
+        parsed > MAX_MOCK_SESSION_MAX_LENGTH_HOURS
+      ) {
+        throw badRequest(
+          `${key} must be an integer between 1 and ${MAX_MOCK_SESSION_MAX_LENGTH_HOURS} hours`,
+        );
       }
       return parsed;
     }
@@ -3072,6 +3142,149 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     created_at: run.finished_at,
   };
   state.reports.push(report);
+  const policyObj = state.policies.find((p) => p.id === pv.policy_id);
+  const policyEnv = policyObj?.environment ?? 'prod-analytics';
+  const privacyColumns: RunPrivacyReportColumn[] = pv.definition.tables
+    .flatMap((t) => {
+      const tableRef = `${t.schema_name}.${t.table_name}`;
+      const mode = t.mode ?? 'de_identify';
+      const emitsRows = mode === 'de_identify' || mode === 'incremental';
+      return t.columns.map((c): RunPrivacyReportColumn => {
+        const cls = c.classification ?? 'unclassified';
+        const isSensitive = cls !== 'unclassified' && cls !== 'public';
+        const params = c.transform_params;
+        const consistent =
+          params?.consistent === true ||
+          Boolean(params?.consistent_with) ||
+          Boolean(params?.link_group);
+        const dp = params?.differential_privacy === true;
+        let privacyRank = 6;
+        let rationale = isSensitive
+          ? 'Sensitive column passed through unchanged'
+          : 'Column passed through unchanged';
+        if (!emitsRows) {
+          privacyRank = 1;
+          rationale = 'Table mode emits zero source rows';
+        } else if (
+          c.action === 'drop' ||
+          c.action === 'null' ||
+          c.action === 'constant' ||
+          ((c.action === 'categorical' || c.action === 'continuous') && dp)
+        ) {
+          privacyRank = 1;
+          rationale =
+            c.action === 'drop'
+              ? 'Column removed from output'
+              : c.action === 'null'
+                ? 'All values replaced with NULL'
+                : c.action === 'constant'
+                  ? 'All values replaced with a fixed constant literal'
+                  : 'Differentially private synthesis';
+        } else if (
+          c.action === 'sequential_integer' ||
+          ((c.action === 'fake' ||
+            c.action === 'random_number' ||
+            c.action === 'random_boolean' ||
+            c.action === 'random_timestamp' ||
+            c.action === 'custom_categorical' ||
+            c.action === 'character_scramble') &&
+            !consistent) ||
+          (c.action === 'redact' && (params?.keep_last ?? 0) === 0)
+        ) {
+          privacyRank = 2;
+          rationale = c.action === 'redact' ? 'Full-field redaction' : 'Data-free synthetic value';
+        } else if (
+          c.action === 'tokenize' ||
+          c.action === 'template' ||
+          c.action === 'algebraic' ||
+          c.action === 'cross_table_sum' ||
+          ((c.action === 'fake' ||
+            c.action === 'random_number' ||
+            c.action === 'random_boolean' ||
+            c.action === 'random_timestamp' ||
+            c.action === 'custom_categorical' ||
+            c.action === 'character_scramble') &&
+            consistent)
+        ) {
+          privacyRank = 3;
+          rationale =
+            c.action === 'tokenize'
+              ? 'Deterministic keyed tokenization'
+              : 'Consistent synthetic generator';
+        } else if (
+          c.action === 'date_shift' ||
+          c.action === 'generalize' ||
+          c.action === 'noise' ||
+          c.action === 'categorical' ||
+          c.action === 'continuous' ||
+          c.action === 'event_timestamps' ||
+          c.action === 'geo'
+        ) {
+          privacyRank = 4;
+          rationale =
+            c.action === 'date_shift'
+              ? 'Consistent date perturbation'
+              : 'Distribution-preserving or perturbation transform';
+        } else if (
+          c.action === 'redact' ||
+          c.action === 'json_mask' ||
+          c.action === 'xml_mask' ||
+          c.action === 'html_mask' ||
+          c.action === 'csv_mask' ||
+          c.action === 'regex_mask' ||
+          c.action === 'find_and_replace' ||
+          c.action === 'array_map'
+        ) {
+          privacyRank = 5;
+          rationale = 'Partial path-targeted masking';
+        }
+        const privacyStatus = !isSensitive
+          ? 'not_sensitive'
+          : emitsRows && (c.action === 'keep' || c.action === 'cast')
+            ? 'at_risk'
+            : 'protected';
+        return {
+          table: tableRef,
+          column: c.column,
+          classification: cls,
+          privacy_status: privacyStatus,
+          action: c.action,
+          privacy_rank: privacyRank,
+          rationale,
+        };
+      });
+    })
+    .sort((a, b) => a.table.localeCompare(b.table) || a.column.localeCompare(b.column));
+  const rankCounts = {
+    rank_1: privacyColumns.filter((c) => c.privacy_rank === 1).length,
+    rank_2: privacyColumns.filter((c) => c.privacy_rank === 2).length,
+    rank_3: privacyColumns.filter((c) => c.privacy_rank === 3).length,
+    rank_4: privacyColumns.filter((c) => c.privacy_rank === 4).length,
+    rank_5: privacyColumns.filter((c) => c.privacy_rank === 5).length,
+    rank_6: privacyColumns.filter((c) => c.privacy_rank === 6).length,
+  };
+  const privacyReport: RunPrivacyReport = {
+    id: nextMockId(MOCK_ID_KIND.report),
+    run_id: run.id,
+    policy_id: pv.policy_id,
+    policy_version_id: pv.id,
+    policy_version: pv.version,
+    environment: policyEnv,
+    snapshot_hash: report.snapshot_hash,
+    total_columns: privacyColumns.length,
+    at_risk_columns: privacyColumns.filter((c) => c.privacy_status === 'at_risk').length,
+    protected_columns: privacyColumns.filter((c) => c.privacy_status === 'protected').length,
+    not_sensitive_columns: privacyColumns.filter((c) => c.privacy_status === 'not_sensitive')
+      .length,
+    rank_counts: rankCounts,
+    columns: privacyColumns,
+    report_hash:
+      `${definitionHash(pv.definition).replace(/^(?:sha256|fnv1a):/, '')}${run.id.replaceAll('-', '')}`
+        .padEnd(64, '0')
+        .slice(0, 64),
+    created_at: run.finished_at,
+  };
+  state.privacyReports.push(privacyReport);
   for (const t of pv.definition.tables) {
     for (const c of t.columns) {
       state.lineage.push({
@@ -5797,44 +6010,118 @@ export const handlers: HttpHandler[] = [
     { status: 201 },
   ),
   route('patch', '/groups/{id}', async ({ request, params, caller }) => {
-    requirePermission(caller, 'users:manage');
+    const body = await jsonBody<UpdateGroupRequest>(request);
+    const updatesMetadata =
+      (body.display_name !== undefined && body.display_name !== null) ||
+      (body.description !== undefined && body.description !== null) ||
+      (body.external_claim !== undefined && body.external_claim !== null);
+    const updatesRoles = body.roles !== undefined && body.roles !== null;
+    if (updatesMetadata || !updatesRoles) {
+      requirePermission(caller, 'users:manage');
+    }
+    if (updatesRoles) {
+      requirePermission(caller, 'roles:manage');
+    }
     const groupId = params.id ?? '';
     const group = state.groups.find((g) => g.id === groupId);
     if (!group) throw notFound('group', groupId);
-    const body = await jsonBody<UpdateGroupRequest>(request);
+
+    let nextDisplayName: string | undefined;
     if (body.display_name !== undefined && body.display_name !== null) {
       const next = body.display_name.trim();
       if (!next) throw validation('group display_name must be non-empty');
-      group.display_name = next;
+      nextDisplayName = next;
     }
+    let nextDescription: string | undefined;
     if (body.description !== undefined && body.description !== null) {
-      group.description = body.description.trim();
+      nextDescription = body.description.trim();
     }
+    let hasNextClaim = false;
+    let nextClaim: string | null = null;
     if (body.external_claim !== undefined) {
-      const nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
       if (
         nextClaim &&
         state.groups.some((g) => g.id !== groupId && g.external_claim === nextClaim)
       ) {
         throw conflict(`external_claim \`${nextClaim}\` is already bound to another group`);
       }
+      hasNextClaim = true;
+    }
+
+    let nextRoles: string[] | undefined;
+    if (updatesRoles) {
+      nextRoles = [...new Set(body.roles!.map((r) => r.trim()).filter(Boolean))];
+      for (const r of nextRoles) {
+        if (!state.roles.some((known) => known.name === r)) {
+          throw validation(`unknown role \`${r}\``);
+        }
+      }
+      const callerIsMember = group.members.some((m) => m.user_id === caller.id);
+      if (
+        callerIsMember &&
+        nextRoles.some((r) => !group.roles.includes(r) && roleGrantsSodPrivilege(r))
+      ) {
+        throw forbidden(
+          'separation-of-duties policy: you cannot attach approver, samples:unmask, or policies:approve to a group you belong to',
+        );
+      }
+    }
+
+    const removedAnyRole =
+      nextRoles !== undefined && group.roles.some((r) => !nextRoles.includes(r));
+
+    if (nextDisplayName !== undefined) {
+      group.display_name = nextDisplayName;
+    }
+    if (nextDescription !== undefined) {
+      group.description = nextDescription;
+    }
+    if (hasNextClaim) {
       group.external_claim = nextClaim;
     }
+    if (nextRoles !== undefined) {
+      group.roles = nextRoles;
+    }
     group.updated_at = new Date().toISOString();
+
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    if (removedAnyRole) {
+      for (const m of group.members) {
+        revokedSessions += revokeUserTokens(m.user_id, true).total;
+        revokedUserIds.push(m.user_id);
+      }
+    }
+    const updatedProfiles =
+      nextRoles !== undefined && !removedAnyRole
+        ? group.members
+            .map((m) => state.users.find((u) => u.id === m.user_id))
+            .filter((u): u is MockState['users'][number] => u !== undefined)
+            .map((u) => toProfile(u, state))
+        : [];
+
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
       action: 'group.update',
       resource_kind: 'group',
       resource_id: groupId,
-      metadata: { slug: group.slug, external_claim: group.external_claim },
+      metadata: {
+        slug: group.slug,
+        external_claim: group.external_claim,
+        roles: group.roles,
+        revoked_sessions: revokedSessions,
+      },
     });
     emitMockEvent(caller, {
       kind: 'group_updated',
       resourceKind: 'group',
       resourceId: groupId,
       summary: `${caller.username} updated user group "${group.display_name}"`,
-      severity: 'info',
+      severity: removedAnyRole ? 'warning' : 'info',
+      revokedUserIds,
+      updatedProfiles,
     });
     return toGroupRecord(group);
   }),
@@ -12819,6 +13106,8 @@ export const handlers: HttpHandler[] = [
         run_timeout_secs: source.run_timeout_secs ?? null,
         partition_timeout_secs: source.partition_timeout_secs ?? null,
         memory_limit_bytes: source.memory_limit_bytes ?? null,
+        dead_letter_policy: body.dead_letter_policy ??
+          source.dead_letter_policy ?? { mode: 'fail_partition' },
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
@@ -15240,6 +15529,38 @@ export const handlers: HttpHandler[] = [
     if (!report) throw notFound('compliance report', params.id ?? '');
     return report;
   }),
+  http.get(`${API_BASE}/runs/:id/privacy-report`, ({ request, params }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'catalog:read');
+      const runId = String(params.id ?? '');
+      const url = new URL(request.url);
+      const formatRaw = (url.searchParams.get('format') ?? 'json').trim().toLowerCase();
+      if (formatRaw !== '' && formatRaw !== 'json' && formatRaw !== 'csv') {
+        throw badRequest('unsupported privacy report format; expected `json` or `csv`');
+      }
+      const report = state.privacyReports.find((r) => r.run_id === runId);
+      if (!report) throw notFound('privacy report', runId);
+      if (formatRaw === 'csv') {
+        return new HttpResponse(formatRunPrivacyReportCsv(report), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="privacy-report-${report.run_id.slice(0, 8)}.csv"`,
+          },
+        });
+      }
+      return HttpResponse.json(report);
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
+  }),
   route('get', '/runs/{id}/lineage', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     findRun(params.id ?? '');
@@ -17326,6 +17647,44 @@ function mockTransformSamples(
           })
           .join('');
         return { input, output: scrambled };
+      }
+      case 'character_substitution': {
+        const preserveCase = params?.preserve_case !== false;
+        const seedBase = `${policyId}|${keyName}`;
+        const permute = (alphabet: string, tag: string): string[] => {
+          const arr = Array.from(alphabet);
+          for (let i = arr.length - 1; i > 0; i -= 1) {
+            const hex = deterministicHex(`${seedBase}|${tag}|${i}`, 8);
+            const j = Number.parseInt(hex, 16) % (i + 1);
+            const tmp = arr[i]!;
+            arr[i] = arr[j]!;
+            arr[j] = tmp;
+          }
+          return arr;
+        };
+        const digitPerm = permute('0123456789', 'digit');
+        const upperPerm = preserveCase ? permute('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'upper') : null;
+        const lowerPerm = preserveCase ? permute('abcdefghijklmnopqrstuvwxyz', 'lower') : null;
+        const mixedPerm = !preserveCase
+          ? permute('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', 'mixed')
+          : null;
+        const substituted = Array.from(input)
+          .map((ch) => {
+            if (ch >= '0' && ch <= '9') {
+              return digitPerm[ch.charCodeAt(0) - 48]!;
+            }
+            if (ch >= 'A' && ch <= 'Z') {
+              const offset = ch.charCodeAt(0) - 65;
+              return upperPerm ? upperPerm[offset]! : mixedPerm![offset]!;
+            }
+            if (ch >= 'a' && ch <= 'z') {
+              const offset = ch.charCodeAt(0) - 97;
+              return lowerPerm ? lowerPerm[offset]! : mixedPerm![26 + offset]!;
+            }
+            return ch;
+          })
+          .join('');
+        return { input, output: substituted };
       }
       case 'noise': {
         const parsed = Number(input);

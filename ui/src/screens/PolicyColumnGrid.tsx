@@ -43,6 +43,7 @@ import {
   FieldError,
   FormField,
   Select,
+  SoftDisabledButton,
   TextArea,
   TextInput,
 } from '../components/FormControls';
@@ -1227,8 +1228,16 @@ export function PolicyColumnGrid({
                     <div role="cell" aria-colindex={1}>
                       <Checkbox
                         aria-label={`Select column ${ariaLabelName}`}
-                        checked={selected}
-                        onChange={() => onToggleSelectRow(rowKey)}
+                        checked={selected && !isParentLocked}
+                        disabled={isParentLocked}
+                        title={
+                          isParentLocked
+                            ? 'Locked by parent policy — mandatory parent rule cannot be selected for bulk edits.'
+                            : undefined
+                        }
+                        onChange={() => {
+                          if (!isParentLocked) onToggleSelectRow(rowKey);
+                        }}
                       />
                     </div>
                     <div role="cell" aria-colindex={2}>
@@ -1949,22 +1958,28 @@ export function PolicyColumnGrid({
                         ) : (
                           (() => {
                             const paramsSummary = summarizeColumnParams(col, presetsById);
+                            const parameterDisabledReason = rowParametersDisabled
+                              ? (preservedControlTitle ?? 'Policy version is read-only.')
+                              : undefined;
                             return (
-                              <button
+                              <SoftDisabledButton
                                 type="button"
                                 aria-label={`Configure parameters for ${ariaLabelName}: ${paramsSummary}`}
                                 aria-pressed={isConfiguring}
                                 disabled={rowParametersDisabled}
-                                title={isRowPreserved ? preservedControlTitle : paramsSummary}
+                                disabledReason={parameterDisabledReason}
+                                title={rowParametersDisabled ? undefined : paramsSummary}
                                 onClick={(e) => onConfigureColumn?.(tKey, name, e.currentTarget)}
-                                className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors disabled:opacity-50 disabled:cursor-not-allowed ${
+                                className={`inline-flex max-w-full items-center truncate rounded-md border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                                   isConfiguring
                                     ? 'border-primary bg-indigo-100 text-indigo-950'
-                                    : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
+                                    : rowParametersDisabled
+                                      ? 'border-outline bg-slate-100 text-slate-700'
+                                      : 'border-outline bg-slate-100 text-slate-700 hover:border-primary hover:bg-indigo-50 hover:text-indigo-900'
                                 }`}
                               >
                                 <span className="truncate">{paramsSummary}</span>
-                              </button>
+                              </SoftDisabledButton>
                             );
                           })()
                         )

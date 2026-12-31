@@ -172,12 +172,21 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     ).toBeVisible();
   });
 
-  test('Live Activity dialog manages focus, exposes role="group" sync pill, and persists Keep toasts open', async ({
+  test('Live Activity dialog manages focus, exposes keyboard-accessible sync pill popover, and persists Keep toasts open', async ({
     page,
   }) => {
     await signIn(page, 'alex.steward');
 
-    await expect(page.getByRole('group', { name: /live sync status: connected/i })).toBeVisible();
+    const syncPill = page.getByRole('button', { name: /live sync status: connected/i });
+    await expect(syncPill).toBeVisible();
+    await syncPill.focus();
+    await page.keyboard.press('Enter');
+    const syncDialog = page.getByRole('dialog', { name: /real-time updates status details/i });
+    await expect(syncDialog).toBeVisible();
+    await expect(syncDialog).toContainText(/connected/i);
+    await page.keyboard.press('Escape');
+    await expect(syncDialog).toBeHidden();
+    await expect(syncPill).toBeFocused();
 
     const bell = page.getByRole('button', { name: /^live notifications$/i });
     await bell.click();

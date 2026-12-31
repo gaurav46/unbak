@@ -19,6 +19,34 @@ function mkWorker(overrides: Partial<WorkerStatus> & { worker_id: string }): Wor
   };
 }
 
+function ControlledWorkerZoneSelector({
+  initialValue = null,
+  onChangeSpy,
+  workers,
+  workersLoaded = true,
+  error,
+}: {
+  initialValue?: string | null;
+  onChangeSpy?: (zone: string | null) => void;
+  workers: WorkerStatus[];
+  workersLoaded?: boolean;
+  error?: string | null;
+}) {
+  const [value, setValue] = useState<string | null>(initialValue);
+  return (
+    <WorkerZoneSelector
+      value={value}
+      onChange={(next) => {
+        setValue(next);
+        onChangeSpy?.(next);
+      }}
+      error={error}
+      workers={workers}
+      workersLoaded={workersLoaded}
+    />
+  );
+}
+
 describe('WorkerZoneSelector', () => {
   const workers: WorkerStatus[] = [
     mkWorker({ worker_id: 'w-east-1', zone: 'us-east-vpc', status: 'online' }),
@@ -26,38 +54,44 @@ describe('WorkerZoneSelector', () => {
     mkWorker({ worker_id: 'w-default', zone: null, status: 'online' }),
   ];
 
-  it('allows picking known zones, entering a custom zone, and warns when 0 online workers serve the zone', async () => {
+  it('propagates raw custom drafts on every edit, clears errors on known/default selection, and warns when 0 online workers serve a valid zone', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
 
-    const { rerender } = render(
-      <WorkerZoneSelector value={null} onChange={onChange} workers={workers} workersLoaded />,
+    render(
+      <ControlledWorkerZoneSelector
+        initialValue={null}
+        onChangeSpy={onChange}
+        workers={workers}
+        workersLoaded
+      />,
     );
 
     // Default has 1 online worker -> no warning.
     expect(screen.queryByTestId('worker-zone-zero-online-warning')).not.toBeInTheDocument();
 
-    // Select offline zone -> triggers onChange and displays inline warning when controlled value updates.
+    // Select offline zone -> triggers onChange and displays inline warning.
     const select = screen.getByTestId('worker-zone-select');
     await user.selectOptions(select, 'eu-central');
     expect(onChange).toHaveBeenCalledWith('eu-central');
-
-    rerender(
-      <WorkerZoneSelector value="eu-central" onChange={onChange} workers={workers} workersLoaded />,
-    );
     expect(screen.getByTestId('worker-zone-zero-online-warning')).toHaveTextContent(
       /no online workers are currently serving zone eu-central/i,
     );
 
-    // Switch to custom zone and test validation + valid normalization.
+    // Switch to custom zone and type an invalid tag: raw value propagates and inline error shows.
     await user.selectOptions(select, '__custom__');
     const customInput = screen.getByTestId('worker-zone-custom-input');
     expect(screen.getByLabelText('Worker Zone (optional) custom name')).toBe(customInput);
 
     await user.clear(customInput);
+    expect(onChange).toHaveBeenLastCalledWith(null);
     await user.type(customInput, '-bad_zone');
+    expect(onChange).toHaveBeenLastCalledWith('-bad_zone');
     const errorMessage = screen.getByText(/use lowercase letters, digits, and hyphens/i);
     expect(errorMessage).toBeInTheDocument();
+
+    // Zero-online warning is suppressed while the custom draft is invalid.
+    expect(screen.queryByTestId('worker-zone-zero-online-warning')).not.toBeInTheDocument();
 
     // Custom input is marked invalid and linked to its polite FieldError live region.
     expect(customInput).toHaveAttribute('aria-invalid', 'true');
@@ -75,10 +109,42 @@ describe('WorkerZoneSelector', () => {
       /leave as default \(unzoned\)/i,
     );
 
+    // Typing a valid custom zone propagates the raw string and clears the error.
     await user.clear(customInput);
     await user.type(customInput, 'AP-South-1');
     expect(customInput).not.toHaveAttribute('aria-invalid');
-    expect(onChange).toHaveBeenLastCalledWith('ap-south-1');
+    expect(onChange).toHaveBeenLastCalledWith('AP-South-1');
+    expect(screen.getByTestId('worker-zone-zero-online-warning')).toHaveTextContent(
+      /no online workers are currently serving zone ap-south-1/i,
+    );
+
+    // Switching back from an invalid custom draft to Default clears the error and exits custom mode.
+    await user.clear(customInput);
+    await user.type(customInput, 'EU_Central');
+    expect(customInput).toHaveAttribute('aria-invalid', 'true');
+
+    await user.selectOptions(select, '');
+    expect(onChange).toHaveBeenLastCalledWith(null);
+    expect(screen.queryByTestId('worker-zone-custom-input')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/use lowercase letters, digits, and hyphens/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('displays an explicit parent error prop on the custom input when in custom mode', async () => {
+    const user = userEvent.setup();
+    render(
+      <ControlledWorkerZoneSelector
+        initialValue={null}
+        workers={workers}
+        error="Parent validation error"
+      />,
+    );
+
+    await user.selectOptions(screen.getByTestId('worker-zone-select'), '__custom__');
+    const customInput = screen.getByTestId('worker-zone-custom-input');
+    expect(customInput).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByText('Parent validation error')).toBeInTheDocument();
   });
 
   it('propagates raw invalid drafts to parent forms, excludes invalid drafts from dropdown options, hides zero-online warning, and blocks parent submission', async () => {
@@ -230,6 +296,22 @@ describe('PipelineZoneMismatchWarning', () => {
     expect(screen.getByTestId('pipeline-worker-zone-mismatch-warning')).toHaveTextContent(
       /differs from source connection prod-pg \(us-east-vpc\)/i,
     );
+  });
+
+  it('suppresses mismatch warnings while pipelineZone is an invalid custom draft', () => {
+    render(
+      <PipelineZoneMismatchWarning
+        pipelineZone="EU_Central"
+        sourceConnectionName="prod-pg"
+        sourceConnectionZone="us-east-vpc"
+        targetSinkName="analytics-ch"
+        targetSinkZone="us-east-vpc"
+      />,
+    );
+
+    expect(screen.queryByTestId('pipeline-worker-zone-mismatch-warning')).not.toBeInTheDocument();
+    const status = screen.getByRole('status');
+    expect(status).toBeEmptyDOMElement();
   });
 
   it('warns when pipeline zone differs from source connection or target sink zone', () => {

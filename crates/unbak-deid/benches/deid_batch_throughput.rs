@@ -295,6 +295,7 @@ async fn build_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -544,6 +545,7 @@ async fn build_semi_structured_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -794,6 +796,7 @@ async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -899,6 +902,7 @@ async fn build_json_wildcard_array_transform(
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
     };
 
@@ -1094,6 +1098,7 @@ async fn build_linked_fake_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -1208,6 +1213,7 @@ async fn build_wide_table_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -1322,6 +1328,7 @@ async fn build_regex_mask_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -1457,6 +1464,7 @@ async fn build_regex_mask_multi_rule_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -1581,6 +1589,7 @@ async fn build_multi_override_transform(
             row_rules,
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -1782,6 +1791,7 @@ async fn build_multi_rule_semi_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -1954,6 +1964,7 @@ async fn build_sparse_semi_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2159,6 +2170,7 @@ async fn build_categorical_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2209,6 +2221,7 @@ async fn build_custom_categorical_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2307,6 +2320,7 @@ async fn build_json_custom_categorical_leaf_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2418,6 +2432,7 @@ async fn build_partitioned_multi_col_categorical_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2674,6 +2689,7 @@ async fn build_constant_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications = BTreeMap::from([
@@ -2919,6 +2935,7 @@ async fn build_wide_small_batch_keyed_hmac_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let plan =
@@ -3007,6 +3024,7 @@ async fn build_wide_small_batch_unkeyed_scramble_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let plan = PolicyCompiler::compile(&policy, meta, &classifications)
@@ -3138,6 +3156,7 @@ async fn build_linked_member_transform(
                 link_entity: Some(EntityType::Patient),
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -3271,6 +3290,7 @@ async fn build_template_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider) 
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -3410,6 +3430,7 @@ async fn build_find_and_replace_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -3651,6 +3672,7 @@ async fn build_algebraic_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -3879,6 +3901,7 @@ async fn build_continuous_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -4127,6 +4150,7 @@ async fn build_wide_csv_transform(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
     let classifications: BTreeMap<String, ClassificationLabel> = meta
@@ -4237,6 +4261,7 @@ email_domain: None, },
                     row_rules,
                     entity_binding: None,
                     extra_entity_keys: BTreeMap::new(),
+                    where_filter: None,
                 }],
             };
             let classifications: BTreeMap<String, ClassificationLabel> = meta_i64
@@ -4521,6 +4546,7 @@ async fn build_geo_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
@@ -4724,6 +4750,7 @@ async fn build_array_map_json_transform(
                 link_entity: None,
             }),
             extra_entity_keys: BTreeMap::new(),
+            where_filter: None,
         }],
     };
 
