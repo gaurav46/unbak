@@ -55947,6 +55947,42 @@ mod tests {
         assert_snapshot_and_suggestion_indexes_consistent(&store);
     }
 
+    fn seed_default_workspace_connection(guard: &mut StoreInner, id: Uuid) {
+        guard.connections.insert(
+            id,
+            Connection {
+                workspace_id: DEFAULT_WORKSPACE_ID,
+                id,
+                name: format!("Test Connection {id}"),
+                kind: "postgres".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: None,
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            },
+        );
+    }
+
+    fn seed_default_workspace_snapshot(guard: &mut StoreInner, id: Uuid, connection_id: Uuid) {
+        guard.snapshots.insert(
+            id,
+            SourceSnapshot {
+                id,
+                connection_id,
+                snapshot_key: format!("test-{id}.bak"),
+                database_name: Some("synth_test".to_owned()),
+                backup_lsn: None,
+                content_hash: None,
+                discovered_at: Timestamp::now(),
+                is_sample: false,
+            },
+        );
+    }
+
     #[tokio::test]
     async fn list_schema_changes_pagination_clamping_and_canonical_ordering() {
         let store = InMemoryStore::new();
@@ -55995,6 +56031,10 @@ mod tests {
 
         {
             let mut guard = store.write().expect("write");
+            seed_default_workspace_connection(&mut guard, conn_a);
+            seed_default_workspace_connection(&mut guard, conn_b);
+            seed_default_workspace_snapshot(&mut guard, snap_1, conn_a);
+            seed_default_workspace_snapshot(&mut guard, snap_2, conn_a);
             // Insert out of canonical order to verify BTreeSet index ordering.
             guard.insert_schema_change(mk_change(
                 20,
@@ -56234,6 +56274,10 @@ mod tests {
         // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
         {
             let mut guard = store.write().expect("write");
+            seed_default_workspace_connection(&mut guard, conn_a);
+            seed_default_workspace_connection(&mut guard, conn_b);
+            seed_default_workspace_snapshot(&mut guard, snap_1, conn_a);
+            seed_default_workspace_snapshot(&mut guard, snap_other, conn_a);
             // Other snapshot record (must be excluded by snapshot_id filter).
             guard.insert_schema_change(mk_change(
                 99,
@@ -56536,6 +56580,11 @@ mod tests {
 
         {
             let mut guard = store.write().expect("write initial");
+            seed_default_workspace_connection(&mut guard, conn_a);
+            seed_default_workspace_connection(&mut guard, conn_b);
+            seed_default_workspace_snapshot(&mut guard, snap_1, conn_a);
+            seed_default_workspace_snapshot(&mut guard, snap_2, conn_a);
+            seed_default_workspace_snapshot(&mut guard, snap_b, conn_b);
             guard.insert_schema_change(mk_change(
                 id_move,
                 conn_a,
@@ -69525,6 +69574,7 @@ mod tests {
         let empty_snap_id = Uuid::new_v4();
         {
             let mut guard = store.write().expect("write");
+            seed_default_workspace_connection(&mut guard, conn_id);
             guard.snapshots.insert(
                 empty_snap_id,
                 SourceSnapshot {
@@ -69757,6 +69807,7 @@ mod tests {
 
         {
             let mut guard = store.write().expect("write");
+            seed_default_workspace_connection(&mut guard, conn_id);
             guard.snapshots.insert(
                 snap_id,
                 SourceSnapshot {
