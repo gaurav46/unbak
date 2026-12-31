@@ -236,7 +236,7 @@ class ClassifyPathsTest(unittest.TestCase):
             ["deploy/dev/bootstrap.py"], ALL_PRESENT
         )
         self.assertEqual(
-            {k for k, v in deploy_scopes.items() if v}, {"deploy_scripts", "python"}
+            {k for k, v in deploy_scopes.items() if v}, {"deploy_scripts", "python_codeql"}
         )
 
         wf_scopes, _, _ = detect_changed_scopes.classify_paths(
@@ -244,25 +244,25 @@ class ClassifyPathsTest(unittest.TestCase):
         )
         self.assertEqual({k for k, v in wf_scopes.items() if v}, {"workflows", "actions"})
 
-    def test_python_and_go_scopes_classify_known_paths_only(self) -> None:
+    def test_python_codeql_and_terraform_scopes_classify_known_paths_only(self) -> None:
         python_sdk_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["python/unbak-sdk/src/unbak_sdk/client.py"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in python_sdk_scopes.items() if v}, {"python"})
+        self.assertEqual({k for k, v in python_sdk_scopes.items() if v}, {"python_codeql"})
 
         python_manifest_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["python/requirements-ci.txt"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in python_manifest_scopes.items() if v}, {"python"})
+        self.assertEqual({k for k, v in python_manifest_scopes.items() if v}, {"python_codeql"})
 
         known_py_cases = (
-            (".github/scripts/check_workflow_pins.py", {"workflows", "python"}),
-            ("deploy/helm/verify_render.py", {"helm", "python"}),
-            ("deploy/dev/stage_worker_secrets.py", {"deploy_scripts", "python"}),
-            ("docs/deck/build.py", {"docs", "python"}),
-            ("testdata/factory/generate.py", {"rust", "containers", "python"}),
+            (".github/scripts/check_workflow_pins.py", {"workflows", "python_codeql"}),
+            ("deploy/helm/verify_render.py", {"helm", "python_codeql"}),
+            ("deploy/dev/stage_worker_secrets.py", {"deploy_scripts", "python_codeql"}),
+            ("docs/deck/build.py", {"docs", "python_codeql"}),
+            ("testdata/factory/generate.py", {"rust", "containers", "python_codeql"}),
         )
         for path, expected in known_py_cases:
             with self.subTest(path=path):
@@ -270,17 +270,17 @@ class ClassifyPathsTest(unittest.TestCase):
                 self.assertFalse(is_fallback)
                 self.assertEqual({k for k, v in scopes.items() if v}, expected)
 
-        go_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+        tf_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["terraform-provider-unbak/internal/provider/provider.go"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in go_scopes.items() if v}, {"go"})
+        self.assertEqual({k for k, v in tf_scopes.items() if v}, {"terraform"})
 
-        go_mod_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
+        tf_mod_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["terraform-provider-unbak/go.mod"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in go_mod_scopes.items() if v}, {"go"})
+        self.assertEqual({k for k, v in tf_mod_scopes.items() if v}, {"terraform"})
 
     def test_shared_workflow_or_classifier_edits_fall_back_to_all_present(self) -> None:
         for trigger_path in (
@@ -349,28 +349,53 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual({k for k, v in result.scopes.items() if v}, {"docs"})
             self.assertEqual(result.fuzz_targets, [])
 
-    def test_detect_present_scopes_python_and_go_manifests(self) -> None:
+    def test_detect_present_scopes_python_codeql_and_terraform_manifests(self) -> None:
         for rel_dir in ("python", ".github/scripts", "deploy/dev"):
             with self.subTest(python_root=rel_dir):
                 with tempfile.TemporaryDirectory() as tmp:
                     root = Path(tmp)
                     (root / rel_dir).mkdir(parents=True)
                     present, _ = detect_changed_scopes.detect_present_scopes(root)
-                    self.assertTrue(present["python"])
-                    self.assertFalse(present["go"])
+                    self.assertTrue(present["python_codeql"])
+                    self.assertFalse(present["terraform"])
+
+        for rel_py in (
+            "docs/deck/build.py",
+            "testdata/factory/generate.py",
+            "deploy/helm/verify_render.py",
+        ):
+            with self.subTest(python_file=rel_py):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    target = root / rel_py
+                    target.parent.mkdir(parents=True)
+                    target.write_text("print('ok')\n", encoding="utf-8")
+                    present, _ = detect_changed_scopes.detect_present_scopes(root)
+                    self.assertTrue(present["python_codeql"])
+                    self.assertFalse(present["terraform"])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs").mkdir()
+            (root / "docs" / "ci.md").write_text("# CI\n", encoding="utf-8")
+            (root / "testdata").mkdir()
+            (root / "testdata" / "sample.bin").write_bytes(b"abc")
+            present_without_py, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertFalse(present_without_py["python_codeql"])
+            self.assertFalse(present_without_py["terraform"])
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             tf_dir = root / "terraform-provider-unbak"
             tf_dir.mkdir(parents=True)
             present_without_mod, _ = detect_changed_scopes.detect_present_scopes(root)
-            self.assertFalse(present_without_mod["go"])
-            self.assertFalse(present_without_mod["python"])
+            self.assertFalse(present_without_mod["terraform"])
+            self.assertFalse(present_without_mod["python_codeql"])
 
             (tf_dir / "go.mod").write_text("module example.com/tf\n\ngo 1.26.12\n", encoding="utf-8")
             present_with_mod, _ = detect_changed_scopes.detect_present_scopes(root)
-            self.assertTrue(present_with_mod["go"])
-            self.assertFalse(present_with_mod["python"])
+            self.assertTrue(present_with_mod["terraform"])
+            self.assertFalse(present_with_mod["python_codeql"])
 
     def test_pr_missing_base_or_head_sha_falls_back_to_all_present(self) -> None:
         for base_sha, head_sha in (("", "abc"), ("abc", ""), ("", "")):
@@ -492,8 +517,8 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(outputs["containers"], "false")
             self.assertEqual(outputs["docs"], "false")
             self.assertEqual(outputs["actions"], "false")
-            self.assertEqual(outputs["python"], "false")
-            self.assertEqual(outputs["go"], "false")
+            self.assertEqual(outputs["python_codeql"], "false")
+            self.assertEqual(outputs["terraform"], "false")
 
 
 class WorkflowWiringContractTest(unittest.TestCase):
@@ -557,10 +582,10 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "deploy-scripts": "needs.detect.outputs.deploy_scripts == 'true'",
             "containers": "needs.detect.outputs.containers == 'true'",
             "terraform-and-openapi": (
-                "needs.detect.outputs.rust == 'true' || needs.detect.outputs.go == 'true'"
+                "needs.detect.outputs.rust == 'true' || needs.detect.outputs.terraform == 'true'"
             ),
         }
-        self.assertEqual(detect["outputs"]["go"], "${{ steps.d.outputs.go }}")
+        self.assertEqual(detect["outputs"]["terraform"], "${{ steps.d.outputs.terraform }}")
         for job_id, expected_if in expected_gated.items():
             self.assertEqual(jobs[job_id]["needs"], "detect", msg=job_id)
             self.assertEqual(jobs[job_id]["if"], expected_if, msg=job_id)
@@ -587,8 +612,8 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect["outputs"]["rust"], "${{ steps.d.outputs.rust }}")
         self.assertEqual(detect["outputs"]["fuzz"], "${{ steps.d.outputs.fuzz }}")
         self.assertEqual(detect["outputs"]["ui"], "${{ steps.d.outputs.ui }}")
-        self.assertEqual(detect["outputs"]["python"], "${{ steps.d.outputs.python }}")
-        self.assertEqual(detect["outputs"]["go"], "${{ steps.d.outputs.go }}")
+        self.assertEqual(detect["outputs"]["python_codeql"], "${{ steps.d.outputs.python_codeql }}")
+        self.assertEqual(detect["outputs"]["terraform"], "${{ steps.d.outputs.terraform }}")
 
         self.assertEqual(jobs["actions"]["if"], "needs.detect.outputs.actions == 'true'")
         self.assertEqual(
@@ -599,7 +624,7 @@ class WorkflowWiringContractTest(unittest.TestCase):
 
         python_job = jobs["python"]
         self.assertEqual(python_job["needs"], "detect")
-        self.assertEqual(python_job["if"], "needs.detect.outputs.python == 'true'")
+        self.assertEqual(python_job["if"], "needs.detect.outputs.python_codeql == 'true'")
         self.assertEqual(python_job["timeout-minutes"], 20)
         self.assertEqual(
             python_job["permissions"],
@@ -617,7 +642,7 @@ class WorkflowWiringContractTest(unittest.TestCase):
 
         go_job = jobs["go"]
         self.assertEqual(go_job["needs"], "detect")
-        self.assertEqual(go_job["if"], "needs.detect.outputs.go == 'true'")
+        self.assertEqual(go_job["if"], "needs.detect.outputs.terraform == 'true'")
         self.assertEqual(go_job["timeout-minutes"], 20)
         self.assertEqual(
             go_job["permissions"],

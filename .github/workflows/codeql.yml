@@ -32,8 +32,8 @@ jobs:
       rust: ${{ steps.d.outputs.rust }}
       fuzz: ${{ steps.d.outputs.fuzz }}
       ui: ${{ steps.d.outputs.ui }}
-      python: ${{ steps.d.outputs.python }}
-      go: ${{ steps.d.outputs.go }}
+      python_codeql: ${{ steps.d.outputs.python_codeql }}
+      terraform: ${{ steps.d.outputs.terraform }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -112,7 +112,7 @@ jobs:
   python:
     name: Analyze Python
     needs: detect
-    if: needs.detect.outputs.python == 'true'
+    if: needs.detect.outputs.python_codeql == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -133,7 +133,7 @@ jobs:
   go:
     name: Analyze Go
     needs: detect
-    if: needs.detect.outputs.go == 'true'
+    if: needs.detect.outputs.terraform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

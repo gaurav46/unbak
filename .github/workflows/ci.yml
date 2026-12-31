@@ -37,9 +37,9 @@ jobs:
       workflows: ${{ steps.d.outputs.workflows }}
       compose: ${{ steps.d.outputs.compose }}
       deploy_scripts: ${{ steps.d.outputs.deploy_scripts }}
+      terraform: ${{ steps.d.outputs.terraform }}
       containers: ${{ steps.d.outputs.containers }}
       actions: ${{ steps.d.outputs.actions }}
-      go: ${{ steps.d.outputs.go }}
       runner: ${{ steps.runner.outputs.runner }}
       use_self_hosted: ${{ steps.runner.outputs.use_self_hosted }}
     steps:
@@ -594,7 +594,7 @@ jobs:
   terraform-and-openapi:
     name: OpenAPI contract · CLI & Terraform acceptance
     needs: detect
-    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.go == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.terraform == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:

@@ -42,10 +42,10 @@ SCOPE_NAMES: tuple[str, ...] = (
     "workflows",
     "compose",
     "deploy_scripts",
+    "terraform",
     "containers",
     "actions",
-    "python",
-    "go",
+    "python_codeql",
 )
 
 FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
@@ -185,17 +185,22 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
     has_workflows = (root / ".github" / "workflows").is_dir()
     has_compose = (root / "deploy" / "docker-compose.yml").is_file()
     has_deploy_scripts = (root / "deploy" / "dev").is_dir()
+    has_terraform = (root / "terraform-provider-unbak" / "go.mod").is_file()
     has_containers = has_rust and (root / "Dockerfile").is_file()
     has_actions = (
         (root / ".github" / "workflows").is_dir()
         or (root / ".github" / "actions").is_dir()
     )
-    has_python = (
+    has_python_codeql = (
         (root / "python").is_dir()
         or (root / ".github" / "scripts").is_dir()
         or (root / "deploy" / "dev").is_dir()
+        or any(
+            (root / known_root).is_dir()
+            and any(p.is_file() for p in (root / known_root).rglob("*.py"))
+            for known_root in _PYTHON_KNOWN_ROOTS
+        )
     )
-    has_go = (root / "terraform-provider-unbak" / "go.mod").is_file()
 
     present = {
         "rust": has_rust,
@@ -206,10 +211,10 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
         "workflows": has_workflows,
         "compose": has_compose,
         "deploy_scripts": has_deploy_scripts,
+        "terraform": has_terraform,
         "containers": has_containers,
         "actions": has_actions,
-        "python": has_python,
-        "go": has_go,
+        "python_codeql": has_python_codeql,
     }
     return present, fuzz_targets
 
@@ -300,16 +305,16 @@ def classify_paths(
             matched["actions"] = True
             path_matched = True
 
-        # Python boundary (SDK/orchestrators and .py files under known roots)
+        # CodeQL Python boundary (SDK/orchestrators and .py files under known roots)
         if path.startswith("python/") or (
             path.endswith(".py") and path.startswith(_PYTHON_KNOWN_ROOTS)
         ):
-            matched["python"] = True
+            matched["python_codeql"] = True
             path_matched = True
 
-        # Go / Terraform provider boundary
+        # Terraform provider / Go boundary
         if path.startswith("terraform-provider-unbak/"):
-            matched["go"] = True
+            matched["terraform"] = True
             path_matched = True
 
         if not path_matched:
