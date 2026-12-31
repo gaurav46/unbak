@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -46,6 +47,7 @@ import {
   pickPriorityDiscoveredJsonPath,
   type PolicyColumnContext,
 } from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { patchLeafSubRule } from './CompositeSubRuleControls';
 import { ActionButton, FormField, OutlinedButton, Select, Switch, TextInput } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
@@ -382,6 +384,7 @@ export function JsonDocumentViewModal({
   const treeTabPanelId = useId();
   const treeNodeIdPrefix = useId();
   const searchInputId = useId();
+  const inspectorHeadingId = useId();
   const transformSelectId = useId();
   const manualPathInputId = useId();
   const blockedWarningId = useId();
@@ -390,6 +393,9 @@ export function JsonDocumentViewModal({
   const cancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const keepEditingBtnRef = useRef<HTMLButtonElement | null>(null);
   const discardConfirmReturnFocusRef = useRef<HTMLElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const manualPathButtonRef = useRef<HTMLButtonElement | null>(null);
+  const transformSelectRef = useRef<HTMLSelectElement | null>(null);
   const searchAnnounceTimerRef = useRef<number | null>(null);
   const latestMatchingLeafCountRef = useRef<number>(0);
 
@@ -850,8 +856,24 @@ export function JsonDocumentViewModal({
     );
   };
 
+  const focusSearchFallback = useCallback(() => {
+    const searchInput = searchInputRef.current;
+    if (!searchInput || !searchInput.isConnected || searchInput.disabled) return false;
+    searchInput.focus();
+    return document.activeElement === searchInput;
+  }, []);
+
+  const armRemoveRuleFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(editable && inspectedRule),
+    returnFocusRef: inspectedNode ? transformSelectRef : manualPathButtonRef,
+    fallbackRef: inspectedNode ? manualPathButtonRef : searchInputRef,
+    onFallbackFocus: focusSearchFallback,
+    fallbackToMainContent: false,
+  });
+
   const handleRemoveInspectedRule = () => {
     if (!editable || inspectedRuleIndex < 0) return;
+    armRemoveRuleFocusRestore();
     setDraftRules((prev) => prev.filter((_, idx) => idx !== inspectedRuleIndex));
     if (selectedManualRuleIndex !== null) {
       setSelectedManualRuleIndex(null);
@@ -1248,6 +1270,7 @@ export function JsonDocumentViewModal({
                 aria-hidden="true"
               />
               <TextInput
+                ref={searchInputRef}
                 id={searchInputId}
                 type="text"
                 value={searchQuery}
@@ -1308,6 +1331,7 @@ export function JsonDocumentViewModal({
 
               {editable && (
                 <OutlinedButton
+                  ref={manualPathButtonRef}
                   type="button"
                   size="sm"
                   data-testid="doc-view-add-manual-rule"
@@ -1399,7 +1423,7 @@ export function JsonDocumentViewModal({
                   className="m-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700"
                 >
                   <div className="flex items-start gap-2">
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                     <div className="space-y-1">
                       <p className="font-semibold text-slate-900">
                         No discovered JSON schema available
@@ -1475,14 +1499,18 @@ export function JsonDocumentViewModal({
         </div>
 
         {/* 2. Middle Pane: Field Inspector */}
-        <div
+        <ScrollableRegion
+          axis="y"
+          ariaLabelledBy={inspectorHeadingId}
           data-testid="doc-view-inspector"
-          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 lg:overflow-y-auto ${
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 ${
             livePreview ? 'lg:w-[28%]' : 'lg:w-[46%]'
           }`}
         >
           <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
-            <h3 className="text-sm font-semibold text-slate-950">Field Inspector</h3>
+            <h3 id={inspectorHeadingId} className="text-sm font-semibold text-slate-950">
+              Field Inspector
+            </h3>
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               Rule config
             </span>
@@ -1615,6 +1643,7 @@ export function JsonDocumentViewModal({
                   Leaf transform
                 </label>
                 <Select
+                  ref={transformSelectRef}
                   id={transformSelectId}
                   data-testid="inspector-transform-select"
                   disabled={!editable || (inspectedRule === null && isAtMaxPathRules)}
@@ -1763,7 +1792,7 @@ export function JsonDocumentViewModal({
               masking rule.
             </p>
           )}
-        </div>
+        </ScrollableRegion>
 
         {/* 3. Right Pane: Live Masked Preview (Side-by-Side Original vs Transformed) */}
         {livePreview && (
@@ -1804,7 +1833,11 @@ export function JsonDocumentViewModal({
             </div>
 
             {previewResult ? (
-              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 lg:overflow-y-auto">
+              <ScrollableRegion
+                axis="y"
+                ariaLabel="Live masked preview"
+                className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200"
+              >
                 {/* Original masked sample */}
                 <div className="flex min-h-0 flex-col p-3.5">
                   <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1835,7 +1868,7 @@ export function JsonDocumentViewModal({
                     </pre>
                   </ScrollableRegion>
                 </div>
-              </div>
+              </ScrollableRegion>
             ) : (
               <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-slate-500">
                 No masked JSON sample rows are available for this column yet. Run snapshot discovery
