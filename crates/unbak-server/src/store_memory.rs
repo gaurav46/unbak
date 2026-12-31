@@ -8069,6 +8069,43 @@ impl StoreInner {
         Ok((sink, pv))
     }
 
+    fn resolve_pipeline_destination_targets(
+        &self,
+        sink_kind: DestinationSinkKind,
+        default_namespace: &str,
+        pipeline: &Pipeline,
+    ) -> BTreeSet<(String, String)> {
+        let Some(pv) = self
+            .policy_versions
+            .get(&(pipeline.policy_id, pipeline.policy_version))
+        else {
+            return BTreeSet::new();
+        };
+        let naming = DestinationNamingConfig {
+            namespace_mode: pipeline.destination_namespace_mode,
+            namespace_format: pipeline.destination_namespace_format.clone(),
+            table_prefix: pipeline.destination_table_prefix.clone(),
+        };
+        let mut targets = BTreeSet::new();
+        for table in &pv.definition.tables {
+            let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+            if let Ok(resolved) =
+                resolve_destination_target(&source, Some(&naming), default_namespace, sink_kind)
+            {
+                targets.insert((resolved.namespace, resolved.table));
+            }
+        }
+        targets
+    }
+
+    /// Rejects a candidate pipeline write if any resolved `(namespace, table)` collides with a
+    /// sibling pipeline targeting the same sink.
+    ///
+    /// Comparisons use exact case-sensitive `(namespace, table)` equality, matching Linux
+    /// ClickHouse identifier semantics. Case-insensitive Iceberg catalogs (such as AWS Glue or
+    /// Hive Metastore) are intentionally not case-folded here because other Iceberg catalogs
+    /// (e.g. REST/Nessie) and ClickHouse are case-sensitive; normalizing casing would require
+    /// explicit per-catalog case-sensitivity configuration on the sink.
     fn check_sink_destination_target_collisions(
         &self,
         sink: &SinkRecord,
@@ -8090,37 +8127,64 @@ impl StoreInner {
         siblings.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
 
         for sibling in siblings {
-            let Some(sibling_pv) = self
-                .policy_versions
-                .get(&(sibling.policy_id, sibling.policy_version))
-            else {
-                continue;
-            };
-            let sibling_naming = DestinationNamingConfig {
-                namespace_mode: sibling.destination_namespace_mode,
-                namespace_format: sibling.destination_namespace_format.clone(),
-                table_prefix: sibling.destination_table_prefix.clone(),
-            };
-            let mut overlapping = BTreeSet::new();
-            for table in &sibling_pv.definition.tables {
-                let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
-                if let Ok(resolved) = resolve_destination_target(
-                    &source,
-                    Some(&sibling_naming),
-                    default_namespace,
-                    sink_kind,
-                ) && candidate_targets
-                    .contains(&(resolved.namespace.clone(), resolved.table.clone()))
-                {
-                    overlapping.insert(format!("{}.{}", resolved.namespace, resolved.table));
-                }
-            }
+            let sibling_targets =
+                self.resolve_pipeline_destination_targets(sink_kind, default_namespace, sibling);
+            let overlapping: BTreeSet<String> = sibling_targets
+                .into_iter()
+                .filter(|target| candidate_targets.contains(target))
+                .map(|(namespace, table)| format!("{namespace}.{table}"))
+                .collect();
             if !overlapping.is_empty() {
                 let overlapping_list = overlapping.into_iter().collect::<Vec<_>>().join(", ");
                 return Err(ServerError::Conflict(format!(
                     "destination target collision on sink `{}` with pipeline `{}` ({}): {}",
                     sink.id, sibling.name, sibling.id, overlapping_list,
                 )));
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Re-validates destination target uniqueness across all pipelines attached to `sink` when a
+    /// sink update changes its default database/namespace or connector `kind`.
+    fn check_all_sink_destination_target_collisions(&self, sink: &SinkRecord) -> Result<()> {
+        let mut pipelines: Vec<&Pipeline> = self
+            .pipelines
+            .values()
+            .filter(|p| p.sink_id == sink.id)
+            .collect();
+        if pipelines.len() < 2 {
+            return Ok(());
+        }
+        pipelines.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+        let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+        let default_namespace = sink_default_namespace(sink);
+        let mut claimed: HashMap<(String, String), usize> = HashMap::new();
+
+        for (idx, pipeline) in pipelines.iter().enumerate() {
+            let targets =
+                self.resolve_pipeline_destination_targets(sink_kind, default_namespace, pipeline);
+            let mut overlaps_by_owner: BTreeMap<usize, BTreeSet<String>> = BTreeMap::new();
+            for target in &targets {
+                if let Some(&owner_idx) = claimed.get(target) {
+                    overlaps_by_owner
+                        .entry(owner_idx)
+                        .or_default()
+                        .insert(format!("{}.{}", target.0, target.1));
+                }
+            }
+            if let Some((owner_idx, overlapping)) = overlaps_by_owner.into_iter().next() {
+                let owner = pipelines[owner_idx];
+                let overlapping_list = overlapping.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(ServerError::Conflict(format!(
+                    "sink update would cause destination target collision on sink `{}` between pipeline `{}` ({}) and pipeline `{}` ({}): {}",
+                    sink.id, owner.name, owner.id, pipeline.name, pipeline.id, overlapping_list,
+                )));
+            }
+            for target in targets {
+                claimed.insert(target, idx);
             }
         }
 
@@ -20546,6 +20610,12 @@ impl MetadataStore for InMemoryStore {
                 created_at: existing.created_at,
                 is_sample: existing.is_sample,
             };
+            if sink_default_namespace(&updated) != sink_default_namespace(&existing)
+                || DestinationSinkKind::from_kind_str(&updated.kind)
+                    != DestinationSinkKind::from_kind_str(&existing.kind)
+            {
+                guard.check_all_sink_destination_target_collisions(&updated)?;
+            }
             guard.sinks.insert(sink_id, updated.clone());
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -85021,6 +85091,243 @@ mod tests {
         assert_eq!(separate_sink.sink_id, sink_b.id);
         assert_ne!(sink_a.id, sink_b.id);
         assert_ne!(pol_a.id, pol_b.id);
+    }
+
+    async fn mk_approved_single_table_policy(
+        store: &InMemoryStore,
+        steward: &AuthUser,
+        approver: &AuthUser,
+        conn_id: Uuid,
+        sink_id: Uuid,
+        name: &str,
+        schema: &str,
+    ) -> Policy {
+        let pol = store
+            .create_policy(
+                steward,
+                CreatePolicyRequest {
+                    name: name.to_owned(),
+                    description: "update_sink uniqueness test policy".to_owned(),
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    connection_id: conn_id,
+                    sink_id,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let v1 = store
+            .create_policy_version(
+                steward,
+                pol.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[(schema, "orders")]),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(steward, pol.id, v1.version)
+            .await
+            .expect("submit policy");
+        store
+            .approve_policy_version(
+                approver,
+                pol.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy");
+        pol
+    }
+
+    #[tokio::test]
+    async fn update_sink_revalidates_destination_target_uniqueness_on_namespace_and_kind_change() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "sink-uniq-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "sink-uniq-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "sink-uniq-approver", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "sink-uniq-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sink-uniq-ch".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let pol_sales = mk_approved_single_table_policy(
+            &store,
+            &steward,
+            &approver,
+            conn.id,
+            sink.id,
+            "sink-uniq-sales-pol",
+            "sales",
+        )
+        .await;
+        let pol_billing = mk_approved_single_table_policy(
+            &store,
+            &steward,
+            &approver,
+            conn.id,
+            sink.id,
+            "sink-uniq-billing-pol",
+            "billing",
+        )
+        .await;
+
+        // Under ClickHouse + default database `analytics`:
+        // - pipe_sales (DestinationDefined) -> analytics.sales_orders
+        // - pipe_billing (DestinationDefined) -> analytics.billing_orders
+        let pipe_sales = store
+            .create_pipeline(
+                &op,
+                mk_uniq_create_req("sink-uniq-a-sales", conn.id, sink.id, pol_sales.id, None),
+            )
+            .await
+            .expect("create sales pipeline");
+        let pipe_billing = store
+            .create_pipeline(
+                &op,
+                mk_uniq_create_req(
+                    "sink-uniq-b-billing",
+                    conn.id,
+                    sink.id,
+                    pol_billing.id,
+                    None,
+                ),
+            )
+            .await
+            .expect("create billing pipeline");
+
+        // 1. Changing sink kind from ClickHouse to Iceberg drops ClickHouse's `{schema}_{table}`
+        //    disambiguation in DestinationDefined mode, causing both pipelines to resolve to
+        //    `analytics.orders` — must be rejected with 409 Conflict.
+        let kind_err = store
+            .update_sink(
+                &op,
+                sink.id,
+                UpdateSinkRequest {
+                    kind: Some("iceberg".to_owned()),
+                    object_store_url: Some(Some("s3://bucket/warehouse".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("kind change causing collision must fail");
+        match kind_err {
+            ServerError::Conflict(msg) => {
+                assert!(msg.contains(&sink.id.to_string()), "msg: {msg}");
+                assert!(msg.contains(&pipe_sales.name), "msg: {msg}");
+                assert!(msg.contains(&pipe_billing.name), "msg: {msg}");
+                assert!(msg.contains("analytics.orders"), "msg: {msg}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // 2. Add two pipelines on `reporting.orders` (one SourceDefined -> `reporting.orders`,
+        //    one DestinationDefined -> `analytics.reporting_orders`), then change sink default
+        //    database to `reporting` so both resolve to `reporting.orders` -> 409 Conflict.
+        let pol_reporting = mk_approved_single_table_policy(
+            &store,
+            &steward,
+            &approver,
+            conn.id,
+            sink.id,
+            "sink-uniq-reporting-pol",
+            "reporting",
+        )
+        .await;
+        let mut req_source_defined = mk_uniq_create_req(
+            "sink-uniq-c-source-defined",
+            conn.id,
+            sink.id,
+            pol_reporting.id,
+            None,
+        );
+        req_source_defined.destination_namespace_mode =
+            Some(DestinationNamespaceMode::SourceDefined);
+        let pipe_source_defined = store
+            .create_pipeline(&op, req_source_defined)
+            .await
+            .expect("create source-defined pipeline");
+
+        let mut req_dest_defined = mk_uniq_create_req(
+            "sink-uniq-d-dest-defined",
+            conn.id,
+            sink.id,
+            pol_reporting.id,
+            None,
+        );
+        req_dest_defined.destination_namespace_mode =
+            Some(DestinationNamespaceMode::DestinationDefined);
+        let pipe_dest_defined = store
+            .create_pipeline(&op, req_dest_defined)
+            .await
+            .expect("create dest-defined pipeline");
+
+        let ns_err = store
+            .update_sink(
+                &op,
+                sink.id,
+                UpdateSinkRequest {
+                    config: Some(json!({"database": "reporting"})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("default database change causing collision must fail");
+        match ns_err {
+            ServerError::Conflict(msg) => {
+                assert!(msg.contains(&sink.id.to_string()), "msg: {msg}");
+                assert!(msg.contains(&pipe_source_defined.name), "msg: {msg}");
+                assert!(msg.contains(&pipe_dest_defined.name), "msg: {msg}");
+                assert!(msg.contains("reporting.orders"), "msg: {msg}");
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // 3. Changing default database to a non-colliding value (`warehouse`) succeeds.
+        let updated = store
+            .update_sink(
+                &op,
+                sink.id,
+                UpdateSinkRequest {
+                    config: Some(json!({"database": "warehouse"})),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("non-colliding default database change succeeds");
+        assert_eq!(updated.config["database"], json!("warehouse"));
     }
 }
 

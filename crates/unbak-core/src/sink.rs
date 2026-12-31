@@ -518,6 +518,13 @@ pub fn validate_destination_naming_config(config: &DestinationNamingConfig) -> R
 /// Both resolved identifiers are strictly validated against [`validate_ident`] and
 /// [`MAX_IDENT_LEN`].
 ///
+/// Resolved identifiers preserve their original casing without case folding, matching Linux
+/// ClickHouse's case-sensitive identifier semantics. Iceberg catalogs backed by case-insensitive
+/// metastores (such as AWS Glue or Hive Metastore) may treat differently cased identifiers as the
+/// same table, whereas case-sensitive REST/Nessie catalogs distinguish them; target-uniqueness
+/// checks compare resolved `(namespace, table)` pairs case-sensitively unless per-catalog
+/// case-sensitivity configuration is introduced.
+///
 /// # Errors
 /// Returns [`Error::InvalidInput`] if the naming config, default namespace, source table, or
 /// resolved identifiers fail validation.
