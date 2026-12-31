@@ -7521,6 +7521,12 @@ fn validate_composite_leaf_rule(
             )));
         }
     }
+    if action_requires_key_name(action) && key_name.is_none_or(|key| key.trim().is_empty()) {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} action `{}` requires a non-empty `key_name`",
+            action.as_str()
+        )));
+    }
 
     if environment == Some(PolicyEnvironment::LowerEnv)
         && let Some(label) = effective_label
@@ -10415,7 +10421,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, `character_substitution`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `integer_key`, `fake`, `date_shift`, `character_substitution`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -10885,6 +10891,12 @@ pub fn validate_custom_transform_preset(
                 "transform preset `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
             )));
         }
+    }
+    if action_requires_key_name(action) && key_name.is_none_or(|key| key.trim().is_empty()) {
+        return Err(ServerError::Validation(format!(
+            "transform preset action `{}` requires a non-empty `key_name`",
+            action.as_str()
+        )));
     }
     if let Some(params) = transform_params {
         if transform_params_has_consistent_with(params) {
@@ -16188,5 +16200,64 @@ mod tests {
                 "unexpected row override error: {err}"
             );
         }
+    }
+
+    #[test]
+    fn action_requires_key_name_enforced_in_presets_and_composite_leaves() {
+        for action in [
+            ColumnAction::CharacterSubstitution,
+            ColumnAction::IntegerKey,
+        ] {
+            for blank_key in [None, Some(""), Some("   ")] {
+                let err = validate_custom_transform_preset(
+                    "My Key Preset",
+                    "test preset",
+                    action,
+                    blank_key,
+                    None,
+                )
+                .expect_err("transform preset with blank key_name must be rejected");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "transform preset action `{}` requires a non-empty `key_name`",
+                        action.as_str()
+                    )),
+                    "unexpected preset error: {err}"
+                );
+            }
+        }
+
+        for kind in ["path_rules", "regex_rules", "csv_index", "csv_default"] {
+            for blank_key in [None, Some("   ".to_owned())] {
+                let (outer, params, expected_sub_desc) = build_composite_leaf_case(
+                    kind,
+                    ColumnAction::CharacterSubstitution,
+                    blank_key,
+                    None,
+                );
+                let err = validate_transform_params(
+                    outer,
+                    &params,
+                    Some(PolicyEnvironment::ProdAnalytics),
+                    None,
+                    "column `dbo.items.payload`",
+                )
+                .expect_err("composite leaf character_substitution with blank key must fail");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(expected_sub_desc)
+                        && msg.contains(
+                            "action `character_substitution` requires a non-empty `key_name`"
+                        ),
+                    "kind={kind} unexpected composite leaf error: {msg}"
+                );
+            }
+        }
+
+        let unsupported = unsupported_key_name_error("transform preset", ColumnAction::Redact);
+        assert!(
+            unsupported.to_string().contains("`integer_key`"),
+            "KEY_NAME_SUPPORTED_ACTIONS_DESC should mention integer_key: {unsupported}"
+        );
     }
 }

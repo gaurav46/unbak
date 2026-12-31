@@ -178,7 +178,9 @@ export function computePolicyColumnRowHeight(
   } else if (hasLowerEnvGuardrail) {
     base = isForbidden ? Math.max(base, 84) : Math.max(base, 68);
   }
-  return hasOutputNameConflict ? Math.max(base, 88) : base;
+  const hasMissingRequiredKey =
+    fkStatus !== 'inherited' && actionRequiresKeyName(col.action) && !col.key_name?.trim();
+  return hasOutputNameConflict || hasMissingRequiredKey ? Math.max(base, 88) : base;
 }
 
 export function defaultColumnAction(
@@ -1939,74 +1941,95 @@ export function PolicyColumnGrid({
                           (() => {
                             const keyRequired = actionRequiresKeyName(col.action);
                             const missingRequiredKey = keyRequired && !col.key_name?.trim();
-                            return !keyNameColumn.canReadKeys ||
-                              (!keysLoading && Boolean(keysError)) ? (
-                              <TextInput
-                                aria-label={`Key name for ${ariaLabelName}`}
-                                disabled={!rowEditable}
-                                required={keyRequired}
-                                aria-required={keyRequired || undefined}
-                                invalid={missingRequiredKey}
-                                aria-describedby={rowControlDisabledReasonId}
-                                value={col.key_name ?? ''}
-                                onChange={(e) =>
-                                  onPatchColumn(tKey, name, {
-                                    key_name: e.target.value || null,
-                                  })
-                                }
-                                placeholder={keyRequired ? 'Key required' : 'patient-token-key'}
-                                className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                              />
-                            ) : keysLoading ? (
-                              <Select
-                                aria-label={`Key name for ${ariaLabelName}`}
-                                disabled
-                                required={keyRequired}
-                                aria-required={keyRequired || undefined}
-                                aria-describedby={rowControlDisabledReasonId}
-                                value={col.key_name ?? ''}
-                                onChange={() => {}}
-                                className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                              >
-                                {col.key_name ? (
-                                  <option value={col.key_name}>{col.key_name}</option>
-                                ) : (
-                                  <option value="">Loading keys…</option>
-                                )}
-                              </Select>
-                            ) : (
-                              <Select
-                                aria-label={`Key name for ${ariaLabelName}`}
-                                disabled={!rowEditable}
-                                required={keyRequired}
-                                aria-required={keyRequired || undefined}
-                                invalid={missingRequiredKey}
-                                aria-describedby={rowControlDisabledReasonId}
-                                value={col.key_name ?? ''}
-                                onChange={(e) =>
-                                  onPatchColumn(tKey, name, {
-                                    key_name: e.target.value || null,
-                                  })
-                                }
-                                className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
-                              >
-                                <option value="">
-                                  {keyRequired ? 'Select key (required)…' : 'Select key…'}
-                                </option>
-                                {col.key_name &&
-                                  !keyNameColumn.tokenizationKeys.some(
-                                    (k) => k.name === col.key_name,
-                                  ) && (
-                                    <option value={col.key_name}>
-                                      {col.key_name} (unregistered)
-                                    </option>
+                            const missingRequiredKeyError = missingRequiredKey
+                              ? col.key_name && col.key_name.length > 0
+                                ? 'Key name cannot be whitespace-only.'
+                                : 'Key name is required.'
+                              : null;
+                            const keyErrorId = missingRequiredKey
+                              ? `${rowReasonBaseId}-key-err`
+                              : undefined;
+                            const keyDescribedBy =
+                              [rowControlDisabledReasonId, keyErrorId].filter(Boolean).join(' ') ||
+                              undefined;
+                            const keyControl =
+                              !keyNameColumn.canReadKeys || (!keysLoading && Boolean(keysError)) ? (
+                                <TextInput
+                                  aria-label={`Key name for ${ariaLabelName}`}
+                                  disabled={!rowEditable}
+                                  required={keyRequired}
+                                  aria-required={keyRequired || undefined}
+                                  invalid={missingRequiredKey}
+                                  aria-describedby={keyDescribedBy}
+                                  value={col.key_name ?? ''}
+                                  onChange={(e) =>
+                                    onPatchColumn(tKey, name, {
+                                      key_name: e.target.value || null,
+                                    })
+                                  }
+                                  placeholder={keyRequired ? 'Key required' : 'patient-token-key'}
+                                  className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                                />
+                              ) : keysLoading ? (
+                                <Select
+                                  aria-label={`Key name for ${ariaLabelName}`}
+                                  disabled
+                                  required={keyRequired}
+                                  aria-required={keyRequired || undefined}
+                                  aria-describedby={keyDescribedBy}
+                                  value={col.key_name ?? ''}
+                                  onChange={() => {}}
+                                  className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                                >
+                                  {col.key_name ? (
+                                    <option value={col.key_name}>{col.key_name}</option>
+                                  ) : (
+                                    <option value="">Loading keys…</option>
                                   )}
-                                {keyNameColumn.tokenizationKeys.map((k) => (
-                                  <option key={k.id} value={k.name}>
-                                    {k.name} (v{k.version})
+                                </Select>
+                              ) : (
+                                <Select
+                                  aria-label={`Key name for ${ariaLabelName}`}
+                                  disabled={!rowEditable}
+                                  required={keyRequired}
+                                  aria-required={keyRequired || undefined}
+                                  invalid={missingRequiredKey}
+                                  aria-describedby={keyDescribedBy}
+                                  value={col.key_name ?? ''}
+                                  onChange={(e) =>
+                                    onPatchColumn(tKey, name, {
+                                      key_name: e.target.value || null,
+                                    })
+                                  }
+                                  className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
+                                >
+                                  <option value="">
+                                    {keyRequired ? 'Select key (required)…' : 'Select key…'}
                                   </option>
-                                ))}
-                              </Select>
+                                  {col.key_name &&
+                                    !keyNameColumn.tokenizationKeys.some(
+                                      (k) => k.name === col.key_name,
+                                    ) && (
+                                      <option value={col.key_name}>
+                                        {col.key_name} (unregistered)
+                                      </option>
+                                    )}
+                                  {keyNameColumn.tokenizationKeys.map((k) => (
+                                    <option key={k.id} value={k.name}>
+                                      {k.name} (v{k.version})
+                                    </option>
+                                  ))}
+                                </Select>
+                              );
+                            return (
+                              <div className="min-w-0">
+                                {keyControl}
+                                {missingRequiredKeyError && (
+                                  <FieldError id={keyErrorId} live="polite" compact>
+                                    {missingRequiredKeyError}
+                                  </FieldError>
+                                )}
+                              </div>
                             );
                           })()
                         ) : (

@@ -69,6 +69,7 @@ import {
   signAuditEntryHash,
 } from '../lib/pqcMock';
 import {
+  actionRequiresKeyName,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
@@ -2715,6 +2716,9 @@ export function validatePolicyDefinition(
           return `lower-env policy forbids \`${col.action}\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
+      if (actionRequiresKeyName(col.action) && !col.key_name?.trim()) {
+        return `column \`${key}.${col.column}\` action \`${col.action}\` requires a non-empty \`key_name\``;
+      }
       const paramProblem = validateTransformParams(
         col.action,
         environment,
@@ -2759,6 +2763,9 @@ export function validatePolicyDefinition(
           isLowerEnvActionForbiddenWithParams(environment, label, ov.action, ov.transform_params)
         ) {
           return `lower-env row rule forbids \`${ov.action}\` override on ${label} column \`${key}.${colName}\``;
+        }
+        if (actionRequiresKeyName(ov.action) && !ov.key_name?.trim()) {
+          return `row rule override on \`${key}.${colName}\` action \`${ov.action}\` requires a non-empty \`key_name\``;
         }
         const ovParamProblem = validateTransformParams(
           ov.action,

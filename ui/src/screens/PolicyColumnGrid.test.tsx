@@ -2192,4 +2192,83 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     await user.click(readOnlyBtn);
     expect(onConfigureColumn).not.toHaveBeenCalled();
   });
+
+  it('shows inline error text linked via aria-describedby for blank and whitespace-only required key_name', () => {
+    const rows: PolicyColumnGridRow[] = [
+      {
+        rowKey: 'dbo.Patients.mrn',
+        tableKey: 'dbo.Patients',
+        name: 'mrn',
+        ariaLabelName: 'mrn',
+        catalogLabel: 'phi.direct',
+        rule: {
+          column: 'mrn',
+          action: 'character_substitution',
+          classification: 'phi.direct',
+          key_name: '   ',
+        },
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+      },
+      {
+        rowKey: 'dbo.Patients.account_id',
+        tableKey: 'dbo.Patients',
+        name: 'account_id',
+        ariaLabelName: 'account_id',
+        catalogLabel: 'public',
+        rule: {
+          column: 'account_id',
+          action: 'integer_key',
+          classification: 'public',
+          key_name: null,
+        },
+        tableIncluded: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+      },
+    ];
+
+    render(
+      <div>
+        <h2 id="req-key-err-heading">Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="req-key-err-grid"
+          scrollContainerAriaLabel="Required key error columns"
+          scrollContainerClassName="h-[360px]"
+          tableAriaLabelledBy="req-key-err-heading"
+          rowCount={rows.length}
+          estimateRowHeight={56}
+          initialRect={{ width: 1200, height: 360 }}
+          getRow={(index) => rows[index]}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable={true}
+          environment="prod-analytics"
+          canPreview={false}
+          presetsById={new Map()}
+          keyNameColumn={{
+            canReadKeys: false,
+            tokenizationKeys: [],
+          }}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+        />
+      </div>,
+    );
+
+    const mrnKeyInput = screen.getByLabelText('Key name for mrn');
+    expect(mrnKeyInput).toHaveAttribute('aria-invalid', 'true');
+    expect(mrnKeyInput).toHaveAccessibleDescription('Key name cannot be whitespace-only.');
+    expect(screen.getByText('Key name cannot be whitespace-only.')).toBeInTheDocument();
+
+    const accountKeyInput = screen.getByLabelText('Key name for account_id');
+    expect(accountKeyInput).toHaveAttribute('aria-invalid', 'true');
+    expect(accountKeyInput).toHaveAccessibleDescription('Key name is required.');
+    expect(screen.getByText('Key name is required.')).toBeInTheDocument();
+  });
 });

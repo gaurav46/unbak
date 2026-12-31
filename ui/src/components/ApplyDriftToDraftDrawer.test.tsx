@@ -1250,4 +1250,84 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       ]),
     );
   });
+
+  it('offers integer_key for native SQL integer type_hint aliases such as bigint', async () => {
+    const user = userEvent.setup();
+    const bigintChange = makeChange(
+      'ch-encounter-id',
+      'patients',
+      'encounter_id',
+      'column_added',
+      'bigint',
+    );
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json<PreviewSchemaChangesForDraftResponse>({
+          policy_id: PROD_POLICY.id,
+          policy_name: PROD_POLICY.name,
+          environment: 'prod-analytics',
+          base_version: 2,
+          rows: [
+            {
+              schema_change_id: bigintChange.id,
+              schema_name: 'public',
+              table_name: 'patients',
+              column_name: 'encounter_id',
+              type_hint: 'bigint',
+              change_kind: 'column_added',
+              classification: 'public',
+              default_action: 'keep',
+              forbidden_actions: [],
+              existing_rule: null,
+              editable: true,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody));
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({
+      changes: [bigintChange],
+      policies: [PROD_POLICY],
+      defaultPolicyId: PROD_POLICY.id,
+      onStaged,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const row = await within(dialog).findByTestId('apply-drift-row-encounter_id');
+    const select = within(row).getByRole<HTMLSelectElement>('combobox', {
+      name: /default transform for public\.patients\.encounter_id/i,
+    });
+
+    const options = Array.from(select.options).map((o) => o.value);
+    expect(options).toContain('integer_key');
+
+    await user.selectOptions(select, 'integer_key');
+    const keyInput = within(row).getByTestId('apply-drift-key-input-encounter_id');
+    await user.type(keyInput, 'encounter-int-key');
+
+    const stageBtn = within(dialog).getByRole('button', { name: /stage draft v3/i });
+    await user.click(stageBtn);
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody!.column_overrides).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'encounter_id',
+          action: 'integer_key',
+          key_name: 'encounter-int-key',
+        }),
+      ]),
+    );
+  });
 });

@@ -73,6 +73,35 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'keep',
 ];
 
+const NATIVE_SQL_INTEGER_TYPE_ALIASES: ReadonlyMap<string, string> = new Map([
+  ['tinyint', 'UInt8'],
+  ['smallint', 'Int16'],
+  ['int2', 'Int16'],
+  ['smallserial', 'Int16'],
+  ['int', 'Int32'],
+  ['integer', 'Int32'],
+  ['int4', 'Int32'],
+  ['mediumint', 'Int32'],
+  ['serial', 'Int32'],
+  ['serial4', 'Int32'],
+  ['bigint', 'Int64'],
+  ['int8', 'Int64'],
+  ['bigserial', 'Int64'],
+  ['serial8', 'Int64'],
+]);
+
+function normalizeDriftIntegerTypeHint(typeHint: string | null | undefined): string | null {
+  if (!typeHint) return null;
+  const trimmed = typeHint.trim().toLowerCase();
+  if (!trimmed) return null;
+  const baseToken = trimmed.replace(/\([^)]*\)/g, '').split(/\s+/)[0] ?? '';
+  if (!baseToken) return null;
+  if (trimmed.includes('unsigned') && baseToken !== 'tinyint') {
+    return typeHint;
+  }
+  return NATIVE_SQL_INTEGER_TYPE_ALIASES.get(baseToken) ?? typeHint;
+}
+
 function isSensitiveLabel(label: ClassificationLabel | null): boolean {
   return label !== null && label !== 'public';
 }
@@ -220,7 +249,8 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
     ? `${row.schema_name}.${row.table_name}.${row.column_name}`
     : `${row.schema_name}.${row.table_name}`;
   const labelText = isAddition ? 'Default transform' : 'Transform action';
-  const supportsIntegerKey = getIntegerKeyNativeRange(row.type_hint) !== null;
+  const supportsIntegerKey =
+    getIntegerKeyNativeRange(normalizeDriftIntegerTypeHint(row.type_hint)) !== null;
   const availableActions = supportsIntegerKey
     ? DRIFT_TRANSFORM_ACTIONS
     : DRIFT_TRANSFORM_ACTIONS.filter((action) => action !== 'integer_key');
