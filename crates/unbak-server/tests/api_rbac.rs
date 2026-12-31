@@ -1325,7 +1325,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "bad-hex-ct",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "not-hex!"
         })),
@@ -1340,7 +1340,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "bad-hex-dek",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "deadbeef",
             "wrapped_dek_hex": "zz"
@@ -1356,7 +1356,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "valid-hex-key",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "deadbeef",
             "wrapped_dek_hex": "cafebabe"
@@ -5416,16 +5416,21 @@ async fn connection_credential_keys_endpoint_enforces_rbac_and_filters_by_purpos
         ("synth-fake-seed", "fake_seed"),
         ("siem-webhook-hmac", "webhook_signing"),
     ] {
+        let mut payload = json!({
+            "name": name,
+            "purpose": purpose,
+            "kek_id": "kek-primary-2026",
+        });
+        if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+            payload["ciphertext_hex"] = json!("deadbeef");
+            payload["wrapped_dek_hex"] = json!("cafebabe");
+        }
         let (st, val) = send_json(
             &h.app,
             Method::POST,
             "/api/keys",
             Some(&h.admin_tok),
-            Some(json!({
-                "name": name,
-                "purpose": purpose,
-                "kek_id": "kek-primary-2026",
-            })),
+            Some(payload),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "seed {name}: {val}");

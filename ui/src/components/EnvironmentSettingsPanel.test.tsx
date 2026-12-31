@@ -46,6 +46,7 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     renderPanel();
 
     const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    expect(screen.getByRole('table', { name: 'Runtime environment settings' })).toBeInTheDocument();
     const settingCell = publicUrlRow.querySelector('td');
     expect(settingCell).not.toBeNull();
     expect(settingCell).not.toHaveAttribute('title');

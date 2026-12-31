@@ -75,6 +75,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
 
     // 4. Revoke the newly created token using token-specific accessible names
     const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+    expect(
+      within(tokensSection).getByRole('table', { name: 'SCIM bearer tokens' }),
+    ).toBeInTheDocument();
     const stagingCell = await within(tokensSection).findByText('Okta Staging');
     const stagingRow = stagingCell.closest('tr') as HTMLTableRowElement;
     await user.click(
@@ -89,6 +92,7 @@ describe('SCIM 2.0 Provisioning UI', () => {
     });
 
     // 5. Update a synced IdP group's mapped unbak role
+    expect(screen.getByRole('table', { name: 'Synced IdP groups' })).toBeInTheDocument();
     const viewersSelect = screen.getByLabelText(/mapped unbak role for unbak-viewers/i);
     await user.selectOptions(viewersSelect, 'viewer');
 
@@ -99,6 +103,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
     // Recent SCIM activity reflects the mapping update
     const activitySection = screen.getByRole('region', { name: /^recent scim activity$/i });
     expect(await within(activitySection).findByText(/mapped to viewer/i)).toBeInTheDocument();
+    expect(
+      within(activitySection).getByRole('table', { name: 'Recent SCIM activity' }),
+    ).toBeInTheDocument();
   });
 
   it('manages disclosure focus, Escape dismissal, and revealed token banner focus restoration', async () => {
@@ -140,6 +147,19 @@ describe('SCIM 2.0 Provisioning UI', () => {
     expect(trigger).toHaveFocus();
 
     await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
+    const confirmDismissGroup = within(revealBanner).getByRole('group', {
+      name: /confirm dismissing uncopied scim token/i,
+    });
+    const keepOpenBtn = within(confirmDismissGroup).getByRole('button', { name: /^keep open$/i });
+    expect(keepOpenBtn).toHaveFocus();
+
+    // Pressing Escape cancels dismissal and keeps the banner open
+    await user.keyboard('{Escape}');
+    expect(screen.getByTestId('scim-revealed-token-banner')).toBeInTheDocument();
+
+    // Confirming dismissal clears the banner and restores focus to trigger
+    await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
+    await user.click(within(revealBanner).getByRole('button', { name: /^dismiss anyway$/i }));
     await waitFor(() => {
       expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
     });
@@ -383,8 +403,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
 
     const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
 
-    // Permission notice explains roles:manage requirement
+    // Permission notice explains both users:manage and roles:manage requirements
     const notice = within(tokensSection).getByTestId('scim-tokens-permission-notice');
+    expect(notice).toHaveTextContent(/users:manage/i);
     expect(notice).toHaveTextContent(/roles:manage/i);
 
     // Generate Token button is soft-disabled with roles:manage reason and does not open form
@@ -414,8 +435,21 @@ describe('SCIM 2.0 Provisioning UI', () => {
       within(prodRow).queryByRole('group', { name: /confirm revoke token idp production/i }),
     ).not.toBeInTheDocument();
 
-    // IdP group role mapping still works for users:manage-only admins
+    // Groups mapped to a non-delegable role (admin requires roles:manage) are locked
+    const adminsSelect = screen.getByLabelText(/mapped unbak role for unbak-admins/i);
+    expect(adminsSelect).toBeDisabled();
+    expect(adminsSelect).toHaveValue('admin');
+    expect(adminsSelect).toHaveAccessibleDescription(/roles:manage/i);
+
+    // Non-delegable target role options are disabled and labeled on editable groups
     const viewersSelect = screen.getByLabelText(/mapped unbak role for unbak-viewers/i);
+    expect(viewersSelect).not.toBeDisabled();
+    const adminOption = within(viewersSelect).getByRole<HTMLOptionElement>('option', {
+      name: /admin \(non-delegable\)/i,
+    });
+    expect(adminOption.disabled).toBe(true);
+
+    // Delegable IdP group role mapping still works for users:manage-only admins
     await user.selectOptions(viewersSelect, 'viewer');
     await waitFor(() => {
       expect(viewersSelect).toHaveValue('viewer');
@@ -502,5 +536,279 @@ describe('SCIM 2.0 Provisioning UI', () => {
     } finally {
       setBearerToken(null);
     }
+  });
+
+  it('shows a retryable QueryErrorBanner, disables group dropdowns, and preserves mapped role labels when rolesQuery errors', async () => {
+    const user = userEvent.setup();
+    let failRoles = true;
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () => {
+        if (failRoles) {
+          return HttpResponse.json(
+            { error: { code: 'SERVICE_UNAVAILABLE', message: 'RBAC role catalog unavailable.' } },
+            { status: 503 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    await openScimTab(user);
+
+    const groupsSection = screen.getByRole('region', { name: /^synced idp groups$/i });
+    const rolesErrorBanner = await within(groupsSection).findByTestId('scim-roles-error-banner');
+    expect(rolesErrorBanner).toHaveAttribute('role', 'alert');
+    expect(rolesErrorBanner).toHaveTextContent(/unable to load rbac roles/i);
+
+    const adminsSelect = within(groupsSection).getByLabelText<HTMLSelectElement>(
+      /mapped unbak role for unbak-admins/i,
+    );
+    const approversSelect = within(groupsSection).getByLabelText<HTMLSelectElement>(
+      /mapped unbak role for unbak-approvers/i,
+    );
+    const viewersSelect = within(groupsSection).getByLabelText<HTMLSelectElement>(
+      /mapped unbak role for unbak-viewers/i,
+    );
+
+    expect(adminsSelect).toBeDisabled();
+    expect(adminsSelect).toHaveValue('admin');
+    expect(adminsSelect.selectedOptions[0]?.textContent).toBe('Admin');
+
+    expect(approversSelect).toBeDisabled();
+    expect(approversSelect).toHaveValue('approver');
+    expect(approversSelect.selectedOptions[0]?.textContent).toBe('Approver');
+
+    expect(viewersSelect).toBeDisabled();
+    expect(viewersSelect).toHaveValue('');
+    expect(viewersSelect.selectedOptions[0]?.textContent).toBe('Unmapped (viewer default)');
+
+    // Clicking Retry recovers roles and re-enables dropdowns
+    failRoles = false;
+    server.resetHandlers();
+    await user.click(within(rolesErrorBanner).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(
+        within(groupsSection).queryByTestId('scim-roles-error-banner'),
+      ).not.toBeInTheDocument();
+    });
+    expect(adminsSelect).not.toBeDisabled();
+    expect(adminsSelect).toHaveValue('admin');
+  });
+
+  it('preserves mapped role labels and disables edits while rolesQuery is still loading after groupsQuery resolves', async () => {
+    const user = userEvent.setup();
+    const rolesGate = createDeferred();
+
+    server.use(
+      http.get(`${API_BASE}/roles`, async () => {
+        await rolesGate.promise;
+        return undefined;
+      }),
+    );
+
+    await openScimTab(user);
+
+    const groupsSection = screen.getByRole('region', { name: /^synced idp groups$/i });
+    expect(within(groupsSection).getByTestId('scim-roles-loading')).toHaveTextContent(
+      /loading rbac roles/i,
+    );
+
+    const approversSelect = within(groupsSection).getByLabelText<HTMLSelectElement>(
+      /mapped unbak role for unbak-approvers/i,
+    );
+    expect(approversSelect).toBeDisabled();
+    expect(approversSelect).toHaveValue('approver');
+    expect(approversSelect.selectedOptions[0]?.textContent).toBe('Approver');
+
+    rolesGate.resolve();
+    await waitFor(() => {
+      expect(approversSelect).not.toBeDisabled();
+    });
+    expect(approversSelect).toHaveValue('approver');
+  });
+
+  it('guards uncopied one-time tokens with WorkspaceDirtyGuard on tab switches and unlocks after copy', async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    try {
+      await openScimTab(user);
+
+      await user.click(screen.getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'Guarded Token');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+      const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
+      expect(within(revealBanner).getByTestId('scim-uncopied-token-warning')).toHaveTextContent(
+        /unsaved token guard active/i,
+      );
+
+      // Attempting to switch tabs triggers the WorkspaceDirtyGuard dialog
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      const dirtyDialog = await screen.findByRole('dialog', {
+        name: /uncopied scim bearer token/i,
+      });
+      expect(dirtyDialog).toHaveTextContent(/guarded token/i);
+
+      // Choosing Stay keeps the user on SCIM tab with the reveal banner still visible
+      await user.click(within(dirtyDialog).getByRole('button', { name: /^stay$/i }));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('dialog', { name: /uncopied scim bearer token/i }),
+        ).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId('scim-revealed-token-banner')).toBeInTheDocument();
+
+      // Copying the token clears the warning and allows immediate single-click Dismiss + tab switch
+      await user.click(within(revealBanner).getByRole('button', { name: /copy token/i }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-uncopied-token-warning')).not.toBeInTheDocument();
+      });
+      expect(writeTextSpy).toHaveBeenCalledTimes(1);
+
+      await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
+      });
+
+      // Switching tabs now succeeds without any dirty guard dialog
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
+      expect(
+        screen.queryByRole('dialog', { name: /uncopied scim bearer token/i }),
+      ).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
+  });
+
+  it('clears the revealed token banner immediately when the displayed token is revoked while preserving it when another token is revoked', async () => {
+    const user = userEvent.setup();
+    await openScimTab(user);
+
+    // Generate a new token so the reveal banner is visible
+    await user.click(screen.getByRole('button', { name: /generate token/i }));
+    await user.type(screen.getByLabelText(/token name/i), 'Revoke Me Token');
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+    const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
+    expect(revealBanner).toHaveTextContent(/revoke me token/i);
+
+    const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+
+    // Revoking a DIFFERENT token keeps the reveal banner visible
+    const rotationRow = within(tokensSection)
+      .getByText('Rotation Token')
+      .closest('tr') as HTMLTableRowElement;
+    await user.click(
+      within(rotationRow).getByRole('button', { name: /^revoke for rotation token$/i }),
+    );
+    await user.click(
+      within(rotationRow).getByRole('button', { name: /^confirm revoke for rotation token$/i }),
+    );
+    await waitFor(() => {
+      expect(within(rotationRow).getByText('Revoked')).toBeInTheDocument();
+    });
+    expect(screen.getByTestId('scim-revealed-token-banner')).toBeInTheDocument();
+
+    // Revoking the DISPLAYED token clears the reveal banner immediately and announces revocation
+    const revokeMeRow = within(tokensSection)
+      .getByText('Revoke Me Token')
+      .closest('tr') as HTMLTableRowElement;
+    await user.click(
+      within(revokeMeRow).getByRole('button', { name: /^revoke for revoke me token$/i }),
+    );
+    await user.click(
+      within(revokeMeRow).getByRole('button', { name: /^confirm revoke for revoke me token$/i }),
+    );
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
+    });
+    expect(within(tokensSection).getByTestId('scim-tokens-status')).toHaveTextContent(
+      /revoked scim token "revoke me token"/i,
+    );
+  });
+
+  it('tracks independent per-group busy states during concurrent group-mapping updates', async () => {
+    const user = userEvent.setup();
+    const firstGate = createDeferred();
+    const secondGate = createDeferred();
+    const gatesByGroupId: Record<string, ReturnType<typeof createDeferred>> = {
+      '00000000-0000-4000-8920-000000000002': firstGate,
+      '00000000-0000-4000-8920-000000000004': secondGate,
+    };
+
+    server.use(
+      http.put(`${API_BASE}/scim/groups/:id/mapping`, async ({ params, request }) => {
+        const groupId = String(params.id);
+        const body = (await request.json()) as { mapped_role: string | null };
+        await gatesByGroupId[groupId]?.promise;
+        return HttpResponse.json({
+          id: groupId,
+          display_name:
+            groupId === '00000000-0000-4000-8920-000000000002'
+              ? 'unbak-approvers'
+              : 'unbak-viewers',
+          external_id: null,
+          member_count: 1,
+          mapped_role: body.mapped_role,
+          updated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    await openScimTab(user);
+
+    const groupsSection = screen.getByRole('region', { name: /^synced idp groups$/i });
+    const approversSelect = within(groupsSection).getByLabelText(
+      /mapped unbak role for unbak-approvers/i,
+    );
+    const viewersSelect = within(groupsSection).getByLabelText(
+      /mapped unbak role for unbak-viewers/i,
+    );
+
+    await waitFor(() => {
+      expect(approversSelect).not.toBeDisabled();
+      expect(viewersSelect).not.toBeDisabled();
+    });
+
+    // Start two concurrent mapping mutations
+    await user.selectOptions(approversSelect, 'viewer');
+    await user.selectOptions(viewersSelect, 'approver');
+
+    await waitFor(() => {
+      expect(approversSelect).toHaveAttribute('aria-busy', 'true');
+      expect(approversSelect).toHaveAttribute('aria-disabled', 'true');
+      expect(viewersSelect).toHaveAttribute('aria-busy', 'true');
+      expect(viewersSelect).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    // Settling the first mutation clears only the first group's busy state
+    firstGate.resolve();
+    await waitFor(() => {
+      expect(approversSelect).not.toHaveAttribute('aria-busy');
+      expect(approversSelect).not.toHaveAttribute('aria-disabled');
+    });
+    expect(viewersSelect).toHaveAttribute('aria-busy', 'true');
+    expect(viewersSelect).toHaveAttribute('aria-disabled', 'true');
+
+    // Settling the second mutation clears the second group's busy state
+    secondGate.resolve();
+    await waitFor(() => {
+      expect(viewersSelect).not.toHaveAttribute('aria-busy');
+      expect(viewersSelect).not.toHaveAttribute('aria-disabled');
+    });
   });
 });

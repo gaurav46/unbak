@@ -1,65 +1,36 @@
 import { useMemo, useState } from 'react';
-import { Check, Copy, TriangleExclamationPoint } from 'lucide-react';
-import type { DeadLetterArtifact, Run } from '../api/types';
+import { TriangleExclamationPoint } from 'lucide-react';
+import type { Run } from '../api/types';
 import { EmptyState } from './EmptyState';
+import { CopyButton } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
-import { useCopyFeedback } from '../lib/useCopyFeedback';
-import { formatBytes, formatNumber } from '../lib/format';
+import {
+  artifactFilename,
+  copyDestinationLabel,
+  deriveDeadLetterSummary,
+  formatRejectionReasonSummary,
+  resolveDestinationPrefix,
+  resolveEncryptionBadge,
+} from '../lib/deadLetter';
+import { formatBytes, formatNumber, formatRowActionLabel } from '../lib/format';
 
-interface RejectedPartitionRow {
-  key: string;
-  table: string;
-  partitionId: string;
-  reasonCategory: string;
-  rowsRejected: number;
-  artifact: DeadLetterArtifact | null;
-}
-
-function artifactFilename(uri: string): string {
-  const trimmed = uri.replace(/\/+$/, '');
-  const idx = trimmed.lastIndexOf('/');
-  return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
-}
-
-function resolveDestinationPrefix(
-  run: Run,
-  artifacts: readonly DeadLetterArtifact[],
-): string | null {
-  const policyPrefix = run.dead_letter_policy?.uri_prefix?.trim();
-  if (policyPrefix) {
-    return policyPrefix.endsWith('/') ? policyPrefix : `${policyPrefix}/`;
-  }
-  const firstUri = artifacts[0]?.uri;
-  if (!firstUri) return null;
-  const idx = firstUri.lastIndexOf('/');
-  return idx > 0 ? firstUri.slice(0, idx + 1) : firstUri;
-}
-
-function resolveEncryptionBadge(run: Run, artifacts: readonly DeadLetterArtifact[]): string | null {
-  const keyId =
-    run.dead_letter_policy?.encryption_key_id ??
-    artifacts.find((a) => Boolean(a.key_id))?.key_id ??
-    null;
-  if (!keyId) return null;
-  const keyVersion =
-    run.dead_letter_policy?.encryption_key_version ??
-    artifacts.find((a) => a.key_version !== null && a.key_version !== undefined)?.key_version ??
-    null;
-  return keyVersion !== null && keyVersion !== undefined
-    ? `Encrypted: ${keyId} v${keyVersion}`
-    : `Encrypted: ${keyId}`;
-}
-
-function copyDestinationLabel(uri: string): string {
-  const lower = uri.trim().toLowerCase();
-  if (lower.startsWith('s3://')) return 'Copy S3 URI';
-  if (lower.startsWith('gs://')) return 'Copy GCS URI';
-  if (lower.startsWith('az://') || lower.startsWith('abfs://') || lower.startsWith('abfss://')) {
-    return 'Copy Azure URI';
-  }
-  return 'Copy URI';
-}
+const BANNER_TONE_CLASSES = {
+  amber: {
+    container: 'border-amber-300 bg-amber-50 text-amber-900',
+    code: 'border-amber-300 bg-white text-slate-800',
+    fallbackLabel: 'text-amber-800',
+    encryptionBadge: 'border-amber-300 bg-amber-100 text-amber-900',
+    copySurface: 'amber' as const,
+  },
+  rose: {
+    container: 'border-rose-300 bg-rose-50 text-rose-900',
+    code: 'border-rose-300 bg-white text-slate-800',
+    fallbackLabel: 'text-rose-800',
+    encryptionBadge: 'border-rose-300 bg-rose-100 text-rose-900',
+    copySurface: 'rose' as const,
+  },
+} as const;
 
 export interface RunRejectedRecordsPanelProps {
   run: Run;
@@ -70,64 +41,15 @@ export function RunRejectedRecordsPanel({
   run,
   onConfigureDeadLetterPolicy,
 }: RunRejectedRecordsPanelProps) {
-  const [liveMessage, setLiveMessage] = useState('');
-  const { copiedValue, copy } = useCopyFeedback();
+  const [copyFeedback, setCopyFeedback] = useState<{
+    tone: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
-  const { rows, allArtifacts, totalRejected, maxPartitionRejected } = useMemo(() => {
-    const builtRows: RejectedPartitionRow[] = [];
-    const collectedArtifacts: DeadLetterArtifact[] = [];
-    let maxInPartition = 0;
-
-    for (const part of run.partitions) {
-      const partRejected = part.rows_rejected ?? 0;
-      const partArtifacts = part.dead_letter_artifacts ?? [];
-      if (partRejected <= 0 && partArtifacts.length === 0) continue;
-
-      maxInPartition = Math.max(maxInPartition, partRejected);
-      collectedArtifacts.push(...partArtifacts);
-
-      const table = `${part.table_schema}.${part.table_name}`;
-      const reasonEntries = Object.entries(part.rejection_reasons ?? {});
-      const reasonSummary =
-        reasonEntries.length > 0
-          ? reasonEntries
-              .map(([reason, count]) =>
-                reasonEntries.length > 1 ? `${reason} (${formatNumber(count)})` : reason,
-              )
-              .join(' · ')
-          : 'Data validation error';
-
-      if (partArtifacts.length === 0) {
-        builtRows.push({
-          key: `${part.id}-no-artifact`,
-          table,
-          partitionId: part.partition_id,
-          reasonCategory: reasonSummary,
-          rowsRejected: partRejected,
-          artifact: null,
-        });
-      } else {
-        partArtifacts.forEach((artifact, idx) => {
-          builtRows.push({
-            key: `${part.id}-${artifact.uri}-${idx}`,
-            table,
-            partitionId: part.partition_id,
-            reasonCategory: reasonSummary,
-            rowsRejected: partArtifacts.length === 1 ? partRejected : artifact.row_count,
-            artifact,
-          });
-        });
-      }
-    }
-
-    const total = run.rows_rejected ?? builtRows.reduce((sum, r) => sum + r.rowsRejected, 0);
-    return {
-      rows: builtRows,
-      allArtifacts: collectedArtifacts,
-      totalRejected: total,
-      maxPartitionRejected: maxInPartition,
-    };
-  }, [run.partitions, run.rows_rejected]);
+  const { rows, allArtifacts, totalRejected, maxPartitionRejected } = useMemo(
+    () => deriveDeadLetterSummary(run),
+    [run],
+  );
 
   const destinationPrefix = resolveDestinationPrefix(run, allArtifacts);
   const encryptionBadge = resolveEncryptionBadge(run, allArtifacts);
@@ -135,11 +57,12 @@ export function RunRejectedRecordsPanel({
   const thresholdExceeded =
     maxPerPartitionLimit !== null && maxPartitionRejected > maxPerPartitionLimit;
   const policyMode = run.dead_letter_policy?.mode ?? 'fail_partition';
+  const bannerTone = thresholdExceeded ? BANNER_TONE_CLASSES.rose : BANNER_TONE_CLASSES.amber;
 
-  const handleCopyUri = (uri: string, label: string) => {
-    void copy(uri);
-    setLiveMessage(`Copied ${label} to clipboard.`);
-  };
+  const runReasonSummary = useMemo(() => {
+    const entries = Object.entries(run.rejection_reasons ?? {});
+    return entries.length > 0 ? formatRejectionReasonSummary(run.rejection_reasons) : null;
+  }, [run.rejection_reasons]);
 
   if (totalRejected === 0 && rows.length === 0) {
     const isQuarantineEnabled = policyMode === 'quarantine_continue';
@@ -169,25 +92,39 @@ export function RunRejectedRecordsPanel({
 
   return (
     <div className="space-y-3" data-testid="run-rejected-records-panel">
-      <LiveStatusRegion message={liveMessage} />
+      <LiveStatusRegion
+        message={copyFeedback?.message ?? null}
+        tone={copyFeedback?.tone ?? 'success'}
+        onDismiss={() => setCopyFeedback(null)}
+      />
       <div
-        className={`flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${
-          thresholdExceeded
-            ? 'border-rose-300 bg-rose-50 text-rose-900'
-            : 'border-amber-300 bg-amber-50 text-amber-900'
-        }`}
+        data-testid="run-rejected-records-banner"
+        className={`flex flex-wrap items-center justify-between gap-2.5 rounded-lg border px-3.5 py-2.5 text-xs ${bannerTone.container}`}
       >
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="font-semibold">Dead-letter destination</span>
+          {thresholdExceeded && (
+            <span className="inline-flex items-center gap-1 rounded-full border border-rose-400 bg-rose-100 px-2.5 py-0.5 text-[11px] font-semibold text-rose-900">
+              <TriangleExclamationPoint
+                className="h-3 w-3 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
+              Threshold exceeded
+            </span>
+          )}
           {destinationPrefix ? (
-            <code className="rounded border border-amber-300 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-800 break-all">
+            <code
+              className={`rounded border px-2 py-0.5 font-mono text-[11px] break-all ${bannerTone.code}`}
+            >
               {destinationPrefix}
             </code>
           ) : (
-            <span className="text-amber-800">Not configured</span>
+            <span className={bannerTone.fallbackLabel}>Not configured</span>
           )}
           {encryptionBadge && (
-            <span className="inline-flex items-center rounded-full border border-amber-300 bg-amber-100 px-2.5 py-0.5 text-[11px] font-medium text-amber-900">
+            <span
+              className={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${bannerTone.encryptionBadge}`}
+            >
               {encryptionBadge}
             </span>
           )}
@@ -204,103 +141,129 @@ export function RunRejectedRecordsPanel({
               : `Total rejected: ${formatNumber(totalRejected)}`}
           </span>
           {destinationPrefix && (
-            <button
-              type="button"
-              onClick={() => handleCopyUri(destinationPrefix, 'dead-letter destination URI')}
-              className="inline-flex items-center gap-1.5 rounded-md border border-amber-600 bg-white px-2.5 py-1 text-xs font-medium text-amber-900 hover:bg-amber-100 transition-colors cursor-pointer"
-            >
-              {copiedValue === destinationPrefix ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
-                  Copied
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                  {copyDestinationLabel(destinationPrefix)}
-                </>
-              )}
-            </button>
+            <CopyButton
+              value={destinationPrefix}
+              itemLabel="dead-letter destination URI"
+              label={copyDestinationLabel(destinationPrefix)}
+              ariaLabel={copyDestinationLabel(destinationPrefix)}
+              surface={bannerTone.copySurface}
+              onCopySuccess={(message) => setCopyFeedback({ tone: 'success', message })}
+              onCopyError={(message) => setCopyFeedback({ tone: 'error', message })}
+            />
           )}
         </div>
       </div>
 
-      <ScrollableRegion
-        ariaLabel="Rejected records by partition"
-        className="rounded-lg border border-slate-200 bg-white"
-      >
-        <table className="w-full text-left text-xs">
-          <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
-            <tr>
-              <th scope="col" className="px-3.5 py-2.5">
-                Table
-              </th>
-              <th scope="col" className="px-3.5 py-2.5">
-                Partition
-              </th>
-              <th scope="col" className="px-3.5 py-2.5">
-                Reason Category
-              </th>
-              <th scope="col" className="px-3.5 py-2.5">
-                Rows Rejected
-              </th>
-              <th scope="col" className="px-3.5 py-2.5">
-                Artifact File
-              </th>
-              <th scope="col" className="px-3.5 py-2.5 text-right">
-                Actions
-              </th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-slate-100">
-            {rows.map((row) => {
-              const { artifact } = row;
-              return (
-                <tr key={row.key} className="align-middle hover:bg-slate-50/70">
-                  <td className="px-3.5 py-2.5 font-mono font-medium text-slate-900">
-                    {row.table}
-                  </td>
-                  <td className="px-3.5 py-2.5 font-mono text-slate-700">{row.partitionId}</td>
-                  <td className="px-3.5 py-2.5 text-slate-700">{row.reasonCategory}</td>
-                  <td className="px-3.5 py-2.5 font-semibold tabular-nums text-amber-800">
-                    {formatNumber(row.rowsRejected)}
-                  </td>
-                  <td className="px-3.5 py-2.5 font-mono text-slate-700">
-                    {artifact ? (
-                      <>
-                        {artifactFilename(artifact.uri)}{' '}
-                        <span className="text-slate-500">({formatBytes(artifact.byte_size)})</span>
-                      </>
-                    ) : (
-                      <span className="text-slate-400">—</span>
-                    )}
-                  </td>
-                  <td className="px-3.5 py-2.5 text-right">
-                    {artifact ? (
-                      <button
-                        type="button"
-                        onClick={() => handleCopyUri(artifact.uri, `artifact URI ${artifact.uri}`)}
-                        className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50 transition-colors cursor-pointer"
-                      >
-                        {copiedValue === artifact.uri ? (
-                          <>
-                            <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                            Copied
-                          </>
-                        ) : (
-                          'Copy URI'
-                        )}
-                      </button>
-                    ) : (
-                      <span className="text-slate-400">—</span>
-                    )}
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </ScrollableRegion>
+      {rows.length > 0 ? (
+        <ScrollableRegion
+          ariaLabel="Rejected records by partition"
+          className="rounded-lg border border-slate-200 bg-white"
+        >
+          <table aria-label="Rejected records by partition" className="w-full text-left text-xs">
+            <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
+              <tr>
+                <th scope="col" className="px-3.5 py-2.5">
+                  Table
+                </th>
+                <th scope="col" className="px-3.5 py-2.5">
+                  Partition
+                </th>
+                <th scope="col" className="px-3.5 py-2.5">
+                  Reason Category
+                </th>
+                <th scope="col" className="px-3.5 py-2.5">
+                  Rows Rejected
+                </th>
+                <th scope="col" className="px-3.5 py-2.5">
+                  Artifact File
+                </th>
+                <th scope="col" className="px-3.5 py-2.5 text-right">
+                  Actions
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {rows.map((row) => {
+                const { artifact } = row;
+                const artifactSubject = artifact
+                  ? `${row.table} ${row.partitionId} (${artifactFilename(artifact.uri)})`
+                  : '';
+                return (
+                  <tr key={row.key} className="align-middle hover:bg-slate-50/70">
+                    <td className="px-3.5 py-2.5 font-mono font-medium text-slate-900">
+                      {row.table}
+                    </td>
+                    <td className="px-3.5 py-2.5 font-mono text-slate-700">{row.partitionId}</td>
+                    <td className="px-3.5 py-2.5 text-slate-700">
+                      <div>{row.reasonCategory}</div>
+                      {row.reasonRawTitle && (
+                        <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                          {row.reasonRawTitle}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-2.5 font-semibold tabular-nums text-amber-800">
+                      {formatNumber(row.rowsRejected)}
+                    </td>
+                    <td className="px-3.5 py-2.5 font-mono text-slate-700">
+                      {artifact ? (
+                        <>
+                          {artifactFilename(artifact.uri)}{' '}
+                          <span className="text-slate-500">
+                            ({formatBytes(artifact.byte_size)})
+                          </span>
+                        </>
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                    <td className="px-3.5 py-2.5 text-right">
+                      {artifact ? (
+                        <CopyButton
+                          value={artifact.uri}
+                          itemLabel={`artifact URI for ${artifactSubject}`}
+                          label="Copy URI"
+                          ariaLabel={formatRowActionLabel('Copy URI', artifactSubject)}
+                          copiedAriaLabel={formatRowActionLabel('Copied', artifactSubject)}
+                          failedAriaLabel={formatRowActionLabel('Copy failed', artifactSubject)}
+                          surface="white"
+                          onCopySuccess={(message) => setCopyFeedback({ tone: 'success', message })}
+                          onCopyError={(message) => setCopyFeedback({ tone: 'error', message })}
+                        />
+                      ) : (
+                        <span className="text-slate-400">—</span>
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </ScrollableRegion>
+      ) : (
+        <div
+          className="rounded-lg border border-slate-200 bg-slate-50 px-4 py-3 text-xs text-slate-700 space-y-1.5"
+          data-testid="run-rejected-records-fallback"
+        >
+          <p className="font-medium text-slate-900">
+            {formatNumber(totalRejected)} rejected{' '}
+            {totalRejected === 1 ? 'record was' : 'records were'} recorded at the run level, with no
+            per-partition artifact details available.
+          </p>
+          {runReasonSummary && (
+            <p className="text-slate-600">
+              Reasons:{' '}
+              {runReasonSummary.rawTitle ? (
+                <abbr title={runReasonSummary.rawTitle} className="no-underline">
+                  {runReasonSummary.label}
+                </abbr>
+              ) : (
+                runReasonSummary.label
+              )}
+            </p>
+          )}
+        </div>
+      )}
     </div>
   );
 }
