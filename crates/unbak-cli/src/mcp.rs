@@ -62,6 +62,12 @@ const JSONRPC_INVALID_PARAMS: i64 = -32602;
 /// Maximum characters preserved in sanitized MCP error messages.
 const MAX_ERROR_CHARS: usize = 400;
 
+/// Maximum raw byte length accepted for a single newline-delimited MCP JSON-RPC stdin frame (1 MiB).
+///
+/// Frames larger than this cap are drained to the next `\n` (or EOF) without buffering the
+/// remainder in memory, and answered with a JSON-RPC `-32600` Invalid Request error.
+pub const MAX_MCP_LINE_BYTES: usize = 1024 * 1024;
+
 /// Arguments for `unbak mcp`.
 #[derive(Debug, Default, Clone, Args)]
 pub struct McpArgs {
@@ -126,10 +132,7 @@ impl McpToolPolicy {
     ///
     /// Returns an error if `--allow-tools` or `--deny-tools` references an unknown tool name.
     pub fn from_args(args: &McpArgs) -> anyhow::Result<Self> {
-        let known: BTreeSet<&str> = all_tool_definitions()
-            .into_iter()
-            .map(|t| leak_known_name(&t.name))
-            .collect();
+        let known: BTreeSet<&'static str> = ALL_TOOL_NAMES.iter().copied().collect();
 
         let allow_tools = match &args.allow_tools {
             Some(list) => {
@@ -243,14 +246,6 @@ const ALL_TOOL_NAMES: &[&str] = &[
     "get_governance_readiness",
 ];
 
-fn leak_known_name(name: &str) -> &'static str {
-    ALL_TOOL_NAMES
-        .iter()
-        .copied()
-        .find(|candidate| *candidate == name)
-        .unwrap_or("")
-}
-
 /// In-process MCP JSON-RPC 2.0 server backed by [`UnbakClient`].
 pub struct McpServer {
     client: UnbakClient,
@@ -283,40 +278,48 @@ impl McpServer {
     ///
     /// Every response is written as a single UTF-8 JSON line terminated by `\n`.
     /// Notifications (messages without an `id` field) never produce stdout output.
+    /// Incoming frames larger than [`MAX_MCP_LINE_BYTES`] are drained to the next
+    /// newline without unbounded allocation and answered with a JSON-RPC error.
     pub async fn serve_stdio<R, W>(&self, mut reader: R, mut writer: W) -> anyhow::Result<()>
     where
         R: AsyncBufRead + Unpin,
         W: AsyncWrite + Unpin,
     {
-        let mut line = String::new();
+        let mut buf = Vec::new();
         loop {
-            line.clear();
-            let n = reader
-                .read_line(&mut line)
+            match read_bounded_line(&mut reader, &mut buf, MAX_MCP_LINE_BYTES)
                 .await
-                .context("failed to read MCP JSON-RPC message from stdin")?;
-            if n == 0 {
-                break;
-            }
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            if let Some(resp) = self.handle_raw_line(trimmed).await {
-                let encoded =
-                    serde_json::to_string(&resp).context("failed to encode JSON-RPC response")?;
-                writer
-                    .write_all(encoded.as_bytes())
-                    .await
-                    .context("failed to write MCP JSON-RPC response to stdout")?;
-                writer
-                    .write_all(b"\n")
-                    .await
-                    .context("failed to write newline delimiter to stdout")?;
-                writer
-                    .flush()
-                    .await
-                    .context("failed to flush MCP JSON-RPC stdout")?;
+                .context("failed to read MCP JSON-RPC message from stdin")?
+            {
+                BoundedLineRead::Eof => break,
+                BoundedLineRead::Oversized => {
+                    let resp = jsonrpc_error(
+                        Value::Null,
+                        JSONRPC_INVALID_REQUEST,
+                        &format!(
+                            "JSON-RPC frame exceeds maximum size of {MAX_MCP_LINE_BYTES} bytes"
+                        ),
+                    );
+                    write_jsonrpc_frame(&mut writer, &resp).await?;
+                }
+                BoundedLineRead::Line => {
+                    let Ok(line) = std::str::from_utf8(&buf) else {
+                        let resp = jsonrpc_error(
+                            Value::Null,
+                            JSONRPC_PARSE_ERROR,
+                            "JSON-RPC payload must be valid UTF-8",
+                        );
+                        write_jsonrpc_frame(&mut writer, &resp).await?;
+                        continue;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(resp) = self.handle_raw_line(trimmed).await {
+                        write_jsonrpc_frame(&mut writer, &resp).await?;
+                    }
+                }
             }
         }
         Ok(())
@@ -345,29 +348,35 @@ impl McpServer {
             ));
         };
 
-        let id_opt = obj.get("id").cloned();
+        let id_opt = match obj.get("id") {
+            None => None,
+            Some(id) if is_valid_request_id(id) => Some(id.clone()),
+            Some(_) => {
+                return Some(jsonrpc_error(
+                    Value::Null,
+                    JSONRPC_INVALID_REQUEST,
+                    "`id` field must be a string or integer",
+                ));
+            }
+        };
 
         let jsonrpc_ok = obj
             .get("jsonrpc")
             .and_then(Value::as_str)
             .is_some_and(|v| v == "2.0");
         let Some(method) = obj.get("method").and_then(Value::as_str) else {
-            return id_opt.map(|id| {
-                jsonrpc_error(
-                    id,
-                    JSONRPC_INVALID_REQUEST,
-                    "missing or non-string `method` field",
-                )
-            });
+            return Some(jsonrpc_error(
+                id_opt.unwrap_or(Value::Null),
+                JSONRPC_INVALID_REQUEST,
+                "missing or non-string `method` field",
+            ));
         };
         if !jsonrpc_ok {
-            return id_opt.map(|id| {
-                jsonrpc_error(
-                    id,
-                    JSONRPC_INVALID_REQUEST,
-                    "`jsonrpc` field must be \"2.0\"",
-                )
-            });
+            return Some(jsonrpc_error(
+                id_opt.unwrap_or(Value::Null),
+                JSONRPC_INVALID_REQUEST,
+                "`jsonrpc` field must be \"2.0\"",
+            ));
         }
 
         // JSON-RPC 2.0 notifications omit `id` and must not emit a response.
@@ -425,7 +434,7 @@ impl McpServer {
             }
         };
 
-        match self.dispatch_tool(tool_name, args_map).await {
+        match self.dispatch_tool(tool_def, args_map).await {
             Ok(payload) => {
                 let text =
                     serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
@@ -457,10 +466,11 @@ impl McpServer {
 
     async fn dispatch_tool(
         &self,
-        tool_name: &str,
+        tool_def: &McpToolDefinition,
         args: &Map<String, Value>,
     ) -> Result<Value, ToolDispatchError> {
-        match tool_name {
+        validate_no_additional_properties(tool_def, args)?;
+        match tool_def.name.as_str() {
             // ---- Connections ----
             "list_connections" => {
                 let items = self.client.list_connections().await?;
@@ -862,6 +872,116 @@ pub async fn run_mcp(
         data: json!({ "status": "stopped" }),
         human_text: String::new(),
     })
+}
+
+enum BoundedLineRead {
+    Eof,
+    Line,
+    Oversized,
+}
+
+async fn read_bounded_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<BoundedLineRead> {
+    buf.clear();
+    let mut oversized = false;
+    let mut read_any = false;
+
+    loop {
+        let available = reader.fill_buf().await?;
+        if available.is_empty() {
+            if !read_any {
+                return Ok(BoundedLineRead::Eof);
+            }
+            return Ok(if oversized {
+                BoundedLineRead::Oversized
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+        read_any = true;
+
+        let (chunk_len, found_newline) = match available.iter().position(|&b| b == b'\n') {
+            Some(idx) => (idx + 1, true),
+            None => (available.len(), false),
+        };
+
+        if !oversized {
+            if buf
+                .len()
+                .checked_add(chunk_len)
+                .is_none_or(|total| total > max_bytes)
+            {
+                oversized = true;
+                buf.clear();
+            } else {
+                buf.extend_from_slice(&available[..chunk_len]);
+            }
+        }
+
+        reader.consume(chunk_len);
+        if found_newline {
+            return Ok(if oversized {
+                BoundedLineRead::Oversized
+            } else {
+                BoundedLineRead::Line
+            });
+        }
+    }
+}
+
+async fn write_jsonrpc_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    resp: &Value,
+) -> anyhow::Result<()> {
+    let encoded = serde_json::to_string(resp).context("failed to encode JSON-RPC response")?;
+    writer
+        .write_all(encoded.as_bytes())
+        .await
+        .context("failed to write MCP JSON-RPC response to stdout")?;
+    writer
+        .write_all(b"\n")
+        .await
+        .context("failed to write newline delimiter to stdout")?;
+    writer
+        .flush()
+        .await
+        .context("failed to flush MCP JSON-RPC stdout")?;
+    Ok(())
+}
+
+fn is_valid_request_id(id: &Value) -> bool {
+    match id {
+        Value::String(_) => true,
+        Value::Number(n) => n.is_i64() || n.is_u64(),
+        Value::Null | Value::Bool(_) | Value::Array(_) | Value::Object(_) => false,
+    }
+}
+
+fn validate_no_additional_properties(
+    tool_def: &McpToolDefinition,
+    args: &Map<String, Value>,
+) -> Result<(), ToolDispatchError> {
+    if tool_def.input_schema.get("additionalProperties") != Some(&Value::Bool(false)) {
+        return Ok(());
+    }
+    let allowed = tool_def
+        .input_schema
+        .get("properties")
+        .and_then(Value::as_object);
+    for key in args.keys() {
+        let is_known = allowed.is_some_and(|props| props.contains_key(key));
+        if !is_known {
+            return Err(ToolDispatchError::InvalidParams(format!(
+                "unexpected parameter `{}` for tool `{}`",
+                sanitize_error_text(key, 64),
+                tool_def.name
+            )));
+        }
+    }
+    Ok(())
 }
 
 enum ToolDispatchError {
@@ -1484,6 +1604,14 @@ mod tests {
                 "tool {} must define inputSchema.properties",
                 tool.name
             );
+            assert_eq!(
+                tool.input_schema
+                    .get("additionalProperties")
+                    .and_then(Value::as_bool),
+                Some(false),
+                "tool {} must set inputSchema.additionalProperties=false",
+                tool.name
+            );
             if tool.name.starts_with("delete_") {
                 assert!(
                     tool.annotations.destructive_hint && !tool.annotations.read_only_hint,
@@ -1505,6 +1633,9 @@ mod tests {
                 );
             }
         }
+
+        let expected_names: BTreeSet<&str> = ALL_TOOL_NAMES.iter().copied().collect();
+        assert_eq!(names, expected_names);
 
         // High-risk identity, role, secret-material mutation, sample unmask, and policy approval
         // endpoints must never be present in the catalog.
@@ -1650,5 +1781,118 @@ mod tests {
         let r4: Value = serde_json::from_str(lines[3]).expect("resp 4");
         assert_eq!(r4["id"], "req-3");
         assert_eq!(r4["error"]["code"], JSONRPC_METHOD_NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn stdio_framing_bounds_oversized_frames_and_recovers_on_next_line() {
+        let client = UnbakClient::new("http://127.0.0.1:1", None).expect("client");
+        let policy = McpToolPolicy::from_args(&McpArgs {
+            read_only: true,
+            ..McpArgs::default()
+        })
+        .expect("policy");
+        let server = McpServer::new(client, policy);
+
+        let mut input = Vec::new();
+        // Frame 1: exceeds MAX_MCP_LINE_BYTES and is terminated by '\n'.
+        input.extend(std::iter::repeat_n(b'a', MAX_MCP_LINE_BYTES + 128));
+        input.push(b'\n');
+        // Frame 2: valid ping after the drained oversized frame.
+        input.extend_from_slice(b"{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"ping\"}\n");
+        // Frame 3: invalid UTF-8 line.
+        input.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        // Frame 4: oversized unterminated frame at EOF.
+        input.extend(std::iter::repeat_n(b'b', MAX_MCP_LINE_BYTES + 64));
+
+        let mut output = Vec::new();
+        server
+            .serve_stdio(input.as_slice(), &mut output)
+            .await
+            .expect("serve_stdio");
+
+        let out_str = String::from_utf8(output).expect("valid utf8");
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 4, "unexpected output lines: {lines:?}");
+
+        let r1: Value = serde_json::from_str(lines[0]).expect("resp 1");
+        assert_eq!(r1["id"], Value::Null);
+        assert_eq!(r1["error"]["code"], JSONRPC_INVALID_REQUEST);
+        assert!(
+            r1["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("exceeds maximum size")
+        );
+
+        let r2: Value = serde_json::from_str(lines[1]).expect("resp 2");
+        assert_eq!(r2["id"], 7);
+        assert_eq!(r2["result"], json!({}));
+
+        let r3: Value = serde_json::from_str(lines[2]).expect("resp 3");
+        assert_eq!(r3["id"], Value::Null);
+        assert_eq!(r3["error"]["code"], JSONRPC_PARSE_ERROR);
+
+        let r4: Value = serde_json::from_str(lines[3]).expect("resp 4");
+        assert_eq!(r4["id"], Value::Null);
+        assert_eq!(r4["error"]["code"], JSONRPC_INVALID_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn handle_raw_line_rejects_non_scalar_and_null_request_ids() {
+        let client = UnbakClient::new("http://127.0.0.1:1", None).expect("client");
+        let policy = McpToolPolicy::from_args(&McpArgs::default()).expect("policy");
+        let server = McpServer::new(client, policy);
+
+        for raw in [
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":true,"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":[1],"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":{"k":"v"},"method":"ping"}"#,
+            r#"{"jsonrpc":"2.0","id":1.5,"method":"ping"}"#,
+        ] {
+            let resp = server
+                .handle_raw_line(raw)
+                .await
+                .expect("invalid id must emit JSON-RPC error");
+            assert_eq!(resp["id"], Value::Null, "raw={raw}");
+            assert_eq!(resp["error"]["code"], JSONRPC_INVALID_REQUEST, "raw={raw}");
+        }
+    }
+
+    #[tokio::test]
+    async fn dispatch_tool_rejects_additional_properties_before_http() {
+        let client = UnbakClient::new("http://127.0.0.1:1", None).expect("client");
+        let policy = McpToolPolicy::from_args(&McpArgs::default()).expect("policy");
+        let server = McpServer::new(client, policy);
+
+        let resp = server
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"list_connections","arguments":{"unexpected_flag":true}}}"#,
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp["id"], 10);
+        assert_eq!(resp["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert!(
+            resp["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unexpected parameter `unexpected_flag`")
+        );
+
+        let resp2 = server
+            .handle_raw_line(
+                r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"get_connection","arguments":{"id":"00000000-0000-0000-0000-000000000001","extra":"nope"}}}"#,
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp2["id"], 11);
+        assert_eq!(resp2["error"]["code"], JSONRPC_INVALID_PARAMS);
+        assert!(
+            resp2["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unexpected parameter `extra`")
+        );
     }
 }
