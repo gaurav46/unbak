@@ -9811,6 +9811,7 @@ fn build_schemas() -> Value {
             "type": "object",
             "required": [
                 "id",
+                "workspace_id",
                 "channel_id",
                 "channel_name",
                 "channel_kind",
@@ -9823,6 +9824,7 @@ fn build_schemas() -> Value {
             ],
             "properties": {
                 "id": { "type": "string", "format": "uuid" },
+                "workspace_id": { "type": "string", "format": "uuid" },
                 "channel_id": { "type": "string", "format": "uuid" },
                 "channel_name": { "type": "string" },
                 "channel_kind": ref_schema("NotificationChannelKind"),

@@ -984,6 +984,7 @@ fn validate_notification_secret_references(
         let stored = guard
             .secrets
             .get(&secret_id)
+            .filter(|s| s.meta.workspace_id == actor.workspace_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
@@ -39759,7 +39760,9 @@ impl MetadataStore for InMemoryStore {
         custom_headers: &[crate::models::WebhookCustomHeader],
     ) -> Result<()> {
         let guard = self.read()?;
-        let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
+        let existing = channel_id
+            .and_then(|id| guard.notification_channels.get(&id))
+            .filter(|c| c.workspace_id == actor.workspace_id);
         let existing_signing_secret_id = existing.and_then(|c| c.secret_id);
         let existing_header_bindings = existing
             .map(|c| collect_header_secret_bindings(&c.custom_headers))

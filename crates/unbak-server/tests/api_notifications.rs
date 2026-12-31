@@ -2048,6 +2048,138 @@ async fn two_workspace_notification_isolation_enforces_404_and_blocks_cross_tena
         "updating channel with foreign pipeline_id must return 404"
     );
 
+    // Cross-workspace secret reference & draft-test secret binding isolation:
+    // Create a webhook_signing secret in ws-alpha and bind it to ws-alpha's channel.
+    let (st, ws_a_secret) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "name": "alpha-webhook-signing-secret",
+            "purpose": "webhook_signing",
+            "kek_id": "default-kek",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "create ws-alpha webhook secret: {ws_a_secret}"
+    );
+    let ws_a_secret_id: Uuid =
+        serde_json::from_value(ws_a_secret["id"].clone()).expect("ws_a_secret_id");
+
+    let (st, ws_a_bound) = send_json_ws(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{ws_a_channel_id}"),
+        Some(&admin_tok),
+        Some(&ws_a_str),
+        Some(json!({
+            "secret_id": ws_a_secret_id,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "bind ws-alpha secret to ws-alpha channel: {ws_a_bound}"
+    );
+
+    // POST /api/notifications/channels in ws-beta with ws-alpha secret_id -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&admin_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "name": "Beta Foreign Secret Bind",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/beta-foreign-secret",
+            "events": ["run_failed"],
+            "secret_id": ws_a_secret_id,
+            "enabled": true,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "creating channel with foreign secret_id must return 404"
+    );
+
+    // PATCH /api/notifications/channels/{ws_b_channel_id} in ws-beta with ws-alpha secret_id -> 404.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::PATCH,
+        &format!("/api/notifications/channels/{ws_b_channel_id}"),
+        Some(&admin_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "secret_id": ws_a_secret_id,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "updating channel with foreign secret_id must return 404"
+    );
+
+    // POST /api/notifications/channels/test in ws-beta referencing ws-alpha's channel_id
+    // and secret_id:
+    // - For an operator without keys:manage, foreign channel_id must NOT match ws-alpha's
+    //   existing secret binding (must fail with 403 Forbidden).
+    // - For an admin with keys:manage in ws-beta, foreign secret_id must fail with 404 Not Found.
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels/test",
+        Some(&beta_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "channel_id": ws_a_channel_id,
+            "name": "Draft Reusing Foreign Channel",
+            "kind": "generic_webhook",
+            "url": ws_a_ch["url"],
+            "events": ["run_failed"],
+            "secret_id": ws_a_secret_id,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "draft test in ws-beta must ignore foreign channel_id when checking secret binding permissions"
+    );
+
+    let (st, _) = send_json_ws(
+        &app,
+        Method::POST,
+        "/api/notifications/channels/test",
+        Some(&admin_tok),
+        Some(&ws_b_str),
+        Some(json!({
+            "channel_id": ws_a_channel_id,
+            "name": "Draft Reusing Foreign Secret",
+            "kind": "generic_webhook",
+            "url": ws_a_ch["url"],
+            "events": ["run_failed"],
+            "secret_id": ws_a_secret_id,
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::NOT_FOUND,
+        "draft test in ws-beta with foreign secret_id must return 404"
+    );
+
     // Verify historical deliveries remain isolated even after ws-alpha's channel is deleted.
     let (st, _) = send_json_ws(
         &app,

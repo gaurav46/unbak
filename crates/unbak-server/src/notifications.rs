@@ -9338,19 +9338,22 @@ mod tests {
         );
 
         // 2. Unscoped event (workspace_id = None) must never dispatch to any workspace channel.
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "system".to_owned(),
-            actor_role: "system".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "unscoped-run".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Unscoped run failed".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            None,
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "system".to_owned(),
+                actor_role: "system".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "unscoped-run".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Unscoped run failed".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
 
         // 3. Event in ws-beta should only dispatch to beta_ch.
         let beta_run_id = Uuid::new_v4().to_string();
