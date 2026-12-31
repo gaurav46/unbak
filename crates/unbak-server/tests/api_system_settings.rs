@@ -127,7 +127,7 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
     )
     .await;
 
-    // 1. GET /api/system/settings lists all 11 settings with accurate provenance & reload modes.
+    // 1. GET /api/system/settings lists all 13 settings with accurate provenance & reload modes.
     let (status, body) = send_json(
         &app,
         Method::GET,
@@ -139,7 +139,28 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
     assert_eq!(status, StatusCode::OK, "list settings failed: {body}");
     let listed: RuntimeEnvironmentSettingsResponse =
         serde_json::from_value(body).expect("parse settings response");
-    assert_eq!(listed.settings.len(), 11);
+    assert_eq!(listed.settings.len(), 13);
+
+    let idle_timeout = find_setting(&listed, "session_inactivity_timeout_secs");
+    assert_eq!(idle_timeout.effective_value, json!(0));
+    assert_eq!(
+        idle_timeout.source,
+        RuntimeEnvironmentSettingSource::Default
+    );
+    assert_eq!(
+        idle_timeout.reload_mode,
+        RuntimeEnvironmentSettingReloadMode::Live
+    );
+    assert_eq!(idle_timeout.unit.as_deref(), Some("seconds"));
+
+    let max_len = find_setting(&listed, "session_max_length_hours");
+    assert_eq!(max_len.effective_value, json!(12));
+    assert_eq!(max_len.source, RuntimeEnvironmentSettingSource::Default);
+    assert_eq!(
+        max_len.reload_mode,
+        RuntimeEnvironmentSettingReloadMode::Live
+    );
+    assert_eq!(max_len.unit.as_deref(), Some("hours"));
 
     let public_url = find_setting(&listed, "public_url");
     assert_eq!(
@@ -386,6 +407,12 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         ("usage_export_max_bytes", json!(0)),
         ("probe_long_poll_timeout_secs", json!(0)),
         ("probe_long_poll_timeout_secs", json!(9999)),
+        ("session_inactivity_timeout_secs", json!(-1)),
+        ("session_inactivity_timeout_secs", json!(86_401)),
+        ("session_inactivity_timeout_secs", json!("1800")),
+        ("session_max_length_hours", json!(0)),
+        ("session_max_length_hours", json!(169)),
+        ("session_max_length_hours", json!("12")),
         ("probe_allow_loopback", json!("true")),
         ("bind", json!("0.0.0.0:9090")),
         ("cors_origins", json!(["https://evil.example.org"])),
@@ -481,4 +508,123 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         "audit chain + ML-DSA-65 signatures must verify"
     );
     assert!(verified.signed_entries >= (override_entries.len() + reset_entries.len()) as u64);
+}
+
+#[tokio::test]
+async fn live_session_timeouts_enforce_idle_logoff_and_max_length_minting() {
+    use jiff::{SignedDuration, Timestamp};
+    use unbak_server::auth::{hash_bearer_token, secret_string};
+
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone() as Arc<dyn MetadataStore>);
+    let app = build_router(state.clone());
+
+    let admin_pw = format!("Adm!{}", uuid::Uuid::new_v4().simple());
+    let admin_tok =
+        create_and_login(&app, &store, "timeout.admin", &admin_pw, vec![Role::Admin]).await;
+
+    // 1. Live-update session_max_length_hours to 4 hours and verify newly minted local login uses 4h.
+    let (put_max_status, put_max_body) = send_json(
+        &app,
+        Method::PUT,
+        "/api/system/settings/session_max_length_hours",
+        Some(&admin_tok),
+        Some(json!({ "value": 4 })),
+    )
+    .await;
+    assert_eq!(
+        put_max_status,
+        StatusCode::OK,
+        "update session_max_length_hours failed: {put_max_body}"
+    );
+    assert_eq!(
+        state.runtime_settings_snapshot().session_max_length_hours,
+        4
+    );
+
+    let before_login = Timestamp::now();
+    let (login_status, login_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        Some(json!({ "username": "timeout.admin", "password": admin_pw })),
+    )
+    .await;
+    assert_eq!(login_status, StatusCode::OK, "login failed: {login_body}");
+    let minted_tok = login_body["access_token"]
+        .as_str()
+        .expect("access_token")
+        .to_owned();
+    let minted_expires: Timestamp = login_body["expires_at"]
+        .as_str()
+        .expect("expires_at")
+        .parse()
+        .expect("parse expires_at");
+    let expected_min = before_login + SignedDuration::from_hours(4) - SignedDuration::from_secs(10);
+    let expected_max =
+        Timestamp::now() + SignedDuration::from_hours(4) + SignedDuration::from_secs(10);
+    assert!(
+        minted_expires >= expected_min && minted_expires <= expected_max,
+        "expected ~4h expires_at, got {minted_expires}"
+    );
+
+    // 2. Live-update session_inactivity_timeout_secs to 120s and verify immediate idle enforcement.
+    let (put_idle_status, put_idle_body) = send_json(
+        &app,
+        Method::PUT,
+        "/api/system/settings/session_inactivity_timeout_secs",
+        Some(&admin_tok),
+        Some(json!({ "value": 120 })),
+    )
+    .await;
+    assert_eq!(
+        put_idle_status,
+        StatusCode::OK,
+        "update session_inactivity_timeout_secs failed: {put_idle_body}"
+    );
+    assert_eq!(
+        state
+            .runtime_settings_snapshot()
+            .session_inactivity_timeout_secs,
+        120
+    );
+
+    // Active session works immediately.
+    let (me_ok, _) = send_json(&app, Method::GET, "/api/auth/me", Some(&minted_tok), None).await;
+    assert_eq!(me_ok, StatusCode::OK);
+
+    // Backdate minted_tok last_seen_at by 125s -> next HTTP request is rejected with 401.
+    let minted_hash = hash_bearer_token(&secret_string(&minted_tok));
+    assert!(
+        store
+            .set_token_last_seen_at_for_test(
+                &minted_hash,
+                Timestamp::now() - SignedDuration::from_secs(125),
+            )
+            .expect("backdate session")
+    );
+    let (me_expired, _) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&minted_tok), None).await;
+    assert_eq!(me_expired, StatusCode::UNAUTHORIZED);
+
+    // Resetting session_inactivity_timeout_secs restores default 0 (disabled).
+    let (reset_status, reset_body) = send_json(
+        &app,
+        Method::DELETE,
+        "/api/system/settings/session_inactivity_timeout_secs",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(reset_status, StatusCode::OK, "reset failed: {reset_body}");
+    assert_eq!(
+        state
+            .runtime_settings_snapshot()
+            .session_inactivity_timeout_secs,
+        0
+    );
+    let (me_restored, _) =
+        send_json(&app, Method::GET, "/api/auth/me", Some(&minted_tok), None).await;
+    assert_eq!(me_restored, StatusCode::OK);
 }

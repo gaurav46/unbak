@@ -23,8 +23,10 @@ import {
   sinkToForm,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
+  type ConnectionFormState,
 } from '../lib/connectorFormState';
 import { ConnectionStructuredFields, SinkStructuredFields } from './ConnectorFormFields';
+import { truncateExternalRef } from '../lib/secretMetadata';
 import { TestResultBox } from './TestResultBox';
 
 describe('ConnectorFormFields validation', () => {
@@ -3379,5 +3381,168 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
     await user.click(mtlsBtn);
     expect(mtlsBtn).toHaveAttribute('aria-expanded', 'false');
     expect(mtlsBtn).not.toHaveAttribute('aria-controls');
+  });
+
+  it('shows backend short labels, provenance badges, truncated external_ref, and accurate copy across primary, SSH tunnel, and mTLS pickers', async () => {
+    const user = userEvent.setup();
+    const awsRef = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/clinical-pg-cred';
+    const vaultRef = 'secret/data/unbak/bastion/prod-ssh-private-key#private_key';
+    const gcpRef = 'projects/clinical-prod-12345/secrets/pg-mtls-client-cert/versions/latest';
+
+    const keys = [
+      {
+        id: '00000000-0000-4000-8013-000000000901',
+        name: 'local-pg-cred',
+        purpose: 'connection_credential',
+        kek_id: 'kek-primary-2026',
+        storage_backend: 'internal_envelope' as const,
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000902',
+        name: 'aws-pg-cred',
+        purpose: 'connection_credential',
+        kek_id: '',
+        storage_backend: 'aws_secrets_manager' as const,
+        external_ref: awsRef,
+        algorithm: 'EXTERNAL',
+        version: 3,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000903',
+        name: 'vault-bastion-key',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: '',
+        storage_backend: 'hashicorp_vault' as const,
+        external_ref: vaultRef,
+        algorithm: 'EXTERNAL',
+        version: 2,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000904',
+        name: 'gcp-mtls-cert',
+        purpose: 'tls_client_cert',
+        kek_id: '',
+        storage_backend: 'gcp_secret_manager' as const,
+        external_ref: gcpRef,
+        algorithm: 'EXTERNAL',
+        version: 5,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    function Harness() {
+      const [form, setForm] = useState<ConnectionFormState>(() => ({
+        ...emptyConnectionForm('postgres'),
+        sslMode: 'require',
+        sshTunnelMethod: 'ssh_key',
+        sshTunnelHost: 'bastion.synthetic.example',
+      }));
+      return (
+        <ConnectionStructuredFields
+          idPrefix="test-provenance"
+          value={form}
+          onChange={setForm}
+          canReadKeys
+          canManageKeys
+          keys={keys}
+          onCreateSecret={vi.fn()}
+          onCreateSshTunnelSecret={vi.fn()}
+          onCreateTlsSecret={vi.fn()}
+        />
+      );
+    }
+
+    render(<Harness />);
+
+    // Open mTLS disclosure and verify subtitle does not claim envelope-encrypted.
+    const mtlsTrigger = screen.getByRole('button', {
+      name: /client authentication \(mtls, optional\)/i,
+    });
+    expect(mtlsTrigger.textContent).not.toMatch(/envelope-encrypted/i);
+    await user.click(mtlsTrigger);
+
+    // Verify + New Secret and + New mTLS Secret button titles do not hardcode "envelope-encrypted".
+    const newSecretButtons = screen.getAllByRole('button', { name: /\+ new (mtls )?secret/i });
+    expect(newSecretButtons.length).toBe(3);
+    for (const btn of newSecretButtons) {
+      expect(btn.getAttribute('title') ?? '').not.toMatch(/envelope-encrypted/i);
+    }
+
+    // 1. Primary secret picker options and provenance summary.
+    const primarySelect = screen.getByLabelText('Secret Key');
+    expect(
+      within(primarySelect).getByRole('option', {
+        name: 'local-pg-cred (Connection credential · v1)',
+      }),
+    ).toBeInTheDocument();
+    expect(
+      within(primarySelect).getByRole('option', {
+        name: 'aws-pg-cred (Connection credential · v3 · AWS SM)',
+      }),
+    ).toBeInTheDocument();
+
+    // Select internal secret -> shows Internal Envelope badge and encryption helper text.
+    await user.selectOptions(primarySelect, '00000000-0000-4000-8013-000000000901');
+    expect(screen.getByText('Internal Envelope')).toBeInTheDocument();
+    expect(
+      screen.getByText(/envelope-encrypted in unbak under unbak_kek_file/i),
+    ).toBeInTheDocument();
+
+    // Select AWS SM external secret -> shows AWS Secrets Manager badge, truncated ref, and pointer copy.
+    await user.selectOptions(primarySelect, '00000000-0000-4000-8013-000000000902');
+    expect(screen.getByText('AWS Secrets Manager')).toBeInTheDocument();
+    expect(screen.getByText(/stores only a reference pointer/i)).toBeInTheDocument();
+    const awsRefButton = screen.getByRole('button', {
+      name: truncateExternalRef(awsRef),
+    });
+    await user.click(awsRefButton);
+    expect(screen.getByText(awsRef)).toBeInTheDocument();
+
+    // 2. SSH tunnel secret picker -> shows Vault short label and provenance badge.
+    const sshSelect = screen.getByLabelText('SSH Tunnel Secret');
+    expect(
+      within(sshSelect).getByRole('option', {
+        name: 'vault-bastion-key (SSH tunnel credential · v2 · Vault)',
+      }),
+    ).toBeInTheDocument();
+    await user.selectOptions(sshSelect, '00000000-0000-4000-8013-000000000903');
+    expect(screen.getByText('HashiCorp Vault')).toBeInTheDocument();
+    const vaultRefButton = screen.getByRole('button', {
+      name: truncateExternalRef(vaultRef),
+    });
+    await user.click(vaultRefButton);
+    expect(screen.getByText(vaultRef)).toBeInTheDocument();
+
+    // 3. mTLS client certificate picker -> shows GCP SM short label and provenance badge.
+    const mtlsSelect = screen.getByLabelText('TLS Client Certificate Secret');
+    expect(
+      within(mtlsSelect).getByRole('option', {
+        name: 'gcp-mtls-cert (TLS client certificate · v5 · GCP SM)',
+      }),
+    ).toBeInTheDocument();
+    await user.selectOptions(mtlsSelect, '00000000-0000-4000-8013-000000000904');
+    expect(screen.getByText('Google Cloud Secret Manager')).toBeInTheDocument();
+    const gcpRefButton = screen.getByRole('button', {
+      name: truncateExternalRef(gcpRef),
+    });
+    await user.click(gcpRefButton);
+    expect(screen.getByText(gcpRef)).toBeInTheDocument();
   });
 });

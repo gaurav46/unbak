@@ -12226,6 +12226,26 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Backdate a stored token's `last_seen_at` timestamp for idle-timeout and throttling tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn set_token_last_seen_at_for_test(
+        &self,
+        token_hash: &[u8; 32],
+        last_seen_at: Timestamp,
+    ) -> Result<bool> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.tokens_by_hash.get_mut(&TokenHashKey(*token_hash)) {
+            tok.last_seen_at = last_seen_at;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
     /// Acquire and hold the global `StoreInner` read lock for concurrency tests.
     ///
     /// # Errors
@@ -19785,12 +19805,23 @@ impl MetadataStore for InMemoryStore {
         }
     }
 
-    async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken> {
+    async fn authenticate_token(
+        &self,
+        token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
+        touch_activity: bool,
+    ) -> Result<AuthenticatedToken> {
         #[cfg(any(test, feature = "test-support"))]
         self.token_auth_count.fetch_add(1, Ordering::Relaxed);
         let now = Timestamp::now();
         let key = TokenHashKey(*token_hash);
-        let (authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
+        let effective_session_throttle_secs = if inactivity_timeout_secs > 0 {
+            let quarter = i64::try_from(inactivity_timeout_secs / 4).unwrap_or(i64::MAX);
+            SESSION_LAST_SEEN_THROTTLE_SECS.min(quarter).max(1)
+        } else {
+            SESSION_LAST_SEEN_THROTTLE_SECS
+        };
+        let (mut authenticated, should_touch_personal, should_touch_app, should_touch_session) = {
             let guard = self.read()?;
             let tok = guard
                 .tokens_by_hash
@@ -19817,9 +19848,26 @@ impl MetadataStore for InMemoryStore {
                     oauth_application_id: Some(app_id),
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (authenticated, None, needs_touch.then_some(app_id), false)
             } else {
+                let is_interactive = tok.personal_token_id.is_none();
+                if is_interactive && inactivity_timeout_secs > 0 {
+                    let expired = i64::try_from(inactivity_timeout_secs)
+                        .ok()
+                        .and_then(|secs| {
+                            tok.last_seen_at
+                                .checked_add(SignedDuration::from_secs(secs))
+                                .ok()
+                        })
+                        .is_none_or(|deadline| deadline <= now);
+                    if expired {
+                        return Err(ServerError::Unauthorized(
+                            "invalid or expired bearer token".to_owned(),
+                        ));
+                    }
+                }
                 let mut profile = guard
                     .users
                     .get(&tok.user_id)
@@ -19835,15 +19883,17 @@ impl MetadataStore for InMemoryStore {
                     });
                     needs_update.then_some(pid)
                 });
-                let should_touch_session = tok.personal_token_id.is_none()
+                let should_touch_session = touch_activity
+                    && is_interactive
                     && (now.as_second() - tok.last_seen_at.as_second()
-                        >= SESSION_LAST_SEEN_THROTTLE_SECS);
+                        >= effective_session_throttle_secs);
                 let authenticated = AuthenticatedToken {
                     profile,
                     personal_token_id: tok.personal_token_id,
                     oauth_application_id: None,
                     explicit_scopes: tok.scopes.clone(),
                     expires_at: tok.expires_at,
+                    last_activity_at: tok.last_seen_at,
                 };
                 (
                     authenticated,
@@ -19883,9 +19933,10 @@ impl MetadataStore for InMemoryStore {
             && let Some(tok) = wguard.tokens_by_hash.get_mut(&key)
             && tok.personal_token_id.is_none()
             && tok.oauth_application_id.is_none()
-            && now.as_second() - tok.last_seen_at.as_second() >= SESSION_LAST_SEEN_THROTTLE_SECS
+            && now.as_second() - tok.last_seen_at.as_second() >= effective_session_throttle_secs
         {
             tok.last_seen_at = now;
+            authenticated.last_activity_at = now;
             #[cfg(any(test, feature = "test-support"))]
             self.token_last_used_write_count
                 .fetch_add(1, Ordering::Relaxed);
@@ -21235,6 +21286,11 @@ impl MetadataStore for InMemoryStore {
             }
 
             let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let challenge = envelope
                     .challenge
                     .as_deref()
@@ -21270,6 +21326,11 @@ impl MetadataStore for InMemoryStore {
                 StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
             } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
             {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let ciphertext =
                     Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
                         ServerError::Validation("invalid hex ciphertext".to_owned())
@@ -21285,6 +21346,11 @@ impl MetadataStore for InMemoryStore {
                 }
                 StoredSecretMaterial::PreWrapped
             } else {
+                if !is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` with `internal_envelope` storage requires secret material; supply `pqc_encrypted_secret` (encrypted via GET /api/crypto/pqc-keys and POST /api/crypto/pqc-challenge) or use an external `storage_backend` with `external_ref`",
+                    )));
+                }
                 let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                     inner: Arc::clone(&self.kek_provider),
                     kek_id: kek_id.clone(),
@@ -43191,7 +43257,7 @@ mod tests {
             .expect("store token");
 
         let authed = store
-            .authenticate_token(&valid_hash)
+            .authenticate_token(&valid_hash, 0, true)
             .await
             .expect("valid token should authenticate");
         assert_eq!(authed.profile.id, user.id());
@@ -43201,7 +43267,7 @@ mod tests {
         assert_eq!(authed.expires_at, expires);
 
         let err = store
-            .authenticate_token(&near_miss)
+            .authenticate_token(&near_miss, 0, true)
             .await
             .expect_err("near-miss token hash must be rejected");
         assert!(matches!(err, ServerError::Unauthorized(_)));
@@ -43250,12 +43316,12 @@ mod tests {
             .expect("revoke");
         assert_eq!(revoked.revoked_count, 2);
 
-        assert!(store.authenticate_token(&h1).await.is_err());
-        assert!(store.authenticate_token(&h2).await.is_err());
-        assert!(store.authenticate_token(&h_expired).await.is_err());
+        assert!(store.authenticate_token(&h1, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h2, 0, true).await.is_err());
+        assert!(store.authenticate_token(&h_expired, 0, true).await.is_err());
         assert_eq!(
             store
-                .authenticate_token(&h_other)
+                .authenticate_token(&h_other, 0, true)
                 .await
                 .expect("other token unaffected")
                 .profile
@@ -43294,7 +43360,12 @@ mod tests {
             .expect("store expired");
 
         // Even before a pruning write occurs, expired tokens are rejected and not counted.
-        assert!(store.authenticate_token(&expired_hash).await.is_err());
+        assert!(
+            store
+                .authenticate_token(&expired_hash, 0, true)
+                .await
+                .is_err()
+        );
         assert_eq!(
             store.get_user(u1.id()).await.expect("u1").active_sessions,
             0
@@ -43340,7 +43411,7 @@ mod tests {
             .expect("replacement");
 
         let authed = store
-            .authenticate_token(&dup_hash)
+            .authenticate_token(&dup_hash, 0, true)
             .await
             .expect("replacement authenticates as u2");
         assert_eq!(authed.profile.id, u2.id());
@@ -43495,7 +43566,7 @@ mod tests {
 
         // Verify token authentication and listing before pruning (5,000 expired tokens resident).
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth before prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -43520,7 +43591,7 @@ mod tests {
 
         // Verify token authentication and listing after pruning.
         let authed = store
-            .authenticate_token(&active_hash)
+            .authenticate_token(&active_hash, 0, true)
             .await
             .expect("auth after prune");
         assert_eq!(authed.profile.id, active_user.id());
@@ -44416,6 +44487,136 @@ mod tests {
             .await
             .expect("unwrap secret after rotation");
         assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
+    }
+
+    #[tokio::test]
+    async fn create_secret_rejects_empty_internal_envelope_for_credential_purposes_and_allows_server_generated()
+     {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "key-gate-admin", vec![Role::Admin]).await;
+
+        // Non-server-generated credential purposes must be rejected when payload fields are omitted.
+        for purpose in [
+            "connection_credential",
+            "sink_credential",
+            "ssh_tunnel_credential",
+        ] {
+            let err = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("empty-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect_err("empty internal_envelope credential secret must be rejected");
+            match err {
+                ServerError::Validation(msg) => {
+                    assert!(
+                        msg.contains("pqc_encrypted_secret") && msg.contains("external_ref"),
+                        "validation message for `{purpose}` should name remedies, got: {msg}"
+                    );
+                }
+                other => panic!("expected ServerError::Validation for `{purpose}`, got {other:?}"),
+            }
+        }
+
+        // Server-generated purposes continue generating random 32-byte keys when payload fields are omitted.
+        for purpose in ["tokenization", "date_shift", "fake_seed"] {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("generated-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("server-generated purpose should succeed with empty payload");
+            let raw = store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap generated key");
+            assert_eq!(
+                raw.expose_secret().len(),
+                32,
+                "generated key for `{purpose}` must be 32 bytes"
+            );
+        }
+
+        // Server-generated purposes must reject uploaded pqc_encrypted_secret payloads.
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:bad-tok:tokenization:{}", challenge.challenge);
+        let mut env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            b"user-supplied-key-material",
+        )
+        .expect("seal");
+        env.challenge = Some(challenge.challenge);
+        let upload_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pqc_encrypted_secret");
+        assert!(
+            matches!(upload_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {upload_err:?}"
+        );
+
+        // Server-generated purposes must also reject pre-wrapped ciphertext/wrapped_dek payloads.
+        let prewrapped_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok-prewrapped".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("aabbccdd".to_owned()),
+                    wrapped_dek_hex: Some("11223344".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pre-wrapped payload");
+        assert!(
+            matches!(prewrapped_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {prewrapped_err:?}"
+        );
     }
 
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
@@ -55806,8 +56007,8 @@ mod tests {
                     name: "webhook-sign-key".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59612,8 +59813,8 @@ mod tests {
                     name: "ch-tls-cred".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59628,8 +59829,8 @@ mod tests {
                     name: "pg-tls-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59814,8 +60015,8 @@ mod tests {
                     name: "pg-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59830,8 +60031,8 @@ mod tests {
                     name: "ch-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59846,8 +60047,8 @@ mod tests {
                     name: "wrong-purpose-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -63546,7 +63747,7 @@ mod tests {
 
         // Immediately authenticating within the 300s throttle window must not bump last_seen_at.
         let authed = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate within throttle window");
         assert_eq!(authed.profile.id, user_id);
@@ -63571,7 +63772,7 @@ mod tests {
         }
 
         let authed_stale = store
-            .authenticate_token(&token_hash)
+            .authenticate_token(&token_hash, 0, true)
             .await
             .expect("authenticate after throttle window");
         assert_eq!(authed_stale.profile.id, user_id);
@@ -71622,7 +71823,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71640,7 +71841,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71662,7 +71863,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-beta".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71864,7 +72065,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-v1".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71880,7 +72081,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-rotated".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -74062,8 +74263,8 @@ mod tests {
                     name: "wh-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -74078,8 +74279,8 @@ mod tests {
                     name: "wh-bearer-header".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )

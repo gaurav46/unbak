@@ -8497,9 +8497,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(connCustomInput).toHaveFocus();
     expect(connCustomInput).toHaveValue('-bad_zone');
 
-    await user.click(within(connForm).getByRole('button', { name: /save source connection/i }));
+    const saveConnBtn = within(connForm).getByRole('button', { name: /save source connection/i });
+    expect(saveConnBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveConnBtn);
     expect(submittedConnectionPayloads).toHaveLength(0);
-    expect(connCustomInput).toHaveFocus();
 
     // Fix to mixed-case valid zone -> clears error and submits normalized lowercase zone.
     await user.clear(connCustomInput);
@@ -8512,7 +8513,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     expect(submittedConnectionPayloads[0]?.worker_zone).toBe('ap-south-1');
 
-    // 2. Edit Source Connection: invalid trailing-hyphen zone blocks Save Changes and focuses custom input.
+    // 2. Edit Source Connection: invalid trailing-hyphen zone blocks Save Changes.
     const sourcesSection = screen.getByRole('region', { name: /source connections/i });
     const editButtons = within(sourcesSection).getAllByRole('button', { name: /^edit\b/i });
     await user.click(editButtons[0]!);
@@ -8529,9 +8530,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.clear(editConnCustomInput);
     await user.type(editConnCustomInput, 'us-east-');
 
-    await user.click(within(editConnForm).getByRole('button', { name: /save changes/i }));
+    const saveEditConnBtn = within(editConnForm).getByRole('button', { name: /save changes/i });
+    expect(saveEditConnBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveEditConnBtn);
     expect(submittedConnectionPayloads).toHaveLength(1);
-    expect(editConnCustomInput).toHaveFocus();
     expect(editConnCustomInput).toHaveValue('us-east-');
 
     await user.click(within(editConnForm).getByRole('button', { name: /^cancel$/i }));
@@ -8556,9 +8558,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(testSinkCalls).toBe(0);
     expect(sinkCustomInput).toHaveFocus();
 
-    await user.click(within(sinkForm).getByRole('button', { name: /^save sink$/i }));
+    const saveSinkBtn = within(sinkForm).getByRole('button', { name: /^save sink$/i });
+    expect(saveSinkBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveSinkBtn);
     expect(submittedSinkPayloads).toHaveLength(0);
-    expect(sinkCustomInput).toHaveFocus();
 
     await user.clear(sinkCustomInput);
     await user.type(sinkCustomInput, 'AP-South-1');
