@@ -621,6 +621,201 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertNotIn("needs", jobs["dco"])
         self.assertNotIn("needs", jobs["internal-terms"])
 
+    def test_ci_required_gate_exists_and_covers_every_path_filtered_job(self) -> None:
+        ci_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        jobs = ci_doc["jobs"]
+
+        self.assertIn("ci-required", jobs)
+        gate = jobs["ci-required"]
+        self.assertEqual(gate["name"], "CI · required")
+        self.assertEqual(gate["if"], "always() && !cancelled()")
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate["timeout-minutes"], 5)
+
+        expected_needs = [
+            "detect",
+            "rust-gate",
+            "deny-gate",
+            "fuzz-smoke",
+            "ui",
+            "docs-gate",
+            "integration-smoke",
+            "helm",
+            "workflows",
+            "compose",
+            "deploy-scripts",
+            "python-sdk",
+            "terraform-and-openapi",
+            "containers",
+        ]
+        self.assertEqual(gate["needs"], expected_needs)
+        self.assertNotIn("dco", gate["needs"])
+        self.assertNotIn("internal-terms", gate["needs"])
+
+        # Keep ci-required lightweight (no checkout or external actions) and avoid expression
+        # interpolation directly inside shell scripts.
+        steps = gate["steps"]
+        self.assertGreater(len(steps), 0)
+        for step in steps:
+            self.assertNotIn("uses", step)
+            self.assertNotIn("${{", step.get("run", ""))
+
+        # Every path-filtered job (referencing needs.detect.outputs.*) must be covered either
+        # directly or transitively by ci-required.needs.
+        def normalize_needs(job_def: dict[str, object]) -> list[str]:
+            raw = job_def.get("needs", [])
+            if isinstance(raw, str):
+                return [raw]
+            if isinstance(raw, list):
+                return [str(item) for item in raw]
+            return []
+
+        reachable: set[str] = set()
+        stack = list(normalize_needs(gate))
+        while stack:
+            current = stack.pop()
+            if current in reachable:
+                continue
+            reachable.add(current)
+            if current in jobs:
+                stack.extend(normalize_needs(jobs[current]))
+
+        path_filtered_jobs = {
+            job_id
+            for job_id, job_def in jobs.items()
+            if isinstance(job_def, dict)
+            and "needs.detect.outputs." in str(job_def.get("if", ""))
+        }
+        self.assertGreater(len(path_filtered_jobs), 0)
+        missing = sorted(path_filtered_jobs - reachable)
+        self.assertEqual(
+            missing,
+            [],
+            msg=f"ci-required is missing path-filtered job(s): {missing}",
+        )
+
+        # Every dependency result and scope flag must be passed via env.
+        step_env = steps[0]["env"]
+        for dep in expected_needs:
+            expected_expr = f"${{{{ needs.{dep}.result }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"ci-required env must pass {expected_expr}",
+            )
+        for scope_output in (
+            "rust",
+            "helm",
+            "workflows",
+            "compose",
+            "deploy_scripts",
+            "containers",
+        ):
+            expected_expr = f"${{{{ needs.detect.outputs.{scope_output} }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"ci-required env must pass {expected_expr}",
+            )
+
+    def test_ci_required_script_passes_on_valid_runs_and_fails_on_errors(self) -> None:
+        ci_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        step_run = ci_doc["jobs"]["ci-required"]["steps"][0]["run"]
+
+        base_passing_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "DETECT_RESULT": "success",
+            "RUST_GATE_RESULT": "success",
+            "DENY_GATE_RESULT": "success",
+            "FUZZ_SMOKE_RESULT": "success",
+            "UI_RESULT": "success",
+            "DOCS_GATE_RESULT": "success",
+            "PYTHON_SDK_RESULT": "success",
+            "INTEGRATION_SMOKE_RESULT": "skipped",
+            "HELM_RESULT": "skipped",
+            "WORKFLOWS_RESULT": "skipped",
+            "COMPOSE_RESULT": "skipped",
+            "DEPLOY_SCRIPTS_RESULT": "skipped",
+            "TERRAFORM_AND_OPENAPI_RESULT": "skipped",
+            "CONTAINERS_RESULT": "skipped",
+            "RUST_ENABLED": "false",
+            "HELM_ENABLED": "false",
+            "WORKFLOWS_ENABLED": "false",
+            "COMPOSE_ENABLED": "false",
+            "DEPLOY_SCRIPTS_ENABLED": "false",
+            "CONTAINERS_ENABLED": "false",
+        }
+
+        def run_gate(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            env = {**base_passing_env, **overrides}
+            return subprocess.run(
+                ["bash", "-c", step_run],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Unrelated PR (all optional scopes disabled and skipped) passes.
+        proc = run_gate({})
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        # Full run (all scopes enabled and succeeding) passes.
+        proc_full = run_gate(
+            {
+                "RUST_ENABLED": "true",
+                "HELM_ENABLED": "true",
+                "WORKFLOWS_ENABLED": "true",
+                "COMPOSE_ENABLED": "true",
+                "DEPLOY_SCRIPTS_ENABLED": "true",
+                "CONTAINERS_ENABLED": "true",
+                "INTEGRATION_SMOKE_RESULT": "success",
+                "HELM_RESULT": "success",
+                "WORKFLOWS_RESULT": "success",
+                "COMPOSE_RESULT": "success",
+                "DEPLOY_SCRIPTS_RESULT": "success",
+                "TERRAFORM_AND_OPENAPI_RESULT": "success",
+                "CONTAINERS_RESULT": "success",
+            }
+        )
+        self.assertEqual(proc_full.returncode, 0, msg=proc_full.stdout + proc_full.stderr)
+
+        # Failure / cancellation / unexpected skip cases all fail and name the offending job.
+        failure_cases = (
+            ("detect failed", {"DETECT_RESULT": "failure"}, "detect: failure"),
+            ("gate failed", {"RUST_GATE_RESULT": "failure"}, "rust-gate: failure"),
+            ("python-sdk cancelled", {"PYTHON_SDK_RESULT": "cancelled"}, "python-sdk: cancelled"),
+            (
+                "enabled helm failed",
+                {"HELM_ENABLED": "true", "HELM_RESULT": "failure"},
+                "helm: failure",
+            ),
+            (
+                "enabled integration-smoke cancelled",
+                {"RUST_ENABLED": "true", "INTEGRATION_SMOKE_RESULT": "cancelled", "TERRAFORM_AND_OPENAPI_RESULT": "success"},
+                "integration-smoke: cancelled",
+            ),
+            (
+                "enabled terraform-and-openapi unexpectedly skipped",
+                {"RUST_ENABLED": "true", "INTEGRATION_SMOKE_RESULT": "success", "TERRAFORM_AND_OPENAPI_RESULT": "skipped"},
+                "terraform-and-openapi: skipped",
+            ),
+            (
+                "disabled containers failed",
+                {"CONTAINERS_ENABLED": "false", "CONTAINERS_RESULT": "failure"},
+                "containers: failure",
+            ),
+        )
+        for label, overrides, expected_text in failure_cases:
+            with self.subTest(case=label):
+                res = run_gate(overrides)
+                self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn(expected_text, res.stdout)
+
     def test_codeql_workflow_wires_scope_classifier_and_gates_languages(self) -> None:
         codeql_doc = yaml.safe_load(
             (REPO_ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")

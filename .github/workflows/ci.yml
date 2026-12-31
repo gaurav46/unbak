@@ -731,6 +731,104 @@ jobs:
           push: false
           cache-from: type=gha,scope=ci-containers-builder
 
+  ci-required:
+    name: CI · required
+    needs:
+      - detect
+      - rust-gate
+      - deny-gate
+      - fuzz-smoke
+      - ui
+      - docs-gate
+      - integration-smoke
+      - helm
+      - workflows
+      - compose
+      - deploy-scripts
+      - python-sdk
+      - terraform-and-openapi
+      - containers
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check required CI results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          RUST_GATE_RESULT: ${{ needs.rust-gate.result }}
+          DENY_GATE_RESULT: ${{ needs.deny-gate.result }}
+          FUZZ_SMOKE_RESULT: ${{ needs.fuzz-smoke.result }}
+          UI_RESULT: ${{ needs.ui.result }}
+          DOCS_GATE_RESULT: ${{ needs.docs-gate.result }}
+          INTEGRATION_SMOKE_RESULT: ${{ needs.integration-smoke.result }}
+          HELM_RESULT: ${{ needs.helm.result }}
+          WORKFLOWS_RESULT: ${{ needs.workflows.result }}
+          COMPOSE_RESULT: ${{ needs.compose.result }}
+          DEPLOY_SCRIPTS_RESULT: ${{ needs.deploy-scripts.result }}
+          PYTHON_SDK_RESULT: ${{ needs.python-sdk.result }}
+          TERRAFORM_AND_OPENAPI_RESULT: ${{ needs.terraform-and-openapi.result }}
+          CONTAINERS_RESULT: ${{ needs.containers.result }}
+          RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          HELM_ENABLED: ${{ needs.detect.outputs.helm }}
+          WORKFLOWS_ENABLED: ${{ needs.detect.outputs.workflows }}
+          COMPOSE_ENABLED: ${{ needs.detect.outputs.compose }}
+          DEPLOY_SCRIPTS_ENABLED: ${{ needs.detect.outputs.deploy_scripts }}
+          CONTAINERS_ENABLED: ${{ needs.detect.outputs.containers }}
+        run: |
+          set -euo pipefail
+
+          failures=()
+
+          check_always_required() {
+            local job="$1"
+            local result="$2"
+            if [ "$result" != "success" ]; then
+              failures+=("${job}: ${result:-unknown}")
+            fi
+          }
+
+          check_scoped() {
+            local job="$1"
+            local enabled="$2"
+            local result="$3"
+            if [ "$enabled" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                failures+=("${job}: ${result:-unknown} (scope enabled)")
+              fi
+            else
+              case "$result" in
+                skipped|success) ;;
+                *) failures+=("${job}: ${result:-unknown} (scope disabled)") ;;
+              esac
+            fi
+          }
+
+          check_always_required "detect" "${DETECT_RESULT:-}"
+          check_always_required "rust-gate" "${RUST_GATE_RESULT:-}"
+          check_always_required "deny-gate" "${DENY_GATE_RESULT:-}"
+          check_always_required "fuzz-smoke" "${FUZZ_SMOKE_RESULT:-}"
+          check_always_required "ui" "${UI_RESULT:-}"
+          check_always_required "docs-gate" "${DOCS_GATE_RESULT:-}"
+          check_always_required "python-sdk" "${PYTHON_SDK_RESULT:-}"
+
+          check_scoped "integration-smoke" "${RUST_ENABLED:-}" "${INTEGRATION_SMOKE_RESULT:-}"
+          check_scoped "helm" "${HELM_ENABLED:-}" "${HELM_RESULT:-}"
+          check_scoped "workflows" "${WORKFLOWS_ENABLED:-}" "${WORKFLOWS_RESULT:-}"
+          check_scoped "compose" "${COMPOSE_ENABLED:-}" "${COMPOSE_RESULT:-}"
+          check_scoped "deploy-scripts" "${DEPLOY_SCRIPTS_ENABLED:-}" "${DEPLOY_SCRIPTS_RESULT:-}"
+          check_scoped "terraform-and-openapi" "${RUST_ENABLED:-}" "${TERRAFORM_AND_OPENAPI_RESULT:-}"
+          check_scoped "containers" "${CONTAINERS_ENABLED:-}" "${CONTAINERS_RESULT:-}"
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            echo "::error::Required CI checks did not pass:"
+            for item in "${failures[@]}"; do
+              echo "  - ${item}"
+            done
+            exit 1
+          fi
+
+          echo "All required CI checks passed (disabled scopes skipped cleanly)."
+
   dco:
     name: DCO sign-off
     # Enforced once the repository is public (set repository variable ENFORCE_DCO=true).
