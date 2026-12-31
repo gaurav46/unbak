@@ -13,14 +13,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use unbak_core::Sensitive;
 use unbak_server::models::{
-    AbortRunRequest, ApiTokenSummary, Connection, CreateApiTokenRequest, CreateApiTokenResponse,
-    CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
+    AbortRunRequest, ApiTokenSummary, ComplianceReport, Connection, CreateApiTokenRequest,
+    CreateApiTokenResponse, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
     CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse,
     DeletePipelineResponse, DeleteSecretResponse, DeleteSinkResponse, GovernanceReadiness,
-    LoginRequest, LoginResponse, Pipeline, Policy, PolicyVersion, PolicyVersionSummary,
-    RevokeApiTokenResponse, Run, RunListResponse, SecretRef, SinkRecord, StartRunRequest,
-    SystemStatusResponse, UpdateConnectionRequest, UpdatePipelineRequest, UpdatePolicyRequest,
-    UpdateSinkRequest, UserProfile,
+    LineageEdge, LoginRequest, LoginResponse, Pipeline, Policy, PolicyVersion,
+    PolicyVersionSummary, RevokeApiTokenResponse, Run, RunListResponse, SecretRef, SinkRecord,
+    StartRunRequest, SystemStatusResponse, UpdateConnectionRequest, UpdatePipelineRequest,
+    UpdatePolicyRequest, UpdateSinkRequest, UserProfile,
 };
 use uuid::Uuid;
 
@@ -434,6 +434,26 @@ impl UnbakClient {
             .await
     }
 
+    /// `GET /api/runs/{id}/compliance-report`
+    pub async fn get_run_compliance_report(&self, id: Uuid) -> anyhow::Result<ComplianceReport> {
+        self.send_json::<(), ComplianceReport>(
+            Method::GET,
+            &format!("/api/runs/{id}/compliance-report"),
+            None,
+        )
+        .await
+    }
+
+    /// `GET /api/runs/{id}/lineage`
+    pub async fn get_run_lineage(&self, id: Uuid) -> anyhow::Result<Vec<LineageEdge>> {
+        self.send_json::<(), Vec<LineageEdge>>(
+            Method::GET,
+            &format!("/api/runs/{id}/lineage"),
+            None,
+        )
+        .await
+    }
+
     // ---- Keys ----
 
     /// `GET /api/keys`
@@ -474,12 +494,36 @@ impl UnbakClient {
     }
 }
 
-fn sanitize_error_snippet(body: &[u8], max_chars: usize) -> String {
-    let preview = String::from_utf8_lossy(body);
+/// Redact any embedded `unbak_pqt_` bearer tokens from an error string.
+pub(crate) fn redact_bearer_tokens(input: &str) -> String {
+    const PREFIX: &str = "unbak_pqt_";
+    if !input.contains(PREFIX) {
+        return input.to_owned();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(idx) = rest.find(PREFIX) {
+        out.push_str(&rest[..idx]);
+        out.push_str("<redacted_token>");
+        let after_prefix = &rest[idx + PREFIX.len()..];
+        let token_len = after_prefix
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+            .count();
+        rest = &after_prefix[token_len..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Sanitize untrusted error text by redacting `unbak_pqt_` tokens, stripping
+/// control characters, collapsing whitespace, and truncating to `max_chars`.
+pub(crate) fn sanitize_error_text(raw: &str, max_chars: usize) -> String {
+    let redacted = redact_bearer_tokens(raw);
     let mut out = String::new();
     let mut count = 0usize;
     let mut prev_space = true;
-    for ch in preview.chars() {
+    for ch in redacted.chars() {
         let normalized = if ch.is_control() || ch.is_whitespace() {
             ' '
         } else {
@@ -503,13 +547,18 @@ fn sanitize_error_snippet(body: &[u8], max_chars: usize) -> String {
     out.trim_end().to_owned()
 }
 
+fn sanitize_error_snippet(body: &[u8], max_chars: usize) -> String {
+    let preview = String::from_utf8_lossy(body);
+    sanitize_error_text(&preview, max_chars)
+}
+
 fn format_api_error(method: Method, path: &str, status: StatusCode, body: &[u8]) -> anyhow::Error {
     if let Ok(env) = serde_json::from_slice::<ApiErrorEnvelope>(body) {
+        let code = sanitize_error_text(&env.error.code, 64);
+        let message = sanitize_error_text(&env.error.message, 300);
         anyhow::anyhow!(
-            "{method} {path} failed with HTTP {}: [{}] {}",
+            "{method} {path} failed with HTTP {}: [{code}] {message}",
             status.as_u16(),
-            env.error.code,
-            env.error.message
         )
     } else {
         let snippet = sanitize_error_snippet(body, 200);

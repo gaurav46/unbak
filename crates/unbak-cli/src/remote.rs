@@ -551,7 +551,10 @@ fn warn_if_insecure_http(server_url: &str, allow_insecure_http: bool) {
     }
 }
 
-fn build_client(ctx: &ResolvedRemoteContext, require_token: bool) -> anyhow::Result<UnbakClient> {
+pub(crate) fn build_client(
+    ctx: &ResolvedRemoteContext,
+    require_token: bool,
+) -> anyhow::Result<UnbakClient> {
     let server_url = ctx.server_url.as_deref().ok_or_else(|| {
         anyhow::anyhow!(
             "no server URL configured for profile `{}`; pass `--server <url>`, set `UNBAK_SERVER_URL`, or run `unbak auth login --server <url> ...`",
