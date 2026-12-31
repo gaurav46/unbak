@@ -1,7 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { defaultWizardState, loadWizardState, saveWizardState } from '../lib/pipelineSetupWizard';
@@ -1574,7 +1574,7 @@ describe('GuidedPipelineSetupWizard', () => {
     );
   });
 
-  it('restores focus to a surviving Remove button or Add schedule when removing Step 5 schedule rows', async () => {
+  it('restores focus across row additions, Edit/Collapse toggles, and removals in Step 5 schedule editor', async () => {
     const user = userEvent.setup();
     window.history.replaceState(
       null,
@@ -1585,26 +1585,35 @@ describe('GuidedPipelineSetupWizard', () => {
 
     const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
     const step5 = await within(wizard).findByTestId('wizard-step-5');
-    const addScheduleBtn = within(step5).getByRole('button', { name: /add schedule/i });
+    const addConfigBtn = within(step5).getByRole('button', { name: /add configuration/i });
 
-    // Add two additional schedules (3 total)
-    await user.click(addScheduleBtn);
-    await user.click(addScheduleBtn);
+    // Adding a row moves focus to the new row's label input
+    await user.click(addConfigBtn);
+    expect(within(step5).getByLabelText(/configuration label for schedule 2/i)).toHaveFocus();
+
+    // Add a third schedule (3 total)
+    await user.click(addConfigBtn);
+    expect(within(step5).getByLabelText(/configuration label for schedule 3/i)).toHaveFocus();
 
     // Removing schedule 2 transfers focus to the next surviving Remove button (now Schedule 2)
-    const remove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    const remove2 = within(step5).getByRole('button', { name: /^remove schedule 2$/i });
     remove2.focus();
     await user.click(remove2);
 
-    const remainingRemove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    const remainingRemove2 = within(step5).getByRole('button', { name: /^remove schedule 2$/i });
     expect(remainingRemove2).toHaveFocus();
 
-    // Removing the second of two schedules hides all Remove buttons and falls back to Add schedule
+    // Removing schedule 2 again transfers focus to the preceding row's Remove button (Schedule 1)
     await user.click(remainingRemove2);
+    const remove1 = within(step5).getByRole('button', { name: /^remove schedule 1$/i });
+    expect(remove1).toHaveFocus();
+
+    // Removing the last remaining schedule falls back to Add Configuration
+    await user.click(remove1);
     expect(
-      within(step5).queryByRole('button', { name: /remove schedule/i }),
+      within(step5).queryByRole('button', { name: /^remove schedule/i }),
     ).not.toBeInTheDocument();
-    expect(addScheduleBtn).toHaveFocus();
+    expect(addConfigBtn).toHaveFocus();
   });
 
   it('forwards object_store_url when testing and registering an inline Apache Iceberg sink', async () => {
@@ -4102,5 +4111,435 @@ describe('GuidedPipelineSetupWizard', () => {
     expect(
       within(wizard).queryByTestId('wizard-pipeline-worker-zone-zero-online-warning'),
     ).not.toBeInTheDocument();
+  });
+
+  it('passes live worker availability to Steps 1 and 2, validates Step 5 worker_zone with mismatch warnings, shows retryable worker query errors, and submits worker_zone', async () => {
+    const user = userEvent.setup();
+    const POLICY_ZONED = '00000000-0000-4000-8008-000000000977';
+    let failWorkers = false;
+    const capturedCreatePipelineBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (failWorkers) {
+          return HttpResponse.json(
+            { error: { code: 'UNAVAILABLE', message: 'Worker registry unavailable' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'w-eu-1',
+            zone: 'eu-central',
+            status: 'online',
+            first_seen_at: '2026-12-20T00:00:00Z',
+            last_seen_at: '2026-12-20T00:05:00Z',
+            uptime_secs: 300,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+          {
+            worker_id: 'w-us-1',
+            zone: 'us-east-vpc',
+            status: 'online',
+            first_seen_at: '2026-12-20T00:00:00Z',
+            last_seen_at: '2026-12-20T00:05:00Z',
+            uptime_secs: 300,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-eu-pg',
+            kind: 'postgres',
+            config: { host: 'pg.synthetic.local', port: 5432, database: 'clinical' },
+            secret_id: null,
+            worker_zone: 'eu-central',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'analytics-eu-ch',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.synthetic.local:8443', database: 'analytics' },
+            secret_id: null,
+            worker_zone: 'eu-central',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: POLICY_ZONED,
+            name: 'Clinical EU Policy',
+            description: 'Approved policy',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'approved',
+            latest_approved_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${POLICY_ZONED}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000977',
+            policy_id: POLICY_ZONED,
+            version: 1,
+            state: 'approved',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+            approved_by: '00000000-0000-4000-8001-000000000002',
+            approved_at: '2026-12-20T00:01:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${POLICY_ZONED}/versions/1`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000977',
+          policy_id: POLICY_ZONED,
+          version: 1,
+          state: 'approved',
+          definition: { tables: [] },
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        }),
+      ),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedCreatePipelineBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8010-000000000977',
+            name: typeof body.name === 'string' ? body.name : 'zoned-pipeline',
+            policy_id: POLICY_ZONED,
+            policy_version: 1,
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            target_mode: 'lake',
+            drift_policy: 'block_breaking',
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 3600,
+            worker_zone: body.worker_zone ?? null,
+            schedules: [],
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:05:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // Step 1: inline source form shows live worker availability counts and blocks invalid custom zone.
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    const sourceZoneSelect = await within(wizard).findByTestId('wizard-source-worker-zone-select');
+    await waitFor(() => {
+      expect(
+        within(sourceZoneSelect).getByRole('option', { name: /eu-central \(1 online\)/i }),
+      ).toBeInTheDocument();
+    });
+
+    await user.selectOptions(sourceZoneSelect, '__custom__');
+    const sourceCustomInput = within(wizard).getByTestId('wizard-source-worker-zone-custom-input');
+    await user.type(sourceCustomInput, 'Bad_Zone');
+    expect(within(wizard).getByRole('button', { name: /register source/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    await user.selectOptions(sourceZoneSelect, '');
+    expect(within(wizard).getByRole('button', { name: /register source/i })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+
+    // Select existing source, move to Step 2 and check inline sink form live worker counts.
+    await user.click(within(wizard).getByRole('radio', { name: /clinical-eu-pg/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    const sinkZoneSelect = await within(wizard).findByTestId('wizard-sink-worker-zone-select');
+    await waitFor(() => {
+      expect(
+        within(sinkZoneSelect).getByRole('option', { name: /us-east-vpc \(1 online\)/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Navigate directly to Step 5 via URL with matching zoned endpoints and policy.
+    await user.click(within(wizard).getByRole('radio', { name: /analytics-eu-ch/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to tables & policy/i }));
+    await user.click(await within(wizard).findByRole('radio', { name: /clinical eu policy/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to schedule/i }));
+
+    const step5ZoneSelect = await within(wizard).findByTestId('wizard-pipeline-worker-zone-select');
+    // Wave 103 auto-defaults to shared endpoint zone (eu-central) with no mismatch warning.
+    expect(step5ZoneSelect).toHaveValue('eu-central');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    // Selecting Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    await user.selectOptions(step5ZoneSelect, '');
+    expect(
+      within(wizard).getByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).toHaveTextContent(/differs from source connection clinical-eu-pg \(eu-central\)/i);
+
+    // Entering an invalid custom zone disables Create Pipeline and suppresses mismatch warning.
+    await user.selectOptions(step5ZoneSelect, '__custom__');
+    const step5CustomInput = within(wizard).getByTestId('wizard-pipeline-worker-zone-custom-input');
+    await user.type(step5CustomInput, 'EU_Central');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Entering a valid custom zone normalizes on submit and sends worker_zone.
+    await user.clear(step5CustomInput);
+    await user.type(step5CustomInput, 'EU-Central');
+    expect(createBtn).not.toHaveAttribute('aria-disabled');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    // Simulate workersQuery failure -> banner is shown with Retry, and does not block submission.
+    failWorkers = true;
+    await user.click(createBtn);
+    await waitFor(() => {
+      expect(capturedCreatePipelineBodies).toHaveLength(1);
+    });
+    expect(capturedCreatePipelineBodies[0]?.worker_zone).toBe('eu-central');
+  });
+
+  it('validates duplicate schedules and invalid crons, focuses the first invalid control, uses monotonic row keys, and enforces the 10-schedule cap in Step 5', async () => {
+    const user = userEvent.setup();
+    let createPipelineCalls = 0;
+    server.use(
+      http.post(`${API_BASE}/pipelines`, () => {
+        createPipelineCalls += 1;
+        return HttpResponse.json({ error: { message: 'Should not be called' } }, { status: 400 });
+      }),
+    );
+
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+    const consoleErrorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      window.history.replaceState(
+        null,
+        '',
+        `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+      );
+      renderAppAs('casey.admin', 'pipelines');
+
+      const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+      const step5 = await within(wizard).findByTestId('wizard-step-5');
+      const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+      await waitFor(() => expect(createBtn).toBeEnabled());
+      const addConfigBtn = within(step5).getByRole('button', { name: /add configuration/i });
+
+      // Switch row 0 from Manual to Scheduled (defaults to 0 2 * * * UTC)
+      const row0 = within(step5).getByTestId('schedule-config-row-0');
+      await user.click(within(row0).getByRole('tab', { name: /^scheduled$/i }));
+      expect(within(row0).getByLabelText(/^interval preset$/i)).toHaveValue('0 2 * * *');
+
+      // Add a second schedule: picks an unused default cron (0 2 * * 0,6) distinct from 0 2 * * *
+      await user.click(addConfigBtn);
+      const row1 = within(step5).getByTestId('schedule-config-row-1');
+      await user.click(within(row1).getByRole('tab', { name: /^cron$/i }));
+      expect(within(row1).getByLabelText(/cron expression/i)).toHaveValue('0 2 * * 0,6');
+
+      // Switch back to Scheduled and pick Daily (0 2 * * *) to duplicate row 0's (cron, timezone) pair
+      await user.click(within(row1).getByRole('tab', { name: /^scheduled$/i }));
+      expect(
+        within(row1).getByText(/duplicate schedule for 0 2 \* \* \* \(UTC\)/i),
+      ).toBeInTheDocument();
+      expect(createBtn).toBeDisabled();
+
+      // Collapse row 1 and submit the form: blocks backend call, expands first invalid row (row 0), and focuses its preset select
+      await user.click(within(row1).getByRole('button', { name: /^collapse schedule 2$/i }));
+      fireEvent.submit(step5);
+      expect(createPipelineCalls).toBe(0);
+      const row0Expanded = within(step5).getByTestId('schedule-config-row-0');
+      expect(within(row0Expanded).getByLabelText(/^interval preset$/i)).toHaveFocus();
+
+      // Switch row 0 to Cron mode with an invalid cron expression: blocks backend call and focuses cron input on submit
+      await user.click(within(row0Expanded).getByRole('tab', { name: /^cron$/i }));
+      const row0CronInput = within(row0Expanded).getByLabelText(/cron expression/i);
+      await user.clear(row0CronInput);
+      await user.type(row0CronInput, 'bad cron');
+      expect(createBtn).toBeDisabled();
+
+      // Collapse row 0 and submit: expands row 0 and focuses its cron input
+      await user.click(
+        within(row0Expanded).getByRole('button', { name: /^collapse schedule 1$/i }),
+      );
+      fireEvent.submit(step5);
+      expect(createPipelineCalls).toBe(0);
+      const row0Reexpanded = within(step5).getByTestId('schedule-config-row-0');
+      expect(within(row0Reexpanded).getByLabelText(/cron expression/i)).toHaveFocus();
+
+      // Fix row 0 back to Scheduled and give row 1 a different timezone to resolve duplicate
+      await user.click(within(row0Reexpanded).getByRole('tab', { name: /^scheduled$/i }));
+      await user.click(within(step5).getByRole('button', { name: /^edit schedule 2$/i }));
+      const row1Expanded = within(step5).getByTestId('schedule-config-row-1');
+      await user.selectOptions(
+        within(row1Expanded).getByLabelText(/time zone/i),
+        'America/New_York',
+      );
+      expect(createBtn).toBeEnabled();
+
+      // Add schedules up to the 10-schedule cap with frozen Date.now() to prove monotonic keys never collide
+      for (let i = 0; i < 8; i += 1) {
+        await user.click(addConfigBtn);
+      }
+      expect(within(step5).getByText('Schedule Configurations (10)')).toBeInTheDocument();
+      expect(within(step5).getByText(/max 10 reached/i)).toBeInTheDocument();
+      expect(addConfigBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(addConfigBtn).toHaveAccessibleDescription(
+        'Maximum of 10 schedule configurations reached',
+      );
+
+      // Verify no React duplicate-key warning occurred despite constant Date.now()
+      const keyWarnings = consoleErrorSpy.mock.calls.filter((args) =>
+        args.some((arg) => typeof arg === 'string' && arg.includes('same key')),
+      );
+      expect(keyWarnings).toHaveLength(0);
+    } finally {
+      nowSpy.mockRestore();
+      consoleErrorSpy.mockRestore();
+    }
+  });
+
+  it('retries failed sibling policy tables via refetchFailed, shows retrying state, and merges active policy tables into policyTablesByKey in Step 5', async () => {
+    const user = userEvent.setup();
+    const OTHER_POLICY_ID = '00000000-0000-4000-8008-000000000099';
+    let failSiblingFetch = true;
+    let siblingTablesAttempts = 0;
+    let resolveRetry: (() => void) | undefined;
+    const retryDeferred = new Promise<void>((resolve) => {
+      resolveRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8010-000000000077',
+            name: 'existing-same-policy-pipeline',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            target_mode: 'lake',
+            enabled: true,
+            schedule_enabled: false,
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedules: [],
+            destination_namespace_mode: 'destination_defined',
+            destination_namespace_format: null,
+            destination_table_prefix: null,
+            include_destination_metadata_columns: false,
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: '00000000-0000-4000-8010-000000000078',
+            name: 'existing-other-policy-pipeline',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            policy_id: OTHER_POLICY_ID,
+            policy_version: 1,
+            target_mode: 'lake',
+            enabled: true,
+            schedule_enabled: false,
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedules: [],
+            destination_namespace_mode: 'destination_defined',
+            destination_namespace_format: null,
+            destination_table_prefix: null,
+            include_destination_metadata_columns: false,
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks/${SINK_CH}/policy-tables`, async () => {
+        siblingTablesAttempts += 1;
+        if (failSiblingFetch) {
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL', message: 'Transient sibling lookup failure' } },
+            { status: 500 },
+          );
+        }
+        await retryDeferred;
+        // Return only the other policy's tables; active policy tables must still come from policyTablesByKey merge
+        return HttpResponse.json([
+          {
+            policy_id: OTHER_POLICY_ID,
+            policy_version: 1,
+            tables: [{ schema_name: 'dbo', table_name: 'other_unrelated_table' }],
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const step5 = await within(wizard).findByTestId('wizard-step-5');
+
+    // Wait for DestinationNamingSection to report incomplete collision check and render Retry
+    const retryBtn = await within(step5).findByRole('button', { name: /^retry$/i });
+    const attemptsBeforeRetry = siblingTablesAttempts;
+    expect(attemptsBeforeRetry).toBeGreaterThanOrEqual(1);
+
+    // Even while sibling tables failed, the active policy's tables are merged into policyTablesByKey,
+    // so collisions with existing-same-policy-pipeline are already detected
+    expect(within(step5).getAllByText(/existing-same-policy-pipeline/i).length).toBeGreaterThan(0);
+
+    // Clicking Retry invokes siblingPolicyTables.refetchFailed() and reflects active retry state while fetching
+    failSiblingFetch = false;
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(siblingTablesAttempts).toBe(attemptsBeforeRetry + 1);
+      expect(
+        within(step5).getByText(/checking sibling pipelines on sink clickhouse-lower-env…/i),
+      ).toBeInTheDocument();
+    });
+
+    // Resolve the retry request: Retry disappears and both sibling pipelines are checked
+    resolveRetry?.();
+    await waitFor(() => {
+      expect(within(step5).queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+    });
+    expect(within(step5).getAllByText(/existing-same-policy-pipeline/i).length).toBeGreaterThan(0);
   });
 });

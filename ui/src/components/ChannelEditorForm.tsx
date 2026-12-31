@@ -62,9 +62,10 @@ import { InlineDisclosure } from './InlineDisclosure';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { PickerQueryState, QueryBackedSelect } from './PickerQueryState';
 import { ScrollableRegion } from './ScrollableRegion';
+import { SecretProvenanceSummary } from './SecretProvenanceSummary';
 import { Tabs } from './Tabs';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
-import { formatSecretPurposeLabel, type SecretPurposeValue } from '../lib/secretMetadata';
+import { formatSecretOptionLabel, type SecretPurposeValue } from '../lib/secretMetadata';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import {
@@ -293,11 +294,11 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
     [secrets],
   );
   const trimmedSecretId = secretId.trim();
+  const selectedWebhookSecret =
+    trimmedSecretId !== '' ? secrets.find((sec) => sec.id === trimmedSecretId) : undefined;
   const hasSelectedSecretInList =
     trimmedSecretId === '' || webhookSigningSecrets.some((sec) => sec.id === trimmedSecretId);
-  const legacySelectedSecret = !hasSelectedSecretInList
-    ? secrets.find((sec) => sec.id === trimmedSecretId)
-    : undefined;
+  const legacySelectedSecret = !hasSelectedSecretInList ? selectedWebhookSecret : undefined;
 
   const unresolvedPipelineIds = useMemo(() => {
     if (canReadCatalog) {
@@ -1408,7 +1409,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                               onClick={() => setCreateSecretTarget('webhook')}
                               title={
                                 canManageKeys
-                                  ? 'Create a new envelope-encrypted webhook signing secret'
+                                  ? 'Create or register a new webhook signing secret'
                                   : undefined
                               }
                               className="shrink-0 whitespace-nowrap"
@@ -1453,17 +1454,21 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                             <option value="">None (unsigned)</option>
                             {webhookSigningSecrets.map((sec) => (
                               <option key={sec.id} value={sec.id}>
-                                {sec.name} (v{sec.version})
+                                {formatSecretOptionLabel(sec)}
                               </option>
                             ))}
                             {!hasSelectedSecretInList && (
                               <option value={trimmedSecretId}>
                                 {legacySelectedSecret
-                                  ? `${legacySelectedSecret.name} (${formatSecretPurposeLabel(legacySelectedSecret.purpose)})`
+                                  ? formatSecretOptionLabel(legacySelectedSecret, {
+                                      includePurpose: true,
+                                      includeVersion: false,
+                                    })
                                   : trimmedSecretId}
                               </option>
                             )}
                           </QueryBackedSelect>
+                          <SecretProvenanceSummary secret={selectedWebhookSecret} />
                           <p className="text-[11px] text-slate-500">
                             {isWebhookSecretLocked ? (
                               <>
@@ -1546,11 +1551,15 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                               const rowErr = headerRowErrors[headerRow.id];
                               const rowErrorId = `notif-header-error-${headerRow.id}`;
                               const trimmedRowSecret = headerRow.secretId.trim();
+                              const selectedRowSecret =
+                                trimmedRowSecret !== ''
+                                  ? secrets.find((sec) => sec.id === trimmedRowSecret)
+                                  : undefined;
                               const rowSecretInList =
                                 trimmedRowSecret === '' ||
                                 webhookSigningSecrets.some((sec) => sec.id === trimmedRowSecret);
                               const legacyRowSecret = !rowSecretInList
-                                ? secrets.find((sec) => sec.id === trimmedRowSecret)
+                                ? selectedRowSecret
                                 : undefined;
                               const isHeaderRowSecretLocked =
                                 isWebhookSecretLocked && headerRow.mode === 'secret';
@@ -1725,13 +1734,16 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                                               </option>
                                               {webhookSigningSecrets.map((sec) => (
                                                 <option key={sec.id} value={sec.id}>
-                                                  {sec.name} (v{sec.version})
+                                                  {formatSecretOptionLabel(sec)}
                                                 </option>
                                               ))}
                                               {!rowSecretInList && (
                                                 <option value={trimmedRowSecret}>
                                                   {legacyRowSecret
-                                                    ? `${legacyRowSecret.name} (${formatSecretPurposeLabel(legacyRowSecret.purpose)})`
+                                                    ? formatSecretOptionLabel(legacyRowSecret, {
+                                                        includePurpose: true,
+                                                        includeVersion: false,
+                                                      })
                                                     : trimmedRowSecret}
                                                 </option>
                                               )}
@@ -1761,6 +1773,13 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                                           />
                                         )}
                                       </div>
+                                      {canReadKeys && headerRow.mode === 'secret' && (
+                                        <SecretProvenanceSummary
+                                          secret={selectedRowSecret}
+                                          compact
+                                          className="mt-1"
+                                        />
+                                      )}
                                       {isHeaderRowSecretLocked && (
                                         <p className="text-[11px] text-slate-500">
                                           Modifying secret-backed headers requires{' '}
@@ -2113,7 +2132,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                 className={`flex min-h-[42px] flex-wrap items-center gap-1.5 rounded-lg border bg-white px-2.5 py-2 transition-colors focus-within:ring-2 ${
                   fieldErrors.recipients
                     ? 'border-rose-600 focus-within:ring-rose-600/20'
-                    : 'border-slate-300 focus-within:border-indigo-500 focus-within:ring-indigo-500/20'
+                    : 'border-outline focus-within:border-indigo-500 focus-within:ring-indigo-500/20'
                 }`}
               >
                 {recipients.map((email) => (

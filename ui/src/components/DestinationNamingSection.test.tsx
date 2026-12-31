@@ -720,7 +720,7 @@ describe('DestinationNamingSection', () => {
     expect(scrollRegion).toHaveAttribute('tabindex', '0');
     expect(scrollRegion).toHaveClass('overflow-x-auto');
 
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: 'Resolved destination preview' });
     expect(scrollRegion).toContainElement(table);
 
     const headers = screen.getAllByRole('columnheader');

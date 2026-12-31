@@ -86,6 +86,7 @@ import {
   formatLineageJson,
   triggerBlobDownload,
 } from '../../lib/export';
+import { formatRejectionReason } from '../../lib/deadLetter';
 import { formatBytes, formatNumber, formatShortHash, formatTimestamp } from '../../lib/format';
 import { formatDestinationKind, formatReadMode } from '../../lib/presentation';
 import {
@@ -1272,7 +1273,7 @@ const ComplianceColumnSummaryTable = memo(function ComplianceColumnSummaryTable(
         ariaLabel="Compliance column summary table"
         className="rounded-lg border border-slate-200 print:overflow-visible"
       >
-        <table className="min-w-full text-left text-xs">
+        <table aria-label="Compliance column summary" className="min-w-full text-left text-xs">
           <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
             <tr>
               <th scope="col" className="px-3 py-1.5">
@@ -2847,13 +2848,13 @@ export function RunDetail({
                   {hasPartitionFilters && filteredPartitions.length === 0 ? (
                     <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
                       <p>No partitions match the current failure origin or category filters.</p>
-                      <button
-                        type="button"
+                      <OutlinedButton
+                        size="sm"
                         onClick={handleResetPartitionFilters}
-                        className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                        className="mt-2"
                       >
                         Reset filters
-                      </button>
+                      </OutlinedButton>
                     </div>
                   ) : partitionsViewMode === 'flat' ? (
                     <RunPartitionsTable
@@ -2884,7 +2885,7 @@ export function RunDetail({
                       ariaLabel="Run partitions table"
                       className="rounded-lg border border-slate-200"
                     >
-                      <table className="min-w-full text-left text-xs">
+                      <table aria-label="Run partitions" className="min-w-full text-left text-xs">
                         <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                           <tr>
                             <th scope="col" className="px-3 py-2">
@@ -3374,7 +3375,10 @@ export function RunDetail({
                       ariaLabel="Post-job script executions table"
                       className="rounded-lg border border-slate-200"
                     >
-                      <table className="min-w-full text-left text-xs">
+                      <table
+                        aria-label="Post-job script executions"
+                        className="min-w-full text-left text-xs"
+                      >
                         <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                           <tr>
                             <th scope="col" className="px-3 py-2">
@@ -3591,14 +3595,24 @@ export function RunDetail({
                         {Object.keys(report.rejection_reasons ?? {}).length > 0 && (
                           <div className="flex flex-wrap gap-1.5">
                             {Object.entries(report.rejection_reasons ?? {}).map(
-                              ([reason, count]) => (
-                                <span
-                                  key={reason}
-                                  className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
-                                >
-                                  {reason}: <strong>{formatNumber(count)}</strong>
-                                </span>
-                              ),
+                              ([reason, count]) => {
+                                const formattedReason = formatRejectionReason(reason);
+                                return (
+                                  <span
+                                    key={reason}
+                                    className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
+                                  >
+                                    {formattedReason !== reason ? (
+                                      <abbr title={reason} className="no-underline">
+                                        {formattedReason}
+                                      </abbr>
+                                    ) : (
+                                      formattedReason
+                                    )}
+                                    : <strong>{formatNumber(count)}</strong>
+                                  </span>
+                                );
+                              },
                             )}
                           </div>
                         )}

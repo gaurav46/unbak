@@ -5950,44 +5950,118 @@ export const handlers: HttpHandler[] = [
     { status: 201 },
   ),
   route('patch', '/groups/{id}', async ({ request, params, caller }) => {
-    requirePermission(caller, 'users:manage');
+    const body = await jsonBody<UpdateGroupRequest>(request);
+    const updatesMetadata =
+      (body.display_name !== undefined && body.display_name !== null) ||
+      (body.description !== undefined && body.description !== null) ||
+      (body.external_claim !== undefined && body.external_claim !== null);
+    const updatesRoles = body.roles !== undefined && body.roles !== null;
+    if (updatesMetadata || !updatesRoles) {
+      requirePermission(caller, 'users:manage');
+    }
+    if (updatesRoles) {
+      requirePermission(caller, 'roles:manage');
+    }
     const groupId = params.id ?? '';
     const group = state.groups.find((g) => g.id === groupId);
     if (!group) throw notFound('group', groupId);
-    const body = await jsonBody<UpdateGroupRequest>(request);
+
+    let nextDisplayName: string | undefined;
     if (body.display_name !== undefined && body.display_name !== null) {
       const next = body.display_name.trim();
       if (!next) throw validation('group display_name must be non-empty');
-      group.display_name = next;
+      nextDisplayName = next;
     }
+    let nextDescription: string | undefined;
     if (body.description !== undefined && body.description !== null) {
-      group.description = body.description.trim();
+      nextDescription = body.description.trim();
     }
+    let hasNextClaim = false;
+    let nextClaim: string | null = null;
     if (body.external_claim !== undefined) {
-      const nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+      nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
       if (
         nextClaim &&
         state.groups.some((g) => g.id !== groupId && g.external_claim === nextClaim)
       ) {
         throw conflict(`external_claim \`${nextClaim}\` is already bound to another group`);
       }
+      hasNextClaim = true;
+    }
+
+    let nextRoles: string[] | undefined;
+    if (updatesRoles) {
+      nextRoles = [...new Set(body.roles!.map((r) => r.trim()).filter(Boolean))];
+      for (const r of nextRoles) {
+        if (!state.roles.some((known) => known.name === r)) {
+          throw validation(`unknown role \`${r}\``);
+        }
+      }
+      const callerIsMember = group.members.some((m) => m.user_id === caller.id);
+      if (
+        callerIsMember &&
+        nextRoles.some((r) => !group.roles.includes(r) && roleGrantsSodPrivilege(r))
+      ) {
+        throw forbidden(
+          'separation-of-duties policy: you cannot attach approver, samples:unmask, or policies:approve to a group you belong to',
+        );
+      }
+    }
+
+    const removedAnyRole =
+      nextRoles !== undefined && group.roles.some((r) => !nextRoles.includes(r));
+
+    if (nextDisplayName !== undefined) {
+      group.display_name = nextDisplayName;
+    }
+    if (nextDescription !== undefined) {
+      group.description = nextDescription;
+    }
+    if (hasNextClaim) {
       group.external_claim = nextClaim;
     }
+    if (nextRoles !== undefined) {
+      group.roles = nextRoles;
+    }
     group.updated_at = new Date().toISOString();
+
+    let revokedSessions = 0;
+    const revokedUserIds: string[] = [];
+    if (removedAnyRole) {
+      for (const m of group.members) {
+        revokedSessions += revokeUserTokens(m.user_id, true).total;
+        revokedUserIds.push(m.user_id);
+      }
+    }
+    const updatedProfiles =
+      nextRoles !== undefined && !removedAnyRole
+        ? group.members
+            .map((m) => state.users.find((u) => u.id === m.user_id))
+            .filter((u): u is MockState['users'][number] => u !== undefined)
+            .map((u) => toProfile(u, state))
+        : [];
+
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),
       action: 'group.update',
       resource_kind: 'group',
       resource_id: groupId,
-      metadata: { slug: group.slug, external_claim: group.external_claim },
+      metadata: {
+        slug: group.slug,
+        external_claim: group.external_claim,
+        roles: group.roles,
+        revoked_sessions: revokedSessions,
+      },
     });
     emitMockEvent(caller, {
       kind: 'group_updated',
       resourceKind: 'group',
       resourceId: groupId,
       summary: `${caller.username} updated user group "${group.display_name}"`,
-      severity: 'info',
+      severity: removedAnyRole ? 'warning' : 'info',
+      revokedUserIds,
+      updatedProfiles,
     });
     return toGroupRecord(group);
   }),

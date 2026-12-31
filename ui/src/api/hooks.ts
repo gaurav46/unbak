@@ -86,7 +86,6 @@ import type {
   RuntimeEnvironmentSettingsResponse,
   SchemaChangeSeverity,
   SchemaChangeStatus,
-  SetGroupRolesRequest,
   SourceSnapshot,
   ClearPipelineRequest,
   StartRunRequest,
@@ -110,6 +109,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UserGroupRecord,
   UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   ValidateExternalSecretRefRequest,
@@ -2825,10 +2825,15 @@ export function useUpdateGroup() {
   return useMutation({
     mutationFn: ({ groupId, body }: { groupId: string; body: UpdateGroupRequest }) =>
       apiCall('patch', '/groups/{id}', { path: { id: groupId }, body }),
-    onSuccess: () => {
+    onSuccess: (updated) => {
+      queryClient.setQueryData<UserGroupRecord[]>(['groups'], (prev) =>
+        prev?.map((g) => (g.id === updated.id ? updated : g)),
+      );
       void queryClient.invalidateQueries({ queryKey: ['groups'] });
+      void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
+      void invalidateGovernanceReadiness(queryClient);
     },
   });
 }
@@ -2870,21 +2875,6 @@ export function useRemoveGroupMember() {
       }),
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: ['groups'] });
-      void queryClient.invalidateQueries({ queryKey: ['users'] });
-      void queryClient.invalidateQueries({ queryKey: ['audit'] });
-      void invalidateGovernanceReadiness(queryClient);
-    },
-  });
-}
-
-export function useSetGroupRoles() {
-  const queryClient = useQueryClient();
-  return useMutation({
-    mutationFn: ({ groupId, body }: { groupId: string; body: SetGroupRolesRequest }) =>
-      apiCall('put', '/groups/{id}/roles', { path: { id: groupId }, body }),
-    onSuccess: () => {
-      void queryClient.invalidateQueries({ queryKey: ['groups'] });
-      void queryClient.invalidateQueries({ queryKey: ['roles'] });
       void queryClient.invalidateQueries({ queryKey: ['users'] });
       void queryClient.invalidateQueries({ queryKey: ['audit'] });
       void invalidateGovernanceReadiness(queryClient);

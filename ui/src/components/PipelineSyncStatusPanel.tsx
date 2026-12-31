@@ -45,6 +45,7 @@ import { useHoverFocusTooltip } from '../lib/useHoverFocusTooltip';
 import { refreshLiveClock, useLiveClock } from '../lib/useLiveClock';
 import { StatusIndicator, type StatusIndicatorTone } from './StatusIndicator';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { DetailPopover } from './DetailPopover';
 import { LoadingStatus } from './LiveStatusRegion';
 import { OutlinedButton } from './FormControls';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -1048,14 +1049,21 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                           >
                             {badge.label}
                           </span>
-                          {errorLabel && (
-                            <span
-                              title={table.error_kind ?? undefined}
-                              className="text-xs text-slate-600"
-                            >
-                              {errorLabel}
-                            </span>
-                          )}
+                          {errorLabel &&
+                            (table.error_kind ? (
+                              <DetailPopover
+                                heading="Sync error code"
+                                content={table.error_kind}
+                                ariaLabel={`Error code details for ${fullTableName}`}
+                                contentMonospace
+                                scrollContainerRef={scrollContainerRef}
+                                triggerClassName="inline-flex items-center rounded px-1 py-0.5 text-xs text-slate-600 underline decoration-dotted underline-offset-2 hover:text-slate-900 cursor-pointer"
+                              >
+                                {errorLabel}
+                              </DetailPopover>
+                            ) : (
+                              <span className="text-xs text-slate-600">{errorLabel}</span>
+                            ))}
                         </div>
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-600 whitespace-nowrap">
@@ -1451,9 +1459,15 @@ export function PipelineSyncStatusPanel({
                         <span aria-hidden="true" className="text-slate-400">
                           ·
                         </span>
-                        <time dateTime={item.occurred_at} title={item.occurred_at}>
-                          {timeLabel}
-                        </time>
+                        <DetailPopover
+                          heading="Event timestamp (UTC)"
+                          content={item.occurred_at}
+                          ariaLabel={`Exact timestamp for ${item.summary}`}
+                          contentMonospace
+                          triggerClassName="inline-flex items-center rounded px-0.5 text-xs text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                        >
+                          <time dateTime={item.occurred_at}>{timeLabel}</time>
+                        </DetailPopover>
                       </p>
                     </div>
                   </div>
