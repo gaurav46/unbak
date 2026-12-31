@@ -117,10 +117,13 @@ python3 deploy/helm/verify_render.py
 
 Pull requests in `.github/workflows/ci.yml` and `.github/workflows/codeql.yml` use
 `.github/scripts/detect_changed_scopes.py` to run only scopes affected by changed paths (skipping
-`select_runner.py` when `rust` is `false`, keeping required checks green via `rust-gate`,
-`deny-gate`, `docs-gate`, `fuzz-smoke`, and `ui` pass-through aggregators, and leaving `dco` and
-`internal-terms` unfiltered), while `push` to `main`, `merge_group`, `schedule`, and
-`workflow_dispatch` enable all present scopes.
+`select_runner.py` when `rust` is `false`, aggregating every active CI job behind the unified
+`if: always() && !cancelled()` `ci-required` (`CI · required`) check — the single required CI check
+for `main`, alongside `PR title · Conventional Commits`, `No internal names`, and CodeQL when
+enabled — while keeping the five existing scope pass-through aggregators `rust-gate`, `deny-gate`,
+`docs-gate`, `fuzz-smoke`, and `ui` intact during rollout and leaving `dco` and `internal-terms`
+independent), while `push` to `main`, `merge_group`, `schedule`, and `workflow_dispatch` enable all
+present scopes.
 
 `check_toolchain_sync.py` checks `.github/workflows/*.yml` and `.github/actions/*/action.yml`,
 rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (currently in
