@@ -624,57 +624,66 @@ describe('SCIM 2.0 Provisioning UI', () => {
 
   it('guards uncopied one-time tokens with WorkspaceDirtyGuard on tab switches and unlocks after copy', async () => {
     const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
     const writeTextSpy = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', {
       value: { writeText: writeTextSpy },
       configurable: true,
     });
 
-    await openScimTab(user);
+    try {
+      await openScimTab(user);
 
-    await user.click(screen.getByRole('button', { name: /generate token/i }));
-    await user.type(screen.getByLabelText(/token name/i), 'Guarded Token');
-    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      await user.click(screen.getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'Guarded Token');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
 
-    const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
-    expect(within(revealBanner).getByTestId('scim-uncopied-token-warning')).toHaveTextContent(
-      /unsaved token guard active/i,
-    );
+      const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
+      expect(within(revealBanner).getByTestId('scim-uncopied-token-warning')).toHaveTextContent(
+        /unsaved token guard active/i,
+      );
 
-    // Attempting to switch tabs triggers the WorkspaceDirtyGuard dialog
-    await user.click(screen.getByRole('tab', { name: /^users$/i }));
-    const dirtyDialog = await screen.findByRole('dialog', {
-      name: /uncopied scim bearer token/i,
-    });
-    expect(dirtyDialog).toHaveTextContent(/guarded token/i);
+      // Attempting to switch tabs triggers the WorkspaceDirtyGuard dialog
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      const dirtyDialog = await screen.findByRole('dialog', {
+        name: /uncopied scim bearer token/i,
+      });
+      expect(dirtyDialog).toHaveTextContent(/guarded token/i);
 
-    // Choosing Stay keeps the user on SCIM tab with the reveal banner still visible
-    await user.click(within(dirtyDialog).getByRole('button', { name: /^stay$/i }));
-    await waitFor(() => {
+      // Choosing Stay keeps the user on SCIM tab with the reveal banner still visible
+      await user.click(within(dirtyDialog).getByRole('button', { name: /^stay$/i }));
+      await waitFor(() => {
+        expect(
+          screen.queryByRole('dialog', { name: /uncopied scim bearer token/i }),
+        ).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId('scim-revealed-token-banner')).toBeInTheDocument();
+
+      // Copying the token clears the warning and allows immediate single-click Dismiss + tab switch
+      await user.click(within(revealBanner).getByRole('button', { name: /copy token/i }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-uncopied-token-warning')).not.toBeInTheDocument();
+      });
+      expect(writeTextSpy).toHaveBeenCalledTimes(1);
+
+      await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
+      });
+
+      // Switching tabs now succeeds without any dirty guard dialog
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
       expect(
         screen.queryByRole('dialog', { name: /uncopied scim bearer token/i }),
       ).not.toBeInTheDocument();
-    });
-    expect(screen.getByTestId('scim-revealed-token-banner')).toBeInTheDocument();
-
-    // Copying the token clears the warning and allows immediate single-click Dismiss + tab switch
-    await user.click(within(revealBanner).getByRole('button', { name: /copy token/i }));
-    await waitFor(() => {
-      expect(screen.queryByTestId('scim-uncopied-token-warning')).not.toBeInTheDocument();
-    });
-    expect(writeTextSpy).toHaveBeenCalledTimes(1);
-
-    await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
-    await waitFor(() => {
-      expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
-    });
-
-    // Switching tabs now succeeds without any dirty guard dialog
-    await user.click(screen.getByRole('tab', { name: /^users$/i }));
-    expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
-    expect(
-      screen.queryByRole('dialog', { name: /uncopied scim bearer token/i }),
-    ).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
   });
 
   it('clears the revealed token banner immediately when the displayed token is revoked while preserving it when another token is revoked', async () => {

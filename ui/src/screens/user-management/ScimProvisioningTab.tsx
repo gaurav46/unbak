@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   Info,
   KeyRound,
@@ -137,6 +137,13 @@ export function ScimProvisioningTab({
   const hasUncopiedRevealedToken = revealedToken !== null && !hasCopiedRevealedToken;
 
   const guardCopy = useCopyFeedback({ allowExecCommandFallback: true });
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const clearRevealedToken = () => {
     setRevealedToken(null);
@@ -152,6 +159,7 @@ export function ScimProvisioningTab({
         'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
       );
     }
+    if (!mountedRef.current) return;
     setHasCopiedRevealedToken(true);
     setConfirmingDismissToken(false);
     setTokenFeedback({
@@ -211,7 +219,7 @@ export function ScimProvisioningTab({
     }
   };
 
-  const handleCreateToken = (e: React.FormEvent) => {
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (!canManageRoles) {
       setCreateTokenError(CREATE_TOKEN_DISABLED_REASON);
@@ -647,7 +655,10 @@ export function ScimProvisioningTab({
           </p>
         ) : (
           <ScrollableRegion ariaLabel="SCIM bearer tokens table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="SCIM bearer tokens"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">
@@ -814,7 +825,10 @@ export function ScimProvisioningTab({
           </p>
         ) : (
           <ScrollableRegion ariaLabel="Synced IdP groups table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="Synced IdP groups"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">
@@ -974,7 +988,10 @@ export function ScimProvisioningTab({
           </p>
         ) : (
           <ScrollableRegion ariaLabel="Recent SCIM activity table">
-            <table className="min-w-full divide-y divide-slate-200 text-left text-xs">
+            <table
+              aria-label="Recent SCIM activity"
+              className="min-w-full divide-y divide-slate-200 text-left text-xs"
+            >
               <thead className="bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
                 <tr>
                   <th scope="col" className="px-3 py-2.5">
