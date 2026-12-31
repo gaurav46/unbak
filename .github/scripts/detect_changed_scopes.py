@@ -38,6 +38,7 @@ SCOPE_NAMES: tuple[str, ...] = (
     "fuzz",
     "ui",
     "docs",
+    "openapi",
     "helm",
     "workflows",
     "compose",
@@ -107,6 +108,13 @@ _DOCS_PREFIXES: tuple[str, ...] = (
     "migrations/",
 )
 
+_OPENAPI_EXACT: frozenset[str] = frozenset(
+    {
+        "docs/api/openapi.json",
+        "ui/src/api/openapi.json",
+    }
+)
+
 _WORKFLOWS_EXACT: frozenset[str] = frozenset(
     {
         ".github/dependabot.yml",
@@ -169,6 +177,7 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
     has_docs = (root / "docs").is_dir() or any(
         p.is_file() and p.suffix == ".md" for p in root.iterdir()
     )
+    has_openapi = has_rust and any((root / rel_path).is_file() for rel_path in _OPENAPI_EXACT)
     has_helm = (
         (root / "deploy" / "helm" / "unbak" / "Chart.yaml").is_file()
         or (root / "deploy" / "helm" / "verify_render.py").is_file()
@@ -187,6 +196,7 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
         "fuzz": has_fuzz,
         "ui": has_ui,
         "docs": has_docs,
+        "openapi": has_openapi,
         "helm": has_helm,
         "workflows": has_workflows,
         "compose": has_compose,
@@ -251,6 +261,11 @@ def classify_paths(
             or fnmatch.fnmatchcase(path, "crates/*/Cargo.toml")
         ):
             matched["docs"] = True
+            path_matched = True
+
+        # OpenAPI spec drift boundary (docs/api/openapi.json and ui/src/api/openapi.json)
+        if path in _OPENAPI_EXACT:
+            matched["openapi"] = True
             path_matched = True
 
         # Helm boundary (.githooks/pre-push:L87-L91)

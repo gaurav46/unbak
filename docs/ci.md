@@ -16,7 +16,7 @@
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
 | `ci.yml` · **python-sdk** | same | Runs unfiltered on `ubuntu-latest` (`15`-minute timeout) with Python `3.14` (`actions/setup-python`): creates `.venv-python-sdk`, installs hash-pinned dependencies via `.venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt`, registers `python/unbak-sdk/src`, `python/apache-airflow-providers-unbak/src`, and `python/dagster-unbak/src` in `$SITE_PACKAGES/unbak_local.pth`, then runs `pytest -v` (SDK, orchestrator, and OpenAPI contract tests) and `ruff check .` under `python/` | Yes |
-| `ci.yml` · **terraform-and-openapi** | same | Runs on `ubuntu-latest` (`25`-minute timeout) when `needs.detect.outputs.rust == 'true'`: builds `unbak` and `unbak-server` (`cargo build --locked --bin unbak --bin unbak-server`), verifies zero OpenAPI drift (`diff -u` against `docs/api/openapi.json` and `ui/src/api/openapi.json`), runs `go vet ./...` and `go test -v -count=1 ./...` in `terraform-provider-unbak/`, and executes live `unbak` CLI (`auth login`, `auth token create`, `system status`) and Terraform provider acceptance tests (`go test -v -count=1 -run TestAcc ./internal/provider/...`) against a local `unbak-server` | Yes |
+| `ci.yml` · **terraform-and-openapi** | same | Runs on `ubuntu-latest` (`25`-minute timeout) when `needs.detect.outputs.rust == 'true' || needs.detect.outputs.openapi == 'true'`: builds `unbak` and `unbak-server` (`cargo build --locked --bin unbak --bin unbak-server`), verifies zero OpenAPI drift (`diff -u` against `docs/api/openapi.json` and `ui/src/api/openapi.json`), runs `go vet ./...` and `go test -v -count=1 ./...` in `terraform-provider-unbak/`, and executes live `unbak` CLI (`auth login`, `auth token create`, `system status`) and Terraform provider acceptance tests (`go test -v -count=1 -run TestAcc ./internal/provider/...`) against a local `unbak-server` | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
@@ -70,18 +70,19 @@ run `.github/scripts/detect_changed_scopes.py` (Python 3 stdlib only, reusing
 `.github/scripts/detect_fuzz_targets.py`) in `jobs.detect` with `fetch-depth: 0`:
 
 - On `push` to `main`, `merge_group`, `schedule`, and `workflow_dispatch`, every scope whose
-  manifest exists on disk is enabled (`rust`, `fuzz`, `ui`, `docs`, `helm`, `workflows`, `compose`,
-  `deploy_scripts`, `containers`, `actions`) so merges and scheduled runs keep full coverage.
+  manifest exists on disk is enabled (`rust`, `fuzz`, `ui`, `docs`, `openapi`, `helm`, `workflows`,
+  `compose`, `deploy_scripts`, `containers`, `actions`) so merges and scheduled runs keep full coverage.
 - On `pull_request` events, the script diffs `$BASE_SHA...$HEAD_SHA` with `GIT_DEFAULT_HASH=sha256`
   and maps changed paths using the boundary rules from `.githooks/pre-push` and the doc-sync inputs
-  from `.githooks/pre-commit`. Missing or leading-`-` SHAs, `git` errors, unmatched paths, or edits
+  from `.githooks/pre-commit` (plus the dedicated `openapi` scope for `docs/api/openapi.json` and
+  `ui/src/api/openapi.json`). Missing or leading-`-` SHAs, `git` errors, unmatched paths, or edits
   to `.github/workflows/ci.yml`, `.github/workflows/codeql.yml`,
   `.github/scripts/detect_changed_scopes.py`, or `.github/scripts/detect_fuzz_targets.py` fall back
   conservatively to all present scopes.
 - Required branch-protection checks stay green on skipped PR runs through `if: always() && !cancelled()`
   pass-through aggregators (`rust-gate`, `deny-gate`, `docs-gate`, `fuzz-smoke`, `ui`). `python-sdk`,
   `dco`, and `internal-terms` remain unfiltered on all pull requests, while `terraform-and-openapi`
-  runs when `needs.detect.outputs.rust == 'true'`.
+  runs when `needs.detect.outputs.rust == 'true' || needs.detect.outputs.openapi == 'true'`.
 - Verify the classifier locally against a branch diff:
 
   ```bash

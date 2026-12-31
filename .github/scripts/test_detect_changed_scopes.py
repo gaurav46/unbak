@@ -214,6 +214,23 @@ class ClassifyPathsTest(unittest.TestCase):
             {"docs"},
         )
 
+    def test_openapi_spec_edits_enable_openapi_without_rust_or_fallback(self) -> None:
+        cases = (
+            (["docs/api/openapi.json"], {"docs", "openapi"}),
+            (["ui/src/api/openapi.json"], {"ui", "openapi"}),
+            (["docs/api/openapi.json", "ui/src/api/openapi.json"], {"ui", "docs", "openapi"}),
+        )
+        for paths, expected in cases:
+            with self.subTest(paths=paths):
+                scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+                    paths,
+                    ALL_PRESENT,
+                )
+                self.assertFalse(is_fallback)
+                self.assertIsNone(fallback_path)
+                self.assertFalse(scopes["rust"])
+                self.assertEqual({k for k, v in scopes.items() if v}, expected)
+
     def test_helm_compose_deploy_scripts_and_workflows_scopes(self) -> None:
         helm_scopes, _, _ = detect_changed_scopes.classify_paths(
             ["deploy/helm/unbak/templates/deployment.yaml"], ALL_PRESENT
@@ -308,6 +325,20 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(result.mode, "full")
             self.assertEqual({k for k, v in result.scopes.items() if v}, {"docs"})
             self.assertEqual(result.fuzz_targets, [])
+
+    def test_openapi_manifest_presence_requires_rust_and_spec_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "docs" / "api").mkdir(parents=True)
+            (root / "docs" / "api" / "openapi.json").write_text("{}\n", encoding="utf-8")
+            present_without_rust, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertFalse(present_without_rust["rust"])
+            self.assertFalse(present_without_rust["openapi"])
+
+            (root / "Cargo.toml").write_text("[workspace]\nmembers = []\n", encoding="utf-8")
+            present_with_rust, _ = detect_changed_scopes.detect_present_scopes(root)
+            self.assertTrue(present_with_rust["rust"])
+            self.assertTrue(present_with_rust["openapi"])
 
     def test_pr_missing_base_or_head_sha_falls_back_to_all_present(self) -> None:
         for base_sha, head_sha in (("", "abc"), ("abc", ""), ("", "")):
@@ -428,6 +459,7 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(json.loads(outputs["fuzz_targets"]), [])
             self.assertEqual(outputs["containers"], "false")
             self.assertEqual(outputs["docs"], "false")
+            self.assertEqual(outputs["openapi"], "false")
             self.assertEqual(outputs["actions"], "false")
 
 
@@ -450,6 +482,7 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect_step["env"]["GITHUB_EVENT_NAME"], "${{ github.event_name }}")
         self.assertEqual(detect_step["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
         self.assertEqual(detect_step["env"]["HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
+        self.assertEqual(detect["outputs"]["openapi"], "${{ steps.d.outputs.openapi }}")
 
         runner_step = next(s for s in detect["steps"] if s.get("id") == "runner")
         self.assertEqual(runner_step["env"]["RUST_ENABLED"], "${{ steps.d.outputs.rust }}")
@@ -490,6 +523,9 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "workflows": "needs.detect.outputs.workflows == 'true'",
             "compose": "needs.detect.outputs.compose == 'true'",
             "deploy-scripts": "needs.detect.outputs.deploy_scripts == 'true'",
+            "terraform-and-openapi": (
+                "needs.detect.outputs.rust == 'true' || needs.detect.outputs.openapi == 'true'"
+            ),
             "containers": "needs.detect.outputs.containers == 'true'",
         }
         for job_id, expected_if in expected_gated.items():
