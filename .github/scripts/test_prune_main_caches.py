@@ -442,11 +442,40 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertNotIn("would delete: id=3", output)
 
     def test_retains_newest_two_pip_caches_and_keeps_other_refs_and_protected(self) -> None:
+        self.assertEqual(
+            prune_main_caches.setup_python_cache_group(
+                "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-1111"
+            ),
+            "setup-python-Linux-x64-",
+        )
+        self.assertEqual(
+            prune_main_caches.setup_python_cache_group(
+                "setup-python-macOS-arm64-python-3.14.0-pip-1111"
+            ),
+            "setup-python-macOS-arm64-",
+        )
+        self.assertEqual(
+            prune_main_caches.setup_python_cache_group("setup-python-pip-legacy-1"),
+            "setup-python-",
+        )
+        self.assertEqual(
+            prune_main_caches.setup_python_cache_group("setup-python-python-3.14-pip-1"),
+            "setup-python-",
+        )
+
         raw = [
             _make_cache(1, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-1111", "2026-12-22T10:00:00Z"),
             _make_cache(2, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-2222", "2026-12-23T10:00:00Z"),
             _make_cache(3, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-3333", "2026-12-24T10:00:00Z"),
             _make_cache(4, "setup-python-Linux-x64-Ubuntu-24.04-python-3.14.0-pip-4444", "2026-12-25T10:00:00Z"),
+            # Distinct OS/arch bucket retains its own newest 2 entries independently.
+            _make_cache(7, "setup-python-macOS-arm64-python-3.14.0-pip-aaaa", "2026-12-21T10:00:00Z"),
+            _make_cache(8, "setup-python-macOS-arm64-python-3.14.0-pip-bbbb", "2026-12-22T10:00:00Z"),
+            _make_cache(9, "setup-python-macOS-arm64-python-3.14.0-pip-cccc", "2026-12-23T10:00:00Z"),
+            # Keys without OS/arch segments fall back to the shared setup-python- group.
+            _make_cache(10, "setup-python-pip-legacy-1", "2026-12-20T10:00:00Z"),
+            _make_cache(11, "setup-python-pip-legacy-2", "2026-12-21T10:00:00Z"),
+            _make_cache(12, "setup-python-pip-legacy-3", "2026-12-22T10:00:00Z"),
             # Open PR pip cache stays untouched when PR is not in closed_pr_numbers.
             _make_cache(
                 5,
@@ -464,8 +493,8 @@ class PruneMainCachesTest(unittest.TestCase):
         entries = prune_main_caches.parse_cache_entries(raw)
         plan = prune_main_caches.plan_prune(entries)
 
-        self.assertEqual({e.id for e in plan.keep}, {3, 4, 5, 6})
-        self.assertEqual({e.id for e in plan.delete}, {1, 2})
+        self.assertEqual({e.id for e in plan.keep}, {3, 4, 5, 6, 8, 9, 11, 12})
+        self.assertEqual({e.id for e in plan.delete}, {1, 2, 7, 10})
 
     def test_pip_keep_validation_and_cli_override(self) -> None:
         raw = [

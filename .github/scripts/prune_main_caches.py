@@ -8,7 +8,9 @@ Retention policy (applied to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-fuzz-*`` entries.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
 - Keep the newest 2 ``node-cache-Linux-x64-npm-*`` entries.
-- Keep the newest 2 ``setup-python-*`` entries.
+- Keep the newest 2 ``setup-python-*`` entries per ``setup-python-<os>-<arch>-``
+  prefix (falling back to a shared ``setup-python-`` group if OS/architecture
+  segments are absent).
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
   revisions and retired ``index-ci-containers``, ``index-ci-unbak-server``, and
   ``index-ci-unbak-worker`` indexes once the active index exists).
@@ -177,6 +179,25 @@ def is_legacy_buildkit_index_key(key: str) -> bool:
     )
 
 
+def setup_python_cache_group(key: str) -> str:
+    """Return the ``setup-python-<os>-<arch>-`` group prefix for a setup-python cache key.
+
+    Falls back to ``PIP_CACHE_PREFIX`` when the key does not include
+    OS and architecture segments.
+    """
+    remainder = key.removeprefix(PIP_CACHE_PREFIX)
+    parts = remainder.split("-", 2)
+    if (
+        len(parts) == 3
+        and parts[0]
+        and parts[0].lower() not in {"python", "pip"}
+        and parts[1]
+        and parts[2]
+    ):
+        return f"{PIP_CACHE_PREFIX}{parts[0]}-{parts[1]}-"
+    return PIP_CACHE_PREFIX
+
+
 def _sort_newest_first(entries: Sequence[CacheEntry]) -> list[CacheEntry]:
     """Order cache entries newest-first by created_at, last_accessed_at, and id."""
     return sorted(
@@ -269,7 +290,7 @@ def plan_prune(
     fuzz_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
     npm_entries: list[CacheEntry] = []
-    pip_entries: list[CacheEntry] = []
+    pip_entries_by_group: dict[str, list[CacheEntry]] = {}
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
         prefix: [] for prefix in BUILDKIT_INDEX_KEYS
     }
@@ -301,7 +322,8 @@ def plan_prune(
         elif entry.key.startswith(NPM_CACHE_PREFIX):
             npm_entries.append(entry)
         elif entry.key.startswith(PIP_CACHE_PREFIX):
-            pip_entries.append(entry)
+            group = setup_python_cache_group(entry.key)
+            pip_entries_by_group.setdefault(group, []).append(entry)
         elif (scope := buildkit_index_scope(entry.key)) is not None:
             buildkit_indexes_by_scope[scope].append(entry)
         elif is_legacy_buildkit_index_key(entry.key):
@@ -344,10 +366,11 @@ def plan_prune(
     plan.keep.extend(sorted_npm[:npm_keep])
     plan.delete.extend(sorted_npm[npm_keep:])
 
-    # 7. Keep newest N setup-python-* entries.
-    sorted_pip = _sort_newest_first(pip_entries)
-    plan.keep.extend(sorted_pip[:pip_keep])
-    plan.delete.extend(sorted_pip[pip_keep:])
+    # 7. Keep newest N setup-python-* entries per setup-python-<os>-<arch>- group.
+    for group in sorted(pip_entries_by_group):
+        sorted_pip = _sort_newest_first(pip_entries_by_group[group])
+        plan.keep.extend(sorted_pip[:pip_keep])
+        plan.delete.extend(sorted_pip[pip_keep:])
 
     # 8. Keep latest revision for the active CI BuildKit index; delete older
     #    revisions and retired legacy indexes only after the active index
@@ -754,7 +777,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--pip-keep",
         type=int,
         default=DEFAULT_PIP_KEEP,
-        help=f"Number of newest {PIP_CACHE_PREFIX}* caches to retain (default: {DEFAULT_PIP_KEEP}).",
+        help=f"Number of newest {PIP_CACHE_PREFIX}* caches to retain per OS/arch prefix (default: {DEFAULT_PIP_KEEP}).",
     )
     parser.add_argument(
         "--prune-closed-pr-caches",
