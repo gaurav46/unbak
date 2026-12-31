@@ -93,6 +93,9 @@ describe('RunRejectedRecordsPanel', () => {
     render(<RunRejectedRecordsPanel run={buildRun()} />);
 
     expect(screen.getByText('Dead-letter destination')).toBeInTheDocument();
+    expect(
+      screen.getByRole('table', { name: 'Rejected records by partition' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('s3://clinical-dlq-prod/unbak/')).toBeInTheDocument();
     expect(screen.getByText('Encrypted: dlq-kek v3')).toBeInTheDocument();
     expect(screen.getByText(/Max partition: 31 \/ 500 limit \(42 total\)/i)).toBeInTheDocument();
