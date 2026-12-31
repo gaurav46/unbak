@@ -536,8 +536,8 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     expect(within(dialog).getByText(/resolve failed checks to stage draft/i)).toBeInTheDocument();
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
     expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(stageBtn).toHaveAttribute(
-      'title',
+    expect(stageBtn).not.toHaveAttribute('title');
+    expect(stageBtn).toHaveAccessibleDescription(
       'Resolve the preview error before staging drift changes.',
     );
 
@@ -715,8 +715,8 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
     expect(within(dialog).getByText(/resolve failed checks to stage draft/i)).toBeInTheDocument();
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
     expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(stageBtn).toHaveAttribute(
-      'title',
+    expect(stageBtn).not.toHaveAttribute('title');
+    expect(stageBtn).toHaveAccessibleDescription(
       'Resolve the preview error before staging drift changes.',
     );
 

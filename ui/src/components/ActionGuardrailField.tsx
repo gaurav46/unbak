@@ -98,8 +98,6 @@ interface ActionGuardrailFieldProps {
   invalid?: boolean;
   /** Disables the action `Select`. */
   disabled?: boolean;
-  /** Optional native title attribute on the action `Select`. */
-  title?: string;
   /** Called when the user selects a new value. */
   onChange: (nextValue: string) => void;
   /** Recommended safe replacement action offered as a one-click fix when the current action is forbidden. */
@@ -154,7 +152,6 @@ export function ActionGuardrailField({
   isCurrentActionForbidden,
   invalid = false,
   disabled = false,
-  title,
   onChange,
   safeReplacementAction,
   showQuickFix = false,
@@ -203,7 +200,6 @@ export function ActionGuardrailField({
       aria-invalid={isCurrentActionForbidden || invalid || undefined}
       aria-describedby={describedBy}
       disabled={disabled}
-      title={title}
       value={value}
       onChange={handleSelectChange}
       className={cx(

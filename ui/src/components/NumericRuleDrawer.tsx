@@ -360,8 +360,7 @@ export function NumericRuleDrawer({
               <div className="flex items-start justify-between gap-3">
                 <h2
                   id={titleId}
-                  className="truncate text-base font-semibold tracking-tight text-ink"
-                  title={`${mode === 'cross_table_sum' ? 'Configure Cross-Table Sum' : 'Configure Algebraic Formula'} — ${tableRule.table_name}.${columnRule.column}`}
+                  className="min-w-0 wrap-break-word text-base font-semibold leading-snug tracking-tight text-ink"
                 >
                   {mode === 'cross_table_sum'
                     ? `Configure Cross-Table Sum — ${tableRule.table_name}.${columnRule.column}`

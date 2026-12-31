@@ -2461,6 +2461,7 @@ const PipelineCard = memo(function PipelineCard({
   });
 
   const statusPanelId = `pipeline-status-panel-${pipe.id}`;
+  const selectDisabledReasonId = `pipeline-select-disabled-${pipe.id}`;
   const isAutoPaused = Boolean(pipe.auto_disabled_at);
   const showWarningStreak =
     !isAutoPaused &&
@@ -2522,11 +2523,7 @@ const PipelineCard = memo(function PipelineCard({
                     minTargetSize
                     checked={isSelected}
                     disabled={!canCreate}
-                    title={
-                      !canCreate
-                        ? 'Managing pipeline schedules requires the Operator or Admin role.'
-                        : undefined
-                    }
+                    aria-describedby={!canCreate ? selectDisabledReasonId : undefined}
                     aria-label={`Select pipeline ${pipe.name}`}
                     onChange={() => onToggleSelection(pipe.id)}
                     wrapperClassName="-mt-0.5"
@@ -2575,6 +2572,11 @@ const PipelineCard = memo(function PipelineCard({
                       </strong>{' '}
                       → {sinkName} ({formatTargetMode(pipe.target_mode)})
                     </p>
+                    {!canCreate && (
+                      <p id={selectDisabledReasonId} className="text-xs text-slate-600">
+                        Managing pipeline schedules requires the Operator or Admin role.
+                      </p>
+                    )}
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                       <span
                         data-testid={`pipeline-drift-policy-${pipe.id}`}

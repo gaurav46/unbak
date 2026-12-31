@@ -961,7 +961,7 @@ export function SoftDisabledButton({
         onBlur={onBlur || showReason ? handleBlur : undefined}
         onMouseEnter={onMouseEnter || showReason ? handleMouseEnter : undefined}
         onMouseLeave={onMouseLeave || showReason ? handleMouseLeave : undefined}
-        title={showReason ? (title ?? trimmedReason) : title}
+        title={showReason ? undefined : title}
         aria-describedby={describedBy}
         className={cx(SOFT_DISABLE_CLASSES, className)}
       />
