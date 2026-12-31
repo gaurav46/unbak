@@ -33,6 +33,8 @@ check_rust=0
 check_fuzz=0
 check_ui=0
 check_ui_api_schema=0
+check_python=0
+check_terraform=0
 check_workflows=0
 check_toolchain_sync=0
 check_compose_config=0
@@ -46,7 +48,7 @@ record_path() {
         fuzz/Cargo.toml|fuzz/Cargo.lock|fuzz/*)
             check_fuzz=1
             ;;
-        deny.toml|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|crates/*/Cargo.toml|crates/source-mssql-bak/*|crates/source-postgres/*|crates/unbak-core/*|crates/unbak-types/*)
+        deny.toml|Cargo.toml|Cargo.lock|rust-toolchain.toml|clippy.toml|crates/*/Cargo.toml|crates/source-mssql-bak/*|crates/source-postgres/*|crates/unbak-core/*|crates/unbak-policy/*|crates/unbak-types/*)
             check_rust=1
             check_fuzz=1
             ;;
@@ -62,6 +64,16 @@ record_path() {
     case "$path" in
         ui/src/api/openapi.json|ui/src/api/generated/schema.ts|ui/package.json|ui/package-lock.json)
             check_ui_api_schema=1
+            ;;
+    esac
+    case "$path" in
+        python/*)
+            check_python=1
+            ;;
+    esac
+    case "$path" in
+        terraform-provider-unbak/*)
+            check_terraform=1
             ;;
     esac
     case "$path" in
@@ -112,6 +124,14 @@ done
 
 if [ "$check_fuzz" -eq 1 ] && [ ! -f fuzz/Cargo.toml ]; then
     check_fuzz=0
+fi
+
+if [ "$check_python" -eq 1 ] && [ ! -d python ]; then
+    check_python=0
+fi
+
+if [ "$check_terraform" -eq 1 ] && [ ! -d terraform-provider-unbak ]; then
+    check_terraform=0
 fi
 
 if [ "$check_rust" -eq 1 ] || [ "$check_fuzz" -eq 1 ]; then
@@ -245,6 +265,51 @@ if [ "$check_ui" -eq 1 ]; then
     if ! (cd ui && npm run typecheck); then
         echo "pre-push: UI typecheck failed." >&2
         echo "Fix TypeScript errors and re-run: (cd ui && npm run typecheck)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_python" -eq 1 ]; then
+    ruff_bin=""
+    if [ -x "$repo_root/.venv-python-sdk/bin/ruff" ]; then
+        ruff_bin="$repo_root/.venv-python-sdk/bin/ruff"
+    else
+        require_cmd ruff "Install Python SDK tooling (see python/README.md and docs/ci.md) so ruff is on PATH or in .venv-python-sdk/bin/ruff."
+        ruff_bin="$(command -v ruff)"
+    fi
+    pytest_bin=""
+    if [ -x "$repo_root/.venv-python-sdk/bin/pytest" ]; then
+        pytest_bin="$repo_root/.venv-python-sdk/bin/pytest"
+    else
+        require_cmd pytest "Install Python SDK tooling (see python/README.md and docs/ci.md) so pytest is on PATH or in .venv-python-sdk/bin/pytest."
+        pytest_bin="$(command -v pytest)"
+    fi
+    echo "pre-push: linting Python packages with ruff..."
+    if ! (cd python && "$ruff_bin" check .); then
+        echo "pre-push: Python ruff check failed." >&2
+        echo "Fix lint errors and re-run: (cd python && ruff check .)" >&2
+        exit 1
+    fi
+    echo "pre-push: running Python SDK and orchestrator tests..."
+    if ! (cd python && "$pytest_bin" -v); then
+        echo "pre-push: Python pytest failed." >&2
+        echo "Fix test failures and re-run: (cd python && pytest -v)" >&2
+        exit 1
+    fi
+fi
+
+if [ "$check_terraform" -eq 1 ]; then
+    require_cmd go "Install Go (see docs/ci.md and terraform-provider-unbak/go.mod) and ensure go is on PATH."
+    echo "pre-push: running Terraform provider go vet..."
+    if ! (cd terraform-provider-unbak && go vet ./...); then
+        echo "pre-push: Terraform provider go vet failed." >&2
+        echo "Fix go vet issues and re-run: (cd terraform-provider-unbak && go vet ./...)" >&2
+        exit 1
+    fi
+    echo "pre-push: running Terraform provider unit/contract tests..."
+    if ! (cd terraform-provider-unbak && go test -count=1 ./...); then
+        echo "pre-push: Terraform provider go test failed." >&2
+        echo "Fix test failures and re-run: (cd terraform-provider-unbak && go test -count=1 ./...)" >&2
         exit 1
     fi
 fi
