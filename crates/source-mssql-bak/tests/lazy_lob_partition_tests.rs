@@ -199,7 +199,8 @@ fn build_catalog_pages(tables: &[(i32, u64, &str)]) -> Vec<[u8; PAGE_SIZE]> {
         for (col_id, leaf_off, null_bit) in [(1i32, 4i16, 1u16), (2, -1, 2)] {
             let mut rc = vec![0u8; 50];
             rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-            rc[12..16].copy_from_slice(&col_id.to_le_bytes());
+            rc[8..12].copy_from_slice(&col_id.to_le_bytes()); // rscolid
+            rc[12..16].copy_from_slice(&col_id.to_le_bytes()); // hbcolid
             rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
             rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
             rscols.push(make_sys_record(0x00, &rc, None));
@@ -320,8 +321,8 @@ async fn inline_only_partition_performs_zero_lob_reads_across_all_four_modes() {
 
     let mut pages = build_catalog_pages(&[(obj_id, 5000, "docs")]);
     pages.push(build_pfs_page(&[104, 160, 224]));
-    pages.push(build_iam_page(50, obj_id, 1, &[13, 20]));
-    pages.push(build_iam_page(51, obj_id, 0, &[28]));
+    pages.push(build_iam_page(40, obj_id, 1, &[13, 20]));
+    pages.push(build_iam_page(41, obj_id, 0, &[28]));
     for i in 0..8 {
         pages.push(build_data_page(999, 1, 1, 800 + i, 0, TEST_LSN, &[]));
     }
@@ -484,7 +485,7 @@ async fn table_with_over_64mib_lobs_extracts_under_default_64mib_budget() {
         .collect();
     let data_extents: Vec<usize> = (16..24).collect();
     pages.push(build_pfs_page(&alloc_data_pids));
-    pages.push(build_iam_page(50, obj_id, 1, &data_extents));
+    pages.push(build_iam_page(40, obj_id, 1, &data_extents));
 
     let mut row_idx = 0usize;
     for dp in 0..data_page_count {
@@ -584,8 +585,8 @@ async fn backpressure_resume_does_not_reload_unreferenced_lob_pages() {
 
     let mut pages = build_catalog_pages(&[(obj_id, 7000, "bp_lobs")]);
     pages.push(build_pfs_page(&[104, 160, 224, 225, 226, 227]));
-    pages.push(build_iam_page(50, obj_id, 1, &[13]));
-    pages.push(build_iam_page(51, obj_id, 0, &[20, 28]));
+    pages.push(build_iam_page(40, obj_id, 1, &[13]));
+    pages.push(build_iam_page(41, obj_id, 0, &[20, 28]));
 
     let recs: Vec<Vec<u8>> = (1..=16)
         .map(|i| make_lob_row(i, 160, lob_payload.len()))
@@ -667,8 +668,8 @@ async fn unselected_lob_column_triggers_zero_lob_fetches_for_none_row_and_page_c
 
     let mut pages = build_catalog_pages(&[(obj_id, 8000, "compressed_lobs")]);
     pages.push(build_pfs_page(&[104, 105, 106, 224]));
-    pages.push(build_iam_page(50, obj_id, 1, &[13]));
-    pages.push(build_iam_page(51, obj_id, 0, &[28]));
+    pages.push(build_iam_page(40, obj_id, 1, &[13]));
+    pages.push(build_iam_page(41, obj_id, 0, &[28]));
 
     pages.push(build_data_page(
         obj_id,
@@ -765,8 +766,8 @@ async fn cross_table_lob_pointer_is_rejected_without_reading_other_table_lob() {
 
     let mut pages = build_catalog_pages(&[(obj_a, 9001, "table_a"), (obj_b, 9002, "table_b")]);
     pages.push(build_pfs_page(&[104, 300]));
-    pages.push(build_iam_page(50, obj_a, 1, &[13]));
-    pages.push(build_iam_page(51, obj_b, 0, &[37]));
+    pages.push(build_iam_page(40, obj_a, 1, &[13]));
+    pages.push(build_iam_page(41, obj_b, 0, &[37]));
     pages.push(build_data_page(
         obj_a,
         1,
@@ -928,8 +929,8 @@ async fn multi_partition_lob_amplification_scales_with_referenced_lobs_not_p_tim
         alloc_pids.push(le * 8);
     }
     pages.push(build_pfs_page(&alloc_pids));
-    pages.push(build_iam_page(50, obj_id, 1, &data_extents));
-    pages.push(build_iam_page(51, obj_id, 0, &lob_extents));
+    pages.push(build_iam_page(40, obj_id, 1, &data_extents));
+    pages.push(build_iam_page(41, obj_id, 0, &lob_extents));
 
     for (p, (&de, &le)) in data_extents.iter().zip(lob_extents.iter()).enumerate() {
         for pad in 0..8 {
@@ -1065,8 +1066,8 @@ async fn selective_uncompressed_multi_batch_lob_reuses_cache_and_honors_backpres
     let lob_extents_vec: Vec<usize> = lob_extents.into_iter().collect();
 
     pages.push(build_pfs_page(&allocated));
-    pages.push(build_iam_page(50, obj_id, 1, &data_extents_vec));
-    pages.push(build_iam_page(51, obj_id, 0, &lob_extents_vec));
+    pages.push(build_iam_page(40, obj_id, 1, &data_extents_vec));
+    pages.push(build_iam_page(41, obj_id, 0, &lob_extents_vec));
 
     let mut expected_rows = Vec::with_capacity(num_data_pages * rows_per_page);
     let mut next_id = 1i32;
@@ -1310,7 +1311,8 @@ async fn v2_multiwindow_lob_chunk_cache_reused_across_windows_and_evicted_under_
     let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-        rc[12..16].copy_from_slice(&colid.to_le_bytes());
+        rc[8..12].copy_from_slice(&colid.to_le_bytes()); // rscolid
+        rc[12..16].copy_from_slice(&colid.to_le_bytes()); // hbcolid
         rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
         rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
         make_sys_record(0, &rc, None)

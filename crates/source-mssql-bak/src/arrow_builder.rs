@@ -22,11 +22,11 @@ use unbak_core::{
 };
 use unbak_types::LogicalType;
 
-use crate::catalog::PhysicalColumn;
+use crate::catalog::{AddedColumnDefault, PhysicalColumn};
 use crate::error::{BakError, BakResult};
 #[cfg(any(test, feature = "test-support"))]
 use crate::lob::LobPageStore;
-use crate::lob::{LobScratch, LobStoreRef};
+use crate::lob::{LobScratch, LobStoreRef, declared_lob_len};
 use crate::page_compression::{
     PageCompressionInfoRef, ResolvedPageColumn, resolve_page_cd_column_ref,
 };
@@ -239,6 +239,31 @@ impl ProjectedBatchBuilder {
         )
     }
 
+    /// Whether a projected column of `record` declares an off-row value above `max_lob_bytes`.
+    pub(crate) fn exceeds_lob_limit(
+        &self,
+        record: &ParsedRecord<'_>,
+        max_lob_bytes: usize,
+    ) -> BakResult<bool> {
+        for slot in &self.slots {
+            let null_bit = slot.meta.leaf_null_bit;
+            if slot.meta.leaf_offset >= 0
+                || record.predates_column(null_bit)
+                || record.is_null(null_bit)
+            {
+                continue;
+            }
+            let value = record.var_slice(var_column_index(&slot.meta)?)?;
+            if value.is_complex
+                && let Some(len) = declared_lob_len(value.bytes)?
+                && usize::try_from(len).map_or(true, |len| len > max_lob_bytes)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) fn append_record_with_lob_reserve(
         &mut self,
         record: &ParsedRecord<'_>,
@@ -250,6 +275,12 @@ impl ProjectedBatchBuilder {
         let mut row_bytes = 0usize;
 
         for slot in &mut self.slots {
+            // Adding a column does not rewrite existing rows, so older rows simply end before it.
+            if record.predates_column(slot.meta.leaf_null_bit) {
+                row_bytes =
+                    row_bytes.saturating_add(append_added_default(slot, &mut self.string_scratch)?);
+                continue;
+            }
             if record.is_null(slot.meta.leaf_null_bit) {
                 append_null(&mut slot.builder);
                 continue;
@@ -277,16 +308,7 @@ impl ProjectedBatchBuilder {
                     &mut self.string_scratch,
                 )?;
             } else {
-                let neg = i32::from(slot.meta.leaf_offset)
-                    .checked_neg()
-                    .and_then(|v| v.checked_sub(1))
-                    .ok_or(BakError::Overflow {
-                        context: "var_column_index",
-                    })?;
-                let var_idx = usize::try_from(neg).map_err(|_| BakError::Overflow {
-                    context: "var_column_index_usize",
-                })?;
-                let var_slice = record.var_slice(var_idx)?;
+                let var_slice = record.var_slice(var_column_index(&slot.meta)?)?;
                 if var_slice.is_complex {
                     let store = lob_store.as_deref_mut().ok_or(BakError::UnsupportedFeature {
                         detail: "complex row-overflow/LOB column encountered without LobPageStore",
@@ -298,6 +320,10 @@ impl ProjectedBatchBuilder {
                         lob_reserved_bytes,
                         &mut self.lob_scratch,
                     )?;
+                    if reassembled.is_null() {
+                        append_null_lob(slot)?;
+                        continue;
+                    }
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
                     append_value(
@@ -453,6 +479,10 @@ impl ProjectedBatchBuilder {
                         lob_reserved_bytes,
                         &mut self.lob_scratch,
                     )?;
+                    if reassembled.is_null() {
+                        append_null_lob(slot)?;
+                        continue;
+                    }
                     let raw = reassembled.as_bytes();
                     row_bytes = row_bytes.saturating_add(raw.len().saturating_add(8));
                     append_cd_value(
@@ -749,6 +779,62 @@ fn append_null(builder: &mut ColumnBuilderKind) {
         ColumnBuilderKind::TimestampMicrosecond(b) => b.append_null(),
         ColumnBuilderKind::TimestampNanosecond(b) => b.append_null(),
     }
+}
+
+/// Zero-based index of a variable-length column in the record's offset array.
+fn var_column_index(col: &PhysicalColumn) -> BakResult<usize> {
+    i32::from(col.leaf_offset)
+        .checked_neg()
+        .and_then(|v| v.checked_sub(1))
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or(BakError::Overflow {
+            context: "var_column_index",
+        })
+}
+
+fn append_null_lob(slot: &mut ProjectedColumnSlot) -> BakResult<()> {
+    if !slot.meta.nullable {
+        return Err(BakError::InvalidValue {
+            column: slot.meta.name.clone(),
+            sql_type: slot.meta.sql_type.clone(),
+            detail: "NOT NULL column points to a NULL LOB value",
+        });
+    }
+    append_null(&mut slot.builder);
+    Ok(())
+}
+
+/// Append the value of a column that was added after the row was written and return its size.
+fn append_added_default(slot: &mut ProjectedColumnSlot, scratch: &mut String) -> BakResult<usize> {
+    let detail = match &slot.meta.added_default {
+        AddedColumnDefault::Value(value) => {
+            let raw = value.expose_secret();
+            append_value(
+                &mut slot.builder,
+                slot.encoding,
+                raw,
+                &slot.meta.name,
+                &slot.meta.sql_type,
+                scratch,
+            )?;
+            return Ok(raw.len().saturating_add(8));
+        }
+        AddedColumnDefault::NotRecorded if slot.meta.nullable => {
+            append_null(&mut slot.builder);
+            return Ok(0);
+        }
+        AddedColumnDefault::NotRecorded => {
+            "row predates this NOT NULL column, which has no default"
+        }
+        AddedColumnDefault::Unsupported => {
+            "row predates this column, whose default has an unsupported encoding"
+        }
+    };
+    Err(BakError::InvalidValue {
+        column: slot.meta.name.clone(),
+        sql_type: slot.meta.sql_type.clone(),
+        detail,
+    })
 }
 
 fn append_value(
@@ -1051,6 +1137,7 @@ mod tests {
             leaf_null_bit,
             leaf_bit_position: 0,
             cd_ordinal: usize::from(leaf_null_bit.saturating_sub(1)),
+            added_default: AddedColumnDefault::default(),
         }
     }
 
@@ -1619,6 +1706,7 @@ mod tests {
             leaf_null_bit,
             leaf_bit_position,
             cd_ordinal,
+            added_default: AddedColumnDefault::default(),
         }
     }
 
@@ -3151,7 +3239,7 @@ mod tests {
         // LargeRoot on TextTree (1:803) pointing to (1:801:0) + (1:802:0)
         let mut root_frag = Vec::new();
         let root_total =
-            u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + 6 + 2 * LOB_CHILD_LINK_SIZE).expect("len");
+            u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + 10 + 2 * LOB_CHILD_LINK_SIZE).expect("len");
         root_frag.push(0x08);
         root_frag.push(0x00);
         root_frag.extend_from_slice(&root_total.to_le_bytes());
@@ -3160,6 +3248,7 @@ mod tests {
         root_frag.extend_from_slice(&2u16.to_le_bytes()); // max_links
         root_frag.extend_from_slice(&2u16.to_le_bytes()); // cur_links
         root_frag.extend_from_slice(&1u16.to_le_bytes()); // level
+        root_frag.extend_from_slice(&[0; 4]); // unused
         for (sz, addr) in [
             (
                 c0.len(),
@@ -3256,6 +3345,7 @@ mod tests {
                 leaf_null_bit: u16::try_from(ord + 1).expect("u16"),
                 leaf_bit_position: 0,
                 cd_ordinal: ord,
+                added_default: AddedColumnDefault::default(),
             }
         };
 

@@ -51,6 +51,8 @@ Each slot points to a record bounded by `[slot_offset .. slot_array_start)`:
        `2` = ForwardingStub, `3` = Index, `4` = BlobFragment, `5..=7` = Ghost)
      - Bit `4` (`0x10`): has NULL bitmap
      - Bit `5` (`0x20`): has variable-length columns
+     - A ForwardingStub is only 9 bytes: `status_a`, then the address of the moved row
+       (`page_id: i32`, `file_id: i16`, `slot: u16`). It has none of the fields below.
    - `+1`: `status_b` (`u8`)
    - `+2..4`: `fixed_len` (`u16` LE, `>= 4`)
 2. **Fixed-length column payloads**: bytes `[4 .. fixed_len)`. Fixed columns reside at their
@@ -66,6 +68,15 @@ Each slot points to a record bounded by `[slot_offset .. slot_array_start)`:
    - Variable column `k` (`k = (-leaf_offset) - 1`) spans `[prev_end .. cur_end)`, where
      `prev_end` for `k == 0` is the byte immediately after the offset array.
 
+Two cases need care:
+
+- **Forwarded records** end their offset array with a complex 10-byte back-pointer
+  (`1024: u16`, then the address of the stub). It is not a column.
+- **Rows older than a column.** Adding a column does not rewrite existing rows. If
+  `leaf_null_bit > num_cols`, the row has no value for that column, and the leftover bits in the
+  last NULL bitmap byte mean nothing. The value is the default recorded in `sys.sysseobjvalues`
+  (section 3), or `NULL` if there is none.
+
 To enforce **mandatory projection pushdown (ADR 0006)**, `ParsedRecord` never allocates per-row
 vectors and slices only the fixed or variable column indices present in `Selection::projection`.
 
@@ -79,10 +90,25 @@ offsets directly from SQL Server's internal system base tables:
 | Boot page `(1:9)` | `m_type = 13` | `dbi_dbname` (UTF-16LE at slot 0 `+52`, 256 B) |
 | `sys.sysowners` | `(27, 1)` | `id` (`+4`, `i32`), `name` (`var[0]`, UTF-16LE) |
 | `sys.sysschobjs` | `(34, 1)` | `id` (`+4`, `i32`), `nsid` (`+8`, `i32`), `nsclass` (`+12`, `u8`), `status` (`+13`, `i32`), `type` (`+17`, `[u8; 2]` == `b"U "`), `name` (`var[0]`, UTF-16LE) |
-| `sys.sysrowsets` | `(5, 0)` | `rowsetid` / `hobt_id` (`+4`, `u64`), `idmajor` (`+13`, `i32`), `idminor` (`+17`, `i32` in `{0, 1}`), `rcrows` (`+31`, `i64`) |
+| `sys.sysrowsets` | `(5, 0)` | `rowsetid` / `hobt_id` (`+4`, `u64`), `idmajor` (`+13`, `i32`), `idminor` (`+17`, `i32` in `{0, 1}`), `rcrows` (`+31`, `i64`), `cmprlevel` (`+39`, `u8`: `0` = none, `1` = row, `2` = page, `3` and above = columnstore) |
 | `sys.sysallocunits` | `(7, 0)` | `auid` (`+4`, `u64`), `type` (`+12`, `u8` == `1` `IN_ROW_DATA`), `ownerid` (`+13`, `u64`), `pcdata` (`+53`, `i64`) |
 | `sys.syscolpars` | `(41, 1)` | `id` (`+4`, `i32`), `number` (`+8`, `i16` == `0`), `colid` (`+10`, `i32`), `xtype` (`+14`, `u8`), `length` (`+19`, `i16`), `prec` (`+21`, `u8`), `scale` (`+22`, `u8`), `status` (`+27`, `u32`; bit 0 = NOT NULL), `name` (`var[0]`, UTF-16LE) |
-| `sys.sysrscols` | `(3, 0)` | `rsid` (`+4`, `u64`), `hbcolid` (`+16`, `i32`), `ordkey` (`+36`, `u16`), `leaf_offset` (`+44`, `i16`), `leaf_null_bit` (`+48`, `u16`), `leaf_bit_position` (`+52`, `u16`) |
+| `sys.sysrscols` | `(3, 0)` | `rsid` (`+4`, `u64`), `rscolid` (`+12`, `i32`), `hbcolid` (`+16`, `i32`), `ordkey` (`+36`, `u16`), `leaf_offset` (`+44`, `i16`), `leaf_null_bit` (`+48`, `u16`), `leaf_bit_position` (`+52`, `u16`) |
+
+| `sys.sysseobjvalues` | `(9, 1)` | `valclass` (`+4`, `u8` == `1`), `id` (`+5`, `u64`, rowset), `subid` (`+13`, `u64`, equals `hbcolid`), `valnum` (`+21`, `i32` == `0`), `value` (`var[0]`, `sql_variant`) |
+
+`rscolid` is the table column id and joins to `syscolpars.colid`. `hbcolid` is a storage id. The two
+start out equal and drift apart after some `ALTER TABLE` and clustered key changes, so joining on the
+wrong one silently decodes another column's bytes.
+
+A `sql_variant` default is the base type (`xtype`), a version byte (`1`), type properties, then the
+value: `decimal`/`numeric` have precision and scale, `time`/`datetime2` have scale, character types
+have a maximum length (`u16`) and a collation (4 bytes), and other fixed-length types have none. A
+default whose base type differs from the column type is reported as an error, not converted.
+
+Columns that cannot be decoded (`text`, `ntext`, `image`, `datetimeoffset`, CLR types, and computed
+columns that are not persisted) are left out of the catalog and counted in the worker log. If a
+clustered key includes one, no key is reported.
 
 ## 4. P0 SQL Server Wire Type Encodings (`values.rs`)
 
@@ -139,7 +165,20 @@ Located at `(file_id:1)` and every `8088` pages thereafter:
   - Bit `3` (`0x08`): page contains ghost records
   - Bits `0..=2`: page fullness category
 
-## 6. Row-Overflow & In-Row LOB Pointers (`lob.rs`)
+### 5.3 Which Page Copies Are Live
+
+A backup stream holds more pages than the database uses:
+
+- The first megabyte of each file is stored again at the end, so a page can appear twice.
+- Pages of dropped or truncated objects stay in the stream with their old header and rows.
+- Pages that were reserved but never used have no valid header (`m_headerVersion != 1`).
+
+A page is read only if it is the last copy in the stream, PFS marks it as allocated, and, when the
+allocation unit has IAM pages, one of them lists it. This applies to user tables and to the system
+base tables in section 3. A page without a valid header is skipped only if PFS marks it as free;
+otherwise the backup is treated as corrupt.
+
+## 6. Row-Overflow & Off-Row LOB Pointers (`lob.rs`)
 
 When bit 15 (`0x8000`) is set on a variable-length or `CD` long-region offset entry, the inline
 column slice carries a complex pointer:
@@ -149,11 +188,25 @@ column slice carries a complex pointer:
     `+12..16`: `length: u32` LE, `+16..20`: `page_id: i32` LE, `+20..22`: `file_id: i16` LE,
     `+22..24`: `slot: u16` LE.
 - **`InRowLobRoot` (`pointer_type = 0x04`)**:
-  - 12-byte header (`type`, `level`, `timestamp`, `cur_links`, `max_links`) followed by `cur_links`
-    12-byte child links `(size: u32 LE, page_id: i32 LE, file_id: i16 LE, slot: u16 LE)`.
+  - 12-byte header (`type`, `level`, `timestamp`) followed by 12-byte child links
+    `(size: u32 LE, page_id: i32 LE, file_id: i16 LE, slot: u16 LE)`. The header has no link count;
+    it follows from the pointer length. Sizes are cumulative, so the last one is the value length.
+- **`TextPointer` (16 bytes)**: `blob_id: u64` LE, `page_id: i32` LE, `file_id: i16` LE,
+  `slot: u16` LE. It has no type tag. The low 16 bits of the blob id are zero, so it starts with
+  `0x00`.
 - **`BlobFragment` records on `TextMix` (`m_type = 3`) and `TextTree` (`m_type = 4`) pages**:
   - 14-byte header (`status_a`, `status_b`, `length: u16 LE`, `blob_id: u64 LE`, `blob_type: u16 LE`)
-    where `blob_type = 0` (`SmallRoot`), `2` (`Internal`), `3` (`Data`), `5` (`LargeRoot`).
+    followed by a body that depends on `blob_type`:
+    - `0` (`SmallRoot`): `length: u16` LE, 4 unused bytes, `length` payload bytes, then padding.
+    - `2` (`Internal`): `max_links: u16`, `cur_links: u16`, `level: u16`, then `cur_links` 16-byte
+      links `(size: u64 LE, page_id: i32 LE, file_id: i16 LE, slot: u16 LE)`.
+    - `3` (`Data`): payload bytes.
+    - `5` (`LargeRoot`): `max_links: u16`, `cur_links: u16`, `level: u16`, 4 unused bytes, then
+      `cur_links` 12-byte links as in `InRowLobRoot`.
+    - `8` (`Null`): the value is `NULL`.
+
+A value above `MssqlBakConfig::max_lob_bytes` (16 MiB by default) fails a read. A sample leaves out
+the row and logs a warning.
 
 ## 7. Boot Page Checkpoint LSN (`fuzzy.rs`)
 

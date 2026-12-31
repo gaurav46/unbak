@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -401,6 +403,16 @@ pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
 pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
+/// Maximum JSON request body size accepted by `POST /api/worker/discovery/{job_id}/complete` (64 MiB).
+///
+/// The request lists every table and column of the source. A database with 10,000 tables and 95,000
+/// columns takes about 26 MiB, far above Axum's 2 MiB default.
+pub const DISCOVERY_COMPLETE_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum simultaneous in-flight `POST /api/worker/discovery/{job_id}/complete` requests
+/// before load shedding with HTTP 429.
+pub const DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT: usize = 2;
+
 /// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
 const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
 
@@ -470,6 +482,7 @@ pub struct AppState {
     usage_export_semaphore: Arc<Semaphore>,
     /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
     pub usage_export_max_bytes: usize,
+    discovery_complete_semaphore: Arc<Semaphore>,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -531,6 +544,9 @@ impl AppState {
                 DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
             )),
             usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
+            discovery_complete_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT,
+            )),
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
@@ -782,6 +798,13 @@ impl AppState {
         Arc::clone(&self.probe_semaphore)
     }
 
+    /// Access the discovery completion concurrency semaphore (for diagnostics and tests).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn discovery_complete_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.discovery_complete_semaphore)
+    }
+
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
     /// allowed before excess requests are shed with HTTP 429 (`too_many_requests`).
     #[cfg(any(test, feature = "test-support"))]
@@ -968,6 +991,34 @@ fn emit_event(
 }
 
 #[expect(clippy::too_many_arguments)]
+fn emit_event_in_workspace(
+    state: &AppState,
+    actor: &AuthUser,
+    workspace_id: Uuid,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
+    emit_event_in_workspace_with_route_context(
+        state,
+        actor,
+        workspace_id,
+        kind,
+        resource_kind,
+        resource_id,
+        parent_id,
+        None,
+        summary,
+        affected_user_ids,
+        severity,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
 fn emit_event_with_route_context(
     state: &AppState,
     actor: &AuthUser,
@@ -980,10 +1031,39 @@ fn emit_event_with_route_context(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
+    emit_event_in_workspace_with_route_context(
+        state,
+        actor,
+        actor.workspace_id,
+        kind,
+        resource_kind,
+        resource_id,
+        parent_id,
+        route_context,
+        summary,
+        affected_user_ids,
+        severity,
+    );
+}
+
+#[expect(clippy::too_many_arguments)]
+fn emit_event_in_workspace_with_route_context(
+    state: &AppState,
+    actor: &AuthUser,
+    workspace_id: Uuid,
+    kind: RealtimeEventKind,
+    resource_kind: &str,
+    resource_id: impl Into<String>,
+    parent_id: Option<String>,
+    route_context: Option<crate::events::RealtimeEventRouteContext>,
+    summary: String,
+    affected_user_ids: Option<Vec<Uuid>>,
+    severity: EventSeverity,
+) {
     let event_workspace_id = if kind.is_instance_wide() {
         None
     } else {
-        Some(actor.workspace_id)
+        Some(workspace_id)
     };
     state.events.publish_in_workspace(
         event_workspace_id,
@@ -1001,6 +1081,26 @@ fn emit_event_with_route_context(
             severity,
         },
     );
+}
+
+async fn resolve_run_workspace_id(state: &AppState, run_id: Uuid, fallback: Uuid) -> Uuid {
+    state
+        .store
+        .get_run(run_id)
+        .await
+        .map_or(fallback, |run| run.workspace_id)
+}
+
+async fn resolve_connection_workspace_id(
+    state: &AppState,
+    connection_id: Uuid,
+    fallback: Uuid,
+) -> Uuid {
+    state
+        .store
+        .get_connection(connection_id)
+        .await
+        .map_or(fallback, |conn| conn.workspace_id)
 }
 
 fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
@@ -1488,7 +1588,8 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/worker/discovery/{job_id}/complete",
-            post(complete_discovery_job),
+            post(complete_discovery_job)
+                .layer(DefaultBodyLimit::max(DISCOVERY_COMPLETE_MAX_BODY_BYTES)),
         )
         .route(
             "/api/worker/discovery/{job_id}/fail",
@@ -8397,15 +8498,17 @@ async fn push_partition_logs(
     ApiPath(partition_row_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<PushPartitionLogsRequest>,
 ) -> Result<Json<PushPartitionLogsResponse>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let (run_id, resp) = state
         .store
         .push_partition_logs(partition_row_id, req, Timestamp::now())
         .await?;
     if resp.accepted > 0 {
-        emit_event(
+        let workspace_id = resolve_run_workspace_id(&state, run_id, user.workspace_id).await;
+        emit_event_in_workspace(
             &state,
             &user,
+            workspace_id,
             RealtimeEventKind::RunUpdated,
             "run",
             run_id.to_string(),
@@ -8427,7 +8530,7 @@ async fn lease_work(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<LeaseWorkRequest>,
 ) -> Result<Json<LeasedWork>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let reported_zone =
@@ -8461,9 +8564,10 @@ async fn lease_work(
     .await?;
     match &work {
         LeasedWork::Probe { lease } => {
-            emit_event(
+            emit_event_in_workspace(
                 &state,
                 &user,
+                lease.job.workspace_id,
                 RealtimeEventKind::ProbeJobUpdated,
                 "probe_job",
                 lease.job.id.to_string(),
@@ -8478,9 +8582,10 @@ async fn lease_work(
             );
         }
         LeasedWork::Discovery { lease } => {
-            emit_event(
+            emit_event_in_workspace(
                 &state,
                 &user,
+                lease.connection.workspace_id,
                 RealtimeEventKind::DiscoveryJobUpdated,
                 "discovery_job",
                 lease.job.id.to_string(),
@@ -8495,9 +8600,12 @@ async fn lease_work(
             );
         }
         LeasedWork::Partition { partition } => {
-            emit_event(
+            let workspace_id =
+                resolve_run_workspace_id(&state, partition.run_id, user.workspace_id).await;
+            emit_event_in_workspace(
                 &state,
                 &user,
+                workspace_id,
                 RealtimeEventKind::RunUpdated,
                 "run",
                 partition.run_id.to_string(),
@@ -8521,7 +8629,7 @@ async fn lease_partition(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<LeasePartitionRequest>,
 ) -> Result<Json<LeasePartitionResponse>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let reported_zone =
@@ -8546,9 +8654,11 @@ async fn lease_partition(
     )
     .await?;
     if let Some(ref leased) = partition {
-        emit_event(
+        let workspace_id = resolve_run_workspace_id(&state, leased.run_id, user.workspace_id).await;
+        emit_event_in_workspace(
             &state,
             &user,
+            workspace_id,
             RealtimeEventKind::RunUpdated,
             "run",
             leased.run_id.to_string(),
@@ -8571,7 +8681,7 @@ async fn heartbeat_partition(
     ApiPath(partition_row_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<HeartbeatRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let partition = state
@@ -8595,14 +8705,16 @@ async fn complete_partition(
     ApiPath(partition_row_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<CompletePartitionRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let partition = state
         .store
         .complete_partition(partition_row_id, req)
         .await?;
-    emit_event(
+    let workspace_id = resolve_run_workspace_id(&state, partition.run_id, user.workspace_id).await;
+    emit_event_in_workspace(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::RunUpdated,
         "run",
         partition.run_id.to_string(),
@@ -8624,12 +8736,13 @@ async fn fail_partition(
     ApiPath(partition_row_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<FailPartitionRequest>,
 ) -> Result<Json<RunPartition>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let outcome = state
         .store
         .fail_partition_at(partition_row_id, req, Timestamp::now())
         .await?;
     let partition = outcome.partition;
+    let workspace_id = resolve_run_workspace_id(&state, partition.run_id, user.workspace_id).await;
     let (event_kind, summary) = if partition.status == PartitionStatus::Failed {
         (
             RealtimeEventKind::RunFailed,
@@ -8649,9 +8762,10 @@ async fn fail_partition(
             ),
         )
     };
-    emit_event(
+    emit_event_in_workspace(
         &state,
         &user,
+        workspace_id,
         event_kind,
         "run",
         partition.run_id.to_string(),
@@ -8663,9 +8777,10 @@ async fn fail_partition(
     if let Some(alert) = outcome.pipeline_alert {
         match alert {
             PipelineFailureAlert::Warning { pipeline } => {
-                emit_event(
+                emit_event_in_workspace(
                     &state,
                     &user,
+                    pipeline.workspace_id,
                     RealtimeEventKind::PipelineFailureWarning,
                     "pipeline",
                     pipeline.id.to_string(),
@@ -8681,9 +8796,10 @@ async fn fail_partition(
                 );
             }
             PipelineFailureAlert::AutoDisabled { pipeline } => {
-                emit_event(
+                emit_event_in_workspace(
                     &state,
                     &user,
+                    pipeline.workspace_id,
                     RealtimeEventKind::PipelineAutoDisabled,
                     "pipeline",
                     pipeline.id.to_string(),
@@ -8706,7 +8822,7 @@ async fn lease_discovery_job(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<LeaseDiscoveryJobRequest>,
 ) -> Result<Json<LeaseDiscoveryJobResponse>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let reported_zone =
@@ -8730,9 +8846,10 @@ async fn lease_discovery_job(
     )
     .await?;
     if let Some(ref leased) = lease {
-        emit_event(
+        emit_event_in_workspace(
             &state,
             &user,
+            leased.connection.workspace_id,
             RealtimeEventKind::DiscoveryJobUpdated,
             "discovery_job",
             leased.job.id.to_string(),
@@ -8755,7 +8872,7 @@ async fn heartbeat_discovery_job(
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<HeartbeatDiscoveryJobRequest>,
 ) -> Result<Json<DiscoveryJob>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let job = state
@@ -8777,17 +8894,34 @@ async fn complete_discovery_job(
     user: AuthUser,
     State(state): State<AppState>,
     ApiPath(job_id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<CompleteDiscoveryJobRequest>,
-) -> Result<Json<CompleteDiscoveryJobResponse>> {
-    user.require_permission(Permission::RunsExecute)?;
+    request: Request,
+) -> axum::response::Result<Json<CompleteDiscoveryJobResponse>> {
+    // Checked before the body is read, because this route accepts much larger bodies than others.
+    user.require_permission(Permission::WorkerExecute)?;
+    let _permit = Arc::clone(&state.discovery_complete_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "discovery completion concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+    let ApiJson(req) =
+        ApiJson::<CompleteDiscoveryJobRequest>::from_request(request, &state).await?;
     let completed = state
         .store
         .complete_discovery_job(&user, job_id, req)
         .await?;
     if !completed.idempotent_retry {
-        emit_event(
+        let workspace_id = resolve_connection_workspace_id(
+            &state,
+            completed.snapshot.connection_id,
+            user.workspace_id,
+        )
+        .await;
+        emit_event_in_workspace(
             &state,
             &user,
+            workspace_id,
             RealtimeEventKind::SnapshotDiscovered,
             "snapshot",
             completed.snapshot.id.to_string(),
@@ -8813,9 +8947,10 @@ async fn complete_discovery_job(
                     EventSeverity::Info,
                 )
             };
-            emit_event_with_route_context(
+            emit_event_in_workspace_with_route_context(
                 &state,
                 &user,
+                workspace_id,
                 drift_kind,
                 "snapshot",
                 completed.snapshot.id.to_string(),
@@ -8850,11 +8985,14 @@ async fn fail_discovery_job(
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<FailDiscoveryJobRequest>,
 ) -> Result<Json<DiscoveryJob>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let job = state.store.fail_discovery_job(&user, job_id, req).await?;
-    emit_event(
+    let workspace_id =
+        resolve_connection_workspace_id(&state, job.connection_id, user.workspace_id).await;
+    emit_event_in_workspace(
         &state,
         &user,
+        workspace_id,
         RealtimeEventKind::DiscoveryJobUpdated,
         "discovery_job",
         job.id.to_string(),
@@ -8902,7 +9040,7 @@ async fn lease_probe_job(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<LeaseProbeJobRequest>,
 ) -> Result<Json<LeaseProbeJobResponse>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let reported_zone =
@@ -8923,9 +9061,10 @@ async fn lease_probe_job(
     )
     .await?;
     if let Some(ref leased) = lease {
-        emit_event(
+        emit_event_in_workspace(
             &state,
             &user,
+            leased.job.workspace_id,
             RealtimeEventKind::ProbeJobUpdated,
             "probe_job",
             leased.job.id.to_string(),
@@ -8948,7 +9087,7 @@ async fn report_probe_progress(
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<ReportProbeProgressRequest>,
 ) -> Result<Json<ProbeJob>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let now = Timestamp::now();
     let worker_id = req.worker_id.clone();
     let job = state.store.report_probe_progress(job_id, req, now).await?;
@@ -8960,9 +9099,10 @@ async fn report_probe_progress(
         now,
     )
     .await?;
-    emit_event(
+    emit_event_in_workspace(
         &state,
         &user,
+        job.workspace_id,
         RealtimeEventKind::ProbeJobUpdated,
         "probe_job",
         job.id.to_string(),
@@ -8985,7 +9125,7 @@ async fn complete_probe_job(
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<CompleteProbeJobRequest>,
 ) -> Result<Json<ProbeJob>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let job = state.store.complete_probe_job(&user, job_id, req).await?;
     let _ = state.probe_notify.send(job_id);
     let severity = match job.result.as_ref().map(|r| r.status) {
@@ -8995,9 +9135,10 @@ async fn complete_probe_job(
         }
         None => EventSeverity::Info,
     };
-    emit_event(
+    emit_event_in_workspace(
         &state,
         &user,
+        job.workspace_id,
         RealtimeEventKind::ProbeJobUpdated,
         "probe_job",
         job.id.to_string(),
@@ -9019,12 +9160,13 @@ async fn fail_probe_job(
     ApiPath(job_id): ApiPath<Uuid>,
     ApiJson(req): ApiJson<FailProbeJobRequest>,
 ) -> Result<Json<ProbeJob>> {
-    user.require_permission(Permission::RunsExecute)?;
+    user.require_permission(Permission::WorkerExecute)?;
     let job = state.store.fail_probe_job(&user, job_id, req).await?;
     let _ = state.probe_notify.send(job_id);
-    emit_event(
+    emit_event_in_workspace(
         &state,
         &user,
+        job.workspace_id,
         RealtimeEventKind::ProbeJobUpdated,
         "probe_job",
         job.id.to_string(),
@@ -11309,7 +11451,7 @@ mod draft_probe_mtls_binding_tests {
             &app,
             Method::POST,
             "/api/worker/probes/lease",
-            &operator_token,
+            &admin_token,
             json!({ "worker_id": "worker-mtls-check", "lease_ttl_secs": 30 }),
         )
         .await;

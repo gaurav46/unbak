@@ -442,9 +442,11 @@ mod tests {
                 allocation_unit_ids: vec![h1.allocation_unit_id()],
                 lob_allocation_unit_ids: Vec::new(),
                 columns: Vec::new(),
+                data_compressed: false,
             },
         );
         let discovered = DiscoveredBackup {
+            skipped_columns: Vec::new(),
             catalog: unbak_core::Catalog {
                 source_kind: "mssql-bak".to_owned(),
                 database_name: None,

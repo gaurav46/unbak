@@ -1398,7 +1398,7 @@ mod tests {
     }
 
     #[test]
-    fn parse_sql_type_handles_all_p0_and_rejected_lob_forms() {
+    fn parse_sql_type_handles_all_p0_and_lob_forms() {
         let mapper = MssqlTypeMapper;
         let dec = parse_mssql_native_type("DECIMAL(18, 4)", true).expect("decimal");
         assert_eq!(
@@ -1411,7 +1411,9 @@ mod tests {
 
         let lob = parse_mssql_native_type("NVARCHAR(MAX)", true).expect("parse max");
         assert_eq!(lob.max_length, Some(-1));
-        assert!(mapper.to_logical(&lob).is_err());
+        assert_eq!(mapper.to_logical(&lob).expect("map max"), LogicalType::Utf8);
+        let text = parse_mssql_native_type("TEXT", true).expect("parse text");
+        assert!(mapper.to_logical(&text).is_err());
 
         let dt7 = parse_mssql_native_type("DATETIME2(7)", false).expect("dt2(7)");
         assert_eq!(

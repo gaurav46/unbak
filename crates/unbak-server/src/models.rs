@@ -57,12 +57,15 @@ pub enum Permission {
     /// Run deterministic pipeline dry-runs and cost estimates.
     #[serde(rename = "pipelines:dry_run")]
     PipelinesDryRun,
-    /// Start, commit, and abort runs and lease/heartbeat/complete worker partitions.
+    /// Start, commit, and abort pipeline runs within a workspace.
     #[serde(rename = "runs:execute")]
     RunsExecute,
     /// Enable per-run diagnostic logging and view or download unredacted diagnostic run logs (high-risk; audited).
     #[serde(rename = "runs:diagnostic_logs")]
     RunsDiagnosticLogs,
+    /// Lease, heartbeat, log, complete, and fail probe, discovery, and partition jobs across all workspaces (platform-scoped; high-risk).
+    #[serde(rename = "worker:execute")]
+    WorkerExecute,
     /// List envelope-encrypted secret metadata references (never plaintext).
     #[serde(rename = "keys:read")]
     KeysRead,
@@ -87,8 +90,8 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 20 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 20] = [
+    /// All 21 control-plane and platform worker permissions in canonical display order.
+    pub const ALL: [Self; 21] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -102,6 +105,7 @@ impl Permission {
         Self::PipelinesDryRun,
         Self::RunsExecute,
         Self::RunsDiagnosticLogs,
+        Self::WorkerExecute,
         Self::KeysRead,
         Self::KeysManage,
         Self::AuditRead,
@@ -127,6 +131,7 @@ impl Permission {
             Self::PipelinesDryRun => "pipelines:dry_run",
             Self::RunsExecute => "runs:execute",
             Self::RunsDiagnosticLogs => "runs:diagnostic_logs",
+            Self::WorkerExecute => "worker:execute",
             Self::KeysRead => "keys:read",
             Self::KeysManage => "keys:manage",
             Self::AuditRead => "audit:read",
@@ -149,7 +154,8 @@ impl Permission {
             Self::PipelinesManage
             | Self::PipelinesDryRun
             | Self::RunsExecute
-            | Self::RunsDiagnosticLogs => "Pipelines & Execution",
+            | Self::RunsDiagnosticLogs
+            | Self::WorkerExecute => "Pipelines & Execution",
             Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
                 "Keys & Audit"
             }
@@ -171,8 +177,9 @@ impl Permission {
             Self::PoliciesApprove => "Approve Policies",
             Self::PipelinesManage => "Manage Pipelines",
             Self::PipelinesDryRun => "Dry-Run Pipelines",
-            Self::RunsExecute => "Execute Runs & Workers",
+            Self::RunsExecute => "Execute Runs",
             Self::RunsDiagnosticLogs => "Access Diagnostic Run Logs",
+            Self::WorkerExecute => "Execute Platform Workers",
             Self::KeysRead => "Inspect Key Metadata",
             Self::KeysManage => "Manage & Rotate Keys",
             Self::AuditRead => "Read & Verify Audit Log",
@@ -217,11 +224,12 @@ impl Permission {
             Self::PipelinesDryRun => {
                 "Compute deterministic read plans, partition counts, and cost estimates."
             }
-            Self::RunsExecute => {
-                "Start, commit, and abort runs and lease/heartbeat/complete worker partitions."
-            }
+            Self::RunsExecute => "Start, commit, and abort pipeline runs within a workspace.",
             Self::RunsDiagnosticLogs => {
                 "Enable per-run diagnostic logging and view or download unredacted diagnostic run logs with 24-hour retention and PQC-signed audit trail."
+            }
+            Self::WorkerExecute => {
+                "Lease, heartbeat, log, complete, and fail probe, discovery, and partition jobs across all workspaces (platform-scoped service accounts and platform administrators only)."
             }
             Self::KeysRead => "Inspect envelope-encrypted secret references (never plaintext).",
             Self::KeysManage => {
@@ -252,11 +260,18 @@ impl Permission {
             Self::SamplesUnmask
                 | Self::PoliciesApprove
                 | Self::RunsDiagnosticLogs
+                | Self::WorkerExecute
                 | Self::KeysManage
                 | Self::UsersManage
                 | Self::RolesManage
                 | Self::SystemSettingsManage
         )
+    }
+
+    /// Returns `true` for platform-scoped permissions that must never be assigned to workspace
+    /// roles, SCIM roles, OAuth2 applications, or workspace-pinned personal API tokens.
+    pub const fn is_platform_only(self) -> bool {
+        matches!(self, Self::WorkerExecute)
     }
 
     /// Construct rich metadata DTO describing this permission.
@@ -5804,7 +5819,7 @@ pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
 
 /// Maximum total estimated serialized JSON byte budget across all `table_samples` in a
 /// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
-/// under the server's 2 MiB default HTTP body limit.
+/// under `DISCOVERY_COMPLETE_MAX_BODY_BYTES`.
 pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON nesting depth traversed during worker discovery schema extraction.
@@ -11185,8 +11200,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 20 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 20);
+        // All 21 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 21);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);
@@ -11200,8 +11215,21 @@ mod tests {
         assert!(Permission::RolesManage.is_high_risk());
         assert!(Permission::SamplesUnmask.is_high_risk());
         assert!(Permission::RunsDiagnosticLogs.is_high_risk());
+        assert!(Permission::WorkerExecute.is_high_risk());
+        assert!(Permission::WorkerExecute.is_platform_only());
+        assert!(!Permission::RunsExecute.is_platform_only());
         assert!(Permission::SystemSettingsManage.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
+        assert!(
+            !Role::Operator
+                .default_permissions()
+                .contains(&Permission::WorkerExecute)
+        );
+        assert!(
+            !Role::Admin
+                .default_permissions()
+                .contains(&Permission::WorkerExecute)
+        );
 
         for (label, expected) in [
             (ClassificationLabel::PhiDirect, "phi.direct"),

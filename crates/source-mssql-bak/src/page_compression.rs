@@ -59,12 +59,17 @@ pub const PAGE_SYM_DICT_PREFIX: u8 = 0x03;
 /// index `usize::from(byte & 0x7F)` (`0..=127`).
 pub const PAGE_SYM_COMPACT_DICT_BIT: u8 = 0x80;
 
-/// Returns `true` if `page` is a leaf data page carrying a `PAGE` compression `CI` structure
-/// (`m_type == 1`, `m_level == 0`, `m_flagBits & PAGE_FLAG_HAS_CI != 0`).
+/// Returns `true` if `page` is a leaf data page that starts with a Compression Information (`CI`)
+/// structure.
+///
+/// Uncompressed pages can carry [`PAGE_FLAG_HAS_CI`] too, but bit 0 of their first record is `0`.
 #[must_use]
 pub fn is_page_compressed(page: &Page<'_>) -> bool {
     let hdr = page.header();
-    hdr.page_type == PageType::Data && hdr.level == 0 && (hdr.flag_bits & PAGE_FLAG_HAS_CI) != 0
+    hdr.page_type == PageType::Data
+        && hdr.level == 0
+        && (hdr.flag_bits & PAGE_FLAG_HAS_CI) != 0
+        && !matches!(page.record_slice(0), Ok(Some(&[status_a, ..])) if status_a & 1 == 0)
 }
 
 /// Zero-copy validated Page Dictionary symbol table parsed from a `CI` structure.
@@ -788,7 +793,7 @@ mod tests {
 
     use super::*;
     use crate::arrow_builder::ProjectedBatchBuilder;
-    use crate::catalog::PhysicalColumn;
+    use crate::catalog::{AddedColumnDefault, PhysicalColumn};
     use crate::record_cd::{
         CD_FLAG_HAS_LONG_DATA, CD_TAG_PRIMARY, decode_cd_int, parse_cd_record_page_into,
     };
@@ -1040,6 +1045,7 @@ mod tests {
                 leaf_null_bit: 1,
                 leaf_bit_position: 0,
                 cd_ordinal: 0,
+                added_default: AddedColumnDefault::default(),
             },
             PhysicalColumn {
                 name: "mrn".to_owned(),
@@ -1055,6 +1061,7 @@ mod tests {
                 leaf_null_bit: 2,
                 leaf_bit_position: 0,
                 cd_ordinal: 1,
+                added_default: AddedColumnDefault::default(),
             },
             PhysicalColumn {
                 name: "dept".to_owned(),
@@ -1070,6 +1077,7 @@ mod tests {
                 leaf_null_bit: 3,
                 leaf_bit_position: 0,
                 cd_ordinal: 2,
+                added_default: AddedColumnDefault::default(),
             },
             PhysicalColumn {
                 name: "note".to_owned(),
@@ -1085,6 +1093,7 @@ mod tests {
                 leaf_null_bit: 4,
                 leaf_bit_position: 0,
                 cd_ordinal: 3,
+                added_default: AddedColumnDefault::default(),
             },
         ];
 

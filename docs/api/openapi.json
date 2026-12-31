@@ -5939,6 +5939,7 @@
           "pipelines:dry_run",
           "runs:execute",
           "runs:diagnostic_logs",
+          "worker:execute",
           "keys:read",
           "keys:manage",
           "audit:read",
@@ -35173,7 +35174,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Lease the next pending or expired discovery job for a worker (runs:execute)",
+        "summary": "Lease the next pending or expired discovery job for a worker (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35257,6 +35258,9 @@
             },
             "description": "State or uniqueness conflict"
           },
+          "413": {
+            "description": "Payload Too Large (discovery result exceeds 64 MiB limit)"
+          },
           "422": {
             "content": {
               "application/json": {
@@ -35273,7 +35277,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (runs:execute)",
+        "summary": "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35373,7 +35377,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Mark a leased discovery job failed with a sanitized error diagnostic (runs:execute)",
+        "summary": "Mark a leased discovery job failed with a sanitized error diagnostic (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35473,7 +35477,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Renew an active discovery job lease (runs:execute)",
+        "summary": "Renew an active discovery job lease (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35562,7 +35566,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Lease the next available partition via SKIP LOCKED semantics (runs:execute)",
+        "summary": "Lease the next available partition via SKIP LOCKED semantics (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35662,7 +35666,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Idempotently complete a leased partition with write manifest and lineage (runs:execute)",
+        "summary": "Idempotently complete a leased partition with write manifest and lineage (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35762,7 +35766,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Report a partition failure for retry or termination (runs:execute)",
+        "summary": "Report a partition failure for retry or termination (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35862,7 +35866,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Extend a partition lease and persist value-free checkpoint (runs:execute)",
+        "summary": "Extend a partition lease and persist value-free checkpoint (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -35962,7 +35966,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (runs:execute)",
+        "summary": "Ingest a bounded batch of structured, redacted execution logs for an actively leased partition (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -36051,7 +36055,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (runs:execute)",
+        "summary": "Lease the next pending or expired connection/sink probe job for a worker with only the KEK-wrapped secret payload (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -36151,7 +36155,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Complete a leased probe job with per-stage verification results (runs:execute)",
+        "summary": "Complete a leased probe job with per-stage verification results (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -36251,7 +36255,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Mark a leased probe job failed with a sanitized error diagnostic (runs:execute)",
+        "summary": "Mark a leased probe job failed with a sanitized error diagnostic (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -36351,7 +36355,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Report intermediate stage progress for a leased probe job (runs:execute)",
+        "summary": "Report intermediate stage progress for a leased probe job (worker:execute)",
         "tags": [
           "worker"
         ]
@@ -36440,7 +36444,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (runs:execute)",
+        "summary": "Atomically lease the next available probe job, discovery job, or run partition in strict priority order (worker:execute)",
         "tags": [
           "worker"
         ]

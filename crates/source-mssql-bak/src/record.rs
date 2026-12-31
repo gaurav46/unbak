@@ -27,6 +27,11 @@ const VAR_OFFSET_COMPLEX_FLAG: u16 = 0x8000;
 /// Mask extracting the 15-bit byte offset from a variable-column offset entry.
 const VAR_OFFSET_MASK: u16 = 0x7fff;
 
+/// Byte length and leading column id of the back-pointer a forwarded record appends as its last
+/// variable-length entry: `id(2) + page_id(4) + file_id(2) + slot(2)`.
+const FORWARD_BACK_POINTER_SIZE: usize = 10;
+const FORWARD_BACK_POINTER_ID: u16 = 1024;
+
 /// SQL Server record type decoded from bits `1..=3` of Status A (`(status_a >> 1) & 0x07`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RecordType {
@@ -125,6 +130,24 @@ pub fn parse_record<'a>(
     let status_a = hdr[0];
     let status_b = hdr[1];
     let record_type = RecordType::from_status_a(status_a);
+    if record_type == RecordType::ForwardingStub {
+        // A stub is only the address of the moved row, with no fixed length or columns.
+        return Ok(ParsedRecord {
+            bytes: record_bytes,
+            file_id,
+            page_id,
+            slot,
+            status_a,
+            status_b,
+            record_type,
+            fixed_len: MIN_FIXED_LEN,
+            num_columns: 0,
+            null_bitmap: &[],
+            var_col_count: 0,
+            var_offsets_bytes: &[],
+            var_data_start: MIN_FIXED_LEN,
+        });
+    }
     let fixed_len = usize::from(read_u16_le(hdr, 2).ok_or_else(hdr_err)?);
 
     if fixed_len < MIN_FIXED_LEN || fixed_len > record_bytes.len() {
@@ -218,7 +241,7 @@ pub fn parse_record<'a>(
         var_data_start = offs_end;
     }
 
-    Ok(ParsedRecord {
+    let mut record = ParsedRecord {
         bytes: record_bytes,
         file_id,
         page_id,
@@ -232,7 +255,11 @@ pub fn parse_record<'a>(
         var_col_count,
         var_offsets_bytes,
         var_data_start,
-    })
+    };
+    if record_type == RecordType::Forwarded && record.ends_with_back_pointer()? {
+        record.var_col_count -= 1;
+    }
+    Ok(record)
 }
 
 impl<'a> ParsedRecord<'a> {
@@ -266,19 +293,30 @@ impl<'a> ParsedRecord<'a> {
         self.num_columns
     }
 
-    /// Number of variable-length columns present in this record's offset array.
+    /// Number of variable-length columns present in this record's offset array, not counting the
+    /// back-pointer of a forwarded record.
     #[must_use]
     pub fn var_col_count(&self) -> u16 {
         self.var_col_count
     }
 
+    fn ends_with_back_pointer(&self) -> BakResult<bool> {
+        let Some(last) = usize::from(self.var_col_count).checked_sub(1) else {
+            return Ok(false);
+        };
+        let slice = self.var_slice(last)?;
+        Ok(slice.is_complex
+            && slice.bytes.len() == FORWARD_BACK_POINTER_SIZE
+            && read_u16_le(slice.bytes, 0) == Some(FORWARD_BACK_POINTER_ID))
+    }
+
     /// Check whether a column with 1-based `leaf_null_bit` is `NULL` in this record.
     ///
-    /// If `leaf_null_bit == 0` or falls beyond the record's NULL bitmap (e.g. a non-nullable
-    /// column added before or without bitmap coverage), returns `false`.
+    /// Returns `false` if `leaf_null_bit == 0` or the column is past the record's column count.
+    /// Bitmap bits past that count are not meaningful; see [`Self::predates_column`].
     #[must_use]
     pub fn is_null(&self, leaf_null_bit: u16) -> bool {
-        if leaf_null_bit == 0 || self.null_bitmap.is_empty() {
+        if leaf_null_bit == 0 || leaf_null_bit > self.num_columns {
             return false;
         }
         let bit_index = usize::from(leaf_null_bit - 1);
@@ -287,6 +325,12 @@ impl<'a> ParsedRecord<'a> {
         self.null_bitmap
             .get(byte_index)
             .is_some_and(|&byte| ((byte >> bit_offset) & 1) != 0)
+    }
+
+    /// Whether this record was written before the column with 1-based `leaf_null_bit` was added.
+    #[must_use]
+    pub fn predates_column(&self, leaf_null_bit: u16) -> bool {
+        self.num_columns > 0 && leaf_null_bit > self.num_columns
     }
 
     /// Slice a fixed-length column at `leaf_offset` of width `len` bytes inside the fixed region.

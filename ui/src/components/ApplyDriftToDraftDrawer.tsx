@@ -220,7 +220,25 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
     ? `${row.schema_name}.${row.table_name}.${row.column_name}`
     : `${row.schema_name}.${row.table_name}`;
   const labelText = isAddition ? 'Default transform' : 'Transform action';
-  const supportsIntegerKey = getIntegerKeyNativeRange(row.type_hint) !== null;
+  const normalizedTypeHint = row.type_hint?.trim().toLowerCase() ?? '';
+  const logicalTypeHint =
+    normalizedTypeHint === 'tinyint' || normalizedTypeHint === 'uint8'
+      ? 'UInt8'
+      : normalizedTypeHint === 'smallint' ||
+          normalizedTypeHint === 'int2' ||
+          normalizedTypeHint === 'smallserial'
+        ? 'Int16'
+        : normalizedTypeHint === 'int' ||
+            normalizedTypeHint === 'integer' ||
+            normalizedTypeHint === 'int4' ||
+            normalizedTypeHint === 'serial'
+          ? 'Int32'
+          : normalizedTypeHint === 'bigint' ||
+              normalizedTypeHint === 'int8' ||
+              normalizedTypeHint === 'bigserial'
+            ? 'Int64'
+            : row.type_hint;
+  const supportsIntegerKey = getIntegerKeyNativeRange(logicalTypeHint) !== null;
   const availableActions = supportsIntegerKey
     ? DRIFT_TRANSFORM_ACTIONS
     : DRIFT_TRANSFORM_ACTIONS.filter((action) => action !== 'integer_key');

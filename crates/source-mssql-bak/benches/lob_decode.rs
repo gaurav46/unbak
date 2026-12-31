@@ -33,13 +33,15 @@ use source_mssql_bak::BakContainer;
 use source_mssql_bak::arrow_builder::ProjectedBatchBuilder;
 use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_IN_ROW_ROOT, COMPLEX_PTR_ROW_OVERFLOW,
-    DEFAULT_MAX_LOB_BYTES, LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore,
+    DEFAULT_MAX_LOB_BYTES, LOB_CHILD_LINK_SIZE, LOB_INTERNAL_LINK_SIZE, LobAddress, LobPageStore,
     ROW_OVERFLOW_POINTER_SIZE,
 };
 use source_mssql_bak::page::PageLsn;
 use source_mssql_bak::reader::BakReadAt;
 use source_mssql_bak::source::{MssqlBakConfig, MssqlBakSource};
-use source_mssql_bak::{PAGE_SIZE, PhysicalColumn, chunks_overlapping_page, parse_record};
+use source_mssql_bak::{
+    AddedColumnDefault, PAGE_SIZE, PhysicalColumn, chunks_overlapping_page, parse_record,
+};
 use tokio_util::sync::CancellationToken;
 use unbak_core::{
     ByteBudget, Ctx, PartitionSpec, Projection, ReadMode, RunId, Selection, Source, TableId,
@@ -82,7 +84,7 @@ fn craft_data_fragment(blob_id: u64, payload: &[u8]) -> Vec<u8> {
 }
 
 fn craft_internal_fragment(blob_id: u64, links: &[(u32, LobAddress)]) -> Vec<u8> {
-    let body_len = 4 + links.len() * LOB_CHILD_LINK_SIZE;
+    let body_len = 6 + links.len() * LOB_INTERNAL_LINK_SIZE;
     let total_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + body_len).expect("len");
     let mut buf = Vec::with_capacity(usize::from(total_len));
     buf.push(0x08);
@@ -90,11 +92,12 @@ fn craft_internal_fragment(blob_id: u64, links: &[(u32, LobAddress)]) -> Vec<u8>
     buf.extend_from_slice(&total_len.to_le_bytes());
     buf.extend_from_slice(&blob_id.to_le_bytes());
     buf.extend_from_slice(&2u16.to_le_bytes()); // Internal
+    buf.extend_from_slice(&501u16.to_le_bytes()); // max_links
     let cnt = u16::try_from(links.len()).expect("links");
     buf.extend_from_slice(&cnt.to_le_bytes());
     buf.extend_from_slice(&1u16.to_le_bytes());
     for &(size, addr) in links {
-        buf.extend_from_slice(&size.to_le_bytes());
+        buf.extend_from_slice(&u64::from(size).to_le_bytes());
         buf.extend_from_slice(&addr.page_id.to_le_bytes());
         buf.extend_from_slice(&addr.file_id.to_le_bytes());
         buf.extend_from_slice(&addr.slot.to_le_bytes());
@@ -243,6 +246,7 @@ fn build_schema_and_cols() -> (Arc<Schema>, Vec<PhysicalColumn>) {
             leaf_null_bit: 1,
             leaf_bit_position: 0,
             cd_ordinal: 0,
+            added_default: AddedColumnDefault::default(),
         },
         PhysicalColumn {
             name: "payload".to_owned(),
@@ -258,6 +262,7 @@ fn build_schema_and_cols() -> (Arc<Schema>, Vec<PhysicalColumn>) {
             leaf_null_bit: 2,
             leaf_bit_position: 0,
             cd_ordinal: 1,
+            added_default: AddedColumnDefault::default(),
         },
     ];
     (schema, cols)
@@ -415,7 +420,8 @@ fn build_v2_catalog_pages(
     for (col_id, leaf_off, null_bit) in [(1i32, 4i16, 1u16), (2, -1, 2)] {
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-        rc[12..16].copy_from_slice(&col_id.to_le_bytes());
+        rc[8..12].copy_from_slice(&col_id.to_le_bytes()); // rscolid
+        rc[12..16].copy_from_slice(&col_id.to_le_bytes()); // hbcolid
         rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
         rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
         rscol_recs.push(make_sys_record(0, &rc, None));

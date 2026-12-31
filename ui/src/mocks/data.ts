@@ -230,8 +230,8 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
   {
     permission: 'runs:execute',
     category: 'Pipelines & Execution',
-    label: 'Execute Runs & Workers',
-    description: 'Start, commit, and abort runs and lease/heartbeat/complete worker partitions.',
+    label: 'Execute Runs',
+    description: 'Start, commit, and abort pipeline runs within a workspace.',
     high_risk: false,
   },
   {
@@ -240,6 +240,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
     label: 'Diagnostic Run Logs',
     description:
       'Enable, view, and download unredacted diagnostic run logs (24-hour TTL, audited).',
+    high_risk: true,
+  },
+  {
+    permission: 'worker:execute',
+    category: 'Pipelines & Execution',
+    label: 'Execute Platform Workers',
+    description:
+      'Lease, heartbeat, log, complete, and fail probe, discovery, and partition jobs across all workspaces (platform-scoped service accounts and platform administrators only).',
     high_risk: true,
   },
   {
