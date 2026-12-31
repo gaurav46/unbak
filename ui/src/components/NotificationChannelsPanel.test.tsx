@@ -11,6 +11,7 @@ import {
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE, buildApiUrl } from '../api/client';
+import { truncateExternalRef } from '../lib/secretMetadata';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import { SECRET_PAGERDUTY_WEBHOOK } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -4541,5 +4542,137 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(profilerCounts.deliveries).toBe(0);
     expect(profilerCounts.deliveryRow).toBe(0);
     expect(profilerCounts.formatPayloadPreview).toBe(0);
+  });
+
+  it('displays external backend labels, provenance badges, truncated external_ref, and accurate button titles across webhook HMAC, custom header, and SMTP secret pickers', async () => {
+    const user = userEvent.setup();
+    const awsWebhookRef = 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/webhook-hmac';
+    const vaultHeaderRef = 'secret/data/unbak/alerts/siem-bearer-token#token';
+    const azureSmtpRef = 'https://prod-alerts.vault.azure.net/secrets/smtp-relay-password';
+
+    const customKeys = [
+      {
+        id: '00000000-0000-4000-8013-000000000801',
+        name: 'local-hmac-secret',
+        purpose: 'webhook_signing',
+        kek_id: 'kek-primary-2026',
+        storage_backend: 'internal_envelope',
+        algorithm: 'AES-256-GCM',
+        version: 1,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000802',
+        name: 'aws-hmac-secret',
+        purpose: 'webhook_signing',
+        kek_id: '',
+        storage_backend: 'aws_secrets_manager',
+        external_ref: awsWebhookRef,
+        algorithm: 'EXTERNAL',
+        version: 2,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000803',
+        name: 'vault-header-token',
+        purpose: 'webhook_signing',
+        kek_id: '',
+        storage_backend: 'hashicorp_vault',
+        external_ref: vaultHeaderRef,
+        algorithm: 'EXTERNAL',
+        version: 3,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+      {
+        id: '00000000-0000-4000-8013-000000000804',
+        name: 'azure-smtp-pass',
+        purpose: 'smtp_credential',
+        kek_id: '',
+        storage_backend: 'azure_key_vault',
+        external_ref: azureSmtpRef,
+        algorithm: 'EXTERNAL',
+        version: 4,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+
+    server.use(http.get(`${API_BASE}/keys`, () => HttpResponse.json(customKeys)));
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+
+    // 1. Webhook HMAC signing secret picker.
+    const hmacSelect = await within(formRegion).findByLabelText(/signing secret \(hmac-sha256\)/i);
+    expect(
+      within(hmacSelect).getByRole('option', { name: 'local-hmac-secret (v1)' }),
+    ).toBeInTheDocument();
+    expect(
+      within(hmacSelect).getByRole('option', { name: 'aws-hmac-secret (v2 · AWS SM)' }),
+    ).toBeInTheDocument();
+    expect(
+      within(hmacSelect).getByRole('option', { name: 'vault-header-token (v3 · Vault)' }),
+    ).toBeInTheDocument();
+
+    const newWebhookSecretBtn = within(formRegion).getByRole('button', { name: /\+ new secret/i });
+    expect(newWebhookSecretBtn.getAttribute('title') ?? '').not.toMatch(/envelope-encrypted/i);
+
+    await user.selectOptions(hmacSelect, '00000000-0000-4000-8013-000000000801');
+    expect(within(formRegion).getByText('Internal Envelope')).toBeInTheDocument();
+
+    await user.selectOptions(hmacSelect, '00000000-0000-4000-8013-000000000802');
+    expect(within(formRegion).getByText('AWS Secrets Manager')).toBeInTheDocument();
+    await user.click(
+      within(formRegion).getByRole('button', { name: truncateExternalRef(awsWebhookRef) }),
+    );
+    expect(screen.getByText(awsWebhookRef)).toBeInTheDocument();
+
+    // 2. Webhook custom header secret picker.
+    await user.click(within(formRegion).getByRole('button', { name: /add header/i }));
+    const headerModeSelect = within(formRegion).getByLabelText(/custom header 1 value source/i);
+    await user.selectOptions(headerModeSelect, 'secret');
+
+    const headerSecretSelect = within(formRegion).getByLabelText(/custom header 1 secret/i);
+    expect(
+      within(headerSecretSelect).getByRole('option', { name: 'vault-header-token (v3 · Vault)' }),
+    ).toBeInTheDocument();
+    await user.selectOptions(headerSecretSelect, '00000000-0000-4000-8013-000000000803');
+    expect(within(formRegion).getByText('HashiCorp Vault')).toBeInTheDocument();
+    await user.click(
+      within(formRegion).getByRole('button', { name: truncateExternalRef(vaultHeaderRef) }),
+    );
+    expect(screen.getByText(vaultHeaderRef)).toBeInTheDocument();
+
+    // 3. Workspace SMTP Relay secret picker.
+    const configureSmtpBtn = await screen.findByRole('button', { name: /configure smtp/i });
+    await user.click(configureSmtpBtn);
+    const modal = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+
+    const newSmtpSecretBtn = within(modal).getByRole('button', { name: /\+ new secret/i });
+    expect(newSmtpSecretBtn.getAttribute('title') ?? '').not.toMatch(/envelope-encrypted/i);
+
+    const smtpSelect = within(modal).getByLabelText(/smtp password secret/i);
+    expect(
+      within(smtpSelect).getByRole('option', { name: 'azure-smtp-pass (v4 · Azure KV)' }),
+    ).toBeInTheDocument();
+    await user.selectOptions(smtpSelect, '00000000-0000-4000-8013-000000000804');
+    expect(within(modal).getByText('Azure Key Vault')).toBeInTheDocument();
+    await user.click(
+      within(modal).getByRole('button', { name: truncateExternalRef(azureSmtpRef) }),
+    );
+    expect(screen.getByText(azureSmtpRef)).toBeInTheDocument();
   });
 });

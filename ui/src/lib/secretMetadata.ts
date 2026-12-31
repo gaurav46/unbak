@@ -415,7 +415,10 @@ export function getSecretBackendBadgeClass(
   return SECRET_BACKEND_BY_VALUE.get(backend)?.badgeClass ?? DEFAULT_BADGE_CLASS;
 }
 
-export function getSecretBackendMetadata(backend: SecretStorageBackend): SecretBackendMetadata {
+export function getSecretBackendMetadata(
+  backend: SecretStorageBackend | undefined | null,
+): SecretBackendMetadata {
+  if (!backend) return INTERNAL_ENVELOPE_BACKEND;
   return SECRET_BACKEND_BY_VALUE.get(backend) ?? INTERNAL_ENVELOPE_BACKEND;
 }
 
@@ -424,6 +427,50 @@ export function truncateExternalRef(ref: string, maxLen = 36): string {
   const head = Math.max(12, Math.floor((maxLen - 1) * 0.6));
   const tail = Math.max(8, maxLen - 1 - head);
   return `${ref.slice(0, head)}…${ref.slice(-tail)}`;
+}
+
+export interface FormatSecretOptionLabelOptions {
+  includePurpose?: boolean;
+  includeVersion?: boolean;
+  prefix?: string;
+  suffixNote?: string;
+}
+
+export function formatSecretOptionLabel(
+  secret: Pick<SecretRef, 'name' | 'version' | 'purpose'> & {
+    storage_backend?: SecretStorageBackend | null;
+  },
+  options?: FormatSecretOptionLabelOptions,
+): string {
+  const includePurpose = options?.includePurpose ?? false;
+  const includeVersion = options?.includeVersion ?? true;
+  const metaParts: string[] = [];
+  if (includePurpose) {
+    metaParts.push(formatSecretPurposeLabel(secret.purpose));
+  }
+  if (includeVersion) {
+    metaParts.push(`v${secret.version}`);
+  }
+  if (isExternalStorageBackend(secret.storage_backend)) {
+    const metadata = getSecretBackendMetadata(secret.storage_backend);
+    const shortLabel =
+      metadata.value === secret.storage_backend
+        ? metadata.shortLabel
+        : formatSecretBackendLabel(secret.storage_backend);
+    metaParts.push(shortLabel);
+  }
+  const joinedMeta = metaParts.join(' · ');
+  const detail = options?.suffixNote
+    ? joinedMeta
+      ? `${joinedMeta} — ${options.suffixNote}`
+      : options.suffixNote
+    : joinedMeta;
+  const prefix = options?.prefix ? `${options.prefix} ` : '';
+  return detail ? `${prefix}${secret.name} (${detail})` : `${prefix}${secret.name}`;
+}
+
+export function formatSecretResourceCardLabel(secret: Pick<SecretRef, 'name' | 'version'>): string {
+  return `${secret.name} (v${secret.version})`;
 }
 
 export function formatSecretUpdatedStatusMessage(

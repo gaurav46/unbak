@@ -31,7 +31,8 @@ import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 import { QueryBackedSelect } from './PickerQueryState';
-import { formatSecretPurposeLabel, type SecretPurposeValue } from '../lib/secretMetadata';
+import { SecretProvenanceSummary } from './SecretProvenanceSummary';
+import { formatSecretOptionLabel, type SecretPurposeValue } from '../lib/secretMetadata';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import {
   formatSmtpTestFeedback,
@@ -133,12 +134,12 @@ const SmtpSettingsModal = memo(function SmtpSettingsModal({
     [secrets],
   );
   const trimmedSmtpSecretId = smtpSecretId.trim();
+  const selectedSmtpSecret =
+    trimmedSmtpSecretId !== '' ? secrets.find((sec) => sec.id === trimmedSmtpSecretId) : undefined;
   const hasSelectedSmtpSecretInList =
     trimmedSmtpSecretId === '' ||
     smtpCredentialSecrets.some((sec) => sec.id === trimmedSmtpSecretId);
-  const legacySelectedSmtpSecret = !hasSelectedSmtpSecretInList
-    ? secrets.find((sec) => sec.id === trimmedSmtpSecretId)
-    : undefined;
+  const legacySelectedSmtpSecret = !hasSelectedSmtpSecretInList ? selectedSmtpSecret : undefined;
 
   const validateSmtpDraft = (options?: {
     includeTestRecipient?: boolean;
@@ -532,7 +533,7 @@ const SmtpSettingsModal = memo(function SmtpSettingsModal({
                   onClick={() => setCreateSecretOpen(true)}
                   title={
                     canManageKeys
-                      ? 'Create a new envelope-encrypted SMTP relay credential secret'
+                      ? 'Create or register a new SMTP relay credential secret'
                       : undefined
                   }
                   size="sm"
@@ -574,17 +575,21 @@ const SmtpSettingsModal = memo(function SmtpSettingsModal({
                 <option value="">None (unauthenticated relay)</option>
                 {smtpCredentialSecrets.map((sec) => (
                   <option key={sec.id} value={sec.id}>
-                    {sec.name} (v{sec.version})
+                    {formatSecretOptionLabel(sec)}
                   </option>
                 ))}
                 {!hasSelectedSmtpSecretInList && (
                   <option value={trimmedSmtpSecretId}>
                     {legacySelectedSmtpSecret
-                      ? `${legacySelectedSmtpSecret.name} (${formatSecretPurposeLabel(legacySelectedSmtpSecret.purpose)})`
+                      ? formatSecretOptionLabel(legacySelectedSmtpSecret, {
+                          includePurpose: true,
+                          includeVersion: false,
+                        })
                       : trimmedSmtpSecretId}
                   </option>
                 )}
               </QueryBackedSelect>
+              <SecretProvenanceSummary secret={selectedSmtpSecret} />
               <p className="text-[11px] text-slate-500">
                 {isSmtpSecretLocked ? (
                   <>
