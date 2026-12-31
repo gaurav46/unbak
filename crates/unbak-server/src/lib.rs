@@ -11,6 +11,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod api_docs;
 pub mod audit;
 pub mod auth;
 pub mod cron;

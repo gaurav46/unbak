@@ -218,6 +218,23 @@ fn build_paths() -> Value {
         json!({ "get": op("getOpenApi", "system", "Serve OpenAPI 3.1.0 specification", false, json!([]), None, "200", json!({ "type": "object" })) }),
     );
     add(
+        "/api/docs",
+        json!({
+            "get": {
+                "operationId": "getApiDocs",
+                "tags": ["system"],
+                "summary": "Serve self-hosted interactive OpenAPI 3.1.0 explorer",
+                "responses": {
+                    "200": {
+                        "description": "Interactive HTML API documentation explorer",
+                        "content": { "text/html": { "schema": { "type": "string" } } }
+                    },
+                    "408": { "description": "Request Timeout (default 30 s HTTP timeout; empty body)" }
+                }
+            }
+        }),
+    );
+    add(
         "/api/system/status",
         json!({ "get": op("getSystemStatus", "system", "Return active runtime storage mode, ephemeral-state flags, and live worker fleet summary", true, json!([]), None, "200", ref_schema("SystemStatusResponse")) }),
     );
@@ -9660,6 +9677,7 @@ mod tests {
         let paths = spec["paths"].as_object().expect("paths object");
         assert!(paths.contains_key("/healthz"));
         assert!(paths.contains_key("/api/openapi.json"));
+        assert!(paths.contains_key("/api/docs"));
         assert!(paths.contains_key("/api/events/ws"));
         assert!(paths.contains_key("/api/crypto/pqc-keys"));
         assert!(paths.contains_key("/api/crypto/pqc-challenge"));

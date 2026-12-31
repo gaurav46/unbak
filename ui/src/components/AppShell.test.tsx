@@ -174,11 +174,14 @@ describe('AppShell', () => {
 
     let menu = screen.getByRole('menu', { name: /^account menu$/i });
     let accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    let apiDocsItem = within(menu).getByRole('menuitem', { name: /api docs/i });
     let changePasswordItem = within(menu).getByRole('menuitem', { name: /change password/i });
     let signOutItem = within(menu).getByRole('menuitem', { name: /sign out/i });
     expect(accountItem).toHaveFocus();
 
     // ArrowDown moves through items and wraps from last back to first.
+    await user.keyboard('{ArrowDown}');
+    expect(apiDocsItem).toHaveFocus();
     await user.keyboard('{ArrowDown}');
     expect(changePasswordItem).toHaveFocus();
     await user.keyboard('{ArrowDown}');
@@ -204,10 +207,12 @@ describe('AppShell', () => {
     await user.keyboard('{ArrowUp}');
     menu = screen.getByRole('menu', { name: /^account menu$/i });
     accountItem = within(menu).getByRole('menuitem', { name: /account & api tokens/i });
+    apiDocsItem = within(menu).getByRole('menuitem', { name: /api docs/i });
     changePasswordItem = within(menu).getByRole('menuitem', { name: /change password/i });
     signOutItem = within(menu).getByRole('menuitem', { name: /sign out/i });
     expect(signOutItem).toHaveFocus();
     expect(accountItem).toBeInTheDocument();
+    expect(apiDocsItem).toBeInTheDocument();
     expect(changePasswordItem).toBeInTheDocument();
 
     // Moving focus outside the desktop menu container dismisses it via focusin.
@@ -1543,5 +1548,53 @@ describe('AppShell sticky header offset', () => {
         /^Sign-in credentials are managed by your SSO identity provider\.$/,
       ),
     ).toBeInTheDocument();
+  });
+
+  it('renders API Docs links targeting /api/docs in the sidebar, mobile drawer, and account menus', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const expectedHref = `${API_BASE}/docs`;
+
+    // 1. Desktop sidebar footer link
+    const sidebarDocsLink = screen.getByTestId('rail-api-docs-link');
+    expect(sidebarDocsLink).toHaveTextContent('API Docs');
+    expect(sidebarDocsLink).toHaveAttribute('href', expectedHref);
+    expect(sidebarDocsLink).toHaveAttribute('target', '_blank');
+    expect(sidebarDocsLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    // 2. Mobile navigation drawer footer link
+    await user.click(screen.getByRole('button', { name: /open navigation menu/i }));
+    const mobileDrawer = screen.getByRole('dialog', { name: /navigation menu/i });
+    const drawerDocsLink = within(mobileDrawer).getByRole('link', { name: /api docs/i });
+    expect(drawerDocsLink).toHaveAttribute('href', expectedHref);
+    expect(drawerDocsLink).toHaveAttribute('target', '_blank');
+    expect(drawerDocsLink).toHaveAttribute('rel', 'noopener noreferrer');
+    await user.keyboard('{Escape}');
+
+    // 3. Desktop account menu link
+    const signedInRegion = screen.getByRole('region', { name: 'Signed-in user' });
+    await user.click(
+      within(signedInRegion).getByRole('button', { name: /^alex\.steward account menu$/i }),
+    );
+    const desktopMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    const desktopMenuDocsLink = within(desktopMenu).getByRole('menuitem', { name: /api docs/i });
+    expect(desktopMenuDocsLink).toHaveAttribute('href', expectedHref);
+    expect(desktopMenuDocsLink).toHaveAttribute('target', '_blank');
+    expect(desktopMenuDocsLink).toHaveAttribute('rel', 'noopener noreferrer');
+    await user.keyboard('{Escape}');
+
+    // 4. Mobile account menu link
+    await user.click(
+      within(signedInRegion).getByRole('button', {
+        name: /account and theme menu for alex\.steward/i,
+      }),
+    );
+    const mobileMenu = screen.getByRole('dialog', { name: /account and theme menu/i });
+    const mobileMenuDocsLink = within(mobileMenu).getByRole('link', { name: /api docs/i });
+    expect(mobileMenuDocsLink).toHaveAttribute('href', expectedHref);
+    expect(mobileMenuDocsLink).toHaveAttribute('target', '_blank');
+    expect(mobileMenuDocsLink).toHaveAttribute('rel', 'noopener noreferrer');
   });
 });
