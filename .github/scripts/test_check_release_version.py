@@ -32,6 +32,13 @@ def _write_repo_fixture(
     ui_version: str = "0.1.0",
     ui_lock_version: str = "0.1.0",
     ui_lock_root_version: str = "0.1.0",
+    python_sdk_pyproject_version: str = "0.1.0",
+    python_sdk_init_version: str = "0.1.0",
+    airflow_pyproject_version: str = "0.1.0",
+    airflow_init_version: str = "0.1.0",
+    airflow_provider_info_versions: tuple[str, ...] = ("0.1.0",),
+    dagster_pyproject_version: str = "0.1.0",
+    dagster_init_version: str = "0.1.0",
 ) -> None:
     (root / "Cargo.toml").write_text(
         "[workspace]\n"
@@ -79,6 +86,55 @@ def _write_repo_fixture(
         encoding="utf-8",
     )
 
+    sdk_dir = root / "python" / "unbak-sdk"
+    sdk_pkg_dir = sdk_dir / "src" / "unbak_sdk"
+    sdk_pkg_dir.mkdir(parents=True, exist_ok=True)
+    (sdk_dir / "pyproject.toml").write_text(
+        '[project]\nname = "unbak-sdk"\n'
+        f'version = "{python_sdk_pyproject_version}"\n',
+        encoding="utf-8",
+    )
+    (sdk_pkg_dir / "__init__.py").write_text(
+        f'__version__ = "{python_sdk_init_version}"\n',
+        encoding="utf-8",
+    )
+
+    airflow_dir = root / "python" / "apache-airflow-providers-unbak"
+    airflow_pkg_dir = airflow_dir / "src" / "airflow" / "providers" / "unbak"
+    airflow_pkg_dir.mkdir(parents=True, exist_ok=True)
+    (airflow_dir / "pyproject.toml").write_text(
+        '[project]\nname = "apache-airflow-providers-unbak"\n'
+        f'version = "{airflow_pyproject_version}"\n',
+        encoding="utf-8",
+    )
+    (airflow_pkg_dir / "__init__.py").write_text(
+        f'__version__ = "{airflow_init_version}"\n',
+        encoding="utf-8",
+    )
+    versions_literal = repr(list(airflow_provider_info_versions))
+    (airflow_pkg_dir / "get_provider_info.py").write_text(
+        "def get_provider_info():\n"
+        '    """Return provider metadata."""\n'
+        "    return {\n"
+        '        "package-name": "apache-airflow-providers-unbak",\n'
+        f'        "versions": {versions_literal},\n'
+        "    }\n",
+        encoding="utf-8",
+    )
+
+    dagster_dir = root / "python" / "dagster-unbak"
+    dagster_pkg_dir = dagster_dir / "src" / "dagster_unbak"
+    dagster_pkg_dir.mkdir(parents=True, exist_ok=True)
+    (dagster_dir / "pyproject.toml").write_text(
+        '[project]\nname = "dagster-unbak"\n'
+        f'version = "{dagster_pyproject_version}"\n',
+        encoding="utf-8",
+    )
+    (dagster_pkg_dir / "__init__.py").write_text(
+        f'__version__ = "{dagster_init_version}"\n',
+        encoding="utf-8",
+    )
+
 
 class CheckReleaseVersionTest(unittest.TestCase):
     def test_repo_manifests_pass_consistency_mode(self) -> None:
@@ -99,6 +155,22 @@ class CheckReleaseVersionTest(unittest.TestCase):
         self.assertIn("Cargo.toml ([workspace.dependencies].unbak-types.version)", versions)
         self.assertIn("ui/package-lock.json (version)", versions)
         self.assertIn('ui/package-lock.json (packages[""].version)', versions)
+        self.assertIn("python/unbak-sdk/pyproject.toml ([project].version)", versions)
+        self.assertIn("python/unbak-sdk/src/unbak_sdk/__init__.py (__version__)", versions)
+        self.assertIn(
+            "python/apache-airflow-providers-unbak/pyproject.toml ([project].version)",
+            versions,
+        )
+        self.assertIn(
+            "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py (__version__)",
+            versions,
+        )
+        self.assertIn(
+            'python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py (get_provider_info()["versions"][0])',
+            versions,
+        )
+        self.assertIn("python/dagster-unbak/pyproject.toml ([project].version)", versions)
+        self.assertIn("python/dagster-unbak/src/dagster_unbak/__init__.py (__version__)", versions)
         # Third-party workspace dependencies must not be included.
         self.assertFalse(
             any("serde" in label or "async-trait" in label for label in versions)
@@ -152,6 +224,41 @@ class CheckReleaseVersionTest(unittest.TestCase):
                 {"ui_lock_root_version": "0.2.0"},
                 'ui/package-lock.json (packages[""].version)',
             ),
+            (
+                "python_sdk_pyproject",
+                {"python_sdk_pyproject_version": "0.2.0"},
+                "python/unbak-sdk/pyproject.toml ([project].version)",
+            ),
+            (
+                "python_sdk_init",
+                {"python_sdk_init_version": "0.2.0"},
+                "python/unbak-sdk/src/unbak_sdk/__init__.py (__version__)",
+            ),
+            (
+                "airflow_pyproject",
+                {"airflow_pyproject_version": "0.2.0"},
+                "python/apache-airflow-providers-unbak/pyproject.toml ([project].version)",
+            ),
+            (
+                "airflow_init",
+                {"airflow_init_version": "0.2.0"},
+                "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py (__version__)",
+            ),
+            (
+                "airflow_provider_info",
+                {"airflow_provider_info_versions": ("0.2.0",)},
+                'python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py (get_provider_info()["versions"][0])',
+            ),
+            (
+                "dagster_pyproject",
+                {"dagster_pyproject_version": "0.2.0"},
+                "python/dagster-unbak/pyproject.toml ([project].version)",
+            ),
+            (
+                "dagster_init",
+                {"dagster_init_version": "0.2.0"},
+                "python/dagster-unbak/src/dagster_unbak/__init__.py (__version__)",
+            ),
         ]
         for name, overrides, expected_needle in cases:
             with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
@@ -182,7 +289,17 @@ class CheckReleaseVersionTest(unittest.TestCase):
                     self.assertTrue(any("must be non-empty" in e for e in errors))
 
     def test_missing_manifest_fails(self) -> None:
-        for rel_path in (Path("ui/package.json"), Path("ui/package-lock.json")):
+        for rel_path in (
+            Path("ui/package.json"),
+            Path("ui/package-lock.json"),
+            check_release_version.PYTHON_SDK_PYPROJECT_REL,
+            check_release_version.PYTHON_SDK_INIT_REL,
+            check_release_version.AIRFLOW_PROVIDER_PYPROJECT_REL,
+            check_release_version.AIRFLOW_PROVIDER_INIT_REL,
+            check_release_version.AIRFLOW_PROVIDER_INFO_REL,
+            check_release_version.DAGSTER_PYPROJECT_REL,
+            check_release_version.DAGSTER_INIT_REL,
+        ):
             with self.subTest(missing=str(rel_path)), tempfile.TemporaryDirectory() as tmpdir:
                 root = Path(tmpdir)
                 _write_repo_fixture(root)
@@ -313,6 +430,13 @@ class CheckReleaseVersionTest(unittest.TestCase):
                 ui_version=prerelease,
                 ui_lock_version=prerelease,
                 ui_lock_root_version=prerelease,
+                python_sdk_pyproject_version=prerelease,
+                python_sdk_init_version=prerelease,
+                airflow_pyproject_version=prerelease,
+                airflow_init_version=prerelease,
+                airflow_provider_info_versions=(prerelease,),
+                dagster_pyproject_version=prerelease,
+                dagster_init_version=prerelease,
             )
 
             for expected in (None, prerelease, f"v{prerelease}"):
@@ -341,6 +465,13 @@ class CheckReleaseVersionTest(unittest.TestCase):
                 ui_version="0.2.0",
                 ui_lock_version="0.2.0",
                 ui_lock_root_version="0.2.0",
+                python_sdk_pyproject_version="0.2.0",
+                python_sdk_init_version="0.2.0",
+                airflow_pyproject_version="0.2.0",
+                airflow_init_version="0.2.0",
+                airflow_provider_info_versions=("0.2.0",),
+                dagster_pyproject_version="0.2.0",
+                dagster_init_version="0.2.0",
             )
             # Stable manifests must reject a pre-release expected version.
             _, errors = check_release_version.check_release_versions(root, "v0.2.0-rc.1")
@@ -348,6 +479,153 @@ class CheckReleaseVersionTest(unittest.TestCase):
                 any("expected version '0.2.0-rc.1', found '0.2.0'" in e for e in errors),
                 msg=f"expected prerelease-vs-stable mismatch error, got {errors}",
             )
+
+    def test_python_pyproject_malformed_or_missing_version_fails(self) -> None:
+        cases = [
+            ("invalid_toml", "[project\nversion = '0.1.0'\n", "failed to read/parse TOML"),
+            ("missing_project_table", "[build-system]\nrequires = []\n", "missing [project] table"),
+            ("missing_version", '[project]\nname = "unbak-sdk"\n', "missing or non-string version"),
+            ("empty_version", '[project]\nversion = "  "\n', "missing or non-string version"),
+            ("non_string_version", "[project]\nversion = 1\n", "missing or non-string version"),
+        ]
+        for name, content, expected_needle in cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_repo_fixture(root)
+                (root / check_release_version.PYTHON_SDK_PYPROJECT_REL).write_text(
+                    content, encoding="utf-8"
+                )
+                _, errors = check_release_version.check_release_versions(root)
+                self.assertTrue(
+                    any(expected_needle in e for e in errors),
+                    msg=f"expected error containing {expected_needle!r} for {name}, got {errors}",
+                )
+
+    def test_python_init_ast_edge_cases(self) -> None:
+        # Annotated __version__: str = "0.1.0" is accepted.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_repo_fixture(root)
+            (root / check_release_version.DAGSTER_INIT_REL).write_text(
+                '__version__: str = "0.1.0"\n', encoding="utf-8"
+            )
+            _, errors = check_release_version.check_release_versions(root, "0.1.0")
+            self.assertEqual(errors, [])
+
+        bad_cases = [
+            ("syntax_error", '__version__ = "0.1.0\n', "failed to read/parse Python AST"),
+            ("missing_dunder", 'OTHER = "0.1.0"\n', "missing top-level __version__ assignment"),
+            (
+                "multiple_dunder",
+                '__version__ = "0.1.0"\n__version__ = "0.1.0"\n',
+                "multiple top-level __version__ assignments",
+            ),
+            (
+                "dynamic_call",
+                'from importlib.metadata import version\n__version__ = version("dagster-unbak")\n',
+                "expected string literal assignment",
+            ),
+            ("non_string_constant", "__version__ = 123\n", "expected string literal assignment"),
+            ("empty_string", '__version__ = ""\n', "missing or non-string version"),
+        ]
+        for name, content, expected_needle in bad_cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_repo_fixture(root)
+                (root / check_release_version.DAGSTER_INIT_REL).write_text(
+                    content, encoding="utf-8"
+                )
+                _, errors = check_release_version.check_release_versions(root)
+                self.assertTrue(
+                    any(expected_needle in e for e in errors),
+                    msg=f"expected error containing {expected_needle!r} for {name}, got {errors}",
+                )
+
+    def test_airflow_provider_info_multi_version_and_malformed_ast(self) -> None:
+        # Multi-version history passes when index 0 matches the current release version.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            _write_repo_fixture(
+                root,
+                cargo_version="0.2.0",
+                workspace_dep_version="0.2.0",
+                chart_version="0.2.0",
+                chart_app_version="0.2.0",
+                ui_version="0.2.0",
+                ui_lock_version="0.2.0",
+                ui_lock_root_version="0.2.0",
+                python_sdk_pyproject_version="0.2.0",
+                python_sdk_init_version="0.2.0",
+                airflow_pyproject_version="0.2.0",
+                airflow_init_version="0.2.0",
+                airflow_provider_info_versions=("0.2.0", "0.1.0"),
+                dagster_pyproject_version="0.2.0",
+                dagster_init_version="0.2.0",
+            )
+            versions, errors = check_release_version.check_release_versions(root, "0.2.0")
+            self.assertEqual(errors, [])
+            self.assertEqual(
+                versions[
+                    f'{check_release_version.AIRFLOW_PROVIDER_INFO_REL} (get_provider_info()["versions"][0])'
+                ],
+                "0.2.0",
+            )
+
+        bad_cases = [
+            ("syntax_error", "def get_provider_info(:\n", "failed to read/parse Python AST"),
+            (
+                "missing_function",
+                'def other():\n    return {"versions": ["0.1.0"]}\n',
+                "expected single top-level get_provider_info() function",
+            ),
+            (
+                "no_return",
+                "def get_provider_info():\n    pass\n",
+                "must contain a single return dict literal",
+            ),
+            (
+                "dynamic_return",
+                'VER = "0.1.0"\ndef get_provider_info():\n    return {"versions": [VER]}\n',
+                "must be a static literal dict",
+            ),
+            (
+                "non_dict_return",
+                'def get_provider_info():\n    return ["0.1.0"]\n',
+                "must return a dict",
+            ),
+            (
+                "missing_versions_key",
+                'def get_provider_info():\n    return {"name": "unbak"}\n',
+                "must be a non-empty list of strings",
+            ),
+            (
+                "empty_versions_list",
+                'def get_provider_info():\n    return {"versions": []}\n',
+                "must be a non-empty list of strings",
+            ),
+            (
+                "versions_not_a_list",
+                'def get_provider_info():\n    return {"versions": "0.1.0"}\n',
+                "must be a non-empty list of strings",
+            ),
+            (
+                "non_string_history_entry",
+                'def get_provider_info():\n    return {"versions": ["0.1.0", 123]}\n',
+                'get_provider_info()["versions"][1]: missing or non-string version',
+            ),
+        ]
+        for name, content, expected_needle in bad_cases:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as tmpdir:
+                root = Path(tmpdir)
+                _write_repo_fixture(root)
+                (root / check_release_version.AIRFLOW_PROVIDER_INFO_REL).write_text(
+                    content, encoding="utf-8"
+                )
+                _, errors = check_release_version.check_release_versions(root)
+                self.assertTrue(
+                    any(expected_needle in e for e in errors),
+                    msg=f"expected error containing {expected_needle!r} for {name}, got {errors}",
+                )
 
     def test_release_workflow_prerelease_contract(self) -> None:
         release_wf_path = check_release_version.REPO_ROOT / ".github" / "workflows" / "release.yml"

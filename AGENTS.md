@@ -41,17 +41,23 @@ Start here for repository-wide rules and CI-enforced checks.
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
 (`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
+`cd python && ruff check .` (preferring `.venv-python-sdk/bin/ruff`), `gofmt -l` on staged Go files in `terraform-provider-unbak/`,
 `docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
 `lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
 checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script
 changes; `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker`, `cargo clippy`, `cargo deny --all-features --locked check`, and
 `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `clippy`
-and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes; non-mutating UI OpenAPI
+and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes including `crates/unbak-policy/*`; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
-`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
-`ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow
-changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
+`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` changes; `cd terraform-provider-unbak && go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
+`ui/package.json`, `ui/package-lock.json`, the Python package version files
+(`python/unbak-sdk/pyproject.toml`, `python/unbak-sdk/src/unbak_sdk/__init__.py`,
+`python/apache-airflow-providers-unbak/pyproject.toml`,
+`python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py`,
+`python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py`,
+`python/dagster-unbak/pyproject.toml`, `python/dagster-unbak/src/dagster_unbak/__init__.py`),
+`.github/scripts/check_release_version.py`, or workflow changes; `python3 .github/scripts/check_toolchain_sync.py` on `rust-toolchain.toml`, `Cargo.toml`,
 `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, or workflow/script changes (verifying
 both stable Rust `1.100.1` parity, a single shared dated `nightly-YYYY-MM-DD` pin across fuzz
 workflows and `cargo +nightly-YYYY-MM-DD` invocations, and exact `X.Y.Z` pins on `mlugg/setup-zig`
@@ -59,7 +65,7 @@ and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
 tests (including `prune_main_caches.py` retention of the newest two `v0-rust-integration-full-*`,
-`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, `setup-go-*` (per `<os>-<arch>`), and `node-cache-Linux-x64-npm-*` entries on
+`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, `setup-go-*`, `setup-python-*` (per `<os>-<arch>`), and `node-cache-Linux-x64-npm-*` entries on
 `refs/heads/main`, plus pruning of verified closed PR caches) on `.github/workflows/*`, `.github/actions/*`,
 `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
@@ -117,10 +123,15 @@ python3 deploy/helm/verify_render.py
 
 Pull requests in `.github/workflows/ci.yml` and `.github/workflows/codeql.yml` use
 `.github/scripts/detect_changed_scopes.py` to run only scopes affected by changed paths (skipping
-`select_runner.py` when `rust` is `false`, keeping required checks green via `rust-gate`,
-`deny-gate`, `docs-gate`, `fuzz-smoke`, and `ui` pass-through aggregators, and leaving `dco` and
-`internal-terms` unfiltered), while `push` to `main`, `merge_group`, `schedule`, and
-`workflow_dispatch` enable all present scopes.
+`select_runner.py` when `rust` is `false`, running fuzz `fmt`, `clippy`, and `cargo-deny` on
+`ubuntu-latest` through `rust` and `deny` on fuzz-only pull requests while skipping root workspace
+checks, aggregating every active CI job behind the unified `if: always() && !cancelled()`
+`ci-required` (`CI · required`) check — the single required CI check for `main`, alongside
+`PR title · Conventional Commits`, `No internal names`, and CodeQL when enabled — while keeping
+the five existing scope pass-through aggregators `rust-gate`, `deny-gate`, `docs-gate`,
+`fuzz-smoke`, and `ui` intact during rollout and leaving `dco` and `internal-terms` independent),
+while `push` to `main`, `merge_group`, `schedule`, and `workflow_dispatch` enable all present
+scopes.
 
 `check_toolchain_sync.py` checks `.github/workflows/*.yml` and `.github/actions/*/action.yml`,
 rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (currently in
@@ -154,6 +165,79 @@ Before tagging a `v*` release, verify all manifests match the target version (`p
 
 ```bash
 python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
+```
+
+### Python SDK and orchestrators (`python-sdk` job)
+
+CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and adds the three local source trees via `$SITE_PACKAGES/unbak_local.pth`. On Linux `x86_64` with Python `3.14`, mirror CI with:
+
+```bash
+python3 -m venv .venv-python-sdk
+.venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
+SITE_PACKAGES="$(.venv-python-sdk/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+printf '%s\n' \
+  "$PWD/python/unbak-sdk/src" \
+  "$PWD/python/apache-airflow-providers-unbak/src" \
+  "$PWD/python/dagster-unbak/src" \
+  > "$SITE_PACKAGES/unbak_local.pth"
+(cd python && ../.venv-python-sdk/bin/pytest -v && ../.venv-python-sdk/bin/ruff check .)
+```
+
+Contributors on macOS or other non-Linux hosts cannot install the Linux-targeted `x86_64-manylinux_2_17` wheels from `python/requirements-ci.txt` directly; use the editable local setup in [python/README.md](python/README.md) instead.
+
+When updating direct Python CI dependencies in `python/requirements-ci.in`, regenerate `python/requirements-ci.txt` with:
+
+```bash
+uv pip compile python/requirements-ci.in \
+  --generate-hashes \
+  --python-version 3.14 \
+  --python-platform x86_64-manylinux_2_17 \
+  --output-file python/requirements-ci.txt
+```
+
+### OpenAPI contract, CLI, and Terraform provider (`terraform-and-openapi` job)
+
+```bash
+cargo build --locked --bin unbak --bin unbak-server
+
+# Verify zero OpenAPI drift against committed specs
+./target/debug/unbak openapi --output /tmp/openapi.generated.json
+diff -u docs/api/openapi.json /tmp/openapi.generated.json
+diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
+
+# Go vet and unit/contract tests
+(cd terraform-provider-unbak && go vet ./... && go test -v -count=1 ./...)
+```
+
+To run the live CLI and Terraform provider acceptance tests against a local `unbak-server` (mirroring the `terraform-and-openapi` job; kept out of `pre-push` because they require a running server):
+
+```bash
+# Start a local unbak-server with throwaway admin and approver password files
+./target/debug/unbak-server \
+  --bind 127.0.0.1:18089 \
+  --bootstrap-admin-user ci_admin \
+  --bootstrap-admin-password-file /tmp/admin.pw \
+  --bootstrap-approver-user ci_approver \
+  --bootstrap-approver-password-file /tmp/approver.pw
+
+# In another terminal, mint admin and approver PATs via unbak CLI and run TestAcc
+./target/debug/unbak --config /tmp/admin.toml auth login \
+  --server http://127.0.0.1:18089 --username ci_admin --password-file /tmp/admin.pw
+./target/debug/unbak --config /tmp/admin.toml --json auth token create \
+  --name ci-tf-admin --output-file /tmp/admin.pat
+./target/debug/unbak --config /tmp/approver.toml auth login \
+  --server http://127.0.0.1:18089 --username ci_approver --password-file /tmp/approver.pw
+./target/debug/unbak --config /tmp/approver.toml --json auth token create \
+  --name ci-tf-approver --output-file /tmp/approver.pat
+
+UNBAK_SERVER_URL="http://127.0.0.1:18089" UNBAK_TOKEN="$(tr -d '\r\n' < /tmp/admin.pat)" \
+  ./target/debug/unbak --json system status
+
+(cd terraform-provider-unbak && \
+  UNBAK_ACC_SERVER_URL="http://127.0.0.1:18089" \
+  UNBAK_ACC_TOKEN="$(tr -d '\r\n' < /tmp/admin.pat)" \
+  UNBAK_ACC_APPROVER_TOKEN="$(tr -d '\r\n' < /tmp/approver.pat)" \
+  go test -v -count=1 -run TestAcc ./internal/provider/...)
 ```
 
 ### Integration smoke, benchmarks, commits & PR titles

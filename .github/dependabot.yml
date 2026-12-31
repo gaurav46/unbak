@@ -27,6 +27,28 @@ updates:
         update-types: [minor, patch]
     commit-message: { prefix: "build(ui-deps)" }
 
+  - package-ecosystem: pip
+    directories:
+      - "/python"
+      - "/python/*"
+    schedule: { interval: weekly, day: monday }
+    open-pull-requests-limit: 10
+    ignore:
+      - dependency-name: "unbak-sdk"
+    groups:
+      python-minor-patch:
+        update-types: [minor, patch]
+    commit-message: { prefix: "build(python-deps)" }
+
+  - package-ecosystem: gomod
+    directory: /terraform-provider-unbak
+    schedule: { interval: weekly, day: monday }
+    open-pull-requests-limit: 10
+    groups:
+      terraform-minor-patch:
+        update-types: [minor, patch]
+    commit-message: { prefix: "build(terraform-deps)" }
+
   - package-ecosystem: github-actions
     directories:
       - "/"
