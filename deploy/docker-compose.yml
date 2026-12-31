@@ -276,8 +276,8 @@ services:
       worker-secrets:
         condition: service_completed_successfully
 
-  # Vite dev server (profile: ui) against the real API: MSW mocks off, /api proxied to the
-  # server. Start it together with the app profile. node_modules lives in a volume so the
+  # Vite dev server (profile: ui) against the real API: MSW mocks off, /api and /scim proxied to
+  # the server. Start it together with the app profile. node_modules lives in a volume so the
   # container's Linux build never overwrites a native ui/node_modules on the host.
   ui:
     profiles: ["ui"]

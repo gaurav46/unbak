@@ -7,6 +7,7 @@
 {{- include "unbak.validateSecretNames" . }}
 {{- include "unbak.validateSecretMountPaths" . }}
 {{- include "unbak.validateWorkerConfig" . }}
+{{- include "unbak.validateExternalSecretStores" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:

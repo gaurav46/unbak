@@ -15,7 +15,7 @@
 | `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly steps in `.github/workflows/*.yml` and `.github/actions/*` match `rust-toolchain.toml` while nightly steps and `cargo +nightly-YYYY-MM-DD` invocations across `.github/workflows/*.yml` and `.github/actions/*` share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps, exact `<tool>@X.Y.Z` pins on `taiki-e/install-action` steps, and all `migrations/*.up.sql` files mounted in Compose), `.github/scripts/check_toolchain_sync.py` enforces both `jobs.rust` guardrails in `.github/workflows/ci.yml` (verifying that `Prepend rustup shims to PATH` and `Verify active rustc version` exist and stay ordered before and after `dtolnay/rust-toolchain`, respectively), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks and non-ignored `#[test]`/`#[tokio::test]` functions do not embed benchmark names or wall-clock p95/speedup/relative-timing assertions (benchmarks belong in `crates/<crate>/benches/` as `[[bench]]` targets with `harness = false`), and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **python-sdk** | same | Runs unfiltered on `ubuntu-latest` (`15`-minute timeout): creates a virtualenv, installs `python/unbak-sdk`, `python/apache-airflow-providers-unbak`, and `python/dagster-unbak` editable with `pytest`, `pytest-asyncio`, and `ruff`, then runs `pytest -v` (SDK, orchestrator, and OpenAPI contract tests) and `ruff check .` under `python/` | Yes |
+| `ci.yml` · **python-sdk** | same | Runs unfiltered on `ubuntu-latest` (`15`-minute timeout) with Python `3.14` (`actions/setup-python`): creates `.venv-python-sdk`, installs hash-pinned dependencies via `.venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt`, registers `python/unbak-sdk/src`, `python/apache-airflow-providers-unbak/src`, and `python/dagster-unbak/src` in `$SITE_PACKAGES/unbak_local.pth`, then runs `pytest -v` (SDK, orchestrator, and OpenAPI contract tests) and `ruff check .` under `python/` | Yes |
 | `ci.yml` · **terraform-and-openapi** | same | Runs on `ubuntu-latest` (`25`-minute timeout) when `needs.detect.outputs.rust == 'true'`: builds `unbak` and `unbak-server` (`cargo build --locked --bin unbak --bin unbak-server`), verifies zero OpenAPI drift (`diff -u` against `docs/api/openapi.json` and `ui/src/api/openapi.json`), runs `go vet ./...` and `go test -v -count=1 ./...` in `terraform-provider-unbak/`, and executes live `unbak` CLI (`auth login`, `auth token create`, `system status`) and Terraform provider acceptance tests (`go test -v -count=1 -run TestAcc ./internal/provider/...`) against a local `unbak-server` | Yes |
 | `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
@@ -26,7 +26,7 @@
 | `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` and `pull-requests: read` permissions to delete all caches for verified closed/merged pull requests (`refs/pull/<N>/merge`) and superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `v0-rust-integration-full-*`, newest 2 `v0-rust-nightly-benchmarks-*`, newest 2 `v0-rust-fuzz-*`, newest 2 `codeql-overlay-base-database-*`, newest 2 `node-cache-Linux-x64-npm-*`, latest `index-ci-containers-builder` revision, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting other Nightly, Playwright, and `unbak-testdata-p0` caches and unmanaged keys; emits `::warning::` on PR state lookup failures (keeping those caches) and HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows (`actions`), Rust (`rust` and `fuzz`), and TypeScript (`ui`), scoped to changed paths on PRs via `.github/scripts/detect_changed_scopes.py` and full-suite on `push`, `schedule`, and `workflow_dispatch` | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab with `fail_on_publish_error: true` and `if: always()` upload steps (`actions/upload-artifact` and `github/codeql-action/upload-sarif`) | When `ENABLE_CODE_SCANNING=true` |
-| `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies | When `ENABLE_CODE_SCANNING=true` |
+| `dependency-review.yml` | PR | Blocks new vulnerable (≥ moderate) or non-allow-listed-licence dependencies; allow-lists Python CI transitive licences (`BSD-2-Clause-Views`, `Unlicense`, `Python-2.0.1`, `PSF-2.0`) and scope-exempts CI-only `pkg:pypi/text-unidecode@1.3` (`allow-dependencies-licenses`) | When `ENABLE_CODE_SCANNING=true` |
 | `dependabot.yml` | weekly | Grouped updates for Cargo (`/` and `/fuzz`), npm (`/ui`), GitHub Actions, Docker (`/` covering `Dockerfile` and `Dockerfile.release`), and Docker Compose (`/deploy`); ignores `rust` container image bumps so toolchain upgrades happen atomically with `rust-toolchain.toml` and workflows | Yes |
 
 **SHA-256 repository.** This repository uses SHA-256 object IDs. Every workflow sets
@@ -251,15 +251,30 @@ python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
 ### Python SDK and orchestrators (`python-sdk` job)
 
+CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and adds the three local source trees via `$SITE_PACKAGES/unbak_local.pth`. On Linux `x86_64` with Python `3.14`, mirror CI with:
+
 ```bash
 python3 -m venv .venv-python-sdk
-.venv-python-sdk/bin/pip install --upgrade pip
-.venv-python-sdk/bin/pip install \
-  -e python/unbak-sdk \
-  -e python/apache-airflow-providers-unbak \
-  -e python/dagster-unbak \
-  pytest pytest-asyncio ruff
+.venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
+SITE_PACKAGES="$(.venv-python-sdk/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
+printf '%s\n' \
+  "$PWD/python/unbak-sdk/src" \
+  "$PWD/python/apache-airflow-providers-unbak/src" \
+  "$PWD/python/dagster-unbak/src" \
+  > "$SITE_PACKAGES/unbak_local.pth"
 (cd python && ../.venv-python-sdk/bin/pytest -v && ../.venv-python-sdk/bin/ruff check .)
+```
+
+Contributors on macOS or other non-Linux hosts cannot install the Linux-targeted `x86_64-manylinux_2_17` wheels from `python/requirements-ci.txt` directly; use the editable local setup in [python/README.md](../python/README.md) instead.
+
+When updating direct Python CI dependencies in `python/requirements-ci.in`, regenerate `python/requirements-ci.txt` with:
+
+```bash
+uv pip compile python/requirements-ci.in \
+  --generate-hashes \
+  --python-version 3.14 \
+  --python-platform x86_64-manylinux_2_17 \
+  --output-file python/requirements-ci.txt
 ```
 
 ### OpenAPI contract, CLI, and Terraform provider (`terraform-and-openapi` job)
