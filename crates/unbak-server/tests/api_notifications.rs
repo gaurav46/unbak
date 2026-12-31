@@ -84,7 +84,7 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub, String) {
         ("steward.notif", Role::DataSteward),
         ("approver.notif", Role::Approver),
     ] {
-        store
+        let user = store
             .create_user(NewUser {
                 username: username.to_owned(),
                 display_name: username.to_owned(),
@@ -93,6 +93,12 @@ async fn setup_app() -> (Router, Arc<InMemoryStore>, EventHub, String) {
             })
             .await
             .expect("create user");
+        if role == Role::Operator {
+            store
+                .mark_service_account(user.id)
+                .await
+                .expect("mark worker service account");
+        }
     }
     let events = EventHub::new();
     let state =

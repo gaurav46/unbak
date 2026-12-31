@@ -458,7 +458,7 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
     let hash = hash_password_async(secret_string(password))
         .await
         .expect("hash");
-    store
+    let worker = store
         .create_user(NewUser {
             username: "op.confine.e2e".to_owned(),
             display_name: "Synthetic Operator".to_owned(),
@@ -467,6 +467,10 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
         })
         .await
         .expect("create user");
+    store
+        .mark_service_account(worker.id)
+        .await
+        .expect("mark worker service account");
 
     let app = build_router(AppState::new(store));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
