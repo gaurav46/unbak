@@ -390,7 +390,8 @@ async fn pipeline_pre_run_freshness_defaults_validation_and_patch() {
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "lake",
-            "drift_policy": "warn"
+            "drift_policy": "warn",
+            "destination_table_prefix": "warn_only_"
         })),
     )
     .await;
@@ -446,6 +447,7 @@ async fn pipeline_pre_run_freshness_defaults_validation_and_patch() {
         Some(&fx.operator_tok),
         Some(json!({
             "name": "cloned-freshness",
+            "destination_table_prefix": "cloned_fresh_",
             "pre_run_freshness_check_enabled": true,
             "pre_run_freshness_limit_secs": 1800
         })),
@@ -517,6 +519,7 @@ async fn pre_run_freshness_defers_stale_deduplicates_and_resolves_on_completion(
             "policy_version": 1,
             "target_mode": "lake",
             "drift_policy": "warn",
+            "destination_table_prefix": "nightly_warn_",
             "pre_run_freshness_check_enabled": true,
             "pre_run_freshness_limit_secs": 900,
             "schedule_cron": "0 * * * *"

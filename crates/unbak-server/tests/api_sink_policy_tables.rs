@@ -173,6 +173,7 @@ async fn create_pipeline(
     policy_id: Uuid,
     policy_version: u32,
 ) -> Uuid {
+    let table_prefix = format!("{}_", name.to_ascii_lowercase().replace('-', "_"));
     let (st, pipe) = send_json(
         app,
         Method::POST,
@@ -184,7 +185,8 @@ async fn create_pipeline(
             "sink_id": sink_id,
             "policy_id": policy_id,
             "policy_version": policy_version,
-            "target_mode": "raw"
+            "target_mode": "raw",
+            "destination_table_prefix": table_prefix
         })),
     )
     .await;

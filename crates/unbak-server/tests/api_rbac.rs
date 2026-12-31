@@ -3145,7 +3145,8 @@ async fn list_runs_filters_paginates_enforces_rbac_and_preserves_immutable_rerun
             "policy_id": policy_id,
             "policy_version": 1,
             "sink_id": sink_id,
-            "target_mode": "raw"
+            "target_mode": "raw",
+            "destination_table_prefix": "beta_"
         })),
     )
     .await;
@@ -4347,6 +4348,7 @@ async fn pipeline_patch_rbac_validation_and_upgrade() {
             "policy_id": policy_id,
             "policy_version": 2,
             "target_mode": "raw",
+            "destination_table_prefix": "beta_",
             "schedule_cron": null
         })),
     )

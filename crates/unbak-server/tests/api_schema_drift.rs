@@ -710,7 +710,8 @@ async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() 
             "sink_id": sink_id,
             "policy_id": policy.id,
             "policy_version": 2,
-            "target_mode": "raw"
+            "target_mode": "raw",
+            "destination_table_prefix": "v2_"
         })),
     )
     .await;

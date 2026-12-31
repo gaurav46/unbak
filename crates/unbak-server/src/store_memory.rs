@@ -1633,10 +1633,16 @@ enum PipelineCommitOutcome<T> {
     Retry,
 }
 
+struct ValidatedPipelineNaming {
+    naming: DestinationNamingConfig,
+    resolved_targets: BTreeSet<(String, String)>,
+}
+
 struct PrecomputedUpdatePipeline {
     resolved_schedule: ResolvedSchedule,
     validated_incoming_scripts: Option<Vec<PostJobScript>>,
     naming: DestinationNamingConfig,
+    resolved_targets: BTreeSet<(String, String)>,
     next_schedules: Vec<PipelineScheduleEntry>,
     cleared_to_manual: bool,
     clear_pending_freshness: bool,
@@ -1701,7 +1707,10 @@ fn precompute_update_pipeline_from_snapshot(
         }
     };
 
-    let naming = validate_and_normalize_pipeline_naming_from_snapshot(
+    let ValidatedPipelineNaming {
+        naming,
+        resolved_targets,
+    } = validate_and_normalize_pipeline_naming_from_snapshot(
         input.sink,
         input.tables,
         Some(input.next_mode),
@@ -1743,6 +1752,7 @@ fn precompute_update_pipeline_from_snapshot(
         resolved_schedule,
         validated_incoming_scripts,
         naming,
+        resolved_targets,
         next_schedules,
         cleared_to_manual,
         clear_pending_freshness,
@@ -2015,7 +2025,7 @@ fn validate_and_normalize_pipeline_naming_from_snapshot(
     mode: Option<DestinationNamespaceMode>,
     format: Option<String>,
     prefix: Option<String>,
-) -> Result<DestinationNamingConfig> {
+) -> Result<ValidatedPipelineNaming> {
     let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
     let namespace_mode =
         mode.unwrap_or_else(|| DestinationNamespaceMode::default_for_sink_kind(&sink.kind));
@@ -2034,13 +2044,19 @@ fn validate_and_normalize_pipeline_naming_from_snapshot(
     validate_destination_naming_config(&naming)
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
 
+    let mut resolved_targets = BTreeSet::new();
     for (schema_name, table_name) in tables {
         let source = TableId::new(schema_name.clone(), table_name.clone());
-        resolve_destination_target(&source, Some(&naming), &sink.default_namespace, sink_kind)
-            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        let resolved =
+            resolve_destination_target(&source, Some(&naming), &sink.default_namespace, sink_kind)
+                .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        resolved_targets.insert((resolved.namespace, resolved.table));
     }
 
-    Ok(naming)
+    Ok(ValidatedPipelineNaming {
+        naming,
+        resolved_targets,
+    })
 }
 
 fn validate_and_normalize_pipeline_naming(
@@ -2049,7 +2065,7 @@ fn validate_and_normalize_pipeline_naming(
     mode: Option<DestinationNamespaceMode>,
     format: Option<String>,
     prefix: Option<String>,
-) -> Result<DestinationNamingConfig> {
+) -> Result<ValidatedPipelineNaming> {
     let sink_snapshot = PipelineSinkValidationSnapshot::from_sink(sink);
     let tables: Vec<(String, String)> = pv
         .definition
@@ -8051,6 +8067,64 @@ impl StoreInner {
                 id: format!("{policy_id}:v{policy_version}"),
             })?;
         Ok((sink, pv))
+    }
+
+    fn check_sink_destination_target_collisions(
+        &self,
+        sink: &SinkRecord,
+        candidate_targets: &BTreeSet<(String, String)>,
+        exclude_pipeline_id: Option<Uuid>,
+    ) -> Result<()> {
+        if candidate_targets.is_empty() {
+            return Ok(());
+        }
+
+        let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+        let default_namespace = sink_default_namespace(sink);
+
+        let mut siblings: Vec<&Pipeline> = self
+            .pipelines
+            .values()
+            .filter(|p| p.sink_id == sink.id && Some(p.id) != exclude_pipeline_id)
+            .collect();
+        siblings.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+        for sibling in siblings {
+            let Some(sibling_pv) = self
+                .policy_versions
+                .get(&(sibling.policy_id, sibling.policy_version))
+            else {
+                continue;
+            };
+            let sibling_naming = DestinationNamingConfig {
+                namespace_mode: sibling.destination_namespace_mode,
+                namespace_format: sibling.destination_namespace_format.clone(),
+                table_prefix: sibling.destination_table_prefix.clone(),
+            };
+            let mut overlapping = BTreeSet::new();
+            for table in &sibling_pv.definition.tables {
+                let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+                if let Ok(resolved) = resolve_destination_target(
+                    &source,
+                    Some(&sibling_naming),
+                    default_namespace,
+                    sink_kind,
+                ) && candidate_targets
+                    .contains(&(resolved.namespace.clone(), resolved.table.clone()))
+                {
+                    overlapping.insert(format!("{}.{}", resolved.namespace, resolved.table));
+                }
+            }
+            if !overlapping.is_empty() {
+                let overlapping_list = overlapping.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(ServerError::Conflict(format!(
+                    "destination target collision on sink `{}` with pipeline `{}` ({}): {}",
+                    sink.id, sibling.name, sibling.id, overlapping_list,
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     fn resolve_pipeline_execution_context(
@@ -26418,7 +26492,15 @@ impl MetadataStore for InMemoryStore {
                             .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
                         validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
-                        let naming = naming_result?;
+                        let ValidatedPipelineNaming {
+                            naming,
+                            resolved_targets,
+                        } = naming_result?;
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &resolved_targets,
+                            None,
+                        )?;
                         let (assigned_tag_ids, resolved_tags) =
                             validate_and_resolve_pipeline_tags(guard, req_tag_ids)?;
 
@@ -26771,7 +26853,13 @@ impl MetadataStore for InMemoryStore {
                         && PipelineScalarScheduleSnapshot::from_pipeline(&source)
                             == snapshot.source_scalar;
 
-                    let (naming, cloned_schedules) = if is_fresh {
+                    let (
+                        ValidatedPipelineNaming {
+                            naming,
+                            resolved_targets,
+                        },
+                        cloned_schedules,
+                    ) = if is_fresh {
                         if guard
                             .pipelines
                             .values()
@@ -26826,6 +26914,12 @@ impl MetadataStore for InMemoryStore {
                         )?;
                         (naming, cloned_schedules)
                     };
+
+                    guard.check_sink_destination_target_collisions(
+                        sink,
+                        &resolved_targets,
+                        None,
+                    )?;
 
                     let next_tag_ids: Vec<Uuid> = match req_tag_ids {
                         Some(ids) => ids.clone(),
@@ -27358,6 +27452,12 @@ impl MetadataStore for InMemoryStore {
                                 },
                             )?
                         };
+
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &ready.resolved_targets,
+                            Some(pipeline_id),
+                        )?;
 
                         let next_post_job_scripts = ready
                             .validated_incoming_scripts
@@ -27961,7 +28061,13 @@ impl MetadataStore for InMemoryStore {
                             == sink_snapshot
                             && pv_snapshot.matches_policy_version(pv);
 
-                        let (post_job_scripts, naming) = if is_fresh {
+                        let (
+                            post_job_scripts,
+                            ValidatedPipelineNaming {
+                                naming,
+                                resolved_targets,
+                            },
+                        ) = if is_fresh {
                             precomputed_slot.take().ok_or_else(|| {
                                 ServerError::Internal(
                                     "missing precomputed import_pipeline validation".to_owned(),
@@ -27983,6 +28089,12 @@ impl MetadataStore for InMemoryStore {
                             )?;
                             (scripts, naming)
                         };
+
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &resolved_targets,
+                            exclude_id,
+                        )?;
 
                         let (assigned_tag_ids, resolved_tags) =
                             validate_and_resolve_pipeline_tags(guard, next_tag_ids_ref)?;
@@ -68351,7 +68463,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("parity_sched_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -68384,6 +68496,7 @@ mod tests {
                 ClonePipelineRequest {
                     name: "parity-cloned".to_owned(),
                     schedule_enabled: Some(true),
+                    destination_table_prefix: Some(Some("parity_cloned_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -68684,7 +68797,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("timeout_sched_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -68942,7 +69055,7 @@ mod tests {
             retry_backoff_multiplier: None,
             destination_namespace_mode: None,
             destination_namespace_format: None,
-            destination_table_prefix: None,
+            destination_table_prefix: Some(format!("{}_", name.replace('-', "_"))),
             include_destination_metadata_columns: false,
             dead_letter_policy: None,
             tag_ids: Vec::new(),
@@ -73364,7 +73477,7 @@ mod tests {
                 retry_backoff_multiplier: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
-                destination_table_prefix: None,
+                destination_table_prefix: Some(format!("{}_", name.replace('-', "_"))),
                 include_destination_metadata_columns: false,
                 dead_letter_policy: None,
                 tag_ids: Vec::new(),
@@ -76324,6 +76437,7 @@ mod tests {
                 p1.id,
                 ClonePipelineRequest {
                     name: "second-scoped-pipeline".to_owned(),
+                    destination_table_prefix: Some(Some("second_scoped_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -77059,6 +77173,7 @@ mod tests {
 
         let create_pipe =
             |name: String, policy_id: Uuid, policy_version: u32, freshness_enabled: bool| {
+                let table_prefix = format!("{}_", name.replace('-', "_"));
                 CreatePipelineRequest {
                     name,
                     connection_id: conn.id,
@@ -77079,7 +77194,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some(table_prefix),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -77436,7 +77551,7 @@ mod tests {
                         retry_backoff_multiplier: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
-                        destination_table_prefix: None,
+                        destination_table_prefix: Some(format!("batch_def_{idx}_")),
                         include_destination_metadata_columns: false,
                         dead_letter_policy: None,
                         tag_ids: Vec::new(),
@@ -80150,7 +80265,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("bench32_run_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
@@ -80449,7 +80564,7 @@ mod tests {
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("worker_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -80788,6 +80903,7 @@ mod tests {
             .await
             .expect("export base pipeline");
         exported.pipeline.name = "imp-offload-imported".to_owned();
+        exported.pipeline.destination_table_prefix = Some("imp_".to_owned());
         exported.pipeline.post_job_scripts = vec![mk_clickhouse_script_input("opt", "ch_alpha")];
         exported.pipeline.schedules = Some(vec![mk_schedule_input(
             "sydney",
@@ -81271,6 +81387,7 @@ mod tests {
                     base_id,
                     ClonePipelineRequest {
                         name: "pipe-retry-cloned".to_owned(),
+                        destination_table_prefix: Some(Some("retry_clone_".to_owned())),
                         ..Default::default()
                     },
                 )
@@ -84454,6 +84571,456 @@ mod tests {
             "pqc signatures invalid: {:?}",
             verify.error
         );
+    }
+
+    fn mk_uniq_create_req(
+        name: &str,
+        connection_id: Uuid,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        destination_table_prefix: Option<String>,
+    ) -> CreatePipelineRequest {
+        CreatePipelineRequest {
+            name: name.to_owned(),
+            connection_id,
+            sink_id,
+            policy_id,
+            policy_version: 1,
+            target_mode: TargetMode::Lake,
+            drift_policy: None,
+            pre_run_freshness_check_enabled: None,
+            pre_run_freshness_limit_secs: None,
+            schedule_cron: None,
+            schedule_timezone: None,
+            schedules: None,
+            post_job_scripts: Vec::new(),
+            retry_max_attempts: None,
+            retry_initial_delay_secs: None,
+            retry_max_delay_secs: None,
+            retry_backoff_multiplier: None,
+            max_concurrent_partitions: None,
+            run_timeout_secs: None,
+            partition_timeout_secs: None,
+            memory_limit_bytes: None,
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix,
+            include_destination_metadata_columns: false,
+            dead_letter_policy: None,
+            tag_ids: Vec::new(),
+            worker_zone: None,
+        }
+    }
+
+    async fn setup_sink_target_uniqueness_fixture(
+        store: &InMemoryStore,
+    ) -> (
+        AuthUser,
+        Connection,
+        SinkRecord,
+        SinkRecord,
+        Policy,
+        Policy,
+        Pipeline,
+    ) {
+        let op = mk_fast_user(store, "uniq-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(store, "uniq-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(store, "uniq-approver", vec![Role::Approver]).await;
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "uniq-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink_a = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "uniq-sink-a".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "database": "ch_uniq" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink a");
+        let sink_b = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "uniq-sink-b".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "database": "ch_uniq" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink b");
+
+        let mut policies = Vec::new();
+        for (name, sink_id) in [("uniq-pol-a", sink_a.id), ("uniq-pol-b", sink_b.id)] {
+            let pol = store
+                .create_policy(
+                    &steward,
+                    CreatePolicyRequest {
+                        name: name.to_owned(),
+                        description: "sink target uniqueness test policy".to_owned(),
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        connection_id: conn.id,
+                        sink_id,
+                        target_mode: TargetMode::Lake,
+                    },
+                )
+                .await
+                .expect("create policy");
+            let v1 = store
+                .create_policy_version(
+                    &steward,
+                    pol.id,
+                    CreatePolicyVersionRequest {
+                        definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                        override_patch: None,
+                    },
+                )
+                .await
+                .expect("create v1");
+            store
+                .submit_policy_version(&steward, pol.id, v1.version)
+                .await
+                .expect("submit policy");
+            store
+                .approve_policy_version(
+                    &approver,
+                    pol.id,
+                    v1.version,
+                    ApprovalDecisionRequest {
+                        comment: "approved".to_owned(),
+                    },
+                )
+                .await
+                .expect("approve policy");
+            policies.push(pol);
+        }
+        let pol_b = policies.pop().expect("pol_b");
+        let pol_a = policies.pop().expect("pol_a");
+
+        let base_pipe = store
+            .create_pipeline(
+                &op,
+                mk_uniq_create_req("uniq-base-pipe", conn.id, sink_a.id, pol_a.id, None),
+            )
+            .await
+            .expect("create base pipeline");
+
+        (op, conn, sink_a, sink_b, pol_a, pol_b, base_pipe)
+    }
+
+    fn assert_sink_collision_conflict(
+        res: Result<Pipeline>,
+        colliding: &Pipeline,
+        expected_targets: &str,
+    ) {
+        match res {
+            Err(ServerError::Conflict(msg)) => {
+                assert!(
+                    msg.contains(&colliding.id.to_string()),
+                    "conflict message should contain colliding pipeline id `{}`: {msg}",
+                    colliding.id
+                );
+                assert!(
+                    msg.contains(&colliding.name),
+                    "conflict message should contain colliding pipeline name `{}`: {msg}",
+                    colliding.name
+                );
+                assert!(
+                    msg.contains(expected_targets),
+                    "conflict message should contain sorted overlapping targets `{expected_targets}`: {msg}"
+                );
+            }
+            other => panic!("expected ServerError::Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_blocks_create_and_clone_collisions() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, _sink_b, pol_a, _pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+        let expected_targets = "ch_uniq.dbo_orders, ch_uniq.dbo_patients";
+
+        let create_err = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-colliding-create".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_a.id,
+                    policy_id: pol_a.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(create_err, &base_pipe, expected_targets);
+
+        let clone_err = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-colliding-clone".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(clone_err, &base_pipe, expected_targets);
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_blocks_update_and_import_collisions() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, _sink_b, pol_a, _pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+        let expected_targets = "ch_uniq.dbo_orders, ch_uniq.dbo_patients";
+
+        let sibling = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-sibling-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_a.id,
+                    policy_id: pol_a.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: Some("sib_".to_owned()),
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sibling pipeline");
+
+        // Updating sibling to drop its prefix collides with base_pipe.
+        let update_err = store
+            .update_pipeline(
+                &op,
+                sibling.id,
+                UpdatePipelineRequest {
+                    destination_table_prefix: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(update_err, &base_pipe, expected_targets);
+
+        let mut exported = store
+            .export_pipeline(base_pipe.id)
+            .await
+            .expect("export base_pipe");
+        exported.pipeline.name = "uniq-colliding-import-create".to_owned();
+
+        // Importing in Create mode without distinct prefix/namespace collides with base_pipe.
+        let import_create_err = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Create,
+                    target_pipeline_id: None,
+                    export: exported.clone(),
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(import_create_err, &base_pipe, expected_targets);
+
+        // Importing in Update mode onto sibling with base_pipe's naming collides with base_pipe.
+        exported.pipeline.name = sibling.name.clone();
+        let import_update_err = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(sibling.id),
+                    export: exported,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(import_update_err, &base_pipe, expected_targets);
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_allows_self_update_distinct_naming_and_separate_sinks() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, sink_b, pol_a, pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+
+        // 1. Self-update via update_pipeline succeeds.
+        let self_updated = store
+            .update_pipeline(
+                &op,
+                base_pipe.id,
+                UpdatePipelineRequest {
+                    drift_policy: Some(DriftPolicy::BlockAll),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("self update_pipeline succeeds");
+        assert_eq!(self_updated.drift_policy, DriftPolicy::BlockAll);
+
+        // 2. Self-update via import_pipeline (Update mode) succeeds.
+        let exported = store
+            .export_pipeline(base_pipe.id)
+            .await
+            .expect("export base_pipe");
+        let self_imported = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(base_pipe.id),
+                    export: exported,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect("self import_pipeline update succeeds");
+        assert_eq!(self_imported.id, base_pipe.id);
+
+        // 3. Distinct table prefix on the same sink succeeds.
+        let prefixed = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-prefixed".to_owned(),
+                    destination_table_prefix: Some(Some("stg_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("distinct table prefix succeeds");
+        assert_eq!(prefixed.destination_table_prefix.as_deref(), Some("stg_"));
+
+        // 4. Distinct custom namespace on the same sink succeeds.
+        let custom_ns = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-custom-ns".to_owned(),
+                    destination_namespace_mode: Some(DestinationNamespaceMode::Custom),
+                    destination_namespace_format: Some(Some("alt_${SOURCE_NAMESPACE}".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("distinct custom namespace succeeds");
+        assert_eq!(
+            custom_ns.destination_namespace_mode,
+            DestinationNamespaceMode::Custom
+        );
+
+        // 5. Identical resolved table names on a separate sink succeed.
+        let separate_sink = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-separate-sink".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_b.id,
+                    policy_id: pol_b.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("separate sink succeeds");
+        assert_eq!(separate_sink.sink_id, sink_b.id);
+        assert_ne!(sink_a.id, sink_b.id);
+        assert_ne!(pol_a.id, pol_b.id);
     }
 }
 

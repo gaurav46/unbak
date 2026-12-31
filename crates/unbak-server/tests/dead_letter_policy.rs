@@ -424,6 +424,7 @@ async fn complete_partition_and_commit_run_aggregate_dead_letter_metadata_into_c
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "raw",
+            "destination_table_prefix": "dlq_",
             "dead_letter_policy": {
                 "mode": "quarantine_continue",
                 "max_rejected_rows_per_partition": 500,
