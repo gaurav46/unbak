@@ -36,6 +36,8 @@ import {
   type SourceTableRef,
 } from '../../lib/destinationNaming';
 import { Tabs, type TabItem } from '../../components/Tabs';
+import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../../lib/useFocusHandoff';
@@ -1382,15 +1384,53 @@ export function BackfillNewColumnsField({
   disabled = false,
   onEnabledChange,
   preview,
+  isPreviewComparisonActive,
+  comparisonVersions = null,
+  isPreviewLoading = false,
+  previewError = null,
+  onRetryPreview,
+  isRetryingPreview = false,
 }: {
   idPrefix: string;
   enabled: boolean;
   disabled?: boolean;
   onEnabledChange: (next: boolean) => void;
   preview?: IncrementalBackfillPreview | null;
+  isPreviewComparisonActive?: boolean;
+  comparisonVersions?: { fromVersion: number; toVersion: number } | null;
+  isPreviewLoading?: boolean;
+  previewError?: unknown;
+  onRetryPreview?: () => void;
+  isRetryingPreview?: boolean;
 }) {
   const switchHelpId = `${idPrefix}-backfill-new-columns-help`;
-  const hasAffectedTables = Boolean(enabled && preview && preview.affectedTables.length > 0);
+  const comparisonActive =
+    enabled && (isPreviewComparisonActive ?? Boolean(preview || isPreviewLoading || previewError));
+  const hasPreviewError = Boolean(comparisonActive && previewError);
+  const showLoadingSkeleton = Boolean(comparisonActive && !hasPreviewError && isPreviewLoading);
+  const hasAffectedTables = Boolean(
+    comparisonActive &&
+    !hasPreviewError &&
+    !showLoadingSkeleton &&
+    preview &&
+    preview.affectedTables.length > 0,
+  );
+  const hasZeroImpactPreview = Boolean(
+    comparisonActive &&
+    !hasPreviewError &&
+    !showLoadingSkeleton &&
+    preview &&
+    preview.affectedTables.length === 0,
+  );
+  const versionRangeLabel = comparisonVersions
+    ? ` (v${comparisonVersions.fromVersion} -> v${comparisonVersions.toVersion})`
+    : preview
+      ? ` (v${preview.fromVersion} -> v${preview.toVersion})`
+      : '';
+  const zeroImpactStatusMessage =
+    hasZeroImpactPreview && preview
+      ? `No incremental watermark resets required (v${preview.fromVersion} -> v${preview.toVersion}). Existing watermarks stay intact.`
+      : null;
 
   return (
     <fieldset
@@ -1398,6 +1438,15 @@ export function BackfillNewColumnsField({
       className="min-w-0 rounded-lg border border-emerald-200/90 bg-emerald-50/45 p-3 space-y-2.5"
     >
       <legend className="sr-only">Backfill new columns</legend>
+      <LoadingStatus active={showLoadingSkeleton} as="p" className="sr-only">
+        Checking incremental table impact{versionRangeLabel}…
+      </LoadingStatus>
+      <LiveStatusRegion
+        variant="inline"
+        tone="success"
+        message={zeroImpactStatusMessage}
+        className="sr-only"
+      />
       <div className="flex items-start justify-between gap-3">
         <div>
           <p aria-hidden="true" className="text-xs font-semibold text-emerald-950">
@@ -1417,6 +1466,30 @@ export function BackfillNewColumnsField({
           onClick={() => onEnabledChange(!enabled)}
         />
       </div>
+      {showLoadingSkeleton && (
+        <div
+          data-testid={`${idPrefix}-backfill-preview-loading`}
+          aria-busy="true"
+          className="rounded-lg border border-emerald-200/80 bg-white px-3 py-2.5 space-y-2 text-[11px]"
+        >
+          <div className="space-y-1.5" aria-hidden="true">
+            <div className="h-3 w-3/4 rounded bg-slate-200/80 animate-pulse" />
+            <div className="h-3 w-1/2 rounded bg-slate-200/80 animate-pulse" />
+          </div>
+          <p className="text-slate-600">Checking incremental table impact{versionRangeLabel}…</p>
+        </div>
+      )}
+      {hasPreviewError && (
+        <QueryErrorBanner
+          error={previewError}
+          title="Unable to load policy versions for backfill preview. Saving is paused until the preview loads or backfill is disabled."
+          onRetry={onRetryPreview}
+          isRetrying={isRetryingPreview}
+          tone="error"
+          compact
+          testId={`${idPrefix}-backfill-preview-error`}
+        />
+      )}
       {hasAffectedTables && preview && (
         <>
           <div
@@ -1471,6 +1544,30 @@ export function BackfillNewColumnsField({
             </p>
           )}
         </>
+      )}
+      {hasZeroImpactPreview && preview && (
+        <div
+          data-testid={`${idPrefix}-backfill-preview-empty`}
+          className="rounded-lg border border-emerald-200 bg-white px-3 py-2.5 space-y-1 text-[11px]"
+        >
+          <div className="flex items-center gap-1.5 font-medium text-slate-900">
+            <Check className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+            <span>
+              No incremental watermark resets required (v{preview.fromVersion} -&gt; v
+              {preview.toVersion})
+            </span>
+          </div>
+          <p className="text-slate-600">
+            {preview.unchangedIncrementalTables.length > 0 ? (
+              <>
+                Existing watermarks stay intact for all incremental tables (
+                <span className="font-mono">{preview.unchangedIncrementalTables.join(', ')}</span>).
+              </>
+            ) : (
+              'No incremental tables need a watermark reset. Existing watermarks stay intact.'
+            )}
+          </p>
+        </div>
       )}
     </fieldset>
   );

@@ -79,6 +79,7 @@ import {
 import { useSession } from '../context/SessionContext';
 import { defaultNamespaceModeForSink, type DestinationNamingDraft } from '../lib/destinationNaming';
 import {
+  BackfillNewColumnsField,
   evaluateScheduleRows,
   MAX_PIPELINE_SCHEDULES,
   MultiScheduleListEditor,
@@ -880,6 +881,7 @@ export function GuidedPipelineSetupWizard({
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
   const [includeMetadataColumns, setIncludeMetadataColumns] = useState(false);
+  const [backfillNewColumns, setBackfillNewColumns] = useState(false);
   const nextScheduleRowKeyRef = useRef(1);
   const [scheduleRows, setScheduleRows] = useState<ScheduleRowDraft[]>(createInitialScheduleRows);
   const [expandedScheduleKey, setExpandedScheduleKey] = useState<string | null>('schedule-init-0');
@@ -1028,6 +1030,7 @@ export function GuidedPipelineSetupWizard({
       namingFormat.trim().length > 0 ||
       tablePrefix.trim().length > 0 ||
       includeMetadataColumns ||
+      backfillNewColumns ||
       scheduleRows.length !== 1 ||
       scheduleRows[0]?.mode !== 'manual' ||
       Boolean(scheduleRows[0]?.label.trim())
@@ -1056,6 +1059,7 @@ export function GuidedPipelineSetupWizard({
     namingFormat,
     tablePrefix,
     includeMetadataColumns,
+    backfillNewColumns,
     scheduleRows,
   ]);
 
@@ -1083,6 +1087,7 @@ export function GuidedPipelineSetupWizard({
     setNamingModeOverride(null);
     setNamingFormat('');
     setTablePrefix('');
+    setBackfillNewColumns(false);
     setScheduleRows(createInitialScheduleRows());
     setExpandedScheduleKey('schedule-init-0');
     setPipelineCreateError(null);
@@ -1581,6 +1586,7 @@ export function GuidedPipelineSetupWizard({
         sink_id: selectedPolicy.sink_id,
         target_mode: selectedPolicy.target_mode,
         ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+        backfill_new_columns: backfillNewColumns,
         ...(deadLetterPolicy.mode === 'quarantine_continue'
           ? {
               dead_letter_policy: serializeDeadLetterPolicy(deadLetterPolicy, deadLetterValidation),
@@ -3376,6 +3382,17 @@ export function GuidedPipelineSetupWizard({
                 />
               )}
             </div>
+
+            {/* Backfill new columns */}
+            <BackfillNewColumnsField
+              idPrefix="wizard-pipeline"
+              enabled={backfillNewColumns}
+              disabled={createPipeline.isPending}
+              onEnabledChange={(next) => {
+                setBackfillNewColumns(next);
+                setPipelineCreateError(null);
+              }}
+            />
 
             {/* Dead-Letter Quarantine */}
             <PipelineDeadLetterPolicySection

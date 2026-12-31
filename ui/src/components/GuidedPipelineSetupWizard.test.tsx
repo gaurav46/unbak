@@ -4542,4 +4542,76 @@ describe('GuidedPipelineSetupWizard', () => {
     });
     expect(within(step5).getAllByText(/existing-same-policy-pipeline/i).length).toBeGreaterThan(0);
   });
+
+  it('renders Backfill new columns in Step 5 and submits backfill_new_columns on pipeline creation', async () => {
+    const user = userEvent.setup();
+    const capturedCreateBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedCreateBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8010-000000000099',
+            name: typeof body.name === 'string' ? body.name : 'wizard-backfill-pipeline',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            policy_id: POLICY_CLINICAL,
+            policy_version: 2,
+            target_mode: 'lake',
+            drift_policy: 'warn',
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 900,
+            backfill_new_columns: Boolean(body.backfill_new_columns),
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedule_enabled: false,
+            next_run_at: null,
+            last_scheduled_at: null,
+            schedules: [],
+            consecutive_failures: 0,
+            failure_warning_count: 20,
+            failure_warning_window_hours: 96,
+            failure_auto_disable_count: 30,
+            failure_auto_disable_window_hours: 168,
+            post_job_scripts: [],
+            retry_max_attempts: 5,
+            retry_initial_delay_secs: 10,
+            retry_max_delay_secs: 300,
+            retry_backoff_multiplier: 2,
+            destination_namespace_mode: 'destination_defined',
+            include_destination_metadata_columns: false,
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const step5 = await within(wizard).findByTestId('wizard-step-5');
+
+    const backfillToggle = within(step5).getByRole('switch', { name: 'Backfill new columns' });
+    expect(backfillToggle).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(backfillToggle);
+    expect(backfillToggle).toHaveAttribute('aria-checked', 'true');
+
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    await waitFor(() => expect(createBtn).toBeEnabled());
+    await user.click(createBtn);
+
+    await waitFor(() => expect(capturedCreateBodies).toHaveLength(1));
+    expect(capturedCreateBodies[0]?.backfill_new_columns).toBe(true);
+  });
 });
