@@ -45,6 +45,8 @@ SCOPE_NAMES: tuple[str, ...] = (
     "deploy_scripts",
     "containers",
     "actions",
+    "python",
+    "go",
 )
 
 FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
@@ -159,6 +161,13 @@ _COMPOSE_EXACT: frozenset[str] = frozenset(
     }
 )
 
+_PYTHON_KNOWN_ROOTS: tuple[str, ...] = (
+    ".github/scripts/",
+    "deploy/",
+    "docs/",
+    "testdata/",
+)
+
 
 @dataclass(frozen=True)
 class ScopeResult:
@@ -197,6 +206,12 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
         (root / ".github" / "workflows").is_dir()
         or (root / ".github" / "actions").is_dir()
     )
+    has_python = (
+        (root / "python").is_dir()
+        or (root / ".github" / "scripts").is_dir()
+        or (root / "deploy" / "dev").is_dir()
+    )
+    has_go = (root / "terraform-provider-unbak" / "go.mod").is_file()
 
     present = {
         "rust": has_rust,
@@ -210,6 +225,8 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
         "deploy_scripts": has_deploy_scripts,
         "containers": has_containers,
         "actions": has_actions,
+        "python": has_python,
+        "go": has_go,
     }
     return present, fuzz_targets
 
@@ -303,6 +320,18 @@ def classify_paths(
         # CodeQL Actions boundary
         if path.startswith((".github/workflows/", ".github/actions/")):
             matched["actions"] = True
+            path_matched = True
+
+        # Python boundary (SDK/orchestrators and .py files under known roots)
+        if path.startswith("python/") or (
+            path.endswith(".py") and path.startswith(_PYTHON_KNOWN_ROOTS)
+        ):
+            matched["python"] = True
+            path_matched = True
+
+        # Go / Terraform provider boundary
+        if path.startswith("terraform-provider-unbak/"):
+            matched["go"] = True
             path_matched = True
 
         if not path_matched:
