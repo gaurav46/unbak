@@ -26925,6 +26925,16 @@
               }
             },
             "description": "Validation error"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Predicate validation concurrency limit reached; retry shortly"
           }
         },
         "security": [
@@ -26932,7 +26942,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_REGEX_BYTES (catalog:read)",
+        "summary": "Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_CLAUSES and MAX_RLIKE_REGEX_BYTES (catalog:read)",
         "tags": [
           "policies"
         ]

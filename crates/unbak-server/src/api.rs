@@ -7204,9 +7204,7 @@ async fn validate_policy_predicate(
         }));
     }
 
-    let validate_permit = state
-        .predicate_validate_semaphore
-        .clone()
+    let validate_permit = Arc::clone(&state.predicate_validate_semaphore)
         .try_acquire_owned()
         .map_err(|_| {
             ServerError::TooManyRequests(

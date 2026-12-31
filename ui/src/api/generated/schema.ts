@@ -1571,7 +1571,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
-        /** Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_REGEX_BYTES (catalog:read) */
+        /** Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_CLAUSES and MAX_RLIKE_REGEX_BYTES (catalog:read) */
         post: operations["validatePolicyPredicate"];
         delete?: never;
         options?: never;
@@ -15797,6 +15797,15 @@ export interface operations {
             };
             /** @description Validation error */
             422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Predicate validation concurrency limit reached; retry shortly */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

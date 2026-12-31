@@ -2950,5 +2950,26 @@ mod tests {
             }
             other => panic!("expected PolicyError::InvalidPredicate, got {other:?}"),
         }
+
+        // Nested groups, NOT, AND, and OR share the global RLIKE clause budget, while 'RLIKE'
+        // string literals and "RLIKE" quoted identifiers do not consume any of that budget.
+        let nested_at_limit = format!(
+            "\"RLIKE\" = 'RLIKE' AND ({}) OR NOT ({})",
+            (0..MAX_RLIKE_CLAUSES / 2)
+                .map(|i| format!("(col RLIKE '^a{i}$' OR col = 'RLIKE')"))
+                .collect::<Vec<_>>()
+                .join(" AND "),
+            (MAX_RLIKE_CLAUSES / 2..MAX_RLIKE_CLAUSES)
+                .map(|i| format!("(\"RLIKE\" != 'RLIKE' AND col RLIKE '^b{i}$')"))
+                .collect::<Vec<_>>()
+                .join(" OR "),
+        );
+        assert!(RowPredicate::parse(&nested_at_limit).is_ok());
+
+        let nested_over_limit = format!("({nested_at_limit}) AND NOT (col RLIKE '(?=foo)bar')");
+        assert!(matches!(
+            RowPredicate::parse(&nested_over_limit),
+            Err(PolicyError::InvalidPredicate { .. })
+        ));
     }
 }

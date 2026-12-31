@@ -1752,15 +1752,18 @@ fn build_paths() -> Value {
         "/api/policies/{id}/subset-estimate",
         json!({ "post": subset_estimate_op }),
     );
-    let mut validate_predicate_op = op(
-        "validatePolicyPredicate",
-        "policies",
-        "Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_REGEX_BYTES (catalog:read)",
-        true,
-        json!([]),
-        Some(req_body("ValidatePredicateRequest")),
-        "200",
-        ref_schema("ValidatePredicateResponse"),
+    let mut validate_predicate_op = with_429_response(
+        op(
+            "validatePolicyPredicate",
+            "policies",
+            "Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_CLAUSES and MAX_RLIKE_REGEX_BYTES (catalog:read)",
+            true,
+            json!([]),
+            Some(req_body("ValidatePredicateRequest")),
+            "200",
+            ref_schema("ValidatePredicateResponse"),
+        ),
+        "Predicate validation concurrency limit reached; retry shortly",
     );
     if let Some(responses) = validate_predicate_op
         .get_mut("responses")
@@ -10217,6 +10220,10 @@ mod tests {
         assert!(
             paths["/api/audit/verify"]["get"]["responses"]["429"].is_object(),
             "/api/audit/verify must document 429 Too Many Requests"
+        );
+        assert!(
+            paths["/api/policies/validate-predicate"]["post"]["responses"]["429"].is_object(),
+            "/api/policies/validate-predicate must document 429 Too Many Requests"
         );
 
         let login_responses = &paths["/api/auth/login"]["post"]["responses"];
