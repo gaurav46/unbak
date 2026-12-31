@@ -2659,7 +2659,7 @@ export function RunDetail({
                       remediationSummary.tone === 'rose'
                         ? 'border-rose-600 bg-white text-rose-900 hover:bg-rose-100/60'
                         : remediationSummary.tone === 'sky'
-                          ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
+                          ? 'border-sky-600 bg-white text-sky-900 hover:bg-sky-100/60'
                           : 'border-amber-600 bg-white text-amber-900 hover:bg-amber-100/60'
                     }`}
                   >
@@ -2778,7 +2778,7 @@ export function RunDetail({
                                 onClick={() => handleOriginFilterChange(chip.value)}
                                 className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
                                   active
-                                    ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
+                                    ? 'border-primary bg-indigo-50 text-indigo-900'
                                     : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                                 }`}
                               >
@@ -2818,7 +2818,7 @@ export function RunDetail({
                       <div
                         role="group"
                         aria-label="Partitions view mode"
-                        className="inline-flex rounded-lg border border-outline-variant bg-surface-container-low p-0.5"
+                        className="inline-flex rounded-lg border border-outline bg-surface-container-low p-0.5"
                       >
                         <button
                           type="button"

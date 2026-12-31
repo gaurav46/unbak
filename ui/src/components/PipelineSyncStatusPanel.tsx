@@ -1343,7 +1343,7 @@ export function PipelineSyncStatusPanel({
                 onClick={() => handleCategoryChange(chip.value)}
                 className={`rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 ${
                   isSelected
-                    ? 'border-indigo-300 bg-indigo-50 font-semibold text-indigo-800'
+                    ? 'border-primary bg-indigo-50 font-semibold text-indigo-800'
                     : 'border-outline bg-white font-medium text-slate-700 hover:bg-slate-50'
                 }`}
               >
