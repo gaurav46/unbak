@@ -7487,6 +7487,154 @@ describe('TransformPresetDrawer', () => {
     expect(appliedSpec.transform_params?.quote_char).toBe('^');
   });
 
+  it('tracks dirty drafts, disables Apply/Save, and focuses invalid inputs for nested array_map csv_mask rules', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="prod-analytics"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={{ ...SAMPLE_COLUMN_RULE, classification: 'public' }}
+              presets={SAMPLE_PRESETS}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={onClose}
+              conditionalOverride={{
+                rowRuleIndex: 0,
+                predicate: "region = 'EU'",
+                override: {
+                  action: 'array_map',
+                  transform_params: {
+                    preserve_null_elements: true,
+                    on_element_error: 'null',
+                    element_rule: {
+                      action: 'csv_mask',
+                      transform_params: {
+                        delimiter: '^',
+                        quote_char: '`',
+                        preserve_quotes: true,
+                        index_rules: [
+                          { index: 0, action: 'null' },
+                          { index: 1, action: 'redact', transform_params: { keep_last: 2 } },
+                        ],
+                        on_parse_error: 'null',
+                      },
+                    },
+                  },
+                },
+                onApply,
+              }}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    const nestedCsv = await within(dialog).findByTestId('array-map-nested-csv');
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    expect(applyBtn).toBeEnabled();
+
+    // Open Save as preset form.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeEnabled();
+
+    // Invalid custom delimiter draft trips isOverrideDirty, disables Apply/Save, and focuses input on submit.
+    const delimInput = within(nestedCsv).getByTestId('csv-delimiter-input');
+    await user.clear(delimInput);
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Requesting close while only the invalid nested CSV delimiter draft is dirty prompts discard confirmation.
+    await user.click(
+      within(dialog).getByRole('button', { name: /close conditional override panel/i }),
+    );
+    expect(onClose).not.toHaveBeenCalled();
+    expect(within(dialog).getByRole('button', { name: /keep editing/i })).toBeInTheDocument();
+    await user.click(within(dialog).getByRole('button', { name: /keep editing/i }));
+
+    fireEvent.submit(saveForm);
+    expect(delimInput).toHaveFocus();
+
+    // Restore valid delimiter -> buttons re-enable.
+    await user.type(delimInput, '^');
+    const restoredApplyBtn = within(dialog).getByTestId('apply-override-button');
+    expect(restoredApplyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    // Invalid custom quote equal to delimiter disables buttons and focuses custom quote input on submit.
+    const quoteInput = within(nestedCsv).getByTestId('csv-quote-input');
+    await user.clear(quoteInput);
+    await user.type(quoteInput, '^');
+    expect(restoredApplyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    expect(quoteInput).toHaveFocus();
+
+    // Pick a preset delimiter -> clears invalid delimiter draft and commits buffered '^' quote.
+    await user.selectOptions(within(nestedCsv).getByTestId('csv-delimiter-select'), '|');
+    expect(restoredApplyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    // Duplicate field index disables Apply/Save and focuses first invalid index input on submit.
+    const secondIndexInput = within(
+      within(nestedCsv).getByTestId('csv-index-rule-1'),
+    ).getByLabelText(/field index/i);
+    fireEvent.change(secondIndexInput, { target: { value: '0' } });
+    expect(restoredApplyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+    fireEvent.submit(saveForm);
+    const firstIndexInput = within(
+      within(nestedCsv).getByTestId('csv-index-rule-0'),
+    ).getByLabelText(/field index/i);
+    expect(firstIndexInput).toHaveFocus();
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(/duplicate field index 0/i);
+
+    // Restore valid index and apply override.
+    fireEvent.change(secondIndexInput, { target: { value: '2' } });
+    expect(restoredApplyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+    await user.click(restoredApplyBtn);
+    expect(onApply).toHaveBeenCalledTimes(1);
+    const [appliedPredicate, appliedSpec] = onApply.mock.calls[0] as [
+      string,
+      {
+        action: string;
+        transform_params?: {
+          element_rule?: {
+            action: string;
+            transform_params?: {
+              delimiter?: string;
+              quote_char?: string;
+              index_rules?: Array<{ index: number }>;
+            };
+          };
+        };
+      },
+    ];
+    expect(appliedPredicate).toBe("region = 'EU'");
+    expect(appliedSpec.action).toBe('array_map');
+    expect(appliedSpec.transform_params?.element_rule?.action).toBe('csv_mask');
+    expect(appliedSpec.transform_params?.element_rule?.transform_params?.delimiter).toBe('|');
+    expect(appliedSpec.transform_params?.element_rule?.transform_params?.quote_char).toBe('^');
+    expect(
+      appliedSpec.transform_params?.element_rule?.transform_params?.index_rules?.[1]?.index,
+    ).toBe(2);
+  });
+
   it('clears local invalid csv_mask custom character drafts when switching columns or entering override mode', async () => {
     const user = userEvent.setup();
     const queryClient = createQueryClient();

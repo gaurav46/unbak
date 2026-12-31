@@ -660,7 +660,7 @@ export function useCsvMaskEditorState({
   };
 }
 
-type CsvMaskEditorState = ReturnType<typeof useCsvMaskEditorState>;
+export type CsvMaskEditorState = ReturnType<typeof useCsvMaskEditorState>;
 
 export interface CsvMaskRulesEditorProps {
   params: TransformParams | null | undefined;

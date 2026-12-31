@@ -627,6 +627,14 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${effectiveRule.column}`;
   const draftSourceKey = `${columnIdentityKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
   const isCsvMask = effectiveRule.action === 'csv_mask';
+  const isArrayMap = effectiveRule.action === 'array_map';
+  const isNestedArrayMapCsvMask = isArrayMap && params?.element_rule?.action === 'csv_mask';
+  const isAnyCsvMaskActive = isCsvMask || isNestedArrayMapCsvMask;
+  const activeCsvMaskParams = isCsvMask
+    ? params
+    : isNestedArrayMapCsvMask
+      ? (params?.element_rule?.transform_params ?? null)
+      : null;
   const columnClassification = effectiveRule.classification;
   const columnContext = useMemo(
     () => ({
@@ -636,11 +644,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     [environment, columnClassification],
   );
 
-  const csvScopeKey = `${columnIdentityKey}:${isOverrideMode ? 'override' : 'column'}`;
-  const csvDraftScopeKey = `${csvScopeKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
+  const csvScopeKey = `${columnIdentityKey}:${isOverrideMode ? 'override' : 'column'}${isNestedArrayMapCsvMask ? ':array_map' : ''}`;
+  const csvDraftScopeKey = `${csvScopeKey}:${effectiveRule.action}${isNestedArrayMapCsvMask ? ':csv_mask' : ''}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
   const csvEditorState = useCsvMaskEditorState({
-    active: isCsvMask,
-    params,
+    active: isAnyCsvMaskActive,
+    params: activeCsvMaskParams,
     scopeKey: csvScopeKey,
     draftScopeKey: csvDraftScopeKey,
     columnContext,
@@ -1547,7 +1555,6 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     effectiveRule.action === 'xml_mask' ||
     effectiveRule.action === 'html_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
-  const isArrayMap = effectiveRule.action === 'array_map';
   const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
     ? getConsistentWithFromParams(params)
     : null;
@@ -2834,7 +2841,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             availableKeys={tokenizationKeys}
             canReadKeys={canReadKeys}
             keysQueryStatus={keysQueryStatus}
-            onChange={updateParams}
+            csvEditorState={csvEditorState}
+            onChange={(next) => {
+              setOverrideError(null);
+              setPresetError((prev) => (prev && prev !== activePresetBlockReason ? null : prev));
+              updateParams(next);
+            }}
           />
         </LazyInlineSection>
       )}

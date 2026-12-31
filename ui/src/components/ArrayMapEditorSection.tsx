@@ -27,6 +27,7 @@ import {
   CsvMaskRulesEditor,
   RegexMaskRulesEditor,
   SemiStructuredPathRulesEditor,
+  type CsvMaskEditorState,
 } from './CompositeRuleEditors';
 import { Checkbox, Select } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
@@ -53,6 +54,7 @@ export interface ArrayMapEditorSectionProps {
   availableKeys?: readonly SecretRef[];
   canReadKeys?: boolean;
   keysQueryStatus?: PickerQueryStatus;
+  csvEditorState?: CsvMaskEditorState;
   onChange: (next: TransformParams) => void;
 }
 
@@ -67,6 +69,7 @@ export function ArrayMapEditorSection({
   availableKeys = [],
   canReadKeys = false,
   keysQueryStatus,
+  csvEditorState,
   onChange,
 }: ArrayMapEditorSectionProps) {
   const preserveNullsId = useId();
@@ -116,6 +119,9 @@ export function ArrayMapEditorSection({
   };
 
   const handleElementActionChange = (nextAction: ColumnAction) => {
+    csvEditorState?.clearCsvDrafts();
+    csvEditorState?.setCustomCsvDelimiterScope(null);
+    csvEditorState?.setCustomCsvQuoteScope(null);
     const seededParams = seedTransformParamsForAction(nextAction, null, columnContext);
     const nextElem: ArrayElementRuleParam = {
       action: nextAction,
@@ -335,6 +341,7 @@ export function ArrayMapEditorSection({
             draftSourceKey={`${draftSourceKey}:array_map:csv_mask`}
             compact
             testId="array-map-nested-csv"
+            externalState={csvEditorState}
             onChange={handleElementParamsChange}
           />
         )}
