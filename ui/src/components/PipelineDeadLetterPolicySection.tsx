@@ -547,8 +547,8 @@ export function PipelineDeadLetterPolicySection({
             onClick={() => onChange({ mode: 'fail_partition' })}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
               draft.mode === 'fail_partition'
-                ? 'bg-indigo-50 border border-indigo-600 text-indigo-900 shadow-2xs'
-                : 'border border-transparent text-slate-600 hover:text-slate-900'
+                ? 'bg-indigo-50 ring-1 ring-inset ring-indigo-600 text-indigo-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             Fail partition
@@ -561,8 +561,8 @@ export function PipelineDeadLetterPolicySection({
             onClick={() => onChange({ mode: 'quarantine_continue' })}
             className={`rounded-md px-3 py-1.5 text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
               draft.mode === 'quarantine_continue'
-                ? 'bg-indigo-50 border border-indigo-600 text-indigo-900 shadow-2xs'
-                : 'border border-transparent text-slate-600 hover:text-slate-900'
+                ? 'bg-indigo-50 ring-1 ring-inset ring-indigo-600 text-indigo-900 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             Quarantine &amp; continue
