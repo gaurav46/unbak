@@ -4380,7 +4380,7 @@ describe('PolicyEditorScreen', () => {
     const breakingBadge = screen.getByTestId(`table-drift-badge-${breakingKey}`);
     expect(breakingBadge.tagName).toBe('BUTTON');
     expect(breakingBadge).not.toHaveAttribute('title');
-    expect(breakingBadge).toHaveClass('border-rose-200', 'bg-rose-100', 'text-rose-800');
+    expect(breakingBadge).toHaveClass('border-rose-600', 'bg-rose-100', 'text-rose-800');
 
     const user = userEvent.setup();
     breakingBadge.focus();
@@ -4410,7 +4410,7 @@ describe('PolicyEditorScreen', () => {
     const nonBreakingBadge = screen.getByTestId(`table-drift-badge-${nonBreakingKey}`);
     expect(nonBreakingBadge.tagName).toBe('BUTTON');
     expect(nonBreakingBadge).not.toHaveAttribute('title');
-    expect(nonBreakingBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+    expect(nonBreakingBadge).toHaveClass('border-amber-600', 'bg-amber-100', 'text-amber-900');
 
     nonBreakingBadge.focus();
     await user.keyboard(' ');
