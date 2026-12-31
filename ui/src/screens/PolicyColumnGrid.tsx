@@ -1228,8 +1228,16 @@ export function PolicyColumnGrid({
                     <div role="cell" aria-colindex={1}>
                       <Checkbox
                         aria-label={`Select column ${ariaLabelName}`}
-                        checked={selected}
-                        onChange={() => onToggleSelectRow(rowKey)}
+                        checked={selected && !isParentLocked}
+                        disabled={isParentLocked}
+                        title={
+                          isParentLocked
+                            ? 'Locked by parent policy — mandatory parent rule cannot be selected for bulk edits.'
+                            : undefined
+                        }
+                        onChange={() => {
+                          if (!isParentLocked) onToggleSelectRow(rowKey);
+                        }}
                       />
                     </div>
                     <div role="cell" aria-colindex={2}>
