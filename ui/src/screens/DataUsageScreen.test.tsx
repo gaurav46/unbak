@@ -136,7 +136,7 @@ describe('DataUsageScreen', () => {
     expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
 
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: 'Data usage breakdown' });
     expect(within(table).getByText('prod-orders-nightly')).toBeVisible();
     expect(within(table).getByText('legacy-ehr-archive')).toBeVisible();
     expect(within(table).getByText('(deleted)')).toBeVisible();

@@ -6832,6 +6832,9 @@ describe('PipelinesRunsScreen', () => {
 
     // Open the Post-Job Scripts tab and verify table rows.
     await user.click(within(runArticle).getByRole('tab', { name: /post-job scripts \(2\)/i }));
+    expect(
+      within(runArticle).getByRole('table', { name: 'Post-job script executions' }),
+    ).toBeInTheDocument();
     expect(within(runArticle).getByText('Committed (Preserved)')).toBeInTheDocument();
     expect(within(runArticle).getByText('Refresh Materialized Views')).toBeInTheDocument();
     expect(within(runArticle).getByText('Executed 2 statements cleanly.')).toBeInTheDocument();

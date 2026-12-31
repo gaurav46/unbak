@@ -740,7 +740,10 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
             </div>
           ) : (
             <ScrollableRegion ariaLabel="Tracked unbak-worker instances">
-              <table className="w-full min-w-[800px] border-collapse text-left text-xs">
+              <table
+                aria-label="Tracked unbak-worker instances"
+                className="w-full min-w-[800px] border-collapse text-left text-xs"
+              >
                 <thead>
                   <tr className="border-b border-slate-200 bg-surface-container-low text-[11px] font-semibold uppercase tracking-wide text-on-surface-variant">
                     <th scope="col" className="px-4 py-2.5 whitespace-nowrap">

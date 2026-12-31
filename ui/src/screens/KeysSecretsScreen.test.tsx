@@ -35,6 +35,7 @@ describe('KeysSecretsScreen', () => {
     renderAppAs('morgan.approver', 'keys');
 
     expect(await screen.findByText('patient-token-key')).toBeInTheDocument();
+    expect(screen.getByRole('table', { name: 'Keys and secrets' })).toBeInTheDocument();
     expect(screen.getByText('s3-clinical-backups-cred')).toBeInTheDocument();
 
     const notice = screen.getByRole('note');

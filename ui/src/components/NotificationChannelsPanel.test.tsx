@@ -505,7 +505,9 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(tableRegion).toHaveAttribute('role', 'region');
     expect(tableRegion).toHaveAttribute('tabindex', '0');
     expect(tableRegion).toHaveClass('overflow-x-auto', 'focus-visible:outline-offset-[-2px]');
-    expect(within(tableRegion).getByRole('table')).toBeInTheDocument();
+    expect(
+      within(tableRegion).getByRole('table', { name: 'Recent notification deliveries' }),
+    ).toBeInTheDocument();
   });
 
   it('configures environment scope filters, inspects delivery payload/response details, and replays a failed delivery', async () => {

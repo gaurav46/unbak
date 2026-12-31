@@ -1271,7 +1271,7 @@ const ComplianceColumnSummaryTable = memo(function ComplianceColumnSummaryTable(
         ariaLabel="Compliance column summary table"
         className="rounded-lg border border-slate-200 print:overflow-visible"
       >
-        <table className="min-w-full text-left text-xs">
+        <table aria-label="Compliance column summary" className="min-w-full text-left text-xs">
           <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
             <tr>
               <th scope="col" className="px-3 py-1.5">
@@ -2880,7 +2880,7 @@ export function RunDetail({
                       ariaLabel="Run partitions table"
                       className="rounded-lg border border-slate-200"
                     >
-                      <table className="min-w-full text-left text-xs">
+                      <table aria-label="Run partitions" className="min-w-full text-left text-xs">
                         <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                           <tr>
                             <th scope="col" className="px-3 py-2">
@@ -3370,7 +3370,10 @@ export function RunDetail({
                       ariaLabel="Post-job script executions table"
                       className="rounded-lg border border-slate-200"
                     >
-                      <table className="min-w-full text-left text-xs">
+                      <table
+                        aria-label="Post-job script executions"
+                        className="min-w-full text-left text-xs"
+                      >
                         <thead className="bg-slate-50 text-[11px] uppercase tracking-wider text-slate-500">
                           <tr>
                             <th scope="col" className="px-3 py-2">

@@ -476,6 +476,13 @@ const NO_DIRECT_CLIPBOARD_WRITE_RULE = {
     'Do not call navigator.clipboard.writeText directly; use <CopyButton> from src/components/FormControls.tsx or useCopyFeedback from src/lib/useCopyFeedback.ts so clipboard actions provide non-HTTPS fallback and live-region announcements (WCAG 2.2 SC 4.1.3).',
 };
 
+const NO_UNNAMED_TABLE_RULE = {
+  selector:
+    'JSXElement[openingElement.name.name="table"]:not(:has(> JSXOpeningElement:has(> JSXAttribute[name.name=/^(aria-label|aria-labelledby)$/]))):not(:has(> JSXOpeningElement:has(> JSXSpreadAttribute))):not(:has(> JSXElement[openingElement.name.name="caption"]))',
+  message:
+    'Data <table> elements must expose an accessible name via `aria-label`, `aria-labelledby`, or `<caption className="sr-only">` (WCAG 2.2 SC 1.3.1 / H39 / ARIA6 / ARIA16). Avoid repeating the word "table" in the name.',
+};
+
 // Pre-existing legacy files with hover-only `title` attributes on non-interactive elements.
 // They continue to enforce `NO_BADGE_SPAN_TITLE_RULES`; migrate off this list over time and
 // never add new files here.
@@ -543,6 +550,7 @@ function buildRestrictedSyntaxRules({
     NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
     NO_LEGACY_CONTEXT_PROVIDER_RULE,
     NO_DEPRECATED_REACT_FORM_EVENT_RULE,
+    NO_UNNAMED_TABLE_RULE,
     ...(forbidDirectClipboardWrite ? [NO_DIRECT_CLIPBOARD_WRITE_RULE] : []),
   ];
 }

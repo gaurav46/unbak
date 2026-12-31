@@ -3016,7 +3016,7 @@ describe('SubsettingPanel', () => {
     // and accurate aria-rowcount / aria-rowindex metadata across unmounted rows.
     const preview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(preview).getByRole('button', { name: 'Table' }));
-    const table = within(preview).getByRole('table');
+    const table = within(preview).getByRole('table', { name: 'Subset volume' });
     expect(table).toHaveAttribute('aria-rowcount', String(tableCount + 1));
     expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
     expect(within(table).getAllByRole('columnheader')).toHaveLength(8);

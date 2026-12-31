@@ -116,6 +116,9 @@ describe('SystemStatusPanel worker zones', () => {
     expect(liveAnnouncer.textContent).toBe(initialAnnouncement);
 
     // Zone column shows named zone badge and Default for unzoned worker.
+    expect(
+      screen.getByRole('table', { name: 'Tracked unbak-worker instances' }),
+    ).toBeInTheDocument();
     expect(screen.getByTestId('system-status-worker-zone-worker-prod-east-1')).toHaveTextContent(
       'us-east-vpc',
     );

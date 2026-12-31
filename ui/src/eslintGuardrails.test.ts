@@ -912,3 +912,104 @@ describe('ESLint deprecated React FormEvent guardrails', () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe('ESLint accessible table name guardrails', () => {
+  async function lintTableGuardrails(
+    code: string,
+    relativePath = 'src/components/ModalDialog.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects unnamed <table> elements, including outer tables wrapping a captioned inner table', async () => {
+    const violations = await lintTableGuardrails(`
+      export function BadTables() {
+        return (
+          <div>
+            <table>
+              <tbody>
+                <tr>
+                  <td>Unnamed</td>
+                </tr>
+              </tbody>
+            </table>
+            <table className="w-full">
+              <tbody>
+                <tr>
+                  <td>
+                    <table>
+                      <caption className="sr-only">Inner summary</caption>
+                      <tbody>
+                        <tr>
+                          <td>Nested</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.message).toContain('WCAG 2.2 SC 1.3.1');
+      expect(v.message).toContain('aria-label');
+      expect(v.message).toContain('aria-labelledby');
+      expect(v.message).toContain('caption');
+    }
+  });
+
+  it('allows <table> elements named with aria-label, aria-labelledby, child <caption>, or spread props', async () => {
+    const violations = await lintTableGuardrails(`
+      import type { TableHTMLAttributes } from 'react';
+
+      export function GoodTables(props: TableHTMLAttributes<HTMLTableElement>) {
+        return (
+          <div>
+            <h2 id="heading-id">Summary</h2>
+            <table aria-label="Run history">
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table aria-labelledby="heading-id">
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption className="sr-only">Formula preview</caption>
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table {...props}>
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});
