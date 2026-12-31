@@ -20,6 +20,7 @@
 #![warn(clippy::pedantic)]
 
 use arrow_array::Array;
+use unbak_core::{BudgetPermit, ByteBudget};
 
 pub mod algebraic;
 pub mod array_map;
@@ -141,4 +142,85 @@ pub(crate) fn downcast<'a, T: 'static>(
             operation,
             data_type: format!("{:?}", arr.data_type()),
         })
+}
+
+pub(crate) fn reserve_budget_bytes(
+    budget: &ByteBudget,
+    permit: &mut Option<BudgetPermit>,
+    bytes: usize,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let Some(new_permit) = budget.try_acquire(bytes)? else {
+        return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+            requested: bytes,
+            capacity: budget.capacity(),
+        }));
+    };
+    if let Some(existing) = permit.as_mut() {
+        existing.merge(new_permit)?;
+    } else {
+        *permit = Some(new_permit);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reserve_budget_bytes_zero_is_noop() {
+        let budget = ByteBudget::new(16).expect("budget");
+        let mut permit = None;
+
+        reserve_budget_bytes(&budget, &mut permit, 0).expect("zero bytes succeeds");
+        assert!(permit.is_none());
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Zero bytes remains a no-op even when the budget is completely full.
+        reserve_budget_bytes(&budget, &mut permit, 16).expect("full reservation succeeds");
+        reserve_budget_bytes(&budget, &mut permit, 0).expect("zero bytes succeeds on full budget");
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(16));
+        assert_eq!(budget.stats().in_use, 16);
+    }
+
+    #[test]
+    fn reserve_budget_bytes_merges_permits_across_calls() {
+        let budget = ByteBudget::new(64).expect("budget");
+        let mut permit = None;
+
+        reserve_budget_bytes(&budget, &mut permit, 16).expect("first reservation");
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(16));
+        assert_eq!(budget.stats().in_use, 16);
+
+        reserve_budget_bytes(&budget, &mut permit, 24).expect("second reservation");
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(40));
+        assert_eq!(budget.stats().in_use, 40);
+
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn reserve_budget_bytes_returns_budget_exceeded() {
+        let budget = ByteBudget::new(32).expect("budget");
+        let mut permit = None;
+
+        reserve_budget_bytes(&budget, &mut permit, 20).expect("initial reservation");
+
+        let err = reserve_budget_bytes(&budget, &mut permit, 16)
+            .expect_err("exceeding remaining capacity must fail");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded {
+                requested: 16,
+                capacity: 32,
+            })
+        ));
+        // Existing permit and in-use accounting stay intact on failure.
+        assert_eq!(permit.as_ref().map(BudgetPermit::bytes), Some(20));
+        assert_eq!(budget.stats().in_use, 20);
+    }
 }

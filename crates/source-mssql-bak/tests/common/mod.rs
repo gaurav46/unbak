@@ -266,7 +266,7 @@ pub fn wrap_pages_in_mtf(pages: &[[u8; PAGE_SIZE]], align_bytes: usize) -> Vec<u
     }
 
     let after_spad = mtf.len() + 22;
-    let target = after_spad.div_ceil(align_bytes) * align_bytes;
+    let target = after_spad.next_multiple_of(align_bytes);
     let spad_len = u64::try_from(target - after_spad).expect("u64");
     let mut spad2 = [0u8; 22];
     spad2[0..4].copy_from_slice(b"SPAD");
@@ -354,7 +354,7 @@ pub fn wrap_mtf_in_mssqlbak_v2(mtf: &[u8], opts: MssqlBakV2Options) -> Vec<u8> {
             Cow::Borrowed(chunk)
         } else {
             let mut padded = chunk.to_vec();
-            padded.resize(padded.len().div_ceil(512) * 512, 0);
+            padded.resize(padded.len().next_multiple_of(512), 0);
             Cow::Owned(padded)
         };
         let sectors = u32::try_from(data.len() / 512).expect("sectors");
@@ -412,7 +412,7 @@ pub fn wrap_mtf_in_mssqlbak_v2(mtf: &[u8], opts: MssqlBakV2Options) -> Vec<u8> {
         }
     }
 
-    let aligned = bak.len().div_ceil(4096) * 4096;
+    let aligned = bak.len().next_multiple_of(4096);
     bak.resize(aligned, 0);
     bak
 }

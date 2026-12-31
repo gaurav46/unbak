@@ -583,6 +583,23 @@ networkPolicy:
     namespaceSelector: {}
     podSelector: {}
 
+  # Explicit external secret store egress destinations (AWS Secrets Manager,
+  # GCP Secret Manager, Azure Key Vault, or HashiCorp Vault) shared by both
+  # server and worker pods.
+  # REQUIRED when `networkPolicy.enabled` is true and any
+  # `externalSecretStores.*` backend is enabled: provide at least one port in
+  # `ports` and at least one peer in `cidrs`, `namespaceSelector`, or
+  # `podSelector`. Helm rendering fails closed if ports or peers are empty.
+  externalSecretStores:
+    ports:
+      - 443
+    cidrs: []
+    # Example in-cluster Vault or VPC endpoint peer:
+    # - cidr: 10.20.16.0/24
+    #   except: []
+    namespaceSelector: {}
+    podSelector: {}
+
   server:
     # Additional peers allowed to reach unbak-server on `server.listenPort` (8080),
     # such as your Ingress controller or frontend UI namespace/pods.

@@ -256,6 +256,15 @@ const NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS = LEGACY_LUCIDE_ICON_ALIASES.map(([alias
   message: `Use canonical \`${canonical}\` from \`lucide-react\` instead of deprecated alias \`${alias}\`.`,
 }));
 
+const NO_DEPRECATED_REACT_IMPORT_PATHS = [
+  {
+    name: 'react',
+    importNames: ['FormEvent'],
+    message:
+      'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `FormEvent`.',
+  },
+];
+
 const ACTION_BUTTON_PENDING_IDENTIFIERS = [
   'pending',
   'isPending',
@@ -358,6 +367,12 @@ const NO_LEGACY_CONTEXT_PROVIDER_RULE = {
   selector: 'JSXOpeningElement[name.type="JSXMemberExpression"][name.property.name="Provider"]',
   message:
     'Render `<Context value={...}>` directly instead of deprecated React 19 `<Context.Provider value={...}>`.',
+};
+
+const NO_DEPRECATED_REACT_FORM_EVENT_RULE = {
+  selector: 'TSQualifiedName[left.name="React"][right.name="FormEvent"]',
+  message:
+    'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `React.FormEvent`.',
 };
 
 const NO_CONDITIONAL_ROLE_STATUS_RULES = [
@@ -547,6 +562,7 @@ function buildRestrictedSyntaxRules({
     NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
     NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
     NO_LEGACY_CONTEXT_PROVIDER_RULE,
+    NO_DEPRECATED_REACT_FORM_EVENT_RULE,
     ...(forbidDirectClipboardWrite ? [NO_DIRECT_CLIPBOARD_WRITE_RULE] : []),
   ];
 }
@@ -666,7 +682,7 @@ export default defineConfig(
       'no-restricted-imports': [
         'error',
         {
-          paths: NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS,
+          paths: [...NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS, ...NO_DEPRECATED_REACT_IMPORT_PATHS],
         },
       ],
     },

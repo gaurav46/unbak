@@ -809,6 +809,7 @@ impl AppState {
     }
 
     /// Override the per-client rate limit enforced on `POST /api/auth/oauth/token`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_oauth_token_rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
         self.oauth_token_rate_limiter = OAuthClientRateLimiter::new(max_requests, window);
@@ -2454,12 +2455,14 @@ async fn oidc_authorize(
     State(state): State<AppState>,
     query: Result<ApiQuery<OidcAuthorizeQuery>>,
 ) -> Response {
+    let live_public_url = state.runtime_settings_snapshot().public_url;
+    let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
     let return_to = query
         .ok()
         .and_then(|ApiQuery(q)| sanitize_return_to(q.return_to.as_deref()));
     let Some(oidc) = state.oidc.as_ref() else {
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             OidcErrorCode::SsoDisabled,
             return_to.as_deref(),
             None,
@@ -2473,7 +2476,7 @@ async fn oidc_authorize(
             append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
                 .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 code,
                 return_to.as_deref(),
                 None,
@@ -2493,7 +2496,7 @@ async fn oidc_authorize(
         )
         .await;
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             OidcErrorCode::ProviderError,
             return_to.as_deref(),
             None,
@@ -2562,13 +2565,13 @@ async fn oidc_callback(
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
     query: Result<ApiQuery<OidcCallbackQuery>>,
 ) -> Response {
+    let live_public_url = state.runtime_settings_snapshot().public_url;
+    let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
     let Some(oidc) = state.oidc.as_ref() else {
-        let live_public_url = state.runtime_settings_snapshot().public_url;
-        let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
         let secure = should_use_secure_oidc_cookie(effective_public_url, &headers);
         let clear_cookie = clear_tx_cookie_header_for_secure(secure);
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             OidcErrorCode::SsoDisabled,
             None,
             Some(&clear_cookie),
@@ -2582,7 +2585,7 @@ async fn oidc_callback(
             append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
                 .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 OidcErrorCode::ProviderError,
                 None,
                 Some(&clear_cookie),
@@ -2607,7 +2610,7 @@ async fn oidc_callback(
         let return_to = oidc.take_return_to_for_error(query.state.as_deref(), tx_cookie);
         append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &detail, None).await;
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             classify_idp_error(idp_error),
             return_to.as_deref(),
             Some(&clear_cookie),
@@ -2623,7 +2626,7 @@ async fn oidc_callback(
             append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &failure.detail, None)
                 .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 failure.code,
                 failure.return_to.as_deref(),
                 Some(&clear_cookie),
@@ -2647,7 +2650,7 @@ async fn oidc_callback(
             )
             .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 err_code,
                 verified.return_to.as_deref(),
                 Some(&clear_cookie),
@@ -2673,7 +2676,7 @@ async fn oidc_callback(
             )
             .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 classify_authorize_error(&err),
                 verified.return_to.as_deref(),
                 Some(&clear_cookie),
@@ -2698,7 +2701,7 @@ async fn oidc_callback(
             )
             .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 OidcErrorCode::ProviderError,
                 verified.return_to.as_deref(),
                 Some(&clear_cookie),
@@ -2739,7 +2742,7 @@ async fn oidc_callback(
         )
         .await;
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             OidcErrorCode::ProviderError,
             verified.return_to.as_deref(),
             Some(&clear_cookie),
@@ -2770,7 +2773,7 @@ async fn oidc_callback(
             )
             .await;
             return build_oidc_error_redirect(
-                state.public_url.as_deref(),
+                effective_public_url,
                 classify_authorize_error(&err),
                 verified.return_to.as_deref(),
                 Some(&clear_cookie),
@@ -2779,11 +2782,7 @@ async fn oidc_callback(
     };
     let mut callback_url = format!(
         "{}/auth/oidc/callback",
-        state
-            .public_url
-            .as_deref()
-            .unwrap_or("")
-            .trim_end_matches('/')
+        effective_public_url.unwrap_or("").trim_end_matches('/')
     );
     if let Ok(mut serializer) = reqwest::Url::parse("https://placeholder.invalid") {
         {
@@ -2816,7 +2815,7 @@ async fn oidc_callback(
         )
         .await;
         return build_oidc_error_redirect(
-            state.public_url.as_deref(),
+            effective_public_url,
             OidcErrorCode::ProviderError,
             verified.return_to.as_deref(),
             Some(&clear_cookie),

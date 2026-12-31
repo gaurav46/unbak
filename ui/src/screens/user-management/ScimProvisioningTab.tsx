@@ -1,6 +1,6 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
-import { errorMessage } from '../../api/client';
+import { ApiClientError, errorMessage } from '../../api/client';
 import {
   useCreateScimToken,
   useRevokeScimToken,
@@ -14,6 +14,7 @@ import type { CreateScimTokenResponse, ScimGroupSummary, ScimTokenSummary } from
 import {
   ActionButton,
   CopyButton,
+  FormErrorSummary,
   FormField,
   Heading,
   OutlinedButton,
@@ -52,7 +53,16 @@ function getScimBaseUrl(): string {
   return 'https://unbak.example.com/scim/v2';
 }
 
-export function ScimProvisioningTab() {
+const CREATE_TOKEN_DISABLED_REASON =
+  'Creating SCIM bearer tokens requires the roles:manage permission.';
+const REVOKE_TOKEN_DISABLED_REASON =
+  'Revoking SCIM bearer tokens requires the roles:manage permission.';
+
+export interface ScimProvisioningTabProps {
+  canManageRoles: boolean;
+}
+
+export function ScimProvisioningTab({ canManageRoles }: ScimProvisioningTabProps) {
   const tokensQuery = useScimTokens(true);
   const groupsQuery = useScimGroups(true);
   const rolesQuery = useRoles(true);
@@ -65,6 +75,7 @@ export function ScimProvisioningTab() {
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [tokenName, setTokenName] = useState('');
   const [tokenNameError, setTokenNameError] = useState<string | null>(null);
+  const [createTokenError, setCreateTokenError] = useState<string | null>(null);
   const [revealedToken, setRevealedToken] = useState<CreateScimTokenResponse | null>(null);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
@@ -86,38 +97,60 @@ export function ScimProvisioningTab() {
   const activity = activityQuery.data ?? [];
   const activeTokenCount = tokens.filter((t) => t.active).length;
 
+  const isCreateFormOpen = canManageRoles && showCreateForm;
+
   const handleCreateFormOpenChange = (nextOpen: boolean) => {
+    if (nextOpen && !canManageRoles) {
+      return;
+    }
     setShowCreateForm(nextOpen);
     setTokenNameError(null);
+    setCreateTokenError(null);
     if (!nextOpen) {
       setTokenName('');
     }
   };
 
-  const handleCreateToken = (e: React.FormEvent) => {
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (!canManageRoles) {
+      setCreateTokenError(CREATE_TOKEN_DISABLED_REASON);
+      return;
+    }
     const trimmed = tokenName.trim();
     if (!trimmed) {
+      setCreateTokenError(null);
       setTokenNameError('Enter a descriptive name for this SCIM token.');
       return;
     }
     setTokenNameError(null);
+    setCreateTokenError(null);
     createToken.mutate(
       { name: trimmed },
       {
         onSuccess: (created) => {
           setRevealedToken(created);
           setTokenName('');
+          setCreateTokenError(null);
           setShowCreateForm(false);
         },
         onError: (err) => {
-          setTokenNameError(errorMessage(err));
+          const isFieldValidationError =
+            err instanceof ApiClientError && (err.status === 400 || err.status === 422);
+          if (isFieldValidationError) {
+            setTokenNameError(errorMessage(err));
+          } else {
+            setCreateTokenError(errorMessage(err));
+          }
         },
       },
     );
   };
 
   const handleRevokeToken = async (tok: ScimTokenSummary) => {
+    if (!canManageRoles) {
+      return;
+    }
     setTokenFeedback(null);
     setRevokingTokenId(tok.id);
     try {
@@ -267,7 +300,7 @@ export function ScimProvisioningTab() {
         className="rounded-xl border border-slate-200 bg-white p-5 space-y-4"
       >
         <InlineDisclosure
-          open={showCreateForm}
+          open={isCreateFormOpen}
           onOpenChange={handleCreateFormOpenChange}
           fallbackFocusRef={tokensHeadingRef}
         >
@@ -299,15 +332,30 @@ export function ScimProvisioningTab() {
                   type="button"
                   tone="primary"
                   size="sm"
+                  disabled={!canManageRoles}
+                  disabledReason={!canManageRoles ? CREATE_TOKEN_DISABLED_REASON : undefined}
                   icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                   onClick={() => {
+                    if (!canManageRoles) return;
                     toggle();
                     setTokenNameError(null);
+                    setCreateTokenError(null);
                   }}
                 >
                   {open ? 'Close token form' : 'Generate Token'}
                 </ActionButton>
               </div>
+
+              {!canManageRoles && (
+                <p
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600"
+                  data-testid="scim-tokens-permission-notice"
+                >
+                  Managing SCIM bearer tokens requires the{' '}
+                  <code className="font-mono text-slate-800">roles:manage</code> permission. You can
+                  still view existing tokens, map IdP groups, and inspect SCIM activity.
+                </p>
+              )}
 
               {open && (
                 <div {...panelProps}>
@@ -336,6 +384,7 @@ export function ScimProvisioningTab() {
                         />
                       )}
                     </FormField>
+                    <FormErrorSummary id="scim-create-token-error" error={createTokenError} />
                     <div className="flex items-center gap-2">
                       <ActionButton
                         type="submit"
@@ -485,16 +534,23 @@ export function ScimProvisioningTab() {
                     <td className="px-3 py-2.5 text-right">
                       {tok.active ? (
                         <InlineConfirmAction
-                          confirming={confirmRevokeId === tok.id}
-                          onConfirmingChange={(next) =>
+                          confirming={canManageRoles && confirmRevokeId === tok.id}
+                          onConfirmingChange={(next) => {
+                            if (next && !canManageRoles) return;
                             setConfirmRevokeId((prev) =>
                               next ? tok.id : prev === tok.id ? null : prev,
-                            )
-                          }
+                            );
+                          }}
                           triggerLabel="Revoke"
                           triggerAriaLabel={formatRowActionLabel('Revoke', tok.name)}
                           triggerIcon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
-                          triggerDisabled={revokingTokenId !== null && revokingTokenId !== tok.id}
+                          triggerDisabled={
+                            !canManageRoles ||
+                            (revokingTokenId !== null && revokingTokenId !== tok.id)
+                          }
+                          triggerDisabledReason={
+                            !canManageRoles ? REVOKE_TOKEN_DISABLED_REASON : undefined
+                          }
                           confirmLabel="Confirm revoke"
                           confirmAriaLabel={formatRowActionLabel('Confirm revoke', tok.name)}
                           confirmPendingLabel="Revoking…"

@@ -135,12 +135,20 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
 
 5. NetworkPolicies are ENABLED:
    - Workers enforce default-deny INGRESS and explicit EGRESS.
-   - Review `networkPolicy.postgres`, `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`,
-     and `networkPolicy.server.ingressFrom` in values.yaml to scope exact CIDRs/selectors for production.
+   - Review `networkPolicy.postgres`, `networkPolicy.externalSecretStores` (required when any
+     `externalSecretStores.*` backend is enabled; applied to both server and worker pods),
+     `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, and
+     `networkPolicy.server.ingressFrom` in values.yaml to scope exact CIDRs/selectors for production.
 {{- else }}
 
 5. WARNING: NetworkPolicies are DISABLED (`networkPolicy.enabled=false`).
    Enable NetworkPolicies before running production workloads so worker pods remain unreachable inbound.
+{{- end }}
+{{- if and .Values.externalSecretStores .Values.externalSecretStores.hashicorpVault .Values.externalSecretStores.hashicorpVault.enabled .Values.externalSecretStores.hashicorpVault.kubernetesRole }}
+
+   HashiCorp Vault Kubernetes auth is enabled (`server.serviceAccount.automountServiceAccountToken=true`
+   and `worker.serviceAccount.automountServiceAccountToken=true` are enforced so projected
+   ServiceAccount JWTs are mounted).
 {{- end }}
 {{- if not .Values.oidc.enabled }}
 
