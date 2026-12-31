@@ -290,4 +290,117 @@ describe('PipelineDeadLetterPolicySection', () => {
     await user.click(screen.getByRole('button', { name: 'Remove order_id' }));
     expect(screen.queryByRole('button', { name: 'Remove order_id' })).not.toBeInTheDocument();
   });
+
+  it('enforces 24x24px chip remove targets and restores focus to next chip, previous chip, and input on removal', async () => {
+    const user = userEvent.setup();
+    render(
+      <main id="main-content" tabIndex={-1}>
+        <Harness
+          initialDraft={{
+            ...createDeadLetterPolicyDraft(null),
+            mode: 'quarantine_continue',
+            uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+            encryptionKeyIdInput: 'dlq-kek',
+            allowedColumns: ['alpha', 'beta', 'gamma'],
+          }}
+        />
+      </main>,
+    );
+
+    const removeAlpha = screen.getByRole('button', { name: 'Remove alpha' });
+    expect(removeAlpha).toHaveClass('min-h-6', 'min-w-6', 'focus-ring-visible');
+    expect(removeAlpha.parentElement).toHaveClass('py-0', 'pl-2', 'pr-0.5');
+
+    // Removing the first chip moves focus to the next chip ('beta')
+    removeAlpha.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('button', { name: 'Remove alpha' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Remove beta' })).toHaveFocus();
+
+    // Removing the last chip ('gamma') moves focus to the previous chip ('beta')
+    const removeGamma = screen.getByRole('button', { name: 'Remove gamma' });
+    removeGamma.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('button', { name: 'Remove gamma' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Remove beta' })).toHaveFocus();
+
+    // Removing the sole remaining chip moves focus to the allowed-columns input (never #main-content)
+    await user.keyboard('{Enter}');
+    expect(screen.queryByRole('button', { name: 'Remove beta' })).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/allowed columns/i)).toHaveFocus();
+  });
+
+  it('restores focus when switching between encryption key select and manual input', async () => {
+    const user = userEvent.setup();
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: 'dlq-kek',
+        }}
+      />,
+    );
+
+    // Switching from Select to manual input via sentinel focuses the TextInput
+    const keySelect = screen.getByLabelText(/^encryption key$/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    await user.selectOptions(keySelect, '__custom_key_id__');
+
+    const manualInput = screen.getByLabelText(/^encryption key$/i);
+    expect(manualInput.tagName).toBe('INPUT');
+    expect(manualInput).toHaveFocus();
+
+    // Clicking "Choose from list" with a key in options mounts Select and focuses it
+    await user.click(screen.getByRole('button', { name: 'Choose from list' }));
+    const restoredSelect = screen.getByLabelText(/^encryption key$/i);
+    expect(restoredSelect.tagName).toBe('SELECT');
+    expect(restoredSelect).toHaveFocus();
+
+    // Edge case: custom unlisted key keeps manual input mounted and focuses it on "Choose from list"
+    await user.selectOptions(restoredSelect, '__custom_key_id__');
+    const customInput = screen.getByLabelText(/^encryption key$/i);
+    await user.clear(customInput);
+    await user.type(customInput, 'unlisted-custom-kek');
+    await user.click(screen.getByRole('button', { name: 'Choose from list' }));
+    const fallbackInput = screen.getByLabelText(/^encryption key$/i);
+    expect(fallbackInput.tagName).toBe('INPUT');
+    expect(fallbackInput).toHaveFocus();
+  });
+
+  it('renders high-contrast focus-within outlines on the allowed-columns wrapper in valid and error states', async () => {
+    const user = userEvent.setup();
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: 'dlq-kek',
+        }}
+      />,
+    );
+
+    const colInput = screen.getByLabelText(/allowed columns/i);
+    const wrapper = colInput.parentElement;
+    expect(wrapper).not.toBeNull();
+    expect(wrapper).toHaveClass(
+      'focus-within:outline-2',
+      'focus-within:outline-offset-2',
+      'focus-within:outline-indigo-600',
+    );
+    expect(wrapper?.className).not.toContain('ring-indigo-600/20');
+    expect(wrapper?.className).not.toContain('ring-rose-600/20');
+
+    // Trigger inline validation error with a reserved _unbak_* column name
+    await user.type(colInput, '_unbak_meta');
+    expect(wrapper).toHaveClass(
+      'border-rose-600',
+      'focus-within:outline-2',
+      'focus-within:outline-offset-2',
+      'focus-within:outline-rose-600',
+    );
+    expect(wrapper?.className).not.toContain('ring-rose-600/20');
+  });
 });

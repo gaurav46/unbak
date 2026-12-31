@@ -641,7 +641,7 @@ export function TablePreviewPanel({
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
                     active
                       ? 'border-indigo-400 bg-indigo-100 font-semibold text-indigo-900'
-                      : 'border-slate-200 bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50'
+                      : 'border-outline bg-white text-slate-700 hover:border-indigo-300 hover:bg-indigo-50/50'
                   }`}
                 >
                   <span className="font-semibold text-indigo-700">{group.name}</span>

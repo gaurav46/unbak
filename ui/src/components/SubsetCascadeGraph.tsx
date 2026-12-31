@@ -296,7 +296,7 @@ function ForeignKeyEdgeListSection({
                   className={`w-full rounded-lg border p-2 text-left transition-colors ${
                     isVirtual
                       ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
-                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                      : 'border-outline bg-white hover:bg-slate-50'
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
@@ -727,7 +727,7 @@ export function SubsetCascadeGraph({
               constraint_name: cand.constraintName,
             })
           }
-          className="w-full rounded-md border border-rose-300 bg-white px-2.5 py-1.5 text-left font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-50 transition-colors"
+          className="w-full rounded-md border border-rose-600 bg-white px-2.5 py-1.5 text-left font-mono text-[11px] font-medium text-rose-800 hover:bg-rose-50 transition-colors"
         >
           Break physical edge ({cand.constraintName})
         </button>
@@ -823,7 +823,7 @@ export function SubsetCascadeGraph({
                         ? 'border-rose-600 bg-rose-100 text-rose-900 ring-2 ring-rose-300'
                         : edge.origin === 'virtual'
                           ? 'border-violet-300 bg-white text-violet-800 hover:bg-violet-50'
-                          : 'border-rose-300 bg-white text-rose-800 hover:bg-rose-50'
+                          : 'border-rose-600 bg-white text-rose-800 hover:bg-rose-50'
                     }`}
                   >
                     {edge.origin === 'virtual'

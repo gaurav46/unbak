@@ -1,6 +1,7 @@
 import { useId, useState } from 'react';
-import { CircleCheck, CircleExclamationPoint, Info } from 'lucide-react';
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
+import { ClearableTextInput } from './FormControls';
+import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
 import { validateRowPredicate } from '../lib/rowPredicate';
 
 export interface TableFilterPanelProps {
@@ -72,6 +73,40 @@ export function TableFilterPanel({
     setValidation({ status: 'idle' });
   };
 
+  const isInvalid = activeValidation.status === 'invalid';
+
+  const statusBanner: {
+    tone: LiveStatusTone;
+    message: string | null;
+    bannerTestId?: string;
+    id?: string;
+  } =
+    activeValidation.status === 'valid'
+      ? isPostgresPushdown
+        ? {
+            tone: 'success',
+            message:
+              'Valid predicate · SQL pushdown active on PostgreSQL (non-matching and NULL rows skipped at source)',
+            bannerTestId: 'table-filter-pushdown-banner',
+          }
+        : {
+            tone: 'info',
+            message:
+              'Valid predicate · Evaluated in worker after extraction (non-matching and NULL rows dropped in worker)',
+            bannerTestId: 'table-filter-worker-banner',
+          }
+      : activeValidation.status === 'invalid'
+        ? {
+            tone: 'error',
+            message: activeValidation.message,
+            bannerTestId: 'table-filter-error-banner',
+            id: errorId,
+          }
+        : {
+            tone: 'info',
+            message: null,
+          };
+
   return (
     <div
       data-testid="table-filter-panel"
@@ -79,7 +114,7 @@ export function TableFilterPanel({
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <label htmlFor={inputId} className="text-xs font-semibold text-slate-900">
-          Table Filter
+          Table Filter <span className="sr-only">SQL WHERE predicate for {tableName}</span>
         </label>
         <span className="text-[11px] font-medium text-slate-500">Row-level source predicate</span>
       </div>
@@ -89,20 +124,23 @@ export function TableFilterPanel({
           <span
             aria-hidden="true"
             className={`flex items-center select-none rounded-l-lg border border-r-0 bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-600 ${
-              activeValidation.status === 'invalid' ? 'border-rose-400' : 'border-outline'
+              isInvalid ? 'border-rose-600' : 'border-outline'
             }`}
           >
             WHERE
           </span>
-          <input
+          <ClearableTextInput
             id={inputId}
             type="text"
             value={currentValue}
             disabled={!editable}
-            aria-label={`SQL WHERE predicate for ${tableName}`}
-            aria-invalid={activeValidation.status === 'invalid' || undefined}
-            aria-describedby={activeValidation.status === 'invalid' ? errorId : undefined}
+            invalid={isInvalid}
+            aria-describedby={isInvalid ? errorId : undefined}
             placeholder="e.g. status = 'active' AND region_code = 'US'"
+            showClear={trimmed.length > 0}
+            clearButtonContent="Clear"
+            clearLabel="Clear table filter"
+            onClear={handleClear}
             onChange={(e) => {
               const next = e.target.value;
               onChange(next.trim().length > 0 ? next : undefined);
@@ -113,11 +151,8 @@ export function TableFilterPanel({
                 handleValidate();
               }
             }}
-            className={`w-full rounded-r-lg border bg-white px-2.5 py-1.5 font-mono text-xs text-on-surface placeholder:text-placeholder placeholder:opacity-100 focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 ${
-              activeValidation.status === 'invalid'
-                ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-200'
-                : 'border-outline focus:border-indigo-500 focus:ring-indigo-200'
-            }`}
+            containerClassName="flex-1 min-w-0"
+            className="self-stretch rounded-r-lg px-2.5 py-1.5 font-mono text-xs"
           />
         </div>
 
@@ -129,54 +164,15 @@ export function TableFilterPanel({
         >
           Validate
         </button>
-
-        {editable && trimmed.length > 0 && (
-          <button
-            type="button"
-            onClick={handleClear}
-            className="shrink-0 rounded-lg px-2 py-1.5 text-xs font-medium text-slate-600 hover:bg-slate-200/60 hover:text-slate-900"
-          >
-            Clear
-          </button>
-        )}
       </div>
 
-      {activeValidation.status === 'valid' &&
-        (isPostgresPushdown ? (
-          <div
-            data-testid="table-filter-pushdown-banner"
-            className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900"
-          >
-            <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
-            <span>
-              Valid predicate · SQL pushdown active on PostgreSQL (non-matching and NULL rows
-              skipped at source)
-            </span>
-          </div>
-        ) : (
-          <div
-            data-testid="table-filter-worker-banner"
-            className="flex items-center gap-2 rounded-lg border border-sky-200 bg-sky-50 px-3 py-2 text-xs text-sky-950"
-          >
-            <Info className="h-4 w-4 shrink-0 text-sky-700" aria-hidden="true" />
-            <span>
-              Valid predicate · Evaluated in worker after extraction (non-matching and NULL rows
-              dropped in worker)
-            </span>
-          </div>
-        ))}
-
-      {activeValidation.status === 'invalid' && (
-        <div
-          id={errorId}
-          role="alert"
-          data-testid="table-filter-error-banner"
-          className="flex items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-900"
-        >
-          <CircleExclamationPoint className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
-          <span>{activeValidation.message}</span>
-        </div>
-      )}
+      <LiveStatusRegion
+        id={statusBanner.id}
+        tone={statusBanner.tone}
+        message={statusBanner.message}
+        bannerTestId={statusBanner.bannerTestId}
+        className="rounded-lg px-3 py-2 text-xs font-normal"
+      />
     </div>
   );
 }

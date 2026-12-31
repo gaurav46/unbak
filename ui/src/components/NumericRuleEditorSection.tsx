@@ -711,7 +711,7 @@ export function NumericRuleEditorSection({
                     type="button"
                     disabled={!editable}
                     onClick={() => insertTokenAtCaret(chip.column)}
-                    className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/70 px-2.5 py-0.5 font-mono text-[11px] text-emerald-950 transition-colors hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-50"
+                    className="inline-flex items-center gap-1 rounded-full border border-emerald-600 bg-emerald-50/70 px-2.5 py-0.5 font-mono text-[11px] text-emerald-950 transition-colors hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-50"
                   >
                     <span>{chip.column}</span>
                     <span className="text-emerald-700/80">· {chip.actionLabel}</span>

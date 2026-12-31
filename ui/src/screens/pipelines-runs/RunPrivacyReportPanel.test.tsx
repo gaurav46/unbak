@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
@@ -170,5 +170,145 @@ describe('RunPrivacyReportPanel', () => {
     expect(
       screen.getByText(/committed before immutable privacy reports were enabled/i),
     ).toBeInTheDocument();
+  });
+
+  it('announces filter counts via a persistent live status region without overwriting copy-hash feedback', async () => {
+    const user = userEvent.setup();
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    // Persistent live region is mounted before any filter interaction and empty on initial load.
+    const filterStatus = screen.getByTestId('privacy-report-filter-status');
+    expect(filterStatus).toHaveAttribute('role', 'status');
+    expect(filterStatus).toHaveAttribute('aria-live', 'polite');
+    expect(filterStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(filterStatus).toHaveTextContent('');
+
+    // Status chip change announces immediately.
+    await user.click(screen.getByRole('button', { name: /At-Risk\s*\(1\)/ }));
+    expect(filterStatus).toHaveTextContent('Showing 1 of 6 columns.');
+
+    // Rank chip change announces immediately.
+    await user.click(screen.getByRole('button', { name: /Rank 1 \(1\)/ }));
+    expect(filterStatus).toHaveTextContent('Showing 0 of 6 columns.');
+
+    // Reset chips immediately.
+    await user.click(screen.getByRole('button', { name: /All statuses\s*\(6\)/ }));
+    expect(filterStatus).toHaveTextContent('Showing 1 of 6 columns.');
+    await user.click(screen.getByRole('button', { name: /All \(6\)/ }));
+    expect(filterStatus).toHaveTextContent('Showing 6 of 6 columns.');
+
+    // Search input debounces announcements by 250ms while keeping table filtering immediate.
+    const searchInput = screen.getByRole('searchbox', { name: 'Filter privacy report columns' });
+    await user.type(searchInput, 'claims');
+    expect(filterStatus).toHaveTextContent('Showing 6 of 6 columns.');
+
+    await waitFor(
+      () => {
+        expect(filterStatus).toHaveTextContent('Showing 1 of 6 columns.');
+      },
+      { timeout: 1000 },
+    );
+
+    // Copying the SHA-256 hash uses its own separate live region and preserves the filter count.
+    await user.click(screen.getByRole('button', { name: 'Copy SHA-256 report hash' }));
+    expect(await screen.findByText('SHA-256 report hash copied to clipboard.')).toBeInTheDocument();
+    expect(filterStatus).toHaveTextContent('Showing 1 of 6 columns.');
+  });
+
+  it('restores focus to the search input when clearing empty-state filters or the search clear button', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    const searchInput = screen.getByRole('searchbox', { name: 'Filter privacy report columns' });
+    await user.type(searchInput, 'does_not_exist');
+
+    expect(screen.getByText('No matching columns')).toBeInTheDocument();
+    const clearFiltersBtn = screen.getByRole('button', { name: 'Clear filters' });
+    await user.click(clearFiltersBtn);
+
+    expect(screen.queryByText('No matching columns')).not.toBeInTheDocument();
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+
+    // ClearableTextInput side-by-side clear button also restores focus to the search input.
+    await user.type(searchInput, 'email');
+    const clearSearchBtn = screen.getByRole('button', { name: 'Clear column search' });
+    await user.click(clearSearchBtn);
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+  });
+
+  it('omits Clear filters when the report itself has zero columns', async () => {
+    const emptyReport: RunPrivacyReport = {
+      ...samplePrivacyReport,
+      run_id: '77777777-7777-4777-8777-777777777777',
+      total_columns: 0,
+      at_risk_columns: 0,
+      protected_columns: 0,
+      not_sensitive_columns: 0,
+      rank_counts: {
+        rank_1: 0,
+        rank_2: 0,
+        rank_3: 0,
+        rank_4: 0,
+        rank_5: 0,
+        rank_6: 0,
+      },
+      columns: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs/${emptyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(emptyReport),
+      ),
+    );
+
+    renderPanel(emptyReport.run_id);
+
+    expect(await screen.findByText('No matching columns')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Clear filters' })).not.toBeInTheDocument();
+  });
+
+  it('enforces at least 24x24px minimum target classes on both audit bar triggers', async () => {
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    const hashPopoverTrigger = screen.getByRole('button', {
+      name: /SHA-256: 9c41e8b2/,
+    });
+    expect(hashPopoverTrigger).toHaveClass('min-h-6', 'px-1');
+
+    const copyHashButton = screen.getByRole('button', { name: 'Copy SHA-256 report hash' });
+    expect(copyHashButton).toHaveClass('h-7', 'w-7');
   });
 });
