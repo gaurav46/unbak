@@ -5863,7 +5863,7 @@ export interface components {
             storage_mode: string;
         };
         /** @enum {string} */
-        TableMode: "de_identify" | "truncate" | "preserve_destination" | "incremental";
+        TableMode: "de_identify" | "full_refresh_append" | "truncate" | "preserve_destination" | "incremental";
         TablePrivacySummary: {
             at_risk_column_names: string[];
             at_risk_columns: number;

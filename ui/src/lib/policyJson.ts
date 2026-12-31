@@ -1846,6 +1846,7 @@ function validateTableRule(
     raw.mode === undefined
       ? undefined
       : raw.mode === 'de_identify' ||
+          raw.mode === 'full_refresh_append' ||
           raw.mode === 'truncate' ||
           raw.mode === 'preserve_destination' ||
           raw.mode === 'incremental'
@@ -1854,7 +1855,7 @@ function validateTableRule(
   if (mode === null) {
     return {
       ok: false,
-      error: `Invalid mode for table ${key}: expected "de_identify", "truncate", "preserve_destination", or "incremental".`,
+      error: `Invalid mode for table ${key}: expected "de_identify", "full_refresh_append", "truncate", "preserve_destination", or "incremental".`,
     };
   }
 

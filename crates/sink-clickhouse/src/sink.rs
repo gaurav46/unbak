@@ -1740,73 +1740,51 @@ impl Sink for ClickHouseSink {
         let quoted_stage = quote_ident(&handle.stage_id)?;
         let drop_old_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
 
-        if handle.mode == WriteMode::Incremental {
-            let stage_meta = self
-                .stages
-                .read()
-                .ok()
-                .and_then(|guard| guard.get(&handle.stage_id).cloned());
-            let commit_version = current_commit_version_u64();
-            let append_sql = match stage_meta {
-                Some(meta) if !meta.columns.is_empty() && !meta.has_explicit_version => {
-                    let quoted_cols: Vec<String> = meta
-                        .columns
-                        .iter()
-                        .map(|c| quote_ident(c))
-                        .collect::<Result<Vec<_>>>()?;
-                    let cols_csv = quoted_cols.join(", ");
-                    format!(
-                        "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}, `_version`) SELECT {cols_csv}, {commit_version} FROM {quoted_db}.{quoted_stage}"
-                    )
-                }
-                _ => format!(
+        let (commit_sql, commit_prefix, log_msg) = match handle.mode {
+            WriteMode::Incremental => {
+                let stage_meta = self
+                    .stages
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.get(&handle.stage_id).cloned());
+                let commit_version = current_commit_version_u64();
+                let sql = match stage_meta {
+                    Some(meta) if !meta.columns.is_empty() && !meta.has_explicit_version => {
+                        let quoted_cols: Vec<String> = meta
+                            .columns
+                            .iter()
+                            .map(|c| quote_ident(c))
+                            .collect::<Result<Vec<_>>>()?;
+                        let cols_csv = quoted_cols.join(", ");
+                        format!(
+                            "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}, `_version`) SELECT {cols_csv}, {commit_version} FROM {quoted_db}.{quoted_stage}"
+                        )
+                    }
+                    _ => format!(
+                        "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
+                    ),
+                };
+                (
+                    sql,
+                    "ch-incremental",
+                    "appending ClickHouse incremental delta batch into ReplacingMergeTree target",
+                )
+            }
+            WriteMode::FullRefreshAppend => (
+                format!(
                     "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
                 ),
-            };
-
-            tracing::info!(
-                run_id = %ctx.run_id(),
-                database = %target_db,
-                target_table = %target_table,
-                stage_table = %handle.stage_id,
-                partitions = tally.partitions_committed,
-                total_rows = tally.total_rows,
-                total_bytes = tally.total_bytes,
-                commit_version,
-                "appending ClickHouse incremental delta batch into ReplacingMergeTree target"
-            );
-
-            self.execute_ddl(
-                ctx,
-                &target_db,
-                append_sql,
-                CredentialRole::Commit,
-                "sink-clickhouse::commit",
-                true,
-            )
-            .await?;
-            self.execute_ddl(
-                ctx,
-                &target_db,
-                drop_old_sql,
-                CredentialRole::Commit,
-                "sink-clickhouse::commit",
-                false,
-            )
-            .await?;
-
-            self.remove_stage_meta(&handle.stage_id);
-
-            return Ok(CommitInfo {
-                commit_id: format!("ch-incremental-{}-{}", ctx.run_id(), handle.stage_id),
-                partitions_committed: tally.partitions_committed,
-                total_rows: tally.total_rows,
-                total_bytes: tally.total_bytes,
-            });
-        }
-
-        let exchange_sql =
-            format!("EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}");
+                "ch-full-refresh-append",
+                "appending ClickHouse full-refresh snapshot batch into MergeTree target",
+            ),
+            WriteMode::Raw | WriteMode::Lake => (
+                format!(
+                    "EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}"
+                ),
+                "ch-exchange",
+                "atomically exchanging ClickHouse target and staging tables",
+            ),
+        };
 
         tracing::info!(
             run_id = %ctx.run_id(),
@@ -1816,13 +1794,13 @@ impl Sink for ClickHouseSink {
             partitions = tally.partitions_committed,
             total_rows = tally.total_rows,
             total_bytes = tally.total_bytes,
-            "atomically exchanging ClickHouse target and staging tables"
+            "{log_msg}"
         );
 
         self.execute_ddl(
             ctx,
             &target_db,
-            exchange_sql,
+            commit_sql,
             CredentialRole::Commit,
             "sink-clickhouse::commit",
             true,
@@ -1841,7 +1819,7 @@ impl Sink for ClickHouseSink {
         self.remove_stage_meta(&handle.stage_id);
 
         Ok(CommitInfo {
-            commit_id: format!("ch-exchange-{}-{}", ctx.run_id(), handle.stage_id),
+            commit_id: format!("{commit_prefix}-{}-{}", ctx.run_id(), handle.stage_id),
             partitions_committed: tally.partitions_committed,
             total_rows: tally.total_rows,
             total_bytes: tally.total_bytes,
@@ -3913,6 +3891,86 @@ SYSTEM REFRESH VIEW mv_two;
         assert!(
             joined.contains("DROP TABLE IF EXISTS `analytics`."),
             "incremental commit must clean up stage table: {joined}"
+        );
+    }
+
+    #[tokio::test]
+    async fn full_refresh_append_mode_appends_into_merge_tree_without_exchange_tables() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_srv.lock().expect("lock").push(req);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let sink =
+            ClickHouseSink::new(ClickHouseConfig::new(format!("http://{addr}"), "analytics"))
+                .expect("sink");
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("snapshot_id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("region", arrow_schema::DataType::Utf8, false),
+        ]));
+        let schema = TargetSchema::new(
+            TableId::new("public", "audit_snapshots"),
+            Arc::clone(&arrow_schema),
+            vec!["snapshot_id".to_owned()],
+        );
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let ctx = Ctx::new(RunId::new("run-ch-fra"), budget, CancellationToken::new());
+
+        let handle = sink
+            .prepare(&ctx, &schema, WriteMode::FullRefreshAppend)
+            .await
+            .expect("prepare full_refresh_append");
+        let report = sink
+            .commit(&ctx, handle, vec![])
+            .await
+            .expect("commit full_refresh_append");
+        assert!(report.commit_id.starts_with("ch-full-refresh-append-"));
+
+        server.abort();
+        let reqs = captured.lock().expect("lock").clone();
+        let joined = reqs.join("\n---\n");
+        assert!(
+            joined.contains("ENGINE = MergeTree()"),
+            "full_refresh_append prepare must create MergeTree() tables: {joined}"
+        );
+        assert!(
+            !joined.contains("ReplacingMergeTree"),
+            "full_refresh_append prepare must not use ReplacingMergeTree: {joined}"
+        );
+        assert!(
+            joined.contains(
+                "INSERT INTO `analytics`.`public_audit_snapshots` SELECT * FROM `analytics`."
+            ),
+            "full_refresh_append commit must append rows via INSERT INTO ... SELECT *: {joined}"
+        );
+        assert!(
+            !joined.contains("EXCHANGE TABLES"),
+            "full_refresh_append commit must not run EXCHANGE TABLES: {joined}"
+        );
+        assert!(
+            joined.contains("DROP TABLE IF EXISTS `analytics`."),
+            "full_refresh_append commit must clean up stage table: {joined}"
         );
     }
 }

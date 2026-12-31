@@ -205,6 +205,13 @@ pub enum WriteMode {
     /// Iceberg appends a new Parquet snapshot that may contain duplicate rows until downstream
     /// compaction or query-time deduplication.
     Incremental,
+    /// Full-refresh append mode: reads the full source table on every run and appends
+    /// de-identified snapshot rows without overwriting prior committed snapshots.
+    ///
+    /// ClickHouse targets use `MergeTree()` with nullable non-PK columns so repeated keys
+    /// across runs do not collapse, and commit via `INSERT INTO target SELECT * FROM stage`.
+    /// Iceberg targets use lake-compatible optional non-PK fields and append a new snapshot.
+    FullRefreshAppend,
 }
 
 /// Target table definition passed to [`crate::Sink::prepare`].

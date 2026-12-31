@@ -1774,6 +1774,9 @@ pub enum TableMode {
     /// Read, filter, and de-identify rows according to column and row rules (default).
     #[default]
     DeIdentify,
+    /// Read the full source table on every run and append de-identified snapshot rows
+    /// with run metadata columns without overwriting prior snapshots.
+    FullRefreshAppend,
     /// Process only source rows newer than the last committed control-plane watermark.
     Incremental,
     /// Skip source row scanning and emit an empty output table with the compiled Arrow schema.
@@ -1784,11 +1787,11 @@ pub enum TableMode {
 
 impl TableMode {
     /// Returns `true` when this table mode reads and emits source rows
-    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    /// ([`Self::DeIdentify`], [`Self::FullRefreshAppend`], or [`Self::Incremental`]).
     #[must_use]
     pub const fn emits_source_rows(self) -> bool {
         match self {
-            Self::DeIdentify | Self::Incremental => true,
+            Self::DeIdentify | Self::FullRefreshAppend | Self::Incremental => true,
             Self::Truncate | Self::PreserveDestination => false,
         }
     }
@@ -1798,6 +1801,7 @@ impl fmt::Display for TableMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DeIdentify => f.write_str("de_identify"),
+            Self::FullRefreshAppend => f.write_str("full_refresh_append"),
             Self::Incremental => f.write_str("incremental"),
             Self::Truncate => f.write_str("truncate"),
             Self::PreserveDestination => f.write_str("preserve_destination"),

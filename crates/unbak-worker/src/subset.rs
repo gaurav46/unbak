@@ -3235,7 +3235,8 @@ async fn validate_wave_steps(
     key_store: &Arc<KeptKeyStore>,
     aggregate_store: &Arc<AggregateStore>,
     destination_naming: Option<&DestinationNamingConfig>,
-    destination_metadata: Option<(&str, i64)>,
+    include_destination_metadata_columns: bool,
+    run_metadata: (&str, i64),
     clear_only: bool,
     selected_tables: Option<&std::collections::HashSet<TableId>>,
     watermark_context: Option<(Uuid, &Arc<dyn WatermarkStore>)>,
@@ -3259,7 +3260,9 @@ async fn validate_wave_steps(
         let base_output_schema = table_plan
             .output_schema()
             .map_err(|err| WorkerError::Core(Error::data("output_schema", err.to_string())))?;
-        let output_schema = if destination_metadata.is_some() {
+        let attach_destination_metadata =
+            include_destination_metadata_columns || step.mode == TableMode::FullRefreshAppend;
+        let output_schema = if attach_destination_metadata {
             for reserved in DESTINATION_METADATA_COLUMNS {
                 if base_output_schema.index_of(reserved).is_ok() {
                     return Err(WorkerError::InvalidConfig(format!(
@@ -3300,7 +3303,8 @@ async fn validate_wave_steps(
 
         let mut selection = table_plan.selection.clone();
         let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
-        let mut write_mode_override: Option<WriteMode> = None;
+        let mut write_mode_override: Option<WriteMode> =
+            (step.mode == TableMode::FullRefreshAppend).then_some(WriteMode::FullRefreshAppend);
         let mut incremental_ctx: Option<IncrementalStepContext> = None;
 
         if step.mode == TableMode::Incremental {
@@ -3436,7 +3440,8 @@ async fn validate_wave_steps(
             chain.extend(extra.iter().cloned());
         }
 
-        if let Some((run_id, extracted_at_micros)) = destination_metadata {
+        if attach_destination_metadata {
+            let (run_id, extracted_at_micros) = run_metadata;
             chain.push(Arc::new(DestinationMetadataTransform::new(
                 run_id,
                 extracted_at_micros,
@@ -4324,12 +4329,10 @@ impl WorkerRunner {
             validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
         }
 
-        let destination_metadata = include_destination_metadata_columns.then(|| {
-            (
-                ctx.run_id().as_str(),
-                jiff::Timestamp::now().as_microsecond(),
-            )
-        });
+        let run_metadata = (
+            ctx.run_id().as_str(),
+            jiff::Timestamp::now().as_microsecond(),
+        );
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
         let aggregate_store = Arc::new(AggregateStore::in_temp_dir(kept_key_memory_budget_bytes)?);
@@ -4356,7 +4359,8 @@ impl WorkerRunner {
                 &key_store,
                 &aggregate_store,
                 destination_naming,
-                destination_metadata,
+                include_destination_metadata_columns,
+                run_metadata,
                 clear_only,
                 selected_tables,
                 watermark_context.as_ref().map(|(pid, store)| (*pid, store)),
@@ -8268,6 +8272,8 @@ mod tests {
         let agg_store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).expect("agg store"));
         let transforms = BTreeMap::new();
 
+        let extracted_at_us = 1_766_956_800_000_000;
+
         // 1. Default off: schema stays unchanged and no DestinationMetadataTransform is pushed.
         let steps_off = validate_wave_steps(
             &plan,
@@ -8276,7 +8282,8 @@ mod tests {
             &key_store,
             &agg_store,
             None,
-            None,
+            false,
+            ("run-meta-00", extracted_at_us),
             false,
             None,
             None,
@@ -8297,7 +8304,6 @@ mod tests {
         }
 
         // 2. Opt-in enabled: schema gains _unbak_run_id and _unbak_extracted_at, and transform chain emits them.
-        let extracted_at_us = 1_766_956_800_000_000;
         let steps_on = validate_wave_steps(
             &plan,
             &plan.waves[0],
@@ -8305,7 +8311,8 @@ mod tests {
             &key_store,
             &agg_store,
             None,
-            Some(("run-meta-01", extracted_at_us)),
+            true,
+            ("run-meta-01", extracted_at_us),
             false,
             None,
             None,
@@ -8345,7 +8352,8 @@ mod tests {
                 &key_store,
                 &agg_store,
                 None,
-                Some(("run-meta-02", extracted_at_us)),
+                true,
+                ("run-meta-02", extracted_at_us),
                 false,
                 None,
                 None,
@@ -8353,6 +8361,110 @@ mod tests {
             .await;
             let Err(err) = res else {
                 panic!("colliding column `{reserved}` must be rejected");
+            };
+            assert!(
+                matches!(err, WorkerError::InvalidConfig(ref msg) if msg.contains(reserved)),
+                "expected InvalidConfig mentioning `{reserved}`, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_wave_steps_full_refresh_append_sets_write_mode_and_attaches_metadata() {
+        let table = TableId::new("public", "audit_snapshots");
+        let mut plan = make_simple_compiled_plan(
+            table.clone(),
+            vec![
+                ("snapshot_id", LogicalType::Int64),
+                ("region", LogicalType::Utf8),
+            ],
+        );
+        plan.tables.get_mut(&table).expect("table plan").mode = TableMode::FullRefreshAppend;
+        plan.waves[0].tables[0].mode = TableMode::FullRefreshAppend;
+
+        let key_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("key store"));
+        let agg_store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).expect("agg store"));
+        let transforms = BTreeMap::new();
+        let extracted_at_us = 1_766_956_800_000_000;
+
+        // Even when pipeline-level include_destination_metadata_columns is false,
+        // TableMode::FullRefreshAppend must attach _unbak_run_id and _unbak_extracted_at
+        // and set write_mode_override = Some(WriteMode::FullRefreshAppend).
+        let steps = validate_wave_steps(
+            &plan,
+            &plan.waves[0],
+            &transforms,
+            &key_store,
+            &agg_store,
+            None,
+            false,
+            ("run-fra-01", extracted_at_us),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("validate full_refresh_append");
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            ValidatedWaveStep::DeIdentify {
+                mode,
+                selection,
+                target_schema,
+                write_mode_override,
+                transforms,
+                incremental,
+                ..
+            } => {
+                assert_eq!(*mode, TableMode::FullRefreshAppend);
+                assert_eq!(*write_mode_override, Some(WriteMode::FullRefreshAppend));
+                assert!(selection.row_predicate.is_none());
+                assert!(incremental.is_none());
+                assert_eq!(target_schema.arrow_schema.fields().len(), 4);
+                assert_eq!(target_schema.arrow_schema.field(2).name(), "_unbak_run_id");
+                assert_eq!(
+                    target_schema.arrow_schema.field(3).name(),
+                    "_unbak_extracted_at"
+                );
+                assert_eq!(transforms.len(), 1);
+                assert_eq!(transforms[0].name(), "destination_metadata");
+            }
+            _ => panic!("expected DeIdentify step for FullRefreshAppend"),
+        }
+
+        // Collision rejection: FullRefreshAppend must reject source schemas exporting reserved columns
+        // even when include_destination_metadata_columns is false.
+        for reserved in DESTINATION_METADATA_COLUMNS {
+            let mut colliding_plan = make_simple_compiled_plan(
+                table.clone(),
+                vec![
+                    ("snapshot_id", LogicalType::Int64),
+                    (reserved, LogicalType::Utf8),
+                ],
+            );
+            colliding_plan
+                .tables
+                .get_mut(&table)
+                .expect("table plan")
+                .mode = TableMode::FullRefreshAppend;
+            colliding_plan.waves[0].tables[0].mode = TableMode::FullRefreshAppend;
+
+            let res = validate_wave_steps(
+                &colliding_plan,
+                &colliding_plan.waves[0],
+                &transforms,
+                &key_store,
+                &agg_store,
+                None,
+                false,
+                ("run-fra-02", extracted_at_us),
+                false,
+                None,
+                None,
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("colliding column `{reserved}` must be rejected in FullRefreshAppend");
             };
             assert!(
                 matches!(err, WorkerError::InvalidConfig(ref msg) if msg.contains(reserved)),
