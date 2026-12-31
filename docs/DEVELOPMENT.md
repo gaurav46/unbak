@@ -343,7 +343,7 @@ require a secure context (HTTPS or `localhost`) because `ML-KEM-768` credential 
 on the browser Web Crypto API (`crypto.subtle`); if Vite is running on a remote host, forward the
 port with `ssh -L 5173:localhost:5173 <host>` and open <http://localhost:5173>, or terminate TLS in
 front of the console. To use a running `unbak-server` instead,
-turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) to
+turn the mocks off. Vite proxies `/api` (including WebSocket upgrades to `/api/events/ws`) and `/scim` to
 `VITE_API_PROXY_TARGET` (default `http://localhost:8080`) while preserving the browser `Host` header
 by default (`changeOrigin: false`) so `unbak-server`'s same-origin WebSocket check passes for
 `http://localhost:5173`, `http://127.0.0.1:5173`, and custom local ports. Set

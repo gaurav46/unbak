@@ -4,6 +4,7 @@ import react from '@vitejs/plugin-react';
 const NODE_TEST_FILES = [
   'src/eslintGuardrails.test.ts',
   'src/test/prodBundle.test.ts',
+  'src/test/viteProxy.test.ts',
   'src/api/contract.test.ts',
   'src/themeTokens.test.ts',
 ];
