@@ -2061,6 +2061,7 @@ mod tests {
         ];
         let job = ProbeJob {
             id: job_id,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             target_kind: ProbeJobTargetKind::Connection,
             target_id: None,
             connector_kind: "postgres".to_owned(),

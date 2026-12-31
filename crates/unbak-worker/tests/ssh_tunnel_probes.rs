@@ -393,6 +393,7 @@ fn make_probe_lease(
         external_tls_secret: None,
         job: ProbeJob {
             id: job_id,
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             target_kind,
             target_id: None,
             connector_kind: connector_kind.to_owned(),

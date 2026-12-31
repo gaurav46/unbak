@@ -4992,46 +4992,47 @@ async fn authorize_draft_probe_secret_binding(
     if secret_id.is_none() && ssh_tunnel_secret_id.is_none() && tls_client_secret_id.is_none() {
         return Ok(());
     }
+    let supplied_secret_ids = [secret_id, ssh_tunnel_secret_id, tls_client_secret_id];
     if user.has_permission(Permission::KeysManage) {
+        for sid in supplied_secret_ids.into_iter().flatten() {
+            if let Some(meta) = state.store.get_secret_metadata(sid).await?
+                && meta.workspace_id != user.workspace_id
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: sid.to_string(),
+                });
+            }
+        }
         return Ok(());
     }
+    let mut all_secrets_in_workspace = true;
+    for sid in supplied_secret_ids.into_iter().flatten() {
+        let in_workspace = state
+            .store
+            .get_secret_metadata(sid)
+            .await?
+            .is_some_and(|meta| meta.workspace_id == user.workspace_id);
+        if !in_workspace {
+            all_secrets_in_workspace = false;
+            break;
+        }
+    }
     let draft_binding = extract_secret_target_binding(target_kind, kind, object_store_url, config);
-    let is_bound = match target_kind {
-        ProbeJobTargetKind::Connection => {
-            let connections = state.store.list_connections().await?;
-            draft_binding.as_ref().is_some_and(|expected| {
-                let primary_ok = secret_id.is_none_or(|sid| {
-                    connections.iter().any(|conn| {
-                        conn.secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Connection,
-                                &conn.kind,
-                                None,
-                                &conn.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
-                    connections.iter().any(|conn| {
-                        conn.ssh_tunnel_secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Connection,
-                                &conn.kind,
-                                None,
-                                &conn.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tls_ok = tls_client_secret_id.is_none_or(|sid| {
-                    kind.trim().eq_ignore_ascii_case("postgres")
-                        && connections.iter().any(|conn| {
-                            conn.kind.trim().eq_ignore_ascii_case("postgres")
-                                && extract_tls_client_secret_id(&conn.config).ok().flatten()
-                                    == Some(sid)
+    let is_bound = all_secrets_in_workspace
+        && match target_kind {
+            ProbeJobTargetKind::Connection => {
+                let connections: Vec<Connection> = state
+                    .store
+                    .list_connections()
+                    .await?
+                    .into_iter()
+                    .filter(|conn| conn.workspace_id == user.workspace_id)
+                    .collect();
+                draft_binding.as_ref().is_some_and(|expected| {
+                    let primary_ok = secret_id.is_none_or(|sid| {
+                        connections.iter().any(|conn| {
+                            conn.secret_id == Some(sid)
                                 && extract_secret_target_binding(
                                     ProbeJobTargetKind::Connection,
                                     &conn.kind,
@@ -5041,44 +5042,79 @@ async fn authorize_draft_probe_secret_binding(
                                 .as_ref()
                                     == Some(expected)
                         })
-                });
-                primary_ok && tunnel_ok && tls_ok
-            })
-        }
-        ProbeJobTargetKind::Sink => {
-            let sinks = state.store.list_sinks().await?;
-            draft_binding.as_ref().is_some_and(|expected| {
-                let primary_ok = secret_id.is_none_or(|sid| {
-                    sinks.iter().any(|sink| {
-                        sink.secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Sink,
-                                &sink.kind,
-                                sink.object_store_url.as_deref(),
-                                &sink.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
-                    sinks.iter().any(|sink| {
-                        sink.ssh_tunnel_secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Sink,
-                                &sink.kind,
-                                sink.object_store_url.as_deref(),
-                                &sink.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tls_ok = tls_client_secret_id.is_none();
-                primary_ok && tunnel_ok && tls_ok
-            })
-        }
-    };
+                    });
+                    let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                        connections.iter().any(|conn| {
+                            conn.ssh_tunnel_secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Connection,
+                                    &conn.kind,
+                                    None,
+                                    &conn.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tls_ok = tls_client_secret_id.is_none_or(|sid| {
+                        kind.trim().eq_ignore_ascii_case("postgres")
+                            && connections.iter().any(|conn| {
+                                conn.kind.trim().eq_ignore_ascii_case("postgres")
+                                    && extract_tls_client_secret_id(&conn.config).ok().flatten()
+                                        == Some(sid)
+                                    && extract_secret_target_binding(
+                                        ProbeJobTargetKind::Connection,
+                                        &conn.kind,
+                                        None,
+                                        &conn.config,
+                                    )
+                                    .as_ref()
+                                        == Some(expected)
+                            })
+                    });
+                    primary_ok && tunnel_ok && tls_ok
+                })
+            }
+            ProbeJobTargetKind::Sink => {
+                let sinks: Vec<SinkRecord> = state
+                    .store
+                    .list_sinks()
+                    .await?
+                    .into_iter()
+                    .filter(|sink| sink.workspace_id == user.workspace_id)
+                    .collect();
+                draft_binding.as_ref().is_some_and(|expected| {
+                    let primary_ok = secret_id.is_none_or(|sid| {
+                        sinks.iter().any(|sink| {
+                            sink.secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Sink,
+                                    &sink.kind,
+                                    sink.object_store_url.as_deref(),
+                                    &sink.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                        sinks.iter().any(|sink| {
+                            sink.ssh_tunnel_secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Sink,
+                                    &sink.kind,
+                                    sink.object_store_url.as_deref(),
+                                    &sink.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tls_ok = tls_client_secret_id.is_none();
+                    primary_ok && tunnel_ok && tls_ok
+                })
+            }
+        };
     if !is_bound {
         let resource = match target_kind {
             ProbeJobTargetKind::Connection => "connection",
@@ -5168,6 +5204,12 @@ async fn execute_probe(
             target_id,
         } => {
             let conn = state.store.get_connection(target_id).await?;
+            if conn.workspace_id != user.workspace_id {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: target_id.to_string(),
+                });
+            }
             if conn.is_sample {
                 return Ok(ConnectionTestResponse {
                     ok: true,
@@ -5202,6 +5244,12 @@ async fn execute_probe(
             target_id,
         } => {
             let sink = state.store.get_sink(target_id).await?;
+            if sink.workspace_id != user.workspace_id {
+                return Err(ServerError::NotFound {
+                    resource: "sink",
+                    id: target_id.to_string(),
+                });
+            }
             if sink.is_sample {
                 return Ok(ConnectionTestResponse {
                     ok: true,
@@ -5605,7 +5653,14 @@ async fn get_probe_job(
     ApiPath(job_id): ApiPath<Uuid>,
 ) -> Result<Json<ProbeJob>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    Ok(Json(state.store.get_probe_job(job_id).await?))
+    let job = state.store.get_probe_job(job_id).await?;
+    if job.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "probe_job",
+            id: job_id.to_string(),
+        });
+    }
+    Ok(Json(job))
 }
 
 async fn list_snapshots(
