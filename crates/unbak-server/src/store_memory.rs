@@ -4537,6 +4537,7 @@ fn validate_pipeline_tag_name(raw: &str) -> Result<String> {
 
 fn validate_and_resolve_pipeline_tags(
     guard: &StoreInner,
+    workspace_id: Uuid,
     tag_ids: &[Uuid],
 ) -> Result<(BTreeSet<Uuid>, Vec<PipelineTag>)> {
     let unique_ids: BTreeSet<Uuid> = tag_ids.iter().copied().collect();
@@ -4547,15 +4548,15 @@ fn validate_and_resolve_pipeline_tags(
     }
     let mut resolved = Vec::with_capacity(unique_ids.len());
     for tag_id in &unique_ids {
-        let tag =
-            guard
-                .pipeline_tags
-                .get(tag_id)
-                .cloned()
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "pipeline_tag",
-                    id: tag_id.to_string(),
-                })?;
+        let tag = guard
+            .pipeline_tags
+            .get(tag_id)
+            .filter(|t| t.workspace_id == workspace_id)
+            .cloned()
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "pipeline_tag",
+                id: tag_id.to_string(),
+            })?;
         resolved.push(tag);
     }
     resolved.sort_by(|a, b| {
@@ -8538,6 +8539,7 @@ impl StoreInner {
 
     fn validate_pipeline_write_bindings(
         &self,
+        expected_workspace_id: Uuid,
         connection_id: Uuid,
         sink_id: Uuid,
         policy_id: Uuid,
@@ -8569,6 +8571,14 @@ impl StoreInner {
             return Err(ServerError::Validation(
                 "pipeline connection, sink, and policy must belong to the same workspace"
                     .to_owned(),
+            ));
+        }
+        if conn.workspace_id != expected_workspace_id
+            || sink.workspace_id != expected_workspace_id
+            || policy.workspace_id != expected_workspace_id
+        {
+            return Err(ServerError::Validation(
+                "pipeline bindings must belong to the active workspace".to_owned(),
             ));
         }
         if policy.archived_at.is_some() {
@@ -27330,18 +27340,14 @@ impl MetadataStore for InMemoryStore {
                 // Phase 1: Snapshot minimal sink and policy-version validation inputs under a
                 // short read lock.
                 |guard| {
-                    let policy = guard.validate_pipeline_write_bindings(
+                    let _ = guard.validate_pipeline_write_bindings(
+                        actor.workspace_id,
                         connection_id,
                         sink_id,
                         policy_id,
                         policy_version,
                         target_mode,
                     )?;
-                    if policy.workspace_id != actor.workspace_id {
-                        return Err(ServerError::Validation(
-                            "pipeline bindings must belong to the active workspace".to_owned(),
-                        ));
-                    }
                     let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
                         sink_id,
                         policy_id,
@@ -27380,6 +27386,7 @@ impl MetadataStore for InMemoryStore {
                     let mut precomputed_slot = Some(precomputed);
                     self.audited_write_many(max_audit_events, |guard| {
                         let policy = guard.validate_pipeline_write_bindings(
+                            actor.workspace_id,
                             connection_id,
                             sink_id,
                             policy_id,
@@ -27452,8 +27459,11 @@ impl MetadataStore for InMemoryStore {
                             &resolved_targets,
                             None,
                         )?;
-                        let (assigned_tag_ids, resolved_tags) =
-                            validate_and_resolve_pipeline_tags(guard, req_tag_ids)?;
+                        let (assigned_tag_ids, resolved_tags) = validate_and_resolve_pipeline_tags(
+                            guard,
+                            actor.workspace_id,
+                            req_tag_ids,
+                        )?;
 
                         let mut pipeline = Pipeline {
                             id: Uuid::new_v4(),
@@ -27637,14 +27647,14 @@ impl MetadataStore for InMemoryStore {
             // Phase 1: Snapshot source pipeline validation inputs, target sink, and policy
             // version under a short read lock.
             |guard| {
-                let source =
-                    guard
-                        .pipelines
-                        .get(&source_pipeline_id)
-                        .ok_or(ServerError::NotFound {
-                            resource: "pipeline",
-                            id: source_pipeline_id.to_string(),
-                        })?;
+                let source = guard
+                    .pipelines
+                    .get(&source_pipeline_id)
+                    .filter(|p| p.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "pipeline",
+                        id: source_pipeline_id.to_string(),
+                    })?;
                 if req_link_to_parent && source.parent_pipeline_id.is_some() {
                     return Err(ServerError::Validation(format!(
                         "pipeline `{}` is already a linked child pipeline; inheritance depth is limited to one level",
@@ -27660,6 +27670,7 @@ impl MetadataStore for InMemoryStore {
                     .unwrap_or(source.pre_run_freshness_limit_secs);
                 validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
                 guard.validate_pipeline_write_bindings(
+                    actor.workspace_id,
                     connection_id,
                     sink_id,
                     policy_id,
@@ -27750,6 +27761,7 @@ impl MetadataStore for InMemoryStore {
                     let source = guard
                         .pipelines
                         .get(&source_pipeline_id)
+                        .filter(|p| p.workspace_id == actor.workspace_id)
                         .cloned()
                         .ok_or(ServerError::NotFound {
                             resource: "pipeline",
@@ -27769,6 +27781,7 @@ impl MetadataStore for InMemoryStore {
                     validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
                     guard.validate_pipeline_write_bindings(
+                        actor.workspace_id,
                         connection_id,
                         sink_id,
                         policy_id,
@@ -27816,11 +27829,9 @@ impl MetadataStore for InMemoryStore {
                         },
                         cloned_schedules,
                     ) = if is_fresh {
-                        if guard
-                            .pipelines
-                            .values()
-                            .any(|p| p.name == *trimmed_name_ref)
-                        {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id && p.name == *trimmed_name_ref
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{trimmed_name_ref}` already exists"
                             )));
@@ -27842,11 +27853,9 @@ impl MetadataStore for InMemoryStore {
                                 sink,
                             )?;
                         }
-                        if guard
-                            .pipelines
-                            .values()
-                            .any(|p| p.name == *trimmed_name_ref)
-                        {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id && p.name == *trimmed_name_ref
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{trimmed_name_ref}` already exists"
                             )));
@@ -27881,8 +27890,11 @@ impl MetadataStore for InMemoryStore {
                         Some(ids) => ids.clone(),
                         None => source.tags.iter().map(|t| t.id).collect(),
                     };
-                    let (assigned_tag_ids, resolved_tags) =
-                        validate_and_resolve_pipeline_tags(guard, &next_tag_ids)?;
+                    let (assigned_tag_ids, resolved_tags) = validate_and_resolve_pipeline_tags(
+                        guard,
+                        actor.workspace_id,
+                        &next_tag_ids,
+                    )?;
 
                     let mut pipeline = Pipeline {
                         id: Uuid::new_v4(),
@@ -28105,11 +28117,11 @@ impl MetadataStore for InMemoryStore {
                                 "pipeline name must be non-empty".to_owned(),
                             ));
                         }
-                        if guard
-                            .pipelines
-                            .values()
-                            .any(|p| p.id != pipeline_id && p.name == trimmed)
-                        {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id
+                                && p.id != pipeline_id
+                                && p.name == trimmed
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{trimmed}` already exists"
                             )));
@@ -28126,6 +28138,7 @@ impl MetadataStore for InMemoryStore {
                         .unwrap_or(existing.pre_run_freshness_limit_secs);
                     validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
                     guard.validate_pipeline_write_bindings(
+                        actor.workspace_id,
                         next_connection_id,
                         next_sink_id,
                         next_policy_id,
@@ -28244,12 +28257,14 @@ impl MetadataStore for InMemoryStore {
                 |attempt, snapshot, precomputed| async move {
                     let mut precomputed_slot = Some(precomputed);
                     self.audited_write_many(max_audit_events, |guard| {
-                        let existing =
-                            guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
-                                ServerError::NotFound {
-                                    resource: "pipeline",
-                                    id: pipeline_id.to_string(),
-                                }
+                        let existing = guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .filter(|p| p.workspace_id == actor.workspace_id)
+                            .cloned()
+                            .ok_or_else(|| ServerError::NotFound {
+                                resource: "pipeline",
+                                id: pipeline_id.to_string(),
                             })?;
 
                         if let Some(active_run) = guard.find_blocking_active_run(pipeline_id) {
@@ -28269,11 +28284,11 @@ impl MetadataStore for InMemoryStore {
                                         "pipeline name must be non-empty".to_owned(),
                                     ));
                                 }
-                                if guard
-                                    .pipelines
-                                    .values()
-                                    .any(|p| p.id != pipeline_id && p.name == trimmed)
-                                {
+                                if guard.pipelines.values().any(|p| {
+                                    p.workspace_id == actor.workspace_id
+                                        && p.id != pipeline_id
+                                        && p.name == trimmed
+                                }) {
                                     return Err(ServerError::Conflict(format!(
                                         "pipeline `{trimmed}` already exists"
                                     )));
@@ -28300,6 +28315,7 @@ impl MetadataStore for InMemoryStore {
                             req_backfill_new_columns.unwrap_or(existing.backfill_new_columns);
 
                         guard.validate_pipeline_write_bindings(
+                            actor.workspace_id,
                             next_connection_id,
                             next_sink_id,
                             next_policy_id,
@@ -28443,7 +28459,11 @@ impl MetadataStore for InMemoryStore {
 
                         let (next_assigned_tag_ids, next_tags) = match req_tag_ids_ref {
                             Some(ids) => {
-                                let (set, tags) = validate_and_resolve_pipeline_tags(guard, ids)?;
+                                let (set, tags) = validate_and_resolve_pipeline_tags(
+                                    guard,
+                                    actor.workspace_id,
+                                    ids,
+                                )?;
                                 (Some(set), tags)
                             }
                             None => (None, existing.tags.clone()),
@@ -28667,11 +28687,16 @@ impl MetadataStore for InMemoryStore {
         Ok(updated)
     }
 
-    async fn export_pipeline(&self, pipeline_id: Uuid) -> Result<PipelineExport> {
+    async fn export_pipeline(
+        &self,
+        workspace_id: Uuid,
+        pipeline_id: Uuid,
+    ) -> Result<PipelineExport> {
         let guard = self.read()?;
         let pipeline = guard
             .pipelines
             .get(&pipeline_id)
+            .filter(|p| p.workspace_id == workspace_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "pipeline",
                 id: pipeline_id.to_string(),
@@ -28987,12 +29012,14 @@ impl MetadataStore for InMemoryStore {
                                     "target_pipeline_id: required when mode is `update`".to_owned(),
                                 )
                             })?;
-                            let found = guard.pipelines.get(&target_id).ok_or_else(|| {
-                                ServerError::NotFound {
+                            let found = guard
+                                .pipelines
+                                .get(&target_id)
+                                .filter(|p| p.workspace_id == actor.workspace_id)
+                                .ok_or_else(|| ServerError::NotFound {
                                     resource: "pipeline",
                                     id: target_id.to_string(),
-                                }
-                            })?;
+                                })?;
                             if let Some(active_run) = guard.find_blocking_active_run(target_id) {
                                 return Err(ServerError::Conflict(format!(
                                     "pipeline `{}` cannot be updated while run `{}` is {}",
@@ -29004,16 +29031,17 @@ impl MetadataStore for InMemoryStore {
                             Some(found.id)
                         }
                     };
-                    if guard
-                        .pipelines
-                        .values()
-                        .any(|p| Some(p.id) != exclude_id && p.name == *next_name_ref)
-                    {
+                    if guard.pipelines.values().any(|p| {
+                        p.workspace_id == actor.workspace_id
+                            && Some(p.id) != exclude_id
+                            && p.name == *next_name_ref
+                    }) {
                         return Err(ServerError::Conflict(format!(
                             "pipeline `{next_name_ref}` already exists"
                         )));
                     }
                     guard.validate_pipeline_write_bindings(
+                        actor.workspace_id,
                         next_connection_id,
                         next_sink_id,
                         next_policy_id,
@@ -29067,12 +29095,14 @@ impl MetadataStore for InMemoryStore {
                                             .to_owned(),
                                     )
                                 })?;
-                                let found =
-                                    guard.pipelines.get(&target_id).cloned().ok_or_else(|| {
-                                        ServerError::NotFound {
-                                            resource: "pipeline",
-                                            id: target_id.to_string(),
-                                        }
+                                let found = guard
+                                    .pipelines
+                                    .get(&target_id)
+                                    .filter(|p| p.workspace_id == actor.workspace_id)
+                                    .cloned()
+                                    .ok_or_else(|| ServerError::NotFound {
+                                        resource: "pipeline",
+                                        id: target_id.to_string(),
                                     })?;
                                 if let Some(active_run) = guard.find_blocking_active_run(target_id)
                                 {
@@ -29088,17 +29118,18 @@ impl MetadataStore for InMemoryStore {
                         };
 
                         let exclude_id = existing.as_ref().map(|p| p.id);
-                        if guard
-                            .pipelines
-                            .values()
-                            .any(|p| Some(p.id) != exclude_id && p.name == *next_name_ref)
-                        {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id
+                                && Some(p.id) != exclude_id
+                                && p.name == *next_name_ref
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{next_name_ref}` already exists"
                             )));
                         }
 
                         guard.validate_pipeline_write_bindings(
+                            actor.workspace_id,
                             next_connection_id,
                             next_sink_id,
                             next_policy_id,
@@ -29150,8 +29181,11 @@ impl MetadataStore for InMemoryStore {
                             exclude_id,
                         )?;
 
-                        let (assigned_tag_ids, resolved_tags) =
-                            validate_and_resolve_pipeline_tags(guard, next_tag_ids_ref)?;
+                        let (assigned_tag_ids, resolved_tags) = validate_and_resolve_pipeline_tags(
+                            guard,
+                            actor.workspace_id,
+                            next_tag_ids_ref,
+                        )?;
 
                         let cleared_to_manual = resolved_schedules_ref.is_empty();
                         let any_schedule_enabled =
@@ -82803,7 +82837,7 @@ mod tests {
 
         // 3. import_pipeline in Update mode replacing all 32 scripts -> 65 contiguous entries in 1 batch.
         let mut exported = store
-            .export_pipeline(updated.id)
+            .export_pipeline(updated.workspace_id, updated.id)
             .await
             .expect("export_pipeline");
         exported.pipeline.post_job_scripts =
@@ -84121,7 +84155,7 @@ mod tests {
             .await;
 
         let mut exported = store
-            .export_pipeline(base_pipe.id)
+            .export_pipeline(base_pipe.workspace_id, base_pipe.id)
             .await
             .expect("export base pipeline");
         exported.pipeline.name = "imp-offload-imported".to_owned();
@@ -84461,7 +84495,7 @@ mod tests {
         // 4. import_pipeline: Phase 1 sees `ch_delta`. While paused off-lock, update_sink switches
         // database to `ch_epsilon`. Retry must reject `ch_delta` script.
         let mut exported = store
-            .export_pipeline(base_pipe.id)
+            .export_pipeline(base_pipe.workspace_id, base_pipe.id)
             .await
             .expect("export pipeline");
         exported.pipeline.name = "sink-retry-imported".to_owned();
@@ -88246,7 +88280,7 @@ mod tests {
         assert_sink_collision_conflict(update_err, &base_pipe, expected_targets);
 
         let mut exported = store
-            .export_pipeline(base_pipe.id)
+            .export_pipeline(base_pipe.workspace_id, base_pipe.id)
             .await
             .expect("export base_pipe");
         exported.pipeline.name = "uniq-colliding-import-create".to_owned();
@@ -88305,7 +88339,7 @@ mod tests {
 
         // 2. Self-update via import_pipeline (Update mode) succeeds.
         let exported = store
-            .export_pipeline(base_pipe.id)
+            .export_pipeline(base_pipe.workspace_id, base_pipe.id)
             .await
             .expect("export base_pipe");
         let self_imported = store
@@ -89295,6 +89329,494 @@ mod tests {
         assert!(leased_a.external_secret.is_some());
         assert!(leased_a.external_ssh_tunnel_secret.is_some());
         assert!(leased_a.external_tls_secret.is_some());
+    }
+
+    struct WorkspacePipelineFixture {
+        actor: AuthUser,
+        conn_id: Uuid,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        tag_id: Uuid,
+        pipeline: Pipeline,
+    }
+
+    async fn setup_workspace_pipeline_fixture(
+        store: &InMemoryStore,
+        prefix: &str,
+        workspace_id: Uuid,
+    ) -> WorkspacePipelineFixture {
+        let actor =
+            make_ws_actor(store, &format!("{prefix}-op"), Role::Operator, workspace_id).await;
+        let steward = make_ws_actor(
+            store,
+            &format!("{prefix}-steward"),
+            Role::DataSteward,
+            workspace_id,
+        )
+        .await;
+        let approver = make_ws_actor(
+            store,
+            &format!("{prefix}-approver"),
+            Role::Approver,
+            workspace_id,
+        )
+        .await;
+
+        let conn = store
+            .create_connection(
+                &actor,
+                CreateConnectionRequest {
+                    name: format!("{prefix}-src"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &actor,
+                CreateSinkRequest {
+                    name: format!("{prefix}-sink"),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({ "database": format!("{prefix}_db") }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: format!("{prefix}-policy"),
+                    description: "workspace isolation test policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "orders")]),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&steward, policy.id, v1.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                v1.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+        let tag = store
+            .create_pipeline_tag(
+                &actor,
+                CreatePipelineTagRequest {
+                    name: format!("{prefix}-tag"),
+                    color: crate::models::PipelineTagColor::Blue,
+                },
+            )
+            .await
+            .expect("create pipeline tag");
+        let pipeline = store
+            .create_pipeline(
+                &actor,
+                CreatePipelineRequest {
+                    name: format!("{prefix}-pipe"),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    post_job_scripts: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: Some(format!("{prefix}_")),
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: vec![tag.id],
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        WorkspacePipelineFixture {
+            actor,
+            conn_id: conn.id,
+            sink_id: sink.id,
+            policy_id: policy.id,
+            tag_id: tag.id,
+            pipeline,
+        }
+    }
+
+    #[tokio::test]
+    async fn pipeline_lifecycle_rejects_cross_workspace_export_clone_and_import_update() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let fx_a = setup_workspace_pipeline_fixture(&store, "wsa", ws_a).await;
+        let fx_b = setup_workspace_pipeline_fixture(&store, "wsb", ws_b).await;
+
+        // 1. Cross-workspace export_pipeline returns NotFound.
+        let export_err = store
+            .export_pipeline(ws_b, fx_a.pipeline.id)
+            .await
+            .expect_err("cross-workspace export must fail");
+        assert!(matches!(
+            export_err,
+            ServerError::NotFound {
+                resource: "pipeline",
+                ..
+            }
+        ));
+
+        // 2. Cross-workspace clone_pipeline returns NotFound.
+        let clone_err = store
+            .clone_pipeline(
+                &fx_b.actor,
+                fx_a.pipeline.id,
+                ClonePipelineRequest {
+                    name: "stolen-clone".to_owned(),
+                    destination_table_prefix: Some(Some("stolen_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("cross-workspace clone must fail");
+        assert!(matches!(
+            clone_err,
+            ServerError::NotFound {
+                resource: "pipeline",
+                ..
+            }
+        ));
+
+        // 3. Cross-workspace import_pipeline Update mode returns NotFound and leaves ws-a intact.
+        let mut export_b = store
+            .export_pipeline(ws_b, fx_b.pipeline.id)
+            .await
+            .expect("same-workspace export_b");
+        export_b.pipeline.name = "overwritten-by-wsb".to_owned();
+        let import_upd_err = store
+            .import_pipeline(
+                &fx_b.actor,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(fx_a.pipeline.id),
+                    export: export_b,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect_err("cross-workspace import update must fail");
+        assert!(matches!(
+            import_upd_err,
+            ServerError::NotFound {
+                resource: "pipeline",
+                ..
+            }
+        ));
+        let unchanged = store
+            .get_pipeline(fx_a.pipeline.id)
+            .await
+            .expect("ws-a pipeline still exists");
+        assert_eq!(unchanged.name, "wsa-pipe");
+    }
+
+    #[tokio::test]
+    async fn pipeline_lifecycle_rejects_cross_workspace_bindings_and_tags() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let fx_a = setup_workspace_pipeline_fixture(&store, "wsa2", ws_a).await;
+        let fx_b = setup_workspace_pipeline_fixture(&store, "wsb2", ws_b).await;
+
+        // 1. create_pipeline with foreign tag returns NotFound.
+        let create_tag_err = store
+            .create_pipeline(
+                &fx_b.actor,
+                CreatePipelineRequest {
+                    name: "wsb-foreign-tag".to_owned(),
+                    connection_id: fx_b.conn_id,
+                    sink_id: fx_b.sink_id,
+                    policy_id: fx_b.policy_id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    post_job_scripts: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: Some("ft_".to_owned()),
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: vec![fx_a.tag_id],
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect_err("create with foreign tag must fail");
+        assert!(matches!(
+            create_tag_err,
+            ServerError::NotFound {
+                resource: "pipeline_tag",
+                ..
+            }
+        ));
+
+        // 2. update_pipeline rebinding to ws-a resources or ws-a tag fails.
+        let upd_bind_err = store
+            .update_pipeline(
+                &fx_b.actor,
+                fx_b.pipeline.id,
+                UpdatePipelineRequest {
+                    connection_id: Some(fx_a.conn_id),
+                    sink_id: Some(fx_a.sink_id),
+                    policy_id: Some(fx_a.policy_id),
+                    policy_version: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("update rebinding to ws-a must fail");
+        assert!(matches!(upd_bind_err, ServerError::Validation(_)));
+
+        let upd_tag_err = store
+            .update_pipeline(
+                &fx_b.actor,
+                fx_b.pipeline.id,
+                UpdatePipelineRequest {
+                    tag_ids: Some(vec![fx_a.tag_id]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("update with foreign tag must fail");
+        assert!(matches!(
+            upd_tag_err,
+            ServerError::NotFound {
+                resource: "pipeline_tag",
+                ..
+            }
+        ));
+
+        // 3. clone_pipeline with foreign bindings or foreign tag fails.
+        let clone_bind_err = store
+            .clone_pipeline(
+                &fx_b.actor,
+                fx_b.pipeline.id,
+                ClonePipelineRequest {
+                    name: "wsb-clone-foreign-bind".to_owned(),
+                    connection_id: Some(fx_a.conn_id),
+                    sink_id: Some(fx_a.sink_id),
+                    policy_id: Some(fx_a.policy_id),
+                    policy_version: Some(1),
+                    destination_table_prefix: Some(Some("cfb_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("clone with foreign bindings must fail");
+        assert!(matches!(clone_bind_err, ServerError::Validation(_)));
+
+        let clone_tag_err = store
+            .clone_pipeline(
+                &fx_b.actor,
+                fx_b.pipeline.id,
+                ClonePipelineRequest {
+                    name: "wsb-clone-foreign-tag".to_owned(),
+                    destination_table_prefix: Some(Some("cft_".to_owned())),
+                    tag_ids: Some(vec![fx_a.tag_id]),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("clone with foreign tag must fail");
+        assert!(matches!(
+            clone_tag_err,
+            ServerError::NotFound {
+                resource: "pipeline_tag",
+                ..
+            }
+        ));
+
+        // 4. import_pipeline Create mode with ws-a bindings or ws-a tag fails.
+        let mut export_a = store
+            .export_pipeline(ws_a, fx_a.pipeline.id)
+            .await
+            .expect("export_a");
+        export_a.pipeline.name = "wsb-import-foreign-bind".to_owned();
+        export_a.pipeline.destination_table_prefix = Some("ifb_".to_owned());
+        let imp_bind_err = store
+            .import_pipeline(
+                &fx_b.actor,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Create,
+                    target_pipeline_id: None,
+                    export: export_a,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect_err("import create with ws-a bindings must fail");
+        assert!(matches!(imp_bind_err, ServerError::Validation(_)));
+
+        let mut export_b = store
+            .export_pipeline(ws_b, fx_b.pipeline.id)
+            .await
+            .expect("export_b");
+        export_b.pipeline.name = "wsb-import-foreign-tag".to_owned();
+        export_b.pipeline.destination_table_prefix = Some("ift_".to_owned());
+        export_b.pipeline.tag_ids = vec![fx_a.tag_id];
+        let imp_tag_err = store
+            .import_pipeline(
+                &fx_b.actor,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Create,
+                    target_pipeline_id: None,
+                    export: export_b,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect_err("import create with foreign tag must fail");
+        assert!(matches!(
+            imp_tag_err,
+            ServerError::NotFound {
+                resource: "pipeline_tag",
+                ..
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn pipeline_name_uniqueness_is_scoped_per_workspace_across_update_clone_and_import() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let fx_a = setup_workspace_pipeline_fixture(&store, "wsa3", ws_a).await;
+        let fx_b = setup_workspace_pipeline_fixture(&store, "wsb3", ws_b).await;
+
+        // Clone in ws-b using ws-a's pipeline name succeeds.
+        let cloned = store
+            .clone_pipeline(
+                &fx_b.actor,
+                fx_b.pipeline.id,
+                ClonePipelineRequest {
+                    name: fx_a.pipeline.name.clone(),
+                    destination_table_prefix: Some(Some("dup_clone_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clone using another workspace's pipeline name must succeed");
+        assert_eq!(cloned.name, fx_a.pipeline.name);
+
+        // Update in ws-a to use ws-b's original pipeline name succeeds.
+        let updated = store
+            .update_pipeline(
+                &fx_a.actor,
+                fx_a.pipeline.id,
+                UpdatePipelineRequest {
+                    name: Some(fx_b.pipeline.name.clone()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update using another workspace's pipeline name must succeed");
+        assert_eq!(updated.name, fx_b.pipeline.name);
+
+        // Import create in ws-b using ws-a's updated pipeline name fails only if ws-b already has it,
+        // and succeeds when only ws-a has a different name.
+        let renamed_a = store
+            .update_pipeline(
+                &fx_a.actor,
+                fx_a.pipeline.id,
+                UpdatePipelineRequest {
+                    name: Some("shared-import-name".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("rename ws-a pipeline");
+        let mut export_b = store
+            .export_pipeline(ws_b, fx_b.pipeline.id)
+            .await
+            .expect("export ws-b pipeline");
+        export_b.pipeline.name = renamed_a.name.clone();
+        export_b.pipeline.destination_table_prefix = Some("dup_import_".to_owned());
+        let imported = store
+            .import_pipeline(
+                &fx_b.actor,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Create,
+                    target_pipeline_id: None,
+                    export: export_b,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect("import create using another workspace's pipeline name must succeed");
+        assert_eq!(imported.name, "shared-import-name");
     }
 }
 

@@ -31,6 +31,9 @@ pub const MAX_PREDICATE_DEPTH: usize = 64;
 /// Maximum compiled NFA/DFA size (in bytes) permitted for any `RLIKE` regular expression.
 pub const MAX_RLIKE_REGEX_BYTES: usize = 256 * 1024;
 
+/// Maximum number of `RLIKE` clauses accepted in a single predicate expression.
+pub const MAX_RLIKE_CLAUSES: usize = 16;
+
 /// Comparison operator supported in row predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
@@ -785,11 +788,16 @@ fn read_number(input: &str, start: usize) -> Result<(Token, usize)> {
 struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
+    rlike_clauses: usize,
 }
 
 impl<'a> Parser<'a> {
     fn new(tokens: &'a [Token]) -> Self {
-        Self { tokens, pos: 0 }
+        Self {
+            tokens,
+            pos: 0,
+            rlike_clauses: 0,
+        }
     }
 
     fn is_eof(&self) -> bool {
@@ -910,6 +918,14 @@ impl<'a> Parser<'a> {
             }
             Some(Token::Rlike) => match self.next() {
                 Some(Token::StringLit(pattern)) => {
+                    if self.rlike_clauses >= MAX_RLIKE_CLAUSES {
+                        return Err(PolicyError::InvalidPredicate {
+                            reason: format!(
+                                "predicate exceeds maximum RLIKE clause count ({MAX_RLIKE_CLAUSES})"
+                            ),
+                        });
+                    }
+                    self.rlike_clauses += 1;
                     let regex = CompiledRegex::compile(pattern.clone())?;
                     Ok(PredicateExpr::Rlike { column, regex })
                 }
@@ -2910,5 +2926,29 @@ mod tests {
             bound.evaluate(&wrong_type_batch),
             Err(PolicyError::PredicateEvaluation { .. })
         ));
+    }
+
+    #[test]
+    fn enforces_max_rlike_clauses_before_compiling_overflow() {
+        let at_limit = (0..MAX_RLIKE_CLAUSES)
+            .map(|i| format!("col RLIKE '^v{i}$'"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        assert!(RowPredicate::parse(&at_limit).is_ok());
+
+        // The overflowing clause uses a lookahead that CompiledRegex::compile would reject with
+        // PolicyError::InvalidRegex; receiving PolicyError::InvalidPredicate proves compilation
+        // stops before touching the overflowing clause.
+        let over_limit = format!("{at_limit} AND col RLIKE '(?=foo)bar'");
+        let err = RowPredicate::parse(&over_limit).expect_err("expected RLIKE clause cap error");
+        match err {
+            PolicyError::InvalidPredicate { reason } => {
+                assert!(
+                    reason.contains(&MAX_RLIKE_CLAUSES.to_string()),
+                    "unexpected error reason: {reason}"
+                );
+            }
+            other => panic!("expected PolicyError::InvalidPredicate, got {other:?}"),
+        }
     }
 }

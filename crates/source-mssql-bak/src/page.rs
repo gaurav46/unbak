@@ -261,7 +261,8 @@ impl<'a> Page<'a> {
     /// Parse and validate an 8 KiB SQL Server page.
     ///
     /// # Errors
-    /// Returns [`BakError::InvalidPage`] if the page size or header slot count is invalid.
+    /// Returns [`BakError::InvalidPage`] if the page size, header slot count, or slot array
+    /// (such as duplicate non-zero slot offsets) is invalid.
     pub fn parse(bytes: &'a [u8]) -> BakResult<Self> {
         let header = parse_page_header(bytes)?;
         let slot_bytes =
@@ -284,6 +285,7 @@ impl<'a> Page<'a> {
                 detail: "slot array overlaps 96-byte page header",
             });
         }
+        validate_unique_slot_offsets(bytes, &header)?;
         Ok(Self {
             bytes,
             header,
@@ -377,6 +379,47 @@ impl<'a> Page<'a> {
     }
 }
 
+fn validate_unique_slot_offsets(bytes: &[u8], header: &PageHeader) -> BakResult<()> {
+    if header.slot_count < 2 {
+        return Ok(());
+    }
+    let mut seen = [0u64; PAGE_SIZE / 64];
+    for slot in 0..usize::from(header.slot_count) {
+        let rev_delta =
+            slot.checked_add(1)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or(BakError::Overflow {
+                    context: "page_slot_rev_delta",
+                })?;
+        let entry_pos = PAGE_SIZE
+            .checked_sub(rev_delta)
+            .ok_or(BakError::InvalidPage {
+                file_id: header.file_id,
+                page_id: header.page_id,
+                detail: "slot entry offset underflow",
+            })?;
+        let offset = usize::from(read_u16_le(bytes, entry_pos).ok_or(BakError::InvalidPage {
+            file_id: header.file_id,
+            page_id: header.page_id,
+            detail: "slot entry out of page bounds",
+        })?);
+        if offset == 0 || offset >= PAGE_SIZE {
+            continue;
+        }
+        let word_idx = offset / 64;
+        let bit_mask = 1u64 << (offset % 64);
+        if (seen[word_idx] & bit_mask) != 0 {
+            return Err(BakError::InvalidPage {
+                file_id: header.file_id,
+                page_id: header.page_id,
+                detail: "duplicate non-zero slot offset",
+            });
+        }
+        seen[word_idx] |= bit_mask;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -424,5 +467,49 @@ mod tests {
             page.slot_offset(0),
             Err(BakError::InvalidPage { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_duplicate_non_zero_slot_offsets() {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 1; // Data
+        raw[22..24].copy_from_slice(&3u16.to_le_bytes());
+        raw[32..36].copy_from_slice(&42i32.to_le_bytes());
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes());
+        // Slot 0 @ 96, Slot 1 @ 200, Slot 2 @ 96 (duplicate)
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&200u16.to_le_bytes());
+        raw[PAGE_SIZE - 6..PAGE_SIZE - 4].copy_from_slice(&96u16.to_le_bytes());
+
+        assert!(matches!(
+            Page::parse(&raw),
+            Err(BakError::InvalidPage {
+                file_id: 1,
+                page_id: 42,
+                detail: "duplicate non-zero slot offset",
+            })
+        ));
+    }
+
+    #[test]
+    fn allows_multiple_zero_unused_slots_with_distinct_non_zero_offsets() {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 1; // Data
+        raw[22..24].copy_from_slice(&4u16.to_le_bytes());
+        raw[32..36].copy_from_slice(&43i32.to_le_bytes());
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes());
+        // Slot 0 @ 0, Slot 1 @ 96, Slot 2 @ 0, Slot 3 @ 200
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&0u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 6..PAGE_SIZE - 4].copy_from_slice(&0u16.to_le_bytes());
+        raw[PAGE_SIZE - 8..PAGE_SIZE - 6].copy_from_slice(&200u16.to_le_bytes());
+
+        let page = Page::parse(&raw).expect("multiple zero slots are valid");
+        assert_eq!(page.slot_offset(0).expect("slot 0"), None);
+        assert_eq!(page.slot_offset(1).expect("slot 1"), Some(96));
+        assert_eq!(page.slot_offset(2).expect("slot 2"), None);
+        assert_eq!(page.slot_offset(3).expect("slot 3"), Some(200));
     }
 }

@@ -1315,3 +1315,86 @@ async fn single_threaded_runtime_makes_progress_during_large_page_set_finalizati
         "Phase 2 and Phase 3 must run off the single-threaded Tokio async worker thread"
     );
 }
+
+#[tokio::test]
+async fn crafted_aliased_catalog_and_dense_iam_backups_fail_within_4mib_budget() {
+    const FOUR_MIB: usize = 4 * 1024 * 1024;
+
+    // 1. 16 SYS_SEOBJVALUES_AU (m_objId=9, m_indexId=1) pages with 1,900 slots aliasing offset 96.
+    let mut aliased_pages = Vec::new();
+    for i in 0..16i32 {
+        let mut buf = [0u8; PAGE_SIZE];
+        buf[0] = 1; // header_version
+        buf[1] = 1; // PageType::Data
+        buf[6..8].copy_from_slice(&1u16.to_le_bytes()); // m_indexId = 1
+        buf[22..24].copy_from_slice(&1900u16.to_le_bytes()); // m_slotCnt = 1900
+        buf[24..28].copy_from_slice(&9i32.to_le_bytes()); // m_objId = 9 (SYS_SEOBJVALUES_AU)
+        buf[32..36].copy_from_slice(&(100 + i).to_le_bytes());
+        buf[36..38].copy_from_slice(&1i16.to_le_bytes());
+        for slot in 0..1900usize {
+            let pos = PAGE_SIZE - (slot + 1) * 2;
+            buf[pos..pos + 2].copy_from_slice(&96u16.to_le_bytes());
+        }
+        aliased_pages.push(buf);
+    }
+    let aliased_mtf = build_uncompressed_mtf_bytes(&aliased_pages);
+    let budget = Arc::new(ByteBudget::new(FOUR_MIB).expect("4 MiB budget"));
+    let ctx = Ctx::new(
+        RunId::new("crafted-aliased-slots"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let err = MssqlBakSource::from_bytes(aliased_mtf)
+        .discover(&ctx)
+        .await
+        .expect_err("aliased slot offsets must fail discovery");
+    assert!(
+        err.to_string().contains("duplicate non-zero slot offset"),
+        "expected duplicate slot error, got: {err:?}"
+    );
+    assert_eq!(budget.stats().in_use, 0, "all permits released on error");
+    assert!(budget.stats().peak_in_use <= FOUR_MIB);
+
+    // 2. 16 PageType::Iam (m_type=10) pages with 7,988-byte 0xFF extent bitmaps (~511 KiB each).
+    let mut dense_iam_pages = Vec::new();
+    for i in 0..16i32 {
+        let mut buf = [0u8; PAGE_SIZE];
+        buf[0] = 1; // header_version
+        buf[1] = 10; // PageType::Iam
+        buf[6..8].copy_from_slice(&256u16.to_le_bytes());
+        buf[22..24].copy_from_slice(&2u16.to_le_bytes()); // 2 slots
+        buf[24..28].copy_from_slice(&222i32.to_le_bytes());
+        buf[32..36].copy_from_slice(&(200 + i * 2).to_le_bytes());
+        buf[36..38].copy_from_slice(&1i16.to_le_bytes());
+        // Slot 0 @ 96 (94-byte IAM header with start_page = (1:0))
+        buf[96 + 40..96 + 44].copy_from_slice(&0i32.to_le_bytes());
+        buf[96 + 44..96 + 46].copy_from_slice(&1i16.to_le_bytes());
+        // Slot 1 @ 190 (4-byte header + 7,988-byte 0xFF bitmap)
+        buf[190 + 2..190 + 4].copy_from_slice(&(4u16 + 7988u16).to_le_bytes());
+        buf[194..194 + 7988].fill(0xFF);
+        buf[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        buf[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&190u16.to_le_bytes());
+        dense_iam_pages.push(buf);
+    }
+    let iam_mtf = build_uncompressed_mtf_bytes(&dense_iam_pages);
+    let iam_budget = Arc::new(ByteBudget::new(FOUR_MIB).expect("4 MiB budget"));
+    let iam_ctx = Ctx::new(
+        RunId::new("crafted-dense-iam"),
+        Arc::clone(&iam_budget),
+        CancellationToken::new(),
+    );
+    let err = MssqlBakSource::from_bytes(iam_mtf)
+        .discover(&iam_ctx)
+        .await
+        .expect_err("16 dense IAM pages must exceed 4 MiB budget");
+    assert!(
+        matches!(err, CoreError::BudgetExceeded { .. }),
+        "expected CoreError::BudgetExceeded, got: {err:?}"
+    );
+    assert_eq!(
+        iam_budget.stats().in_use,
+        0,
+        "all permits released on IAM BudgetExceeded"
+    );
+    assert!(iam_budget.stats().peak_in_use <= FOUR_MIB);
+}

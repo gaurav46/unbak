@@ -467,7 +467,7 @@ async fn run_benchmark() {
 
     // 4. import_pipeline
     let exported = store
-        .export_pipeline(source_pipeline_id)
+        .export_pipeline(op.workspace_id, source_pipeline_id)
         .await
         .expect("export_pipeline");
     measure_under_contention("import_pipeline", &store, leased_partition_id, || async {

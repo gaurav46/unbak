@@ -69,7 +69,8 @@ pub use path::{
 };
 pub use predicate::{
     BoundPredicate, CompareOp, CompiledInList, CompiledRegex, Literal, MAX_PREDICATE_BYTES,
-    MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
+    MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_CLAUSES, MAX_RLIKE_REGEX_BYTES,
+    PredicateExpr, RowPredicate,
 };
 pub use regex_mask::{
     MAX_FIND_REPLACE_LITERAL_BYTES, MAX_FIND_REPLACE_REPLACEMENT_BYTES, MAX_REGEX_CAPTURE_GROUPS,
