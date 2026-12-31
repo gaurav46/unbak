@@ -35198,6 +35198,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: RotatePqcKeysRequest,
     ) -> Result<PqcPublicKeysResponse> {
+        actor.require_platform_admin()?;
         if req.reason.trim().is_empty() {
             return Err(ServerError::Validation(
                 "rotation reason must be non-empty".to_owned(),
@@ -39371,6 +39372,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: UpdateWorkspaceSignupSettingsRequest,
     ) -> Result<WorkspaceSignupSettings> {
+        actor.require_platform_admin()?;
         let normalized_domains = validate_signup_allowed_domains(&req.allowed_domains)?;
         if req.enabled && normalized_domains.is_empty() {
             return Err(ServerError::Validation(
@@ -39582,6 +39584,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: UpdateWorkspaceSmtpSettingsRequest,
     ) -> Result<WorkspaceSmtpSettings> {
+        actor.require_platform_admin()?;
         let host = validate_smtp_host(&req.host)?;
         let port = validate_smtp_port(req.port)?;
         let from_address = validate_email_address(&req.from_address, "SMTP sender address")?;
@@ -39637,6 +39640,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings> {
+        actor.require_platform_admin()?;
         self.audited_write(|guard| {
             let cleared = WorkspaceSmtpSettings::default();
             guard.smtp_settings = cleared.clone();
@@ -39667,6 +39671,7 @@ impl MetadataStore for InMemoryStore {
         key: &str,
         value: serde_json::Value,
     ) -> Result<RuntimeEnvironmentSettingOverride> {
+        actor.require_platform_admin()?;
         let key_owned = key.to_owned();
         self.audited_write(|guard| {
             let previous_override = guard
@@ -39701,6 +39706,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool> {
+        actor.require_platform_admin()?;
         let key_owned = key.to_owned();
         self.audited_write(|guard| {
             let removed = guard.runtime_setting_overrides.remove(&key_owned);

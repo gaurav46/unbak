@@ -2188,6 +2188,7 @@ async fn list_system_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<RuntimeEnvironmentSettingsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     let overrides = state.store.list_runtime_setting_overrides().await?;
     let live = state.runtime_settings_snapshot();
@@ -2201,6 +2202,7 @@ async fn update_system_setting(
     ApiPath(key): ApiPath<String>,
     ApiJson(req): ApiJson<UpdateRuntimeEnvironmentSettingRequest>,
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     let validated = validate_live_runtime_setting_update(&key, &req.value)?;
     if matches!(
@@ -2246,6 +2248,7 @@ async fn reset_system_setting(
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     ensure_live_setting_key(&key)?;
     let (overrides, live) = {
@@ -2372,6 +2375,7 @@ async fn rotate_pqc_keys(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<RotatePqcKeysRequest>,
 ) -> Result<Json<PqcPublicKeysResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::KeysManage)?;
     let updated = state.store.rotate_pqc_keys(&user, req).await?;
     emit_event(
@@ -9689,6 +9693,7 @@ async fn update_workspace_signup_settings(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<UpdateWorkspaceSignupSettingsRequest>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let mut updated = state.store.update_signup_settings(&user, req).await?;
     updated.overridden_by_sso = state
@@ -9712,6 +9717,7 @@ async fn update_workspace_smtp_settings(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<UpdateWorkspaceSmtpSettingsRequest>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let updated = state.store.update_smtp_settings(&user, req).await?;
     Ok(Json(updated))
@@ -9721,6 +9727,7 @@ async fn clear_workspace_smtp_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let cleared = state.store.clear_smtp_settings(&user).await?;
     Ok(Json(cleared))
@@ -9731,6 +9738,7 @@ async fn test_workspace_smtp_settings_handler(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<TestWorkspaceSmtpSettingsRequest>,
 ) -> Result<Json<TestWorkspaceSmtpSettingsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let _permit = Arc::clone(&state.probe_semaphore)
         .try_acquire_owned()
