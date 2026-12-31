@@ -2610,10 +2610,38 @@ describe('SubsettingPanel', () => {
     const wavesBtn = within(preview).getByRole('button', { name: 'Waves' });
     const tableBtn = within(preview).getByRole('button', { name: 'Table' });
     expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
-    expect(wavesBtn).toBeDisabled();
-    expect(tableBtn).toBeDisabled();
-    expect(wavesBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
-    expect(tableBtn).toHaveAccessibleDescription('Resolve cycle to view waves and table');
+    expect(wavesBtn).not.toBeDisabled();
+    expect(wavesBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(tableBtn).not.toBeDisabled();
+    expect(tableBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(wavesBtn).toHaveAccessibleDescription(
+      'Resolve the foreign-key cycle to view execution waves and table estimates.',
+    );
+    expect(tableBtn).toHaveAccessibleDescription(
+      'Resolve the foreign-key cycle to view execution waves and table estimates.',
+    );
+
+    // Focus opens the portaled tooltip, Escape closes it without moving focus, and activation is blocked.
+    for (const blockedBtn of [wavesBtn, tableBtn]) {
+      act(() => {
+        blockedBtn.focus();
+      });
+      expect(blockedBtn).toHaveFocus();
+      expect(screen.getByRole('tooltip')).toHaveTextContent(
+        'Resolve the foreign-key cycle to view execution waves and table estimates.',
+      );
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+      expect(blockedBtn).toHaveFocus();
+      await user.keyboard('{Enter}');
+      await user.keyboard(' ');
+      await user.click(blockedBtn);
+      expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(blockedBtn).toHaveAttribute('aria-pressed', 'false');
+      await user.unhover(blockedBtn);
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    }
 
     // Top alert banner does not repeat cycle-break pill buttons.
     expect(within(preview).queryByRole('button', { name: /break edge:/i })).not.toBeInTheDocument();
@@ -2755,8 +2783,12 @@ describe('SubsettingPanel', () => {
       'aria-pressed',
       'true',
     );
-    expect(within(viewSwitcher).getByRole('button', { name: 'Table' })).toBeDisabled();
-    expect(within(viewSwitcher).getByRole('button', { name: 'Waves' })).toBeDisabled();
+    const disabledTableBtn = within(viewSwitcher).getByRole('button', { name: 'Table' });
+    const disabledWavesBtn = within(viewSwitcher).getByRole('button', { name: 'Waves' });
+    expect(disabledTableBtn).not.toBeDisabled();
+    expect(disabledTableBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(disabledWavesBtn).not.toBeDisabled();
+    expect(disabledWavesBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Clicking the already-active Graph button during a cycle does not clobber the remembered Table view.
     await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
@@ -3016,7 +3048,7 @@ describe('SubsettingPanel', () => {
     // and accurate aria-rowcount / aria-rowindex metadata across unmounted rows.
     const preview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(preview).getByRole('button', { name: 'Table' }));
-    const table = within(preview).getByRole('table');
+    const table = within(preview).getByRole('table', { name: 'Subset volume' });
     expect(table).toHaveAttribute('aria-rowcount', String(tableCount + 1));
     expect(table.querySelector('thead tr')).toHaveAttribute('aria-rowindex', '1');
     expect(within(table).getAllByRole('columnheader')).toHaveLength(8);

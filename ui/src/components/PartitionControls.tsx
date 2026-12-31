@@ -6,6 +6,7 @@ import type {
   TransformParams,
 } from '../api/types';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { DetailPopover } from './DetailPopover';
 import { FieldError, Select, TextInput, mergeDescribedBy } from './FormControls';
 
 export const MAX_PARTITIONS_MIN = 1;
@@ -332,14 +333,24 @@ export function PartitionByField<T extends PartitionColumnOption = PartitionColu
                 key={`${colName}-${index}`}
                 role="listitem"
                 data-invalid={invalidReason ? 'true' : undefined}
-                title={invalidReason ?? undefined}
                 className={
                   invalidReason
                     ? 'inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800'
                     : 'inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800'
                 }
               >
-                <span className="font-mono text-[11px]">{colName}</span>
+                {invalidReason ? (
+                  <DetailPopover
+                    heading="Invalid partition column"
+                    content={invalidReason}
+                    ariaLabel={`Invalid partition reason for ${colName}`}
+                    triggerClassName="inline-flex items-center rounded font-mono text-[11px] text-rose-800 underline decoration-dotted underline-offset-2 cursor-pointer"
+                  >
+                    {colName}
+                  </DetailPopover>
+                ) : (
+                  <span className="font-mono text-[11px]">{colName}</span>
+                )}
                 {editable && (
                   <button
                     ref={getItemRef(index)}

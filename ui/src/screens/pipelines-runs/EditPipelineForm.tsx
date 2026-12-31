@@ -44,23 +44,30 @@ import { sinkKindFromRecord, type DestinationNamingDraft } from '../../lib/desti
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { sameStringSet, type RegisterDirtyGuard } from '../../lib/dirtyGuard';
 import {
+  areDeadLetterPolicyDraftsEqual,
   areScheduleInputsEqual,
   ClearSchedulesConfirmation,
+  createDeadLetterPolicyDraft,
   createExecutionLimitsDraft,
   DestinationNamingSection,
   DRIFT_POLICY_OPTIONS,
   EMPTY_PIPELINES,
   evaluateScheduleRows,
+  getFirstDeadLetterErrorFieldId,
   MultiScheduleListEditor,
+  PipelineDeadLetterPolicySection,
   PipelineExecutionLimitsSection,
   PostJobScriptsEditor,
   PreRunFreshnessFields,
   ReadOnlyTargetModeField,
+  serializeDeadLetterPolicy,
   sinkConfiguredClickHouseDatabase,
   usePipelineNamingPolicyTables,
   useScheduleRowDrafts,
+  validateDeadLetterPolicyDraft,
   validateExecutionLimitsDraft,
   validatePipelineFormSubmission,
+  type DeadLetterPolicyDraft,
   type ExecutionLimitsDraft,
 } from './pipelineFormShared';
 
@@ -94,6 +101,7 @@ export function EditPipelineForm({
   isRetryingWorkerMemory,
   workspaceTags,
   workspaceTagsReady,
+  focusDeadLetterNonce = null,
   onOpenManageTags,
   onRegisterDirtyGuard,
   onDone,
@@ -104,6 +112,7 @@ export function EditPipelineForm({
   isRetryingWorkerMemory: boolean;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
+  focusDeadLetterNonce?: number | null;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onDone: () => void;
@@ -128,6 +137,7 @@ export function EditPipelineForm({
     preRunFreshnessLimitSecs: pipeline.pre_run_freshness_limit_secs,
     workerZone: normalizeWorkerZoneOrNull(pipeline.worker_zone),
     executionLimits: createExecutionLimitsDraft(pipeline),
+    deadLetterPolicy: createDeadLetterPolicyDraft(pipeline.dead_letter_policy),
     namingDraft: {
       mode: pipeline.destination_namespace_mode ?? 'destination_defined',
       format: pipeline.destination_namespace_format ?? '',
@@ -149,9 +159,14 @@ export function EditPipelineForm({
   );
   const [workerZone, setWorkerZone] = useState<string | null>(initialBaseline.workerZone);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
     () => initialBaseline.executionLimits,
   );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(
+    () => initialBaseline.deadLetterPolicy,
+  );
+  const deadLetterSectionRef = useRef<HTMLDivElement | null>(null);
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -266,7 +281,25 @@ export function EditPipelineForm({
       ),
     [executionLimits, pipeline.memory_limit_bytes, pipeline.run_timeout_secs],
   );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
+  );
+  const deadLetterPolicyChanged = !areDeadLetterPolicyDraftsEqual(
+    deadLetterPolicy,
+    initialBaseline.deadLetterPolicy,
+  );
   const editFormErrorSummaryId = `edit-pipeline-error-summary-${pipeline.id}`;
+
+  useEffect(() => {
+    if (focusDeadLetterNonce === null) return;
+    const node = deadLetterSectionRef.current;
+    if (!node) return;
+    if (typeof node.scrollIntoView === 'function') {
+      node.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+    node.focus({ preventScroll: true });
+  }, [focusDeadLetterNonce]);
 
   const isDirty =
     name !== initialBaseline.name ||
@@ -274,12 +307,14 @@ export function EditPipelineForm({
     driftPolicy !== initialBaseline.driftPolicy ||
     preRunFreshnessEnabled !== initialBaseline.preRunFreshnessEnabled ||
     preRunFreshnessLimitSecs !== initialBaseline.preRunFreshnessLimitSecs ||
-    workerZone !== initialBaseline.workerZone ||
+    !workerZoneValidation.ok ||
+    workerZoneValidation.value !== initialBaseline.workerZone ||
     executionLimits.maxConcurrentInput !== initialBaseline.executionLimits.maxConcurrentInput ||
     executionLimits.memoryBudgetMibInput !== initialBaseline.executionLimits.memoryBudgetMibInput ||
     executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
     executionLimits.partitionTimeoutSecsInput !==
       initialBaseline.executionLimits.partitionTimeoutSecsInput ||
+    deadLetterPolicyChanged ||
     schedulesChanged ||
     hasScheduleDraftChanges ||
     namingDraft.mode !== initialBaseline.namingDraft.mode ||
@@ -307,10 +342,12 @@ export function EditPipelineForm({
     saveDisabledReason = 'Fix invalid schedule settings before saving.';
   } else if (requiresClearConfirmation && !confirmClearSchedules) {
     saveDisabledReason = 'Confirm clearing all schedules before saving.';
-  } else if (!workerZoneValidation.ok) {
-    saveDisabledReason = workerZoneValidation.error;
+  } else if (workerZoneError) {
+    saveDisabledReason = workerZoneError;
   } else if (executionLimitsValidation.error) {
     saveDisabledReason = executionLimitsValidation.error;
+  } else if (deadLetterValidation.error) {
+    saveDisabledReason = deadLetterValidation.error;
   } else if (!namingValidation.isValid) {
     saveDisabledReason = 'Fix destination naming validation errors before saving.';
   } else if (!postJobScriptsValid) {
@@ -364,6 +401,11 @@ export function EditPipelineForm({
       focusFieldById(targetId);
       throw new Error(executionLimitsValidation.error);
     }
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId(idPrefix, deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
+      throw new Error(deadLetterValidation.error);
+    }
     if (requiresClearConfirmation && !confirmClearSchedules) {
       throw new Error('Confirm clearing all schedules before saving.');
     }
@@ -388,6 +430,14 @@ export function EditPipelineForm({
           memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
           run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs,
           partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs,
+          ...(deadLetterPolicyChanged || deadLetterPolicy.mode === 'quarantine_continue'
+            ? {
+                dead_letter_policy: serializeDeadLetterPolicy(
+                  deadLetterPolicy,
+                  deadLetterValidation,
+                ),
+              }
+            : {}),
           destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -414,6 +464,9 @@ export function EditPipelineForm({
     namingValidation,
     postJobScripts,
     executionLimitsValidation,
+    deadLetterPolicy,
+    deadLetterValidation,
+    deadLetterPolicyChanged,
     saveDisabledReason,
     requiresClearConfirmation,
     confirmClearSchedules,
@@ -619,7 +672,7 @@ export function EditPipelineForm({
                 setWorkerZone(nextZone);
                 setError(null);
               }}
-              error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
+              error={workerZoneError}
               workers={workers}
               workersLoaded={workersQuery.isSuccess}
               knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
@@ -634,6 +687,39 @@ export function EditPipelineForm({
               targetSinkZone={selectedSink?.worker_zone}
               testIdPrefix={`edit-pipeline-worker-zone-${pipeline.id}`}
             />
+            {workersQuery.error && (
+              <QueryErrorBanner
+                error={workersQuery.error}
+                title="Unable to load worker availability."
+                onRetry={() => void workersQuery.refetch()}
+                isRetrying={workersQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-workers-error-${pipeline.id}`}
+              />
+            )}
+            {connectionsQuery.error && (
+              <QueryErrorBanner
+                error={connectionsQuery.error}
+                title="Unable to load source connections."
+                onRetry={() => void connectionsQuery.refetch()}
+                isRetrying={connectionsQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-connections-error-${pipeline.id}`}
+              />
+            )}
+            {sinksQuery.error && (
+              <QueryErrorBanner
+                error={sinksQuery.error}
+                title="Unable to load target sinks."
+                onRetry={() => void sinksQuery.refetch()}
+                isRetrying={sinksQuery.isFetching}
+                tone="warning"
+                compact
+                testId={`edit-pipeline-sinks-error-${pipeline.id}`}
+              />
+            )}
           </div>
           <PipelineExecutionLimitsSection
             idPrefix={`edit-pipeline-${pipeline.id}`}
@@ -647,6 +733,20 @@ export function EditPipelineForm({
             disabled={update.isPending}
             onChange={(patch) => {
               setExecutionLimits((prev) => ({ ...prev, ...patch }));
+              setError(null);
+            }}
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <PipelineDeadLetterPolicySection
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            testId={`edit-pipeline-dead-letter-policy-${pipeline.id}`}
+            sectionRef={deadLetterSectionRef}
+            draft={deadLetterPolicy}
+            validation={deadLetterValidation}
+            disabled={update.isPending}
+            onChange={(patch) => {
+              setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
               setError(null);
             }}
           />
@@ -762,7 +862,9 @@ export function EditPipelineForm({
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
+            !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
+            Boolean(deadLetterValidation.error) ||
             !namingValidation.isValid
           }
           pending={update.isPending}

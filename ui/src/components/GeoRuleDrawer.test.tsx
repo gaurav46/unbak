@@ -257,6 +257,9 @@ describe('GeoRuleDrawer', () => {
     await waitFor(() => {
       expect(screen.getByText('Qualifying cell (k = 18)')).toBeInTheDocument();
     });
+    expect(
+      screen.getByRole('table', { name: 'Live paired coordinate preview' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('Sparse fallback → nearest cell (k = 18)')).toBeInTheDocument();
     expect(screen.getByText('Null preserved')).toBeInTheDocument();
 

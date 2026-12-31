@@ -11,6 +11,9 @@ Retention policy (applied to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``setup-python-*`` entries per ``setup-python-<os>-<arch>-``
   prefix (falling back to a shared ``setup-python-`` group if OS/architecture
   segments are absent).
+- Keep the newest 2 ``setup-go-*`` entries per ``setup-go-<os>-<arch>-`` prefix
+  (falling back to a shared ``setup-go-`` group if OS/architecture segments are
+  absent).
 - Keep the latest ``index-ci-containers-builder`` revision (deleting older
   revisions and retired ``index-ci-containers``, ``index-ci-unbak-server``, and
   ``index-ci-unbak-worker`` indexes once the active index exists).
@@ -54,6 +57,7 @@ DEFAULT_FUZZ_KEEP = 2
 DEFAULT_CODEQL_KEEP = 2
 DEFAULT_NPM_KEEP = 2
 DEFAULT_PIP_KEEP = 2
+DEFAULT_GO_KEEP = 2
 API_VERSION = "2022-11-28"
 PER_PAGE = 100
 MAX_CACHE_PAGES = 20
@@ -71,6 +75,7 @@ RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
 NPM_CACHE_PREFIX = "node-cache-Linux-x64-npm-"
 PIP_CACHE_PREFIX = "setup-python-"
+SETUP_GO_CACHE_PREFIX = "setup-go-"
 BUILDKIT_INDEX_KEYS = ("index-ci-containers-builder",)
 BUILDKIT_LEGACY_INDEX_KEYS = (
     "index-ci-containers",
@@ -198,6 +203,25 @@ def setup_python_cache_group(key: str) -> str:
     return PIP_CACHE_PREFIX
 
 
+def setup_go_cache_group(key: str) -> str:
+    """Return the ``setup-go-<os>-<arch>-`` group prefix for a setup-go cache key.
+
+    Falls back to ``SETUP_GO_CACHE_PREFIX`` when the key does not include
+    OS and architecture segments.
+    """
+    remainder = key.removeprefix(SETUP_GO_CACHE_PREFIX)
+    parts = remainder.split("-", 2)
+    if (
+        len(parts) == 3
+        and parts[0]
+        and parts[0].lower() != "go"
+        and parts[1]
+        and parts[2]
+    ):
+        return f"{SETUP_GO_CACHE_PREFIX}{parts[0]}-{parts[1]}-"
+    return SETUP_GO_CACHE_PREFIX
+
+
 def _sort_newest_first(entries: Sequence[CacheEntry]) -> list[CacheEntry]:
     """Order cache entries newest-first by created_at, last_accessed_at, and id."""
     return sorted(
@@ -261,6 +285,7 @@ def plan_prune(
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     npm_keep: int = DEFAULT_NPM_KEEP,
     pip_keep: int = DEFAULT_PIP_KEEP,
+    go_keep: int = DEFAULT_GO_KEEP,
     closed_pr_numbers: Collection[int] = (),
     buildkit_cutoff: datetime | None = None,
 ) -> PrunePlan:
@@ -279,6 +304,8 @@ def plan_prune(
         raise ValueError("npm_keep must be >= 1")
     if pip_keep < 1:
         raise ValueError("pip_keep must be >= 1")
+    if go_keep < 1:
+        raise ValueError("go_keep must be >= 1")
 
     closed_prs = frozenset(closed_pr_numbers)
     plan = PrunePlan()
@@ -291,6 +318,7 @@ def plan_prune(
     codeql_entries: list[CacheEntry] = []
     npm_entries: list[CacheEntry] = []
     pip_entries_by_group: dict[str, list[CacheEntry]] = {}
+    go_entries_by_group: dict[str, list[CacheEntry]] = {}
     buildkit_indexes_by_scope: dict[str, list[CacheEntry]] = {
         prefix: [] for prefix in BUILDKIT_INDEX_KEYS
     }
@@ -324,6 +352,9 @@ def plan_prune(
         elif entry.key.startswith(PIP_CACHE_PREFIX):
             group = setup_python_cache_group(entry.key)
             pip_entries_by_group.setdefault(group, []).append(entry)
+        elif entry.key.startswith(SETUP_GO_CACHE_PREFIX):
+            group = setup_go_cache_group(entry.key)
+            go_entries_by_group.setdefault(group, []).append(entry)
         elif (scope := buildkit_index_scope(entry.key)) is not None:
             buildkit_indexes_by_scope[scope].append(entry)
         elif is_legacy_buildkit_index_key(entry.key):
@@ -372,7 +403,13 @@ def plan_prune(
         plan.keep.extend(sorted_pip[:pip_keep])
         plan.delete.extend(sorted_pip[pip_keep:])
 
-    # 8. Keep latest revision for the active CI BuildKit index; delete older
+    # 8. Keep newest N setup-go-* entries per setup-go-<os>-<arch>- group.
+    for group in sorted(go_entries_by_group):
+        sorted_go = _sort_newest_first(go_entries_by_group[group])
+        plan.keep.extend(sorted_go[:go_keep])
+        plan.delete.extend(sorted_go[go_keep:])
+
+    # 9. Keep latest revision for the active CI BuildKit index; delete older
     #    revisions and retired legacy indexes only after the active index
     #    exists on target_ref.
     missing_scopes: list[str] = []
@@ -395,7 +432,7 @@ def plan_prune(
                 f"Missing active BuildKit index(es) ({missing_list}) on target ref; skipping legacy index and BuildKit blob pruning."
             )
 
-    # 9. Keep buildkit-blob-1-* entries accessed or created at/after the latest
+    # 10. Keep buildkit-blob-1-* entries accessed or created at/after the latest
     #    successful main container build start.
     if buildkit_blobs:
         if not all_active_indexes_present:
@@ -613,6 +650,7 @@ def prune_main_caches(
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     npm_keep: int = DEFAULT_NPM_KEEP,
     pip_keep: int = DEFAULT_PIP_KEEP,
+    go_keep: int = DEFAULT_GO_KEEP,
     prune_closed_pr_caches: bool = True,
     buildkit_cutoff: datetime | None = None,
     dry_run: bool = False,
@@ -690,6 +728,7 @@ def prune_main_caches(
         codeql_keep=codeql_keep,
         npm_keep=npm_keep,
         pip_keep=pip_keep,
+        go_keep=go_keep,
         closed_pr_numbers=closed_pr_numbers,
         buildkit_cutoff=resolved_cutoff,
     )
@@ -780,6 +819,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Number of newest {PIP_CACHE_PREFIX}* caches to retain per OS/arch prefix (default: {DEFAULT_PIP_KEEP}).",
     )
     parser.add_argument(
+        "--go-keep",
+        type=int,
+        default=DEFAULT_GO_KEEP,
+        help=f"Number of newest {SETUP_GO_CACHE_PREFIX}* caches to retain per OS/arch prefix (default: {DEFAULT_GO_KEEP}).",
+    )
+    parser.add_argument(
         "--prune-closed-pr-caches",
         action=argparse.BooleanOptionalAction,
         default=True,
@@ -835,6 +880,7 @@ def main(
             codeql_keep=args.codeql_keep,
             npm_keep=args.npm_keep,
             pip_keep=args.pip_keep,
+            go_keep=args.go_keep,
             prune_closed_pr_caches=args.prune_closed_pr_caches,
             buildkit_cutoff=cutoff,
             dry_run=dry_run,

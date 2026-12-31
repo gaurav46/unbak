@@ -10610,6 +10610,18 @@ pub enum RuntimeEnvironmentSettingValueType {
     StringList,
 }
 
+/// Default interactive session inactivity timeout in seconds (`0` disables idle logoff).
+pub const DEFAULT_SESSION_INACTIVITY_TIMEOUT_SECS: u64 = 0;
+
+/// Maximum allowed interactive session inactivity timeout in seconds (24 hours).
+pub const MAX_SESSION_INACTIVITY_TIMEOUT_SECS: u64 = 86_400;
+
+/// Default maximum interactive session lifetime in hours.
+pub const DEFAULT_SESSION_MAX_LENGTH_HOURS: u64 = 12;
+
+/// Maximum allowed interactive session lifetime in hours (7 days).
+pub const MAX_SESSION_MAX_LENGTH_HOURS: u64 = 168;
+
 /// Shared live-reloadable operational settings snapshot held behind an `RwLock` on `AppState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RuntimeEnvironmentSettings {
@@ -10625,6 +10637,10 @@ pub struct RuntimeEnvironmentSettings {
     pub usage_export_max_bytes: usize,
     /// Bounded long-poll duration waiting for a worker to finish a dispatched probe job.
     pub probe_long_poll_timeout: std::time::Duration,
+    /// Idle timeout in seconds before interactive user sessions expire automatically (`0` disables idle logoff).
+    pub session_inactivity_timeout_secs: u64,
+    /// Maximum absolute lifetime in hours for newly minted interactive user sessions.
+    pub session_max_length_hours: u64,
 }
 
 /// Immutable startup configuration baseline captured when `unbak-server` starts.
@@ -10655,6 +10671,14 @@ pub struct RuntimeEnvironmentStartupConfig {
     pub probe_long_poll_timeout: std::time::Duration,
     /// Whether `probe_long_poll_timeout` was explicitly configured at startup.
     pub probe_long_poll_timeout_from_startup: bool,
+    /// Startup value for `session_inactivity_timeout_secs`.
+    pub session_inactivity_timeout_secs: u64,
+    /// Whether `session_inactivity_timeout_secs` was explicitly configured at startup.
+    pub session_inactivity_timeout_secs_from_startup: bool,
+    /// Startup value for `session_max_length_hours`.
+    pub session_max_length_hours: u64,
+    /// Whether `session_max_length_hours` was explicitly configured at startup.
+    pub session_max_length_hours_from_startup: bool,
     /// Read-only startup socket address (`--bind`).
     pub bind: String,
     /// Whether `--bind` was explicitly configured (always shown as startup in the catalog).

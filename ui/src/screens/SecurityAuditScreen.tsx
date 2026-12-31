@@ -74,8 +74,15 @@ function formatActorLabel(actorId: string, username: string | null): string {
 
 const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'audit.export',
+  'auth.application.create',
+  'auth.application.revoke',
+  'auth.application.rotate_secret',
+  'auth.application.update',
   'auth.login',
   'auth.logout',
+  'auth.oauth.token_failed',
+  'auth.oauth.token_issued',
+  'auth.oidc.login',
   'auth.password_changed',
   'auth.password_reset.confirm',
   'auth.password_reset.request',
@@ -95,6 +102,12 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'discovery.complete',
   'discovery.enqueue',
   'discovery.fail',
+  'group.create',
+  'group.delete',
+  'group.member.add',
+  'group.member.remove',
+  'group.roles.update',
+  'group.update',
   'key.create',
   'key.delete',
   'key.rotate',
@@ -107,6 +120,7 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'notification.smtp.update',
   'onboarding.sample_dataset.delete',
   'onboarding.sample_dataset.seed',
+  'partition.timeout',
   'pipeline.clear',
   'pipeline.clone',
   'pipeline.create',
@@ -122,13 +136,17 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'pipeline.schedule.skipped',
   'pipeline.schedule.update',
   'pipeline.update',
+  'pipeline.watermark_reset',
+  'pipeline.watermark_updated',
   'pipeline_tag.create',
   'pipeline_tag.delete',
   'pipeline_tag.update',
   'policy.archive',
   'policy.clone',
   'policy.create',
+  'policy.detach',
   'policy.restore',
+  'policy.sync_parent',
   'policy.update',
   'policy.version.approve',
   'policy.version.draft',
@@ -143,23 +161,45 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'run.abort',
   'run.commit',
   'run.commit_rejected',
+  'run.diagnostic_logs.download',
+  'run.diagnostic_logs.view',
+  'run.failed',
   'run.post_job_script.executed',
   'run.post_job_start',
+  'run.reset_partition_checkpoint',
   'run.retry_failed',
   'run.start',
+  'run.timeout',
   'sample.preview_unmasked',
   'sample.unmask',
   'schema_change.acknowledge',
   'schema_change.apply_to_draft',
+  'schema_change.detected',
   'schema_change.resolve',
+  'scim.group.created',
+  'scim.group.deleted',
+  'scim.group.mapping_updated',
+  'scim.group.member_added',
+  'scim.group.member_removed',
+  'scim.group.updated',
+  'scim.token.created',
+  'scim.token.revoked',
+  'scim.user.created',
+  'scim.user.deactivated',
+  'scim.user.deleted',
+  'scim.user.updated',
+  'settings.signup.update',
   'sink.create',
   'sink.delete',
   'sink.update',
+  'system.settings.override',
+  'system.settings.reset',
   'transform_preset.create',
   'transform_preset.delete',
   'transform_preset.import',
   'transform_preset.propagate',
   'transform_preset.update',
+  'usage.export',
   'user.create',
   'user.delete',
   'user.invitation.create',
@@ -168,6 +208,7 @@ const AUDIT_ACTION_OPTIONS: readonly string[] = [
   'user.invitation.revoke',
   'user.password_reset',
   'user.sessions_revoke',
+  'user.signup',
   'user.update',
 ];
 
@@ -181,9 +222,12 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'discovery_job',
   'doc',
   'glossary',
+  'group',
   'notification_channel',
   'notification_delivery',
+  'oauth_application',
   'pipeline',
+  'pipeline_table_watermark',
   'pipeline_tag',
   'policy',
   'policy_version',
@@ -191,18 +235,25 @@ const AUDIT_RESOURCE_OPTIONS: readonly string[] = [
   'probe_job',
   'role',
   'run',
+  'run_partition',
+  'runtime_setting',
   'sample',
   'sample_dataset',
   'schema_change',
+  'scim_group',
+  'scim_token',
   'secret',
   'session',
+  'signup_settings',
   'sink',
   'smtp_settings',
   'system',
   'table',
   'transform_preset',
+  'usage_report',
   'user',
   'user_invitation',
+  'worker',
 ];
 
 const DEFAULT_AUDIT_ACTOR_ROLE_OPTIONS: readonly string[] = [
@@ -338,7 +389,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const auditHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const actionFilterRef = useRef<HTMLInputElement | null>(null);
   const actorFilterRef = useRef<HTMLElement | null>(null);
-  const resourceFilterRef = useRef<HTMLSelectElement | null>(null);
+  const resourceFilterRef = useRef<HTMLInputElement | null>(null);
   const firstPageButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevPageButtonRef = useRef<HTMLButtonElement | null>(null);
   const nextPageButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -358,9 +409,13 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const trimmedActorId = actorIdFilter.trim();
   const actorIdInvalid = Boolean(trimmedActorId && !UUID_PATTERN.test(trimmedActorId));
   const trimmedActionFilter = actionFilter.trim();
+  const trimmedResourceFilter = resourceFilter.trim();
   const trimmedResourceIdFilter = resourceIdFilter.trim();
   const debouncedActionFilter = useDebouncedValue(trimmedActionFilter, {
     flushImmediately: trimmedActionFilter === '',
+  });
+  const debouncedResourceFilter = useDebouncedValue(trimmedResourceFilter, {
+    flushImmediately: trimmedResourceFilter === '',
   });
   const debouncedResourceIdFilter = useDebouncedValue(trimmedResourceIdFilter, {
     flushImmediately: trimmedResourceIdFilter === '',
@@ -370,7 +425,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       actor_id: !actorIdInvalid && trimmedActorId ? trimmedActorId : undefined,
       action: trimmedActionFilter || undefined,
       status: statusFilter || undefined,
-      resource_kind: resourceFilter || undefined,
+      resource_kind: trimmedResourceFilter || undefined,
       resource_id: trimmedResourceIdFilter || undefined,
       actor_role: actorRoleFilter || undefined,
       from: startDate ? `${startDate}T00:00:00Z` : undefined,
@@ -381,7 +436,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       trimmedActorId,
       trimmedActionFilter,
       statusFilter,
-      resourceFilter,
+      trimmedResourceFilter,
       trimmedResourceIdFilter,
       actorRoleFilter,
       startDate,
@@ -392,16 +447,17 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     () => ({
       ...activeFilters,
       action: debouncedActionFilter || undefined,
+      resource_kind: debouncedResourceFilter || undefined,
       resource_id: debouncedResourceIdFilter || undefined,
     }),
-    [activeFilters, debouncedActionFilter, debouncedResourceIdFilter],
+    [activeFilters, debouncedActionFilter, debouncedResourceFilter, debouncedResourceIdFilter],
   );
   const hasActiveFilters = Boolean(
     startDate ||
     endDate ||
     statusFilter ||
     trimmedActionFilter ||
-    resourceFilter ||
+    trimmedResourceFilter ||
     actorRoleFilter ||
     trimmedActorId ||
     trimmedResourceIdFilter,
@@ -706,10 +762,9 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
       const resourceKind = entry.resource_kind.trim();
       if (resourceKind) seen.add(resourceKind);
     }
-    const activeResource = resourceFilter.trim();
-    if (activeResource) seen.add(activeResource);
+    if (trimmedResourceFilter) seen.add(trimmedResourceFilter);
     return Array.from(seen).sort((a, b) => a.localeCompare(b));
-  }, [entries, resourceFilter]);
+  }, [entries, trimmedResourceFilter]);
   const totalEntries = auditQuery.data?.total ?? entries.length;
   const effectiveOffset = auditQuery.data?.offset ?? auditOffset;
   const effectiveLimit = auditQuery.data?.limit ?? AUDIT_PAGE_SIZE;
@@ -725,6 +780,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     totalEntries > 0 ? Math.floor((totalEntries - 1) / effectiveLimit) * effectiveLimit : 0;
   const isTextFilterPending =
     trimmedActionFilter !== debouncedActionFilter ||
+    trimmedResourceFilter !== debouncedResourceFilter ||
     trimmedResourceIdFilter !== debouncedResourceIdFilter;
 
   useEffect(() => {
@@ -1036,20 +1092,21 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                 >
                   Resource
                 </label>
-                <Select
+                <TextInput
                   ref={resourceFilterRef}
                   id="audit-filter-resource"
+                  type="search"
+                  list="audit-resource-options"
+                  placeholder="All resources, e.g. policy"
                   value={resourceFilter}
                   onChange={(e) => updateFilter(setResourceFilter)(e.target.value)}
                   className="h-9 w-full rounded-lg px-2.5 py-1 text-xs"
-                >
-                  <option value="">All resources</option>
+                />
+                <datalist id="audit-resource-options">
                   {resourceOptions.map((res) => (
-                    <option key={res} value={res}>
-                      {res}
-                    </option>
+                    <option key={res} value={res} />
                   ))}
-                </Select>
+                </datalist>
               </div>
             </div>
 

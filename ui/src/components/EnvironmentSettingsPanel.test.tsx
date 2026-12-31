@@ -46,13 +46,14 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     renderPanel();
 
     const publicUrlRow = await screen.findByTestId('setting-row-public_url');
+    expect(screen.getByRole('table', { name: 'Runtime environment settings' })).toBeInTheDocument();
     const settingCell = publicUrlRow.querySelector('td');
     expect(settingCell).not.toBeNull();
     expect(settingCell).not.toHaveAttribute('title');
     expect(within(publicUrlRow).getByText(/canonical public origin/i)).toBeVisible();
 
     const rows = screen.getAllByTestId(/^setting-row-/);
-    expect(rows.length).toBe(11);
+    expect(rows.length).toBe(13);
     for (const row of rows) {
       expect(row.querySelector('td')).not.toHaveAttribute('title');
     }
@@ -469,7 +470,7 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     // Category filter announces immediately.
     const categorySelect = screen.getByLabelText(/filter settings by category/i);
     fireEvent.change(categorySelect, { target: { value: 'audit' } });
-    expect(announcer).toHaveTextContent('Showing 2 of 11 runtime settings.');
+    expect(announcer).toHaveTextContent('Showing 2 of 13 runtime settings.');
 
     // Overrides-only toggle announces immediately (0 overrides).
     const overridesSwitch = screen.getByRole('switch', { name: /overrides only/i });
@@ -479,23 +480,23 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     // Clear Overrides only and category -> announces all settings.
     fireEvent.click(overridesSwitch);
     fireEvent.change(categorySelect, { target: { value: 'all' } });
-    expect(announcer).toHaveTextContent('Showing all 11 runtime settings.');
+    expect(announcer).toHaveTextContent('Showing all 13 runtime settings.');
 
     // Search input debounces by 250 ms.
     vi.useFakeTimers();
     const searchInput = screen.getByLabelText(/filter settings by key or description/i);
     fireEvent.change(searchInput, { target: { value: 'audit_export' } });
-    expect(announcer).toHaveTextContent('Showing all 11 runtime settings.');
+    expect(announcer).toHaveTextContent('Showing all 13 runtime settings.');
 
     act(() => {
       vi.advanceTimersByTime(249);
     });
-    expect(announcer).toHaveTextContent('Showing all 11 runtime settings.');
+    expect(announcer).toHaveTextContent('Showing all 13 runtime settings.');
 
     act(() => {
       vi.advanceTimersByTime(1);
     });
-    expect(announcer).toHaveTextContent('Showing 1 of 11 runtime settings.');
+    expect(announcer).toHaveTextContent('Showing 1 of 13 runtime settings.');
 
     // Empty search result announces empty-state message after debounce.
     fireEvent.change(searchInput, { target: { value: 'nonexistent_setting_xyz' } });
@@ -752,5 +753,68 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     expect(
       within(auditRow).getByRole('button', { name: 'Edit audit_export_max_bytes' }),
     ).not.toHaveAttribute('aria-disabled', 'true');
+  });
+
+  it('formats and edits session_inactivity_timeout_secs and session_max_length_hours under Security & CORS', async () => {
+    const user = userEvent.setup();
+    renderPanel();
+
+    const idleRow = await screen.findByTestId('setting-row-session_inactivity_timeout_secs');
+    const maxLenRow = screen.getByTestId('setting-row-session_max_length_hours');
+
+    // Default values: 0 -> Disabled, 12 -> 12h.
+    expect(within(idleRow).getByText('Disabled')).toBeVisible();
+    expect(within(maxLenRow).getByText('12h')).toBeVisible();
+
+    // Filter to Security & CORS and verify both live session timeout settings are visible.
+    const categorySelect = screen.getByRole('combobox', { name: /filter settings by category/i });
+    await user.selectOptions(categorySelect, 'security');
+    expect(screen.getByTestId('setting-row-session_inactivity_timeout_secs')).toBeVisible();
+    expect(screen.getByTestId('setting-row-session_max_length_hours')).toBeVisible();
+    expect(
+      screen.queryByTestId('setting-row-probe_long_poll_timeout_secs'),
+    ).not.toBeInTheDocument();
+
+    // Edit session_inactivity_timeout_secs to 1800 -> inline hint shows 30m; saved value shows 1800s (30m).
+    await user.click(
+      within(idleRow).getByRole('button', { name: 'Edit session_inactivity_timeout_secs' }),
+    );
+    const idleInput = within(idleRow).getByLabelText('Edit session_inactivity_timeout_secs');
+    await user.clear(idleInput);
+    await user.type(idleInput, '1800');
+    expect(within(idleRow).getByText('30m')).toBeVisible();
+
+    await user.click(
+      within(idleRow).getByRole('button', { name: 'Save session_inactivity_timeout_secs' }),
+    );
+    await waitFor(() => {
+      expect(within(idleRow).getByText('1800s')).toBeVisible();
+    });
+    expect(within(idleRow).getByText('(30m)')).toBeVisible();
+
+    // Resetting session_inactivity_timeout_secs returns to Disabled.
+    await user.click(
+      within(idleRow).getByRole('button', { name: 'Reset session_inactivity_timeout_secs' }),
+    );
+    await waitFor(() => {
+      expect(within(idleRow).getByText('Disabled')).toBeVisible();
+    });
+
+    // Edit session_max_length_hours to 24 -> inline hint shows 1d; saved value shows 24h (1d).
+    await user.click(
+      within(maxLenRow).getByRole('button', { name: 'Edit session_max_length_hours' }),
+    );
+    const maxLenInput = within(maxLenRow).getByLabelText('Edit session_max_length_hours');
+    await user.clear(maxLenInput);
+    await user.type(maxLenInput, '24');
+    expect(within(maxLenRow).getByText('1d')).toBeVisible();
+
+    await user.click(
+      within(maxLenRow).getByRole('button', { name: 'Save session_max_length_hours' }),
+    );
+    await waitFor(() => {
+      expect(within(maxLenRow).getByText('24h')).toBeVisible();
+    });
+    expect(within(maxLenRow).getByText('(1d)')).toBeVisible();
   });
 });

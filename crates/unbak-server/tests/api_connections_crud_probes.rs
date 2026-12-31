@@ -144,9 +144,8 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
             "name": "pg-claims-ro-key",
             "purpose": "connection_credential",
             "kek_id": "kek-synthetic-01",
-            "algorithm": "AES-256-GCM",
-            "ciphertext": "c3ludGhldGljLWNpcGhlcnRleHQ=",
-            "wrapped_dek": "c3ludGhldGljLXdyYXBwZWQtZGVr"
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -295,9 +294,8 @@ async fn connections_and_sinks_crud_rbac_adr0008_audit_and_events() {
             "name": "ch-dev-sink-key",
             "purpose": "sink_credential",
             "kek_id": "kek-synthetic-01",
-            "algorithm": "AES-256-GCM",
-            "ciphertext": "c3ludGhldGljLWNpcGhlcnRleHQ=",
-            "wrapped_dek": "c3ludGhldGljLXdyYXBwZWQtZGVr"
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -672,9 +670,8 @@ async fn synchronous_test_probes_validate_config_secrets_and_reachability_within
             "name": "probe-key",
             "purpose": "connection_credential",
             "kek_id": "kek-synthetic-01",
-            "algorithm": "AES-256-GCM",
-            "ciphertext": "c3ludGhldGlj",
-            "wrapped_dek": "c3ludGhldGlj"
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -1695,16 +1692,21 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
 
     let mut disallowed_ids = Vec::new();
     for purpose in ["tokenization", "date_shift", "fake_seed", "webhook_signing"] {
+        let mut payload = json!({
+            "name": format!("non-cred-{purpose}"),
+            "purpose": purpose,
+            "kek_id": "kek-synthetic-01",
+        });
+        if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+            payload["ciphertext_hex"] = json!("deadbeef");
+            payload["wrapped_dek_hex"] = json!("cafebabe");
+        }
         let (st, val) = send_json(
             &h.app,
             Method::POST,
             "/api/keys",
             Some(&h.admin_token),
-            Some(json!({
-                "name": format!("non-cred-{purpose}"),
-                "purpose": purpose,
-                "kek_id": "kek-synthetic-01",
-            })),
+            Some(payload),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
@@ -1954,16 +1956,21 @@ async fn secret_purpose_allowlist_rejects_non_credential_secrets_across_crud_pro
         "backup_cert",
         "sink_credential",
     ] {
+        let mut payload = json!({
+            "name": format!("allowed-cred-{purpose}"),
+            "purpose": purpose,
+            "kek_id": "kek-synthetic-01",
+        });
+        if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+            payload["ciphertext_hex"] = json!("deadbeef");
+            payload["wrapped_dek_hex"] = json!("cafebabe");
+        }
         let (st, val) = send_json(
             &h.app,
             Method::POST,
             "/api/keys",
             Some(&h.admin_token),
-            Some(json!({
-                "name": format!("allowed-cred-{purpose}"),
-                "purpose": purpose,
-                "kek_id": "kek-synthetic-01",
-            })),
+            Some(payload),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "purpose={purpose}: {val}");
@@ -2076,18 +2083,17 @@ async fn operator_cannot_attach_unbound_or_foreign_secret_to_draft_or_modified_h
         let app = h.app.clone();
         let token = h.admin_token.clone();
         async move {
-            let (st, val) = send_json(
-                &app,
-                Method::POST,
-                "/api/keys",
-                Some(&token),
-                Some(json!({
-                    "name": name,
-                    "purpose": purpose,
-                    "kek_id": "kek-synthetic-01",
-                })),
-            )
-            .await;
+            let mut payload = json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01",
+            });
+            if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+                payload["ciphertext_hex"] = json!("deadbeef");
+                payload["wrapped_dek_hex"] = json!("cafebabe");
+            }
+            let (st, val) =
+                send_json(&app, Method::POST, "/api/keys", Some(&token), Some(payload)).await;
             assert_eq!(st, StatusCode::CREATED, "{val}");
             serde_json::from_value::<SecretRef>(val).expect("secret")
         }
@@ -2342,6 +2348,8 @@ async fn probe_secret_reference_gates_secret_name_and_version_behind_keys_read()
             "name": "super-sensitive-key-name-2026",
             "purpose": "connection_credential",
             "kek_id": "kek-synthetic-01",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe",
         })),
     )
     .await;
@@ -2434,18 +2442,17 @@ async fn target_binding_blocks_alias_smuggling_and_detach_rebind_bypasses() {
         let app = h.app.clone();
         let token = h.admin_token.clone();
         async move {
-            let (st, val) = send_json(
-                &app,
-                Method::POST,
-                "/api/keys",
-                Some(&token),
-                Some(json!({
-                    "name": name,
-                    "purpose": purpose,
-                    "kek_id": "kek-synthetic-01",
-                })),
-            )
-            .await;
+            let mut payload = json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01",
+            });
+            if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+                payload["ciphertext_hex"] = json!("deadbeef");
+                payload["wrapped_dek_hex"] = json!("cafebabe");
+            }
+            let (st, val) =
+                send_json(&app, Method::POST, "/api/keys", Some(&token), Some(payload)).await;
             assert_eq!(st, StatusCode::CREATED, "{val}");
             serde_json::from_value::<SecretRef>(val).expect("key ref")
         }
@@ -3145,18 +3152,17 @@ async fn operator_cannot_downgrade_scheme_port_or_sslmode_on_bound_credential_se
         let app = h.app.clone();
         let token = h.admin_token.clone();
         async move {
-            let (st, val) = send_json(
-                &app,
-                Method::POST,
-                "/api/keys",
-                Some(&token),
-                Some(json!({
-                    "name": name,
-                    "purpose": purpose,
-                    "kek_id": "kek-synthetic-01",
-                })),
-            )
-            .await;
+            let mut payload = json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "kek-synthetic-01",
+            });
+            if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+                payload["ciphertext_hex"] = json!("deadbeef");
+                payload["wrapped_dek_hex"] = json!("cafebabe");
+            }
+            let (st, val) =
+                send_json(&app, Method::POST, "/api/keys", Some(&token), Some(payload)).await;
             assert_eq!(st, StatusCode::CREATED, "{val}");
             serde_json::from_value::<SecretRef>(val).expect("secret")
         }
@@ -3338,7 +3344,9 @@ async fn mssql_bak_object_store_uri_rejects_query_fragment_and_invalid_buckets()
         Some(json!({
             "name": "s3-backups-cred",
             "purpose": "connection_credential",
-            "kek_id": "kek-synthetic-01"
+            "kek_id": "kek-synthetic-01",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -3577,12 +3585,48 @@ async fn postgres_ca_pem_validation_and_mtls_client_secret_lifecycle() {
         Some(json!({
             "name": "pg-claims-cred",
             "purpose": "connection_credential",
-            "kek_id": "kek-synthetic-01"
+            "kek_id": "kek-synthetic-01",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "{cred_val}");
     let cred_id = cred_val["id"].as_str().expect("cred id").to_owned();
+
+    use base64::Engine as _;
+
+    let (st, pqc_keys_val) =
+        send_json(&h.app, Method::GET, "/api/crypto/pqc-keys", None, None).await;
+    assert_eq!(st, StatusCode::OK, "{pqc_keys_val}");
+    let kem_key_id = pqc_keys_val["credential_kem"]["key_id"]
+        .as_str()
+        .expect("kem key_id");
+    let kem_pk_b64 = pqc_keys_val["credential_kem"]["public_key_b64"]
+        .as_str()
+        .expect("kem public_key_b64");
+    let (st, ch_val) = send_json(
+        &h.app,
+        Method::POST,
+        "/api/crypto/pqc-challenge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ch_val}");
+    let challenge = ch_val["challenge"].as_str().expect("pqc challenge");
+    let kem_pk = base64::engine::general_purpose::STANDARD
+        .decode(kem_pk_b64)
+        .expect("decode kem pk");
+    let aad = format!("keys.create:pg-claims-mtls-client:tls_client_cert:{challenge}");
+    let mut tls_env = unbak_keys::encapsulate_seal(
+        &kem_pk,
+        kem_key_id,
+        aad.as_bytes(),
+        b"synthetic-mtls-client-cert-bundle",
+    )
+    .expect("seal tls_client_cert");
+    tls_env.challenge = Some(challenge.to_owned());
 
     let (st, tls_val) = send_json(
         &h.app,
@@ -3592,7 +3636,8 @@ async fn postgres_ca_pem_validation_and_mtls_client_secret_lifecycle() {
         Some(json!({
             "name": "pg-claims-mtls-client",
             "purpose": "tls_client_cert",
-            "kek_id": "kek-synthetic-01"
+            "kek_id": "kek-synthetic-01",
+            "pqc_encrypted_secret": tls_env
         })),
     )
     .await;
@@ -3706,7 +3751,9 @@ async fn primary_secret_id_rejects_tls_client_cert_and_ssh_tunnel_credential() {
         Some(&h.admin_token),
         Some(json!({
             "name": "pg-primary-iso-test",
-            "purpose": "connection_credential"
+            "purpose": "connection_credential",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -3720,7 +3767,9 @@ async fn primary_secret_id_rejects_tls_client_cert_and_ssh_tunnel_credential() {
         Some(&h.admin_token),
         Some(json!({
             "name": "mtls-client-key-iso-test",
-            "purpose": "tls_client_cert"
+            "purpose": "tls_client_cert",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -3734,7 +3783,9 @@ async fn primary_secret_id_rejects_tls_client_cert_and_ssh_tunnel_credential() {
         Some(&h.admin_token),
         Some(json!({
             "name": "ssh-bastion-key-iso-test",
-            "purpose": "ssh_tunnel_credential"
+            "purpose": "ssh_tunnel_credential",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;

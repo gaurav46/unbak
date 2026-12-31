@@ -1407,7 +1407,7 @@ async fn ws_revalidation_and_role_update_burst_1024_connections_uses_hash_lookup
     // Initial handshake runs full ML-DSA-65 bearer verification once.
     let pqc_handshake_start = store.pqc_verify_count();
     let auth_handshake_start = store.token_auth_count();
-    let _ = authenticate_bearer_token(&store, &raw)
+    let _ = authenticate_bearer_token(&store, &raw, 0)
         .await
         .expect("initial bearer auth");
     assert_eq!(store.pqc_verify_count() - pqc_handshake_start, 1);
@@ -1417,7 +1417,7 @@ async fn ws_revalidation_and_role_update_burst_1024_connections_uses_hash_lookup
     let pqc_after_idle_start = store.pqc_verify_count();
     let auth_after_idle_start = store.token_auth_count();
     for _ in 0..TOTAL_CONNECTIONS {
-        let _ = authenticate_token_hash(&store, &token_hash)
+        let _ = authenticate_token_hash(&store, &token_hash, 0, false)
             .await
             .expect("hash auth");
     }
@@ -1431,7 +1431,7 @@ async fn ws_revalidation_and_role_update_burst_1024_connections_uses_hash_lookup
     let pqc_after_role_start = store.pqc_verify_count();
     let auth_after_role_start = store.token_auth_count();
     for _ in 0..AFFECTED_ROLE_HOLDERS {
-        let _ = authenticate_token_hash(&store, &token_hash)
+        let _ = authenticate_token_hash(&store, &token_hash, 0, false)
             .await
             .expect("targeted role hash auth");
     }

@@ -3382,6 +3382,13 @@ mod tests {
             .await
             .expect("create admin");
         let admin = AuthUser::interactive(admin_profile);
+        let pqc_env = seal_test_secret(
+            store,
+            "webhook-hmac-signing",
+            "webhook_signing",
+            b"synthetic-webhook-hmac-signing-secret-2026",
+        )
+        .await;
         let secret_ref = store
             .create_secret(
                 &admin,
@@ -3393,7 +3400,7 @@ mod tests {
                     kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret: Some(pqc_env),
                 },
             )
             .await
@@ -3403,6 +3410,31 @@ mod tests {
             .await
             .expect("unwrap secret");
         (admin, secret_ref.id, raw_bytes.expose_secret().to_vec())
+    }
+
+    async fn seal_test_secret(
+        store: &InMemoryStore,
+        name: &str,
+        purpose: &str,
+        plaintext: &[u8],
+    ) -> unbak_keys::PqcEncryptedEnvelope {
+        use base64::Engine as _;
+
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:{name}:{purpose}:{}", challenge.challenge);
+        let mut env = unbak_keys::pqc::encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            plaintext,
+        )
+        .expect("seal test secret");
+        env.challenge = Some(challenge.challenge);
+        env
     }
 
     #[tokio::test]
@@ -4957,7 +4989,15 @@ mod tests {
                     kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret: Some(
+                        seal_test_secret(
+                            &store,
+                            "pg-conn-secret",
+                            "connection_credential",
+                            b"synthetic-pg-conn-secret",
+                        )
+                        .await,
+                    ),
                 },
             )
             .await
@@ -5027,7 +5067,15 @@ mod tests {
                     kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret: Some(
+                        seal_test_secret(
+                            &store,
+                            "legacy-misconfigured-conn-secret",
+                            "connection_credential",
+                            b"synthetic-legacy-conn-secret",
+                        )
+                        .await,
+                    ),
                 },
             )
             .await
@@ -5757,7 +5805,15 @@ mod tests {
                     kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret: Some(
+                        seal_test_secret(
+                            &store,
+                            "prod-smtp-pass",
+                            "smtp_credential",
+                            b"synthetic-prod-smtp-pass",
+                        )
+                        .await,
+                    ),
                 },
             )
             .await
@@ -6816,7 +6872,15 @@ mod tests {
                     kek_id: Some("default-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret: Some(
+                        seal_test_secret(
+                            &store,
+                            "draft-smtp-pass",
+                            "smtp_credential",
+                            b"synthetic-draft-smtp-pass",
+                        )
+                        .await,
+                    ),
                 },
             )
             .await
