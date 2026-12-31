@@ -452,12 +452,12 @@ const NO_BADGE_SPAN_TITLE_RULES = [
 ];
 
 const NO_NON_INTERACTIVE_TITLE_MESSAGE =
-  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, or <p> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
+  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, <p>, <td>, <time>, or non-focusable <span role="group"> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
 
 const NO_NON_INTERACTIVE_TITLE_RULES = [
   {
     selector:
-      'JSXOpeningElement[name.name=/^(span|div|code|p)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|group|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
+      'JSXOpeningElement[name.name=/^(span|div|code|p|td|time)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
     message: NO_NON_INTERACTIVE_TITLE_MESSAGE,
   },
 ];
@@ -481,15 +481,11 @@ const NO_UNNAMED_TABLE_RULE = {
 // never add new files here.
 const LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS = [
   'src/screens/CatalogSchemaSidebar.tsx',
-  'src/screens/DataUsageScreen.tsx',
   'src/screens/PolicyColumnGrid.tsx',
   'src/components/ActionGuardrailField.tsx',
   'src/components/AppShell.tsx',
   'src/components/ColumnPreviewDrawer.tsx',
   'src/components/ConnectorFormFields.tsx',
-  'src/components/PartitionControls.tsx',
-  'src/components/PipelineSyncStatusPanel.tsx',
-  'src/components/PolicyVersionHistoryDrawer.tsx',
   'src/components/RunTimelinePanel.tsx',
   'src/components/SimilarColumnsPopover.tsx',
   'src/components/SubsetCascadeGraph.tsx',
@@ -572,7 +568,6 @@ const SCOPED_FILE_OVERRIDES = (() => {
   setFlag(['src/components/FormControls.tsx'], 'includeRawButtonDisabledTitle', false);
   setFlag(['src/components/ScrollableRegion.tsx'], 'includeRawOverflowXAuto', false);
   setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'includeUnconditionalAriaControls', false);
-  setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'broadenNonInteractiveTitle', false);
   setFlag(['src/components/Tabs.tsx'], 'includeUnconditionalAriaControls', false);
   setFlag(['src/components/DestinationNamingSection.tsx'], 'includeButtonInsideRoleStatus', false);
   setFlag(

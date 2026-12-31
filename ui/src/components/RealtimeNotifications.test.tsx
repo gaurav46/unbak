@@ -228,12 +228,24 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       const user = userEvent.setup();
       renderHeaderControls(state, transport);
 
-      const badge = screen.getByRole('group', {
+      const badge = screen.getByRole('button', {
         name: `Live sync status: ${statusLabel} (${tooltipTransport})`,
       });
       expect(badge).toHaveTextContent(badgeLabel);
-      expect(badge).toHaveAttribute('title', expect.stringContaining(tooltipTransport));
+      expect(badge).not.toHaveAttribute('title');
       expect(badge.textContent).not.toMatch(/SharedWorker WS|Direct WS/i);
+
+      badge.focus();
+      await user.keyboard('{Enter}');
+      const statusDialog = screen.getByRole('dialog', {
+        name: 'Real-time updates status details',
+      });
+      expect(statusDialog).toHaveTextContent(`${statusLabel} (${tooltipTransport})`);
+      await user.keyboard('{Escape}');
+      expect(
+        screen.queryByRole('dialog', { name: 'Real-time updates status details' }),
+      ).not.toBeInTheDocument();
+      expect(badge).toHaveFocus();
 
       const bellButton = screen.getByRole('button', { name: /^live notifications$/i });
       expect(bellButton).toHaveAttribute('aria-expanded', 'false');
@@ -269,7 +281,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', {
+    const badge = screen.getByRole('button', {
       name: 'Live sync status: Blocked (SharedWorker WS)',
     });
     expect(badge).toHaveTextContent('Sync blocked');
@@ -296,7 +308,7 @@ describe('RealtimeHeaderControls connection-aware labels and empty states', () =
       </RealtimeTestProviders>,
     );
 
-    const badge = screen.getByRole('group', {
+    const badge = screen.getByRole('button', {
       name: 'Live sync status: Offline (SharedWorker WS)',
     });
     expect(badge).toHaveTextContent('Offline');
@@ -457,7 +469,9 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       </RealtimeTestProviders>,
     );
 
-    const beforeControl = screen.getByRole('button', { name: 'Before notifications' });
+    const liveSyncBadge = screen.getByRole('button', {
+      name: 'Live sync status: Connected (SharedWorker WS)',
+    });
     const bell = screen.getByRole('button', { name: /^live notifications$/i });
 
     await user.click(bell);
@@ -470,9 +484,9 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
       screen.getByRole('dialog', { name: /live activity notifications/i }),
     ).toBeInTheDocument();
 
-    // A second Shift+Tab leaves containerRef and closes the popover cleanly.
+    // A second Shift+Tab leaves containerRef onto the live-sync badge and closes the popover cleanly.
     await user.tab({ shift: true });
-    expect(beforeControl).toHaveFocus();
+    expect(liveSyncBadge).toHaveFocus();
     expect(
       screen.queryByRole('dialog', { name: /live activity notifications/i }),
     ).not.toBeInTheDocument();
@@ -1081,7 +1095,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
       expect(liveStatus).toBeEmptyDOMElement();
 
-      const badge = screen.getByRole('group', {
+      const badge = screen.getByRole('button', {
         name: 'Live sync status: Sync incomplete (SharedWorker WS)',
       });
       expect(badge).toHaveTextContent('Sync incomplete');
@@ -1096,7 +1110,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
 
       expect(refreshSpy).toHaveBeenCalledTimes(1);
       expect(
-        screen.getByRole('group', { name: 'Live sync status: Syncing… (SharedWorker WS)' }),
+        screen.getByRole('button', { name: 'Live sync status: Syncing… (SharedWorker WS)' }),
       ).toHaveTextContent('Syncing…');
       expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
       expect(refreshButton).toHaveFocus();
@@ -1116,7 +1130,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       });
 
       expect(
-        screen.getByRole('group', { name: 'Live sync status: Connected (SharedWorker WS)' }),
+        screen.getByRole('button', { name: 'Live sync status: Connected (SharedWorker WS)' }),
       ).toHaveTextContent('Live Sync');
       expect(
         within(dialog).queryByRole('button', { name: /refresh now/i }),
@@ -1185,7 +1199,7 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     });
 
     expect(
-      screen.getByRole('group', { name: 'Live sync status: Sync incomplete (SharedWorker WS)' }),
+      screen.getByRole('button', { name: 'Live sync status: Sync incomplete (SharedWorker WS)' }),
     ).toHaveTextContent('Sync incomplete');
     expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
     expect(refreshButton).toHaveFocus();

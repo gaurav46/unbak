@@ -41,6 +41,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { actionSupportsKeyName } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
+import { DetailPopover } from './DetailPopover';
 import { ActionButton, Checkbox, Heading, OutlinedButton, Select, TextInput } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -278,6 +279,7 @@ interface RecommendationItemRowProps {
   canPreview: boolean;
   presetBlockReason: string | null;
   tokenizationKeys: readonly SecretRef[];
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
   onToggleChecked: (key: string) => void;
   onActionChange: (key: string, nextAction: ColumnAction) => void;
   onKeyChange: (key: string, nextKey: string) => void;
@@ -305,6 +307,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
   canPreview,
   presetBlockReason,
   tokenizationKeys,
+  scrollContainerRef,
   onToggleChecked,
   onActionChange,
   onKeyChange,
@@ -356,9 +359,16 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
             onChange={() => onToggleChecked(rowKey)}
           />
           <div className="min-w-0">
-            <div className="truncate font-mono text-xs font-medium text-slate-900" title={rowKey}>
+            <DetailPopover
+              heading="Column"
+              content={rowKey}
+              ariaLabel={`Full column path for ${rowKey}`}
+              contentMonospace
+              scrollContainerRef={scrollContainerRef}
+              triggerClassName="block max-w-full truncate rounded text-left font-mono text-xs font-medium text-slate-900 hover:text-indigo-800 cursor-pointer"
+            >
               {rowKey}
-            </div>
+            </DetailPopover>
             <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-slate-600">
               <span className="font-mono">{item.logical_type}</span>
               {item.confidence_score != null && (
@@ -588,6 +598,7 @@ function RecommendedRulesDrawerContent({
     [itemRowIdPrefix],
   );
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const listScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const loadingPreviewKeysRef = useRef<Set<string>>(new Set());
   const previewRequestSeqRef = useRef<Record<string, number>>({});
   const announce = useLiveAnnounce();
@@ -1069,6 +1080,7 @@ function RecommendedRulesDrawerContent({
           canPreview={canPreview}
           presetBlockReason={presetBlockReason}
           tokenizationKeys={tokenizationKeys}
+          scrollContainerRef={listScrollContainerRef}
           onToggleChecked={toggleItemChecked}
           onActionChange={handleActionChange}
           onKeyChange={handleKeyChange}
@@ -1223,6 +1235,7 @@ function RecommendedRulesDrawerContent({
           measureElement={true}
           overscan={VIRTUAL_OVERSCAN}
           initialRect={RECOMMENDED_LIST_INITIAL_RECT}
+          scrollContainerRef={listScrollContainerRef}
           className="flex-1 min-h-0 p-5"
           data-testid="recommended-rules-list"
         />
