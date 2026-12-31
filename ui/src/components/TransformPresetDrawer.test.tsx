@@ -8342,7 +8342,7 @@ describe('TransformPresetDrawer', () => {
       );
 
       const warning = screen.getByTestId('integer-key-column-type-warning');
-      expect(warning).toHaveAttribute('role', 'alert');
+      expect(warning).toHaveAttribute('role', 'note');
       expect(warning).toHaveTextContent(/column type utf8 is not supported by integer_key/i);
     });
   });

@@ -3265,15 +3265,44 @@ describe('policyJson and policyDiff with transform_params', () => {
         }).error,
       ).toContain('outside native Int32 range [-2147483648, 2147483647]');
 
-      // Int64: [-9223372036854775808, 9223372036854775807] (beyond JS MAX_SAFE_INTEGER)
-      const int64Valid = validateIntegerKeyBounds({
-        minDraft: '-9223372036854775808',
-        maxDraft: '9223372036854775807',
+      // Int64: safe JS integer range [-9007199254740991, 9007199254740991] is accepted
+      const int64SafeValid = validateIntegerKeyBounds({
+        minDraft: '-9007199254740991',
+        maxDraft: '9007199254740991',
         columnLogicalType: 'Int64',
       });
-      expect(int64Valid.error).toBeNull();
-      expect(int64Valid.parsedMin).toBe(-9223372036854775808n);
-      expect(int64Valid.parsedMax).toBe(9223372036854775807n);
+      expect(int64SafeValid.error).toBeNull();
+      expect(int64SafeValid.parsedMin).toBe(-9007199254740991n);
+      expect(int64SafeValid.parsedMax).toBe(9007199254740991n);
+
+      // Int64 values outside JS safe integer range are rejected so JSON encoding cannot drop them
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '-9007199254740992',
+          maxDraft: '10',
+          columnLogicalType: 'Int64',
+        }).error,
+      ).toContain('outside the safe integer range [-9007199254740991, 9007199254740991]');
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '1',
+          maxDraft: '9007199254740992',
+          columnLogicalType: 'Int64',
+        }).error,
+      ).toContain('outside the safe integer range [-9007199254740991, 9007199254740991]');
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '1',
+          maxDraft: '9223372036854775807',
+          columnLogicalType: 'Int64',
+        }).error,
+      ).toContain('outside the safe integer range [-9007199254740991, 9007199254740991]');
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '1',
+          maxDraft: '9007199254740992',
+        }).error,
+      ).toContain('outside the safe integer range [-9007199254740991, 9007199254740991]');
 
       expect(
         validateIntegerKeyBounds({

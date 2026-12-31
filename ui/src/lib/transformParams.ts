@@ -3338,6 +3338,9 @@ const INT64_NATIVE_RANGE: IntegerKeyNativeRange = {
   max: 9223372036854775807n,
 };
 
+const MIN_SAFE_INTEGER_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_INTEGER_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
 const INTEGER_KEY_NATIVE_RANGES: Readonly<Record<IntegerKeyColumnType, IntegerKeyNativeRange>> = {
   Int8: { type: 'Int8', min: -128n, max: 127n },
   Int16: { type: 'Int16', min: -32768n, max: 32767n },
@@ -3399,12 +3402,13 @@ export interface IntegerKeyValidationResult {
 }
 
 /**
- * Shared validation for `integer_key` bounds drafts, mirroring `crates/unbak-server/src/store.rs`
- * and `crates/unbak-policy/src/compiler.rs`:
- * - parses whole-integer strings with `BigInt` to avoid JS precision loss on `Int64` values,
+ * Shared validation for `integer_key` bounds drafts, mirroring `crates/unbak-server/src/store.rs`,
+ * `crates/unbak-policy/src/compiler.rs`, and `ui/src/lib/policyJson.ts`:
+ * - parses whole-integer strings with `BigInt` to avoid JS precision loss on large integers,
  * - defaults blank `min` to `1` and enforces `effMin <= max`,
- * - checks native bit-width limits (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`) and warns on
- *   unsupported column types when `columnLogicalType` metadata is provided.
+ * - checks native bit-width limits (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`) and rejects values
+ *   outside `[Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER]` (matching JSON policy encoding),
+ * - warns on unsupported column types when `columnLogicalType` metadata is provided.
  */
 export function validateIntegerKeyBounds({
   minDraft,
@@ -3434,6 +3438,16 @@ export function validateIntegerKeyBounds({
       error = `Minimum value (${parsedMin.toString()}) is outside native ${activeRange.type} range [${activeRange.min.toString()}, ${activeRange.max.toString()}].`;
     } else if (parsedMax !== null && (parsedMax < activeRange.min || parsedMax > activeRange.max)) {
       error = `Maximum value (${parsedMax.toString()}) is outside native ${activeRange.type} range [${activeRange.min.toString()}, ${activeRange.max.toString()}].`;
+    } else if (
+      parsedMin !== null &&
+      (parsedMin < MIN_SAFE_INTEGER_BIGINT || parsedMin > MAX_SAFE_INTEGER_BIGINT)
+    ) {
+      error = `Minimum value (${parsedMin.toString()}) is outside the safe integer range [${MIN_SAFE_INTEGER_BIGINT.toString()}, ${MAX_SAFE_INTEGER_BIGINT.toString()}] supported by JSON policies.`;
+    } else if (
+      parsedMax !== null &&
+      (parsedMax < MIN_SAFE_INTEGER_BIGINT || parsedMax > MAX_SAFE_INTEGER_BIGINT)
+    ) {
+      error = `Maximum value (${parsedMax.toString()}) is outside the safe integer range [${MIN_SAFE_INTEGER_BIGINT.toString()}, ${MAX_SAFE_INTEGER_BIGINT.toString()}] supported by JSON policies.`;
     } else if (parsedMin !== null && parsedMax !== null && parsedMin > parsedMax) {
       error = 'Minimum value must be less than or equal to maximum value.';
     } else if (trimmedMin === '' && parsedMax !== null && parsedMax < 1n) {

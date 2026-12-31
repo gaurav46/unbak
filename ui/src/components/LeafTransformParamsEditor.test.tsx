@@ -2221,6 +2221,65 @@ describe('LeafTransformParamsEditor', () => {
       },
     );
 
+    it('rejects Int64 values outside JS safe integer range without silently dropping them on blur or flush', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const onIntegerKeyDraftErrorChange = vi.fn();
+      const flushHolder: { current: (() => TransformParams | null) | null } = { current: null };
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          min_int: 1,
+          max_int: 500,
+        });
+        const flushRef = useRef<(() => TransformParams | null) | null>(null);
+        flushHolder.current = () => (flushRef.current ? flushRef.current() : params);
+        return (
+          <LeafTransformParamsEditor
+            action="integer_key"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="int-key-unsafe-int64"
+            columnLogicalType="Int64"
+            onIntegerKeyDraftErrorChange={onIntegerKeyDraftErrorChange}
+            flushRef={flushRef}
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const maxInput = screen.getByLabelText(/maximum value/i);
+      await user.clear(maxInput);
+      onChange.mockClear();
+      await user.type(maxInput, '9007199254740992');
+
+      const expectedError =
+        'Maximum value (9007199254740992) is outside the safe integer range [-9007199254740991, 9007199254740991] supported by JSON policies.';
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(expectedError);
+      expect(onIntegerKeyDraftErrorChange).toHaveBeenLastCalledWith(expectedError);
+
+      // Blurring must not silently drop max_int or clear the draft.
+      await user.tab();
+      expect(maxInput).toHaveValue(9007199254740992);
+      expect(onChange).not.toHaveBeenCalledWith({ min_int: 1 });
+      expect(onChange).not.toHaveBeenCalledWith(null);
+
+      // Flushing must preserve the invalid draft and not coerce max_int to undefined.
+      let flushed: TransformParams | null = null;
+      act(() => {
+        flushed = flushHolder.current?.() ?? null;
+      });
+      expect(flushed).not.toEqual({ min_int: 1 });
+      expect(maxInput).toHaveValue(9007199254740992);
+    });
+
     it('displays a column-type warning when integer_key is used on a non-integer column', () => {
       renderEditor({
         action: 'integer_key',
@@ -2229,7 +2288,7 @@ describe('LeafTransformParamsEditor', () => {
       });
 
       const warning = screen.getByTestId('integer-key-column-type-warning');
-      expect(warning).toHaveAttribute('role', 'alert');
+      expect(warning).toHaveAttribute('role', 'note');
       expect(warning).toHaveTextContent(/column type utf8 is not supported by integer_key/i);
     });
   });

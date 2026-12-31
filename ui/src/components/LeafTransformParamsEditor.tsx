@@ -1082,14 +1082,8 @@ function computeFlushedLeafTransformParams({
         columnLogicalType,
       });
       if (validation.error === null) {
-        const nextMin =
-          validation.parsedMin !== null && Number.isSafeInteger(Number(validation.parsedMin))
-            ? Number(validation.parsedMin)
-            : undefined;
-        const nextMax =
-          validation.parsedMax !== null && Number.isSafeInteger(Number(validation.parsedMax))
-            ? Number(validation.parsedMax)
-            : undefined;
+        const nextMin = validation.parsedMin !== null ? Number(validation.parsedMin) : undefined;
+        const nextMax = validation.parsedMax !== null ? Number(validation.parsedMax) : undefined;
         const copy: TransformParams = { ...nextParams };
         if (nextMin === undefined) {
           delete copy.min_int;
@@ -1723,13 +1717,9 @@ export function LeafTransformParamsEditor({
         return false;
       }
       const nextMinVal =
-        nextValidation.parsedMin !== null && Number.isSafeInteger(Number(nextValidation.parsedMin))
-          ? Number(nextValidation.parsedMin)
-          : undefined;
+        nextValidation.parsedMin !== null ? Number(nextValidation.parsedMin) : undefined;
       const nextMaxVal =
-        nextValidation.parsedMax !== null && Number.isSafeInteger(Number(nextValidation.parsedMax))
-          ? Number(nextValidation.parsedMax)
-          : undefined;
+        nextValidation.parsedMax !== null ? Number(nextValidation.parsedMax) : undefined;
       const next: TransformParams = {};
       if (nextMinVal !== undefined) {
         next.min_int = nextMinVal;
@@ -1745,7 +1735,7 @@ export function LeafTransformParamsEditor({
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         {intKeyColumnTypeWarning && (
           <div
-            role="alert"
+            role="note"
             data-testid="integer-key-column-type-warning"
             className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
           >
