@@ -26,6 +26,7 @@ pub mod algebraic;
 pub mod array_map;
 pub mod categorical;
 pub mod character_scramble;
+pub mod character_substitution;
 mod composite_string;
 pub mod constant;
 pub mod continuous;
@@ -61,6 +62,7 @@ pub use categorical::{
 pub use character_scramble::character_scramble_array;
 #[cfg(any(test, feature = "test-support"))]
 pub use character_scramble::character_scramble_str;
+pub use character_substitution::{character_substitution_array, character_substitution_str};
 pub use constant::constant_array;
 pub use continuous::{
     ContinuousCorrelationStat, ContinuousProfile, ContinuousProfileStats, ContinuousProfiler,
@@ -78,9 +80,9 @@ pub use date_shift::{
 #[cfg(any(test, feature = "test-support"))]
 pub use entity::extract_entity_keys;
 pub use entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CONTINUOUS,
-    DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF, DOMAIN_CONTINUOUS_REF,
-    DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CHAR_SUBSTITUTION,
+    DOMAIN_CONTINUOUS, DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF,
+    DOMAIN_CONTINUOUS_REF, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
     DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_GEO,
     DOMAIN_GEO_REF, DOMAIN_NOISE, DOMAIN_RANDOM_BOOLEAN, DOMAIN_RANDOM_BOOLEAN_REF,
     DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_RANDOM_TIMESTAMP,

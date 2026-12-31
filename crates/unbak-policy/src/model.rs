@@ -1092,6 +1092,17 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
+    /// Keyed monoalphabetic character substitution within each character class and Unicode block
+    /// (ASCII uppercase, ASCII lowercase, ASCII digits, and Unicode letter/digit blocks) while
+    /// preserving punctuation, whitespace, symbols, and uniqueness on primary keys and unique
+    /// text columns.
+    CharacterSubstitution {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Preserve uppercase/lowercase letter casing when `true` (default: `true`).
+        #[serde(default = "default_true")]
+        preserve_case: bool,
+    },
     /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
     Tokenize {
         /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
@@ -1774,6 +1785,9 @@ pub enum TableMode {
     /// Read, filter, and de-identify rows according to column and row rules (default).
     #[default]
     DeIdentify,
+    /// Read the full source table on every run and append de-identified snapshot rows
+    /// with run metadata columns without overwriting prior snapshots.
+    FullRefreshAppend,
     /// Process only source rows newer than the last committed control-plane watermark.
     Incremental,
     /// Skip source row scanning and emit an empty output table with the compiled Arrow schema.
@@ -1784,11 +1798,11 @@ pub enum TableMode {
 
 impl TableMode {
     /// Returns `true` when this table mode reads and emits source rows
-    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    /// ([`Self::DeIdentify`], [`Self::FullRefreshAppend`], or [`Self::Incremental`]).
     #[must_use]
     pub const fn emits_source_rows(self) -> bool {
         match self {
-            Self::DeIdentify | Self::Incremental => true,
+            Self::DeIdentify | Self::FullRefreshAppend | Self::Incremental => true,
             Self::Truncate | Self::PreserveDestination => false,
         }
     }
@@ -1798,6 +1812,7 @@ impl fmt::Display for TableMode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::DeIdentify => f.write_str("de_identify"),
+            Self::FullRefreshAppend => f.write_str("full_refresh_append"),
             Self::Incremental => f.write_str("incremental"),
             Self::Truncate => f.write_str("truncate"),
             Self::PreserveDestination => f.write_str("preserve_destination"),
@@ -2092,6 +2107,10 @@ pub struct TablePolicy {
     /// Optional watermark-based incremental configuration (required iff `mode == Incremental`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental: Option<IncrementalTableConfig>,
+    /// Optional per-table SQL `WHERE` inclusion filter (`RowPredicate` syntax).
+    /// Allowed only on row-emitting table modes (`de_identify` and `incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_filter: Option<String>,
 }
 
 /// Versioned governance policy specification.

@@ -2355,6 +2355,21 @@ export function useComplianceReport(runId: string | null, enabled: boolean) {
   });
 }
 
+export function useRunPrivacyReport(runId: string | null, enabled: boolean) {
+  return useQuery({
+    queryKey: ['runs', runId, 'privacy-report'],
+    enabled: Boolean(runId) && enabled,
+    retry: (failureCount, error) => {
+      if (error && typeof error === 'object' && 'status' in error && error.status === 404) {
+        return false;
+      }
+      return shouldRetryQuery(failureCount, error);
+    },
+    queryFn: ({ signal }) =>
+      apiCall('get', '/runs/{id}/privacy-report', { path: { id: runId ?? '' }, signal }),
+  });
+}
+
 export function useRunLineage(runId: string | null, enabled: boolean) {
   return useQuery({
     queryKey: ['runs', runId, 'lineage'],

@@ -139,7 +139,9 @@ export function decodeSubsettingTablesKey(key: string): SubsetTableSummary[] {
           ? 'preserve_destination'
           : rawMode === 'incremental'
             ? 'incremental'
-            : 'de_identify';
+            : rawMode === 'full_refresh_append'
+              ? 'full_refresh_append'
+              : 'de_identify';
 
     result.push({ schema_name, table_name, mode });
     pos = entryEnd + 1;

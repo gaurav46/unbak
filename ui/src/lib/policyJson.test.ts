@@ -711,6 +711,23 @@ describe('parsePolicyImportJson', () => {
       expect(valid.definition.tables[0]?.mode).toBe('preserve_destination');
     }
 
+    const fullRefreshAppend = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'public',
+            table_name: 'audit_snapshots',
+            mode: 'full_refresh_append',
+            columns: [{ column: 'snapshot_id', action: 'keep' }],
+          },
+        ],
+      }),
+    );
+    expect(fullRefreshAppend.ok).toBe(true);
+    if (fullRefreshAppend.ok) {
+      expect(fullRefreshAppend.definition.tables[0]?.mode).toBe('full_refresh_append');
+    }
+
     const invalid = parsePolicyImportJson(
       JSON.stringify({
         tables: [
@@ -726,7 +743,7 @@ describe('parsePolicyImportJson', () => {
     expect(invalid.ok).toBe(false);
     if (!invalid.ok) {
       expect(invalid.error).toBe(
-        'Invalid mode for table dbo.billing_archive: expected "de_identify", "truncate", "preserve_destination", or "incremental".',
+        'Invalid mode for table dbo.billing_archive: expected "de_identify", "full_refresh_append", "truncate", "preserve_destination", or "incremental".',
       );
     }
   });

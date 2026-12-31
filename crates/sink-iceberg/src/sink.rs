@@ -3392,6 +3392,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn full_refresh_append_appends_snapshots_without_overwriting_history() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{PartitionSpec, Projection, RunId, Selection};
+
+        let dir = std::env::temp_dir().join(format!("unbak-iceberg-fra-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let catalog = Arc::new(crate::catalog::InMemorySqlCatalog::new("test").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "public"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("_unbak_run_id", arrow_schema::DataType::Utf8, false),
+        ]));
+        let target = TargetSchema::new(
+            TableId::new("public", "audit_snapshots"),
+            Arc::clone(&arrow_schema),
+            vec!["id".to_owned()],
+        );
+        let sel = Selection::new(
+            target.table.clone(),
+            Projection::new(vec!["id".to_owned(), "_unbak_run_id".to_owned()]).expect("proj"),
+        );
+        let p1 = Partition::new(
+            "mock",
+            sel,
+            PartitionSpec::Streaming {
+                stripe: 0,
+                start_block: 0,
+                end_block: 1,
+            },
+            Some(2),
+        );
+
+        for (run_id, ids) in [("run-fra-1", vec![1, 2]), ("run-fra-2", vec![1, 2])] {
+            let ctx = Ctx::new(
+                RunId::new(run_id),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let handle = sink
+                .prepare(&ctx, &target, WriteMode::FullRefreshAppend)
+                .await
+                .expect("prepare");
+            let batch = arrow_array::RecordBatch::try_new(
+                Arc::clone(&arrow_schema),
+                vec![
+                    Arc::new(arrow_array::Int64Array::from(ids)),
+                    Arc::new(arrow_array::StringArray::from(vec![run_id, run_id])),
+                ],
+            )
+            .expect("batch");
+            let write = sink
+                .write(&ctx, &handle, &p1, Box::pin(stream::iter(vec![Ok(batch)])))
+                .await
+                .expect("write");
+            sink.commit(&ctx, handle, vec![write])
+                .await
+                .expect("commit");
+        }
+
+        let entry = catalog
+            .load_table("public", "audit_snapshots")
+            .await
+            .expect("load")
+            .expect("entry");
+        let meta_bytes = std::fs::read(&entry.metadata_location).expect("read metadata");
+        let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).expect("parse metadata");
+        let snapshots = meta["snapshots"].as_array().expect("snapshots array");
+        assert_eq!(
+            snapshots.len(),
+            2,
+            "full_refresh_append must append a second snapshot preserving prior snapshot history"
+        );
+        assert_eq!(
+            snapshots[1]["parent-snapshot-id"], snapshots[0]["snapshot-id"],
+            "second snapshot must chain onto the first snapshot"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn wal_cdc_test_target() -> (TargetSchema, Partition) {
         use unbak_core::{PartitionSpec, Projection, Selection};
         use unbak_types::LogicalType;

@@ -111,6 +111,8 @@ function tableModeBadgeClass(mode: TableMode): string {
       return 'border-sky-200 bg-sky-100 text-sky-900';
     case 'incremental':
       return 'border-emerald-200 bg-emerald-100 text-emerald-900';
+    case 'full_refresh_append':
+      return 'border-violet-200 bg-violet-100 text-violet-900';
     case 'de_identify':
       return 'border-slate-200 bg-slate-100 text-slate-700';
   }
@@ -1484,7 +1486,7 @@ type FullPolicyItem =
       kind: 'table-mode-notice';
       key: string;
       tableName: string;
-      mode: 'truncate' | 'preserve_destination' | 'incremental';
+      mode: 'truncate' | 'preserve_destination' | 'incremental' | 'full_refresh_append';
       incrementalSummary?: string | null;
     }
   | {
@@ -1710,7 +1712,12 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
         isFirst: tableIdx === 0,
       });
 
-      if (mode === 'truncate' || mode === 'preserve_destination' || mode === 'incremental') {
+      if (
+        mode === 'truncate' ||
+        mode === 'preserve_destination' ||
+        mode === 'incremental' ||
+        mode === 'full_refresh_append'
+      ) {
         flattened.push({
           kind: 'table-mode-notice',
           key: `${tableKeyPrefix}:mode-notice`,
@@ -1898,7 +1905,9 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                         ? 'border-amber-200 bg-amber-50 text-amber-900'
                         : item.mode === 'incremental'
                           ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
-                          : 'border-sky-200 bg-sky-50 text-sky-950'
+                          : item.mode === 'full_refresh_append'
+                            ? 'border-violet-200 bg-violet-50 text-violet-950'
+                            : 'border-sky-200 bg-sky-50 text-sky-950'
                     }`}
                     cellClassName="px-3.5 py-2"
                   >
@@ -1906,7 +1915,9 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
                       ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
                       : item.mode === 'incremental'
                         ? `Incremental watermark mode streams new and updated rows${item.incrementalSummary ? ` (${item.incrementalSummary})` : ''}.`
-                        : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
+                        : item.mode === 'full_refresh_append'
+                          ? 'Full refresh append reads the full source table on every run and appends rows with _unbak_run_id and _unbak_extracted_at metadata columns without overwriting prior snapshots.'
+                          : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
                   </VirtualizedSpanRow>
                 );
 

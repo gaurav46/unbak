@@ -56,6 +56,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'html_mask',
   'csv_mask',
   'character_scramble',
+  'character_substitution',
   'regex_mask',
   'find_and_replace',
   'noise',
@@ -1846,6 +1847,7 @@ function validateTableRule(
     raw.mode === undefined
       ? undefined
       : raw.mode === 'de_identify' ||
+          raw.mode === 'full_refresh_append' ||
           raw.mode === 'truncate' ||
           raw.mode === 'preserve_destination' ||
           raw.mode === 'incremental'
@@ -1854,7 +1856,7 @@ function validateTableRule(
   if (mode === null) {
     return {
       ok: false,
-      error: `Invalid mode for table ${key}: expected "de_identify", "truncate", "preserve_destination", or "incremental".`,
+      error: `Invalid mode for table ${key}: expected "de_identify", "full_refresh_append", "truncate", "preserve_destination", or "incremental".`,
     };
   }
 
@@ -1947,6 +1949,23 @@ function validateTableRule(
     };
   }
 
+  if (!isOptionalNullableString(raw.where_filter)) {
+    return {
+      ok: false,
+      error: `Invalid where_filter for table ${key}: expected a string or null.`,
+    };
+  }
+  const whereFilter =
+    typeof raw.where_filter === 'string' && raw.where_filter.trim().length > 0
+      ? raw.where_filter.trim()
+      : undefined;
+  if (whereFilter !== undefined && (mode === 'truncate' || mode === 'preserve_destination')) {
+    return {
+      ok: false,
+      error: `Table ${key} cannot set where_filter when mode is "${mode}".`,
+    };
+  }
+
   const rule: PolicyTableRule = {
     schema_name: schemaName,
     table_name: tableName,
@@ -1956,6 +1975,7 @@ function validateTableRule(
     ...(raw.entity_key_column !== undefined ? { entity_key_column: raw.entity_key_column } : {}),
     columns,
     rows,
+    ...(whereFilter !== undefined ? { where_filter: whereFilter } : {}),
   };
 
   return { ok: true, rule };

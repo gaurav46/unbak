@@ -132,6 +132,7 @@ fn build_multi_key_plan(num_keys: usize) -> (CompiledTablePlan, BTreeMap<String,
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };

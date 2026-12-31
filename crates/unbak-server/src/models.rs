@@ -3712,6 +3712,9 @@ pub enum ColumnAction {
     CsvMask,
     /// In-place character-class scrambling (letters to letters, digits to digits, preserving punctuation).
     CharacterScramble,
+    /// Keyed monoalphabetic character substitution within each character class and Unicode block,
+    /// preserving punctuation, spaces, and uniqueness on primary keys and unique columns.
+    CharacterSubstitution,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
     /// Substring or linear-time regex find-and-replace leaving unmatched rows and `NULL`s intact.
@@ -3750,7 +3753,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -3765,6 +3768,7 @@ impl ColumnAction {
         Self::HtmlMask,
         Self::CsvMask,
         Self::CharacterScramble,
+        Self::CharacterSubstitution,
         Self::RegexMask,
         Self::FindAndReplace,
         Self::Noise,
@@ -3801,6 +3805,7 @@ impl ColumnAction {
             Self::HtmlMask => "html_mask",
             Self::CsvMask => "csv_mask",
             Self::CharacterScramble => "character_scramble",
+            Self::CharacterSubstitution => "character_substitution",
             Self::RegexMask => "regex_mask",
             Self::FindAndReplace => "find_and_replace",
             Self::Noise => "noise",
@@ -4725,6 +4730,9 @@ pub enum TableMode {
     /// Read, filter, and de-identify rows according to column and row rules (default).
     #[default]
     DeIdentify,
+    /// Read the full source table on every run and append de-identified snapshot rows
+    /// with run metadata columns without overwriting prior snapshots.
+    FullRefreshAppend,
     /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
     Truncate,
     /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
@@ -4735,11 +4743,11 @@ pub enum TableMode {
 
 impl TableMode {
     /// Returns `true` when this table mode reads and emits source rows
-    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    /// ([`Self::DeIdentify`], [`Self::FullRefreshAppend`], or [`Self::Incremental`]).
     #[must_use]
     pub const fn emits_source_rows(self) -> bool {
         match self {
-            Self::DeIdentify | Self::Incremental => true,
+            Self::DeIdentify | Self::FullRefreshAppend | Self::Incremental => true,
             Self::Truncate | Self::PreserveDestination => false,
         }
     }
@@ -4942,6 +4950,10 @@ pub struct PolicyTableRule {
     /// Optional row rules.
     #[serde(default)]
     pub rows: Vec<PolicyRowRule>,
+    /// Optional per-table SQL `WHERE` inclusion filter (`RowPredicate` syntax).
+    /// Allowed only on row-emitting table modes (`de_identify` and `incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_filter: Option<String>,
 }
 
 /// Complete declarative policy definition persisted inside an immutable [`PolicyVersion`].
@@ -6007,6 +6019,18 @@ pub enum PrivacyStatus {
     NotSensitive,
 }
 
+impl PrivacyStatus {
+    /// Canonical snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtRisk => "at_risk",
+            Self::Protected => "protected",
+            Self::NotSensitive => "not_sensitive",
+        }
+    }
+}
+
 /// Resolution status of foreign-key primary-key generator propagation on a child column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -6932,6 +6956,9 @@ pub struct Pipeline {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7032,6 +7059,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7147,6 +7177,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-partition data-plane progress stall timeout in seconds (`30..=86400`; `null` clears to worker default/disabled; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub stall_timeout_secs: Option<Option<u32>>,
     /// Optional updated per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted leaves unchanged).
     #[serde(
         default,
@@ -7311,6 +7348,9 @@ pub struct PipelineExportConfig {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7495,6 +7535,13 @@ pub struct UpdatePipelineScheduleRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`; `null` clears to worker default/disabled; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub stall_timeout_secs: Option<Option<u32>>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted preserves existing).
     #[serde(
         default,
@@ -8027,6 +8074,9 @@ pub struct RunPartition {
     /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional per-partition data-plane progress stall timeout in seconds propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional dead-letter capture policy snapshotted from the run and propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_letter_policy: Option<DeadLetterPolicy>,
@@ -9746,6 +9796,82 @@ pub struct ComplianceReport {
     pub created_at: Timestamp,
 }
 
+/// Column counts grouped by 1-to-6 privacy protection strength rank (1 = strongest, 6 = weakest).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivacyRankCounts {
+    /// Columns assigned rank 1 (strongest: dropped, nulled, constant, or differentially private).
+    pub rank_1: u32,
+    /// Columns assigned rank 2 (data-free non-consistent synthetic generators).
+    pub rank_2: u32,
+    /// Columns assigned rank 3 (consistent full-column synthetic or tokenized generators).
+    pub rank_3: u32,
+    /// Columns assigned rank 4 (distribution-preserving or perturbation generators).
+    pub rank_4: u32,
+    /// Columns assigned rank 5 (partial-field masking generators).
+    pub rank_5: u32,
+    /// Columns assigned rank 6 (weakest: kept or cast columns).
+    pub rank_6: u32,
+}
+
+/// Per-column entry inside an immutable [`RunPrivacyReport`].
+///
+/// Never contains raw or unmasked cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunPrivacyReportColumn {
+    /// Schema-qualified table name (`"schema.table"`).
+    pub table: String,
+    /// Column name.
+    pub column: String,
+    /// Effective sensitivity classification label applied at run commit (`"unclassified"` if none).
+    pub classification: String,
+    /// Evaluated privacy coverage status (`at_risk`, `protected`, or `not_sensitive`).
+    pub privacy_status: PrivacyStatus,
+    /// Policy transformation action applied during the run.
+    pub action: ColumnAction,
+    /// Deterministic protection strength rank from `1` (strongest) to `6` (weakest).
+    pub privacy_rank: u8,
+    /// Concise value-free rationale explaining the assigned rank.
+    pub rationale: String,
+}
+
+/// Immutable per-run privacy report persisted at `commit_run` with 1-to-6 column protection
+/// strength rankings and a SHA-256 integrity hash.
+///
+/// Never contains raw or unmasked cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunPrivacyReport {
+    /// Unique privacy report identifier.
+    pub id: Uuid,
+    /// Associated committed run ID.
+    pub run_id: Uuid,
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Approved policy version ID used by the run.
+    pub policy_version_id: Uuid,
+    /// Monotonic policy version number (`>= 1`).
+    pub policy_version: u32,
+    /// Target policy environment (`lower-env` or `prod-analytics`).
+    pub environment: PolicyEnvironment,
+    /// Digest of source snapshot (or policy definition hash fallback).
+    pub snapshot_hash: String,
+    /// Total columns evaluated (exported and dropped) in the run policy.
+    pub total_columns: u32,
+    /// Count of sensitive columns with `at_risk` privacy status.
+    pub at_risk_columns: u32,
+    /// Count of sensitive columns with `protected` privacy status.
+    pub protected_columns: u32,
+    /// Count of public or unclassified columns with `not_sensitive` privacy status.
+    pub not_sensitive_columns: u32,
+    /// Aggregate column counts per 1-to-6 protection strength rank.
+    pub rank_counts: PrivacyRankCounts,
+    /// Deterministic per-column privacy rankings sorted by `(table, column)`.
+    pub columns: Vec<RunPrivacyReportColumn>,
+    /// Hex-encoded SHA-256 integrity digest of this immutable privacy report.
+    pub report_hash: String,
+    /// Timestamp when the report snapshot was persisted at run commit.
+    pub created_at: Timestamp,
+}
+
 /// Stored column lineage edge (`source column -> rule -> destination column`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LineageEdge {
@@ -11015,23 +11141,24 @@ mod tests {
                 ColumnAction::HtmlMask => 11,
                 ColumnAction::CsvMask => 12,
                 ColumnAction::CharacterScramble => 13,
-                ColumnAction::RegexMask => 14,
-                ColumnAction::FindAndReplace => 15,
-                ColumnAction::Noise => 16,
-                ColumnAction::Constant => 17,
-                ColumnAction::Categorical => 18,
-                ColumnAction::CustomCategorical => 19,
-                ColumnAction::SequentialInteger => 20,
-                ColumnAction::RandomNumber => 21,
-                ColumnAction::RandomBoolean => 22,
-                ColumnAction::RandomTimestamp => 23,
-                ColumnAction::Template => 24,
-                ColumnAction::Algebraic => 25,
-                ColumnAction::CrossTableSum => 26,
-                ColumnAction::Continuous => 27,
-                ColumnAction::EventTimestamps => 28,
-                ColumnAction::Geo => 29,
-                ColumnAction::ArrayMap => 30,
+                ColumnAction::CharacterSubstitution => 14,
+                ColumnAction::RegexMask => 15,
+                ColumnAction::FindAndReplace => 16,
+                ColumnAction::Noise => 17,
+                ColumnAction::Constant => 18,
+                ColumnAction::Categorical => 19,
+                ColumnAction::CustomCategorical => 20,
+                ColumnAction::SequentialInteger => 21,
+                ColumnAction::RandomNumber => 22,
+                ColumnAction::RandomBoolean => 23,
+                ColumnAction::RandomTimestamp => 24,
+                ColumnAction::Template => 25,
+                ColumnAction::Algebraic => 26,
+                ColumnAction::CrossTableSum => 27,
+                ColumnAction::Continuous => 28,
+                ColumnAction::EventTimestamps => 29,
+                ColumnAction::Geo => 30,
+                ColumnAction::ArrayMap => 31,
             }
         }
 
