@@ -908,6 +908,24 @@ def verify_fail_closed_guards() -> None:
             "externalSecretStores.hashicorpVault.enabled=true",
             "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
             "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
+            "externalSecretStores.hashicorpVault.existingTokenSecretName=   ",
+            "server.serviceAccount.automountServiceAccountToken=true",
+            "worker.serviceAccount.automountServiceAccountToken=true",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.existingTokenSecretName: must not be whitespace-only",
+    )
+    render_chart_expect_failure(
+        [
+            *VAULT_TOKEN_VALID_SETS,
+            "externalSecretStores.hashicorpVault.kubernetesRole=   ",
+        ],
+        "Invalid externalSecretStores.hashicorpVault.kubernetesRole: must not be whitespace-only",
+    )
+    render_chart_expect_failure(
+        [
+            "externalSecretStores.hashicorpVault.enabled=true",
+            "externalSecretStores.hashicorpVault.addr=https://vault.security.svc:8200",
+            "externalSecretStores.hashicorpVault.kubernetesRole=unbak-role",
             "externalSecretStores.hashicorpVault.kubernetesMount=",
             "server.serviceAccount.automountServiceAccountToken=true",
             "worker.serviceAccount.automountServiceAccountToken=true",

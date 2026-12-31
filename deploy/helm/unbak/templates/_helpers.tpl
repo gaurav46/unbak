@@ -593,6 +593,9 @@ silently skipping or failing at pod startup.
       {{- fail (printf "Invalid externalSecretStores.hashicorpVault.kubernetesRole (%v): must be a string" .hashicorpVault.kubernetesRole) -}}
     {{- end -}}
     {{- $k8sRole = trim .hashicorpVault.kubernetesRole -}}
+    {{- if not $k8sRole -}}
+      {{- fail "Invalid externalSecretStores.hashicorpVault.kubernetesRole: must not be whitespace-only" -}}
+    {{- end -}}
   {{- end -}}
   {{- $tokenSecret := "" -}}
   {{- if .hashicorpVault.existingTokenSecretName -}}
@@ -600,6 +603,9 @@ silently skipping or failing at pod startup.
       {{- fail (printf "Invalid externalSecretStores.hashicorpVault.existingTokenSecretName (%v): must be a string" .hashicorpVault.existingTokenSecretName) -}}
     {{- end -}}
     {{- $tokenSecret = trim .hashicorpVault.existingTokenSecretName -}}
+    {{- if not $tokenSecret -}}
+      {{- fail "Invalid externalSecretStores.hashicorpVault.existingTokenSecretName: must not be whitespace-only" -}}
+    {{- end -}}
   {{- end -}}
   {{- if and (not $k8sRole) (not $tokenSecret) -}}
     {{- fail "externalSecretStores.hashicorpVault requires either kubernetesRole or existingTokenSecretName when enabled" -}}

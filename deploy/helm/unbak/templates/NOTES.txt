@@ -131,6 +131,11 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
    - KEK ROTATION (planned — DEK re-wrap job not yet implemented in unbak-server): Once wired, add a new
      key id to the JSON keyring, update active_kek_id, and run the DEK re-wrap job
      (EnvelopeCipher::rewrap_dek) before retiring the old key id.
+{{- if and .Values.externalSecretStores .Values.externalSecretStores.hashicorpVault .Values.externalSecretStores.hashicorpVault.enabled .Values.externalSecretStores.hashicorpVault.kubernetesRole }}
+   - HashiCorp Vault Kubernetes auth is enabled (`server.serviceAccount.automountServiceAccountToken=true`
+     and `worker.serviceAccount.automountServiceAccountToken=true` are enforced so projected
+     ServiceAccount JWTs are mounted).
+{{- end }}
 {{- if .Values.networkPolicy.enabled }}
 
 5. NetworkPolicies are ENABLED:
@@ -139,11 +144,6 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      `externalSecretStores.*` backend is enabled; applied to both server and worker pods),
      `networkPolicy.worker.clickhouse`, `networkPolicy.worker.objectStore`, and
      `networkPolicy.server.ingressFrom` in values.yaml to scope exact CIDRs/selectors for production.
-{{- if and .Values.externalSecretStores .Values.externalSecretStores.hashicorpVault .Values.externalSecretStores.hashicorpVault.enabled .Values.externalSecretStores.hashicorpVault.kubernetesRole }}
-   - HashiCorp Vault Kubernetes auth is enabled (`server.serviceAccount.automountServiceAccountToken=true`
-     and `worker.serviceAccount.automountServiceAccountToken=true` are enforced so projected
-     ServiceAccount JWTs are mounted).
-{{- end }}
 {{- else }}
 
 5. WARNING: NetworkPolicies are DISABLED (`networkPolicy.enabled=false`).
