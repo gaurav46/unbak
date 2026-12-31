@@ -3,6 +3,7 @@ import type { PolicyColumnOrigin, PolicyRowRule } from '../api/types';
 import {
   buildPolicyInheritanceOriginMap,
   canAddRowOverrideForColumn,
+  findImportedParentLockConflicts,
   formatSkippedLockedColumnsPhrase,
   getInheritanceEditReadiness,
   getRowOverrideLockReason,
@@ -87,6 +88,16 @@ describe('policyInheritanceGuards', () => {
     expect(isColumnLockedByParent(origins, 'dbo.Patients', 'email')).toBe(false);
     expect(isColumnLockedByParent(origins, 'dbo.Visits', 'visit_id')).toBe(false);
     expect(isColumnLockedByParent(undefined, 'dbo.Patients', 'ssn')).toBe(false);
+
+    // Mixed-case \0-keyed map (matching fkColumnKey entries from PolicyEditorScreen)
+    const fkKeyedOrigins = new Map<string, PolicyColumnOrigin>([
+      ['dbo.Patients\0SSN', { ...SAMPLE_ORIGINS[0]!, column: 'SSN' }],
+      ['dbo.Patients\0Email', { ...SAMPLE_ORIGINS[1]!, column: 'Email' }],
+    ]);
+    expect(isColumnLockedByParent(fkKeyedOrigins, 'dbo.Patients', 'SSN')).toBe(true);
+    expect(isColumnLockedByParent(fkKeyedOrigins, 'DBO.PATIENTS', 'ssn')).toBe(true);
+    expect(isColumnLockedByParent(fkKeyedOrigins, 'dbo.patients', 'Ssn')).toBe(true);
+    expect(isColumnLockedByParent(fkKeyedOrigins, 'DBO.PATIENTS', 'email')).toBe(false);
   });
 
   it('detects table-level locks and formats exclude and mode lock reasons', () => {
@@ -202,5 +213,72 @@ describe('policyInheritanceGuards', () => {
     });
     expect(ready).toEqual({ status: 'ready' });
     expect(isInheritanceEditBlocked(ready)).toBe(false);
+  });
+
+  it('detects parent-lock conflicts in imported policy definitions', () => {
+    const origins = buildPolicyInheritanceOriginMap([SAMPLE_ORIGINS[0]!, SAMPLE_ORIGINS[1]!]);
+    const currentTables = [
+      {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        mode: 'de_identify' as const,
+        columns: [
+          {
+            column: 'ssn',
+            action: 'redact' as const,
+            classification: 'phi.direct' as const,
+            locked_for_children: true,
+          },
+          { column: 'email', action: 'fake' as const, classification: 'phi.direct' as const },
+        ],
+      },
+    ];
+
+    // Valid import modifying only unlocked column
+    expect(
+      findImportedParentLockConflicts(
+        {
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              mode: 'de_identify',
+              columns: [
+                { column: 'ssn', action: 'redact', classification: 'phi.direct' },
+                { column: 'email', action: 'tokenize', classification: 'phi.direct' },
+              ],
+            },
+          ],
+        },
+        origins,
+        currentTables,
+      ),
+    ).toEqual([]);
+
+    // Missing locked table
+    expect(findImportedParentLockConflicts({ tables: [] }, origins, currentTables)).toEqual([
+      'Cannot exclude table dbo.Patients because column `ssn` is locked by the parent policy.',
+    ]);
+
+    // Changed table mode, modified locked column, and row override targeting locked column
+    const conflicts = findImportedParentLockConflicts(
+      {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            mode: 'truncate',
+            columns: [{ column: 'ssn', action: 'keep', classification: 'phi.direct' }],
+            rows: [{ when: 'active = 1', column_overrides: { SSN: 'keep' } }],
+          },
+        ],
+      },
+      origins,
+      currentTables,
+    );
+    expect(conflicts).toHaveLength(3);
+    expect(conflicts[0]).toMatch(/cannot change table mode on dbo\.Patients/i);
+    expect(conflicts[1]).toMatch(/dbo\.Patients\.ssn is locked by the parent policy/i);
+    expect(conflicts[2]).toMatch(/row override on dbo\.Patients\.ssn is forbidden/i);
   });
 });

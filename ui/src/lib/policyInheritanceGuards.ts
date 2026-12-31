@@ -1,4 +1,10 @@
-import type { PolicyColumnOrigin, PolicyRowRule } from '../api/types';
+import type {
+  PolicyColumnOrigin,
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyRowRule,
+  PolicyTableRule,
+} from '../api/types';
 
 export type PolicyInheritanceOriginMap = ReadonlyMap<string, PolicyColumnOrigin>;
 
@@ -61,9 +67,26 @@ export function isColumnLockedByParent(
   column: string,
 ): boolean {
   if (!origins || origins.size === 0) return false;
-  const origin =
-    origins.get(inheritanceColumnKey(tableKey, column)) ?? origins.get(`${tableKey}\0${column}`);
-  return isPolicyColumnOriginLocked(origin);
+  const normalizedTable = normalizeInheritanceTableKey(tableKey);
+  const normalizedColumn = column.trim().toLowerCase();
+  const direct =
+    origins.get(`${normalizedTable}.${normalizedColumn}`) ??
+    origins.get(`${tableKey}\0${column}`) ??
+    origins.get(`${normalizedTable}\0${normalizedColumn}`);
+  if (direct !== undefined) {
+    return isPolicyColumnOriginLocked(direct);
+  }
+  for (const origin of origins.values()) {
+    if (origin.origin !== 'locked_by_parent') continue;
+    if (
+      normalizeInheritanceTableKey(`${origin.schema_name}.${origin.table_name}`) ===
+        normalizedTable &&
+      origin.column.trim().toLowerCase() === normalizedColumn
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function getTableLockedColumns(
@@ -185,4 +208,103 @@ export function getInheritanceEditReadiness(
 
 export function isInheritanceEditBlocked(readiness: InheritanceEditReadiness): boolean {
   return readiness.status === 'loading' || readiness.status === 'error';
+}
+
+function columnRuleMatchesParent(
+  col: PolicyColumnRule | undefined,
+  parent: PolicyColumnRule | null | undefined,
+): boolean {
+  if (!col && !parent) return true;
+  if (!col || !parent) return false;
+  return (
+    col.action === parent.action &&
+    (col.key_name ?? null) === (parent.key_name ?? null) &&
+    (col.preset_id ?? null) === (parent.preset_id ?? null) &&
+    (col.output_name ?? null) === (parent.output_name ?? null) &&
+    (col.comment ?? null) === (parent.comment ?? null) &&
+    (col.classification ?? null) === (parent.classification ?? null) &&
+    JSON.stringify(col.transform_params ?? null) === JSON.stringify(parent.transform_params ?? null)
+  );
+}
+
+export function findImportedParentLockConflicts(
+  imported: PolicyDefinition,
+  origins: PolicyInheritanceOriginMap | undefined,
+  currentTables: readonly PolicyTableRule[],
+): string[] {
+  if (!origins || origins.size === 0) return [];
+
+  const importedTableByKey = new Map<string, PolicyTableRule>();
+  for (const table of imported.tables) {
+    importedTableByKey.set(
+      normalizeInheritanceTableKey(`${table.schema_name}.${table.table_name}`),
+      table,
+    );
+  }
+
+  const currentModeByKey = new Map<string, string>();
+  for (const table of currentTables) {
+    currentModeByKey.set(
+      normalizeInheritanceTableKey(`${table.schema_name}.${table.table_name}`),
+      table.mode ?? 'de_identify',
+    );
+  }
+
+  const conflicts: string[] = [];
+  const checkedLockedTables = new Set<string>();
+
+  for (const origin of origins.values()) {
+    if (origin.origin !== 'locked_by_parent') continue;
+    const displayTableKey = `${origin.schema_name}.${origin.table_name}`;
+    const normTableKey = normalizeInheritanceTableKey(displayTableKey);
+    const importedTable = importedTableByKey.get(normTableKey);
+
+    if (!importedTable) {
+      if (!checkedLockedTables.has(normTableKey)) {
+        checkedLockedTables.add(normTableKey);
+        conflicts.push(
+          getTableExcludeLockReason(origins, displayTableKey) ??
+            `Cannot exclude table ${displayTableKey} because it has parent-locked columns.`,
+        );
+      }
+      continue;
+    }
+
+    if (!checkedLockedTables.has(normTableKey)) {
+      checkedLockedTables.add(normTableKey);
+      const currentMode = currentModeByKey.get(normTableKey);
+      const importedMode = importedTable.mode ?? 'de_identify';
+      if (currentMode !== undefined && importedMode !== currentMode) {
+        conflicts.push(
+          getTableModeLockReason(origins, displayTableKey) ??
+            `Cannot change table mode on ${displayTableKey} because it has parent-locked columns.`,
+        );
+      }
+    }
+
+    const normCol = origin.column.trim().toLowerCase();
+    const importedCol = importedTable.columns.find(
+      (c) => c.column.trim().toLowerCase() === normCol,
+    );
+    if (
+      !importedCol ||
+      (origin.parent_rule && !columnRuleMatchesParent(importedCol, origin.parent_rule))
+    ) {
+      conflicts.push(
+        `Column ${displayTableKey}.${origin.column} is locked by the parent policy and cannot be removed or modified.`,
+      );
+    }
+
+    for (const rowRule of importedTable.rows ?? []) {
+      const hasLockedOverride = Object.keys(rowRule.column_overrides ?? {}).some(
+        (overrideCol) => overrideCol.trim().toLowerCase() === normCol,
+      );
+      if (hasLockedOverride) {
+        conflicts.push(getRowOverrideLockReason(displayTableKey, origin.column));
+        break;
+      }
+    }
+  }
+
+  return conflicts;
 }

@@ -365,7 +365,15 @@ describe('Parent-child policy inheritance UI', () => {
             { column: 'ssn', action: 'redact', classification: 'phi.direct' },
             { column: 'email', action: 'mask_email', classification: 'phi.direct' },
           ],
-          rows: [],
+          rows: [
+            {
+              when: "status = 'archived'",
+              column_overrides: {
+                ssn: 'keep',
+                email: 'keep',
+              },
+            },
+          ],
         },
       ],
     };
@@ -469,12 +477,13 @@ describe('Parent-child policy inheritance UI', () => {
     await screen.findByRole('heading', { name: 'Clinical QA Locked' });
     await screen.findByText('Locked by parent');
 
-    // Locked row selection checkbox is disabled with lock tooltip
+    // Locked row selection checkbox is disabled with lock tooltip and accessible description
     const ssnSelectCheckbox = screen.getByRole('checkbox', { name: /^select column ssn$/i });
     expect(ssnSelectCheckbox).toBeDisabled();
     expect(ssnSelectCheckbox).toHaveAttribute('title', expect.stringMatching(/locked by parent/i));
+    expect(ssnSelectCheckbox).toHaveAccessibleDescription(/locked by parent policy/i);
 
-    // Table exclusion switch and table mode Select are disabled on locked table
+    // Table exclusion switch and table mode Select are disabled on locked table with accessible descriptions
     const tableIncludeSwitch = await screen.findByRole('switch', {
       name: /^include table dbo\.Patients$/i,
     });
@@ -483,9 +492,25 @@ describe('Parent-child policy inheritance UI', () => {
 
     const tableModeSelect = screen.getByLabelText(/^table mode for dbo\.Patients$/i);
     expect(tableModeSelect).toBeDisabled();
+    expect(tableModeSelect).toHaveAccessibleDescription(
+      /cannot change table mode on dbo\.Patients/i,
+    );
     expect(screen.getByTestId('table-mode-parent-lock-note')).toHaveTextContent(
       /cannot change table mode on dbo\.Patients/i,
     );
+
+    // Existing row override targeting parent-locked column `ssn` is View-only (not Edit), while `email` stays Edit
+    const lockedOverrideBtn = screen.getByRole('button', {
+      name: /^view ssn override in row rule 1$/i,
+    });
+    expect(lockedOverrideBtn).toHaveAttribute(
+      'title',
+      expect.stringMatching(/row override on dbo\.Patients\.ssn is forbidden/i),
+    );
+    expect(screen.queryByRole('button', { name: /^edit ssn override in row rule 1$/i })).toBeNull();
+    expect(
+      screen.getByRole('button', { name: /^edit email override in row rule 1$/i }),
+    ).toBeInTheDocument();
 
     // Row override column selector excludes parent-locked column `ssn`
     const rowRuleKind = screen.getByLabelText(/^row rule kind$/i);

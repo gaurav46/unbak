@@ -314,7 +314,7 @@ function renderDrawer(options?: {
       />
     </QueryClientProvider>,
   );
-  return { ...utils, onClose, onStaged };
+  return { ...utils, onClose, onStaged, queryClient };
 }
 
 function disabledOptionValues(select: HTMLSelectElement): string[] {
@@ -1116,5 +1116,75 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       'aria-disabled',
       'true',
     );
+  });
+
+  it('exposes submitDisabledReason when inheritance query is refetching in the background', async () => {
+    const CHILD_POLICY_ID = '00000000-0000-4000-8000-000000000993';
+    const childPolicy: Policy = {
+      ...LOWER_POLICY,
+      id: CHILD_POLICY_ID,
+      name: 'clinical-child-refetch',
+      parent_policy_id: POLICY_CLINICAL,
+      parent_policy_name: 'Lower-Env Clinical De-ID',
+      inherited_parent_version: 2,
+      parent_latest_approved_version: 2,
+      parent_update_available: false,
+    };
+
+    let fetchCount = 0;
+    let releaseRefetch: () => void = () => {};
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        return HttpResponse.json(buildServerPreview(childPolicy, body.schema_change_ids));
+      }),
+      http.get(`${API_BASE}/policies/${CHILD_POLICY_ID}/inheritance`, async () => {
+        fetchCount += 1;
+        if (fetchCount === 2) {
+          await new Promise<void>((resolve) => {
+            releaseRefetch = resolve;
+          });
+        }
+        return HttpResponse.json({
+          policy_id: CHILD_POLICY_ID,
+          parent_policy_id: POLICY_CLINICAL,
+          parent_policy_name: 'Lower-Env Clinical De-ID',
+          inherited_parent_version: 2,
+          parent_latest_approved_version: 2,
+          parent_update_available: false,
+          pending_new_parent_rules: 0,
+          pending_updated_parent_rules: 0,
+          local_override_count: 0,
+          parent_definition: { tables: [] },
+          column_origins: [],
+        });
+      }),
+    );
+
+    const { queryClient } = renderDrawer({
+      changes: [SAMPLE_CHANGES[1]!],
+      policies: [childPolicy],
+      defaultPolicyId: childPolicy.id,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const stageBtn = within(dialog).getByRole('button', { name: /stage draft v4/i });
+    await waitFor(() => {
+      expect(stageBtn).not.toHaveAttribute('aria-disabled', 'true');
+    });
+
+    // Trigger a background refetch while cached inheritance data is already present
+    void queryClient.invalidateQueries({ queryKey: ['policy-inheritance', CHILD_POLICY_ID] });
+
+    await waitFor(() => {
+      expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(stageBtn).toHaveAccessibleDescription(/refreshing parent inheritance rules/i);
+
+    releaseRefetch();
+    await waitFor(() => {
+      expect(stageBtn).not.toHaveAttribute('aria-disabled', 'true');
+    });
   });
 });

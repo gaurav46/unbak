@@ -173,6 +173,7 @@ import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/g
 import { pipelineHandoff } from '../lib/pipelineHandoff';
 import {
   canAddRowOverrideForColumn,
+  findImportedParentLockConflicts,
   formatSkippedLockedColumnsPhrase,
   getInheritanceEditReadiness,
   getRowOverrideLockReason,
@@ -2953,70 +2954,6 @@ function PolicyVersionEditor({
     announce,
   ]);
 
-  const handleOverrideFkInheritance = useCallback(
-    (targetTableKey: string, columnName: string, inheritance: ColumnFkInheritanceDto) => {
-      setPendingUndo(null);
-      updateDraftState((current) => ({
-        ...current,
-        tables: current.tables.map((t) => {
-          if (tableKey(t) !== targetTableKey) return t;
-          return {
-            ...t,
-            columns: t.columns.map((c) => {
-              if (c.column !== columnName) return c;
-              const isStillKeep = c.action === 'keep';
-              return {
-                ...c,
-                fk_override: true,
-                action: isStillKeep ? inheritance.inherited_action : c.action,
-                key_name: isStillKeep ? (inheritance.inherited_key_name ?? null) : c.key_name,
-                transform_params: isStillKeep
-                  ? (inheritance.inherited_transform_params ?? null)
-                  : c.transform_params,
-              };
-            }),
-          };
-        }),
-      }));
-      setMessage({
-        tone: 'ok',
-        text: `Overrode inherited FK rule for ${targetTableKey}.${columnName}.`,
-      });
-    },
-    [updateDraftState, setMessage],
-  );
-
-  const handleRevertFkInheritance = useCallback(
-    (targetTableKey: string, columnName: string) => {
-      setPendingUndo(null);
-      updateDraftState((current) => ({
-        ...current,
-        tables: current.tables.map((t) => {
-          if (tableKey(t) !== targetTableKey) return t;
-          return {
-            ...t,
-            columns: t.columns.map((c) => {
-              if (c.column !== columnName) return c;
-              return {
-                ...c,
-                fk_override: false,
-                action: 'keep',
-                key_name: null,
-                transform_params: null,
-                preset_id: null,
-              };
-            }),
-          };
-        }),
-      }));
-      setMessage({
-        tone: 'ok',
-        text: `Reverted ${targetTableKey}.${columnName} to inherited FK rule.`,
-      });
-    },
-    [updateDraftState, setMessage],
-  );
-
   const effectivePolicyOriginsByColumn = useMemo(() => {
     const map = new Map<string, PolicyColumnOrigin>();
     if (!isLinkedChild) return map;
@@ -3097,6 +3034,84 @@ function PolicyVersionEditor({
     policyInheritanceQuery.data?.column_origins,
     displayedDefinition.tables,
   ]);
+
+  const handleOverrideFkInheritance = useCallback(
+    (targetTableKey: string, columnName: string, inheritance: ColumnFkInheritanceDto) => {
+      if (!editable) return;
+      if (
+        isLinkedChild &&
+        isColumnLockedByParent(effectivePolicyOriginsByColumn, targetTableKey, columnName)
+      ) {
+        return;
+      }
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        tables: current.tables.map((t) => {
+          if (tableKey(t) !== targetTableKey) return t;
+          return {
+            ...t,
+            columns: t.columns.map((c) => {
+              if (c.column !== columnName) return c;
+              const isStillKeep = c.action === 'keep';
+              return {
+                ...c,
+                fk_override: true,
+                action: isStillKeep ? inheritance.inherited_action : c.action,
+                key_name: isStillKeep ? (inheritance.inherited_key_name ?? null) : c.key_name,
+                transform_params: isStillKeep
+                  ? (inheritance.inherited_transform_params ?? null)
+                  : c.transform_params,
+              };
+            }),
+          };
+        }),
+      }));
+      setMessage({
+        tone: 'ok',
+        text: `Overrode inherited FK rule for ${targetTableKey}.${columnName}.`,
+      });
+    },
+    [editable, isLinkedChild, effectivePolicyOriginsByColumn, updateDraftState, setMessage],
+  );
+
+  const handleRevertFkInheritance = useCallback(
+    (targetTableKey: string, columnName: string) => {
+      if (!editable) return;
+      if (
+        isLinkedChild &&
+        isColumnLockedByParent(effectivePolicyOriginsByColumn, targetTableKey, columnName)
+      ) {
+        return;
+      }
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        tables: current.tables.map((t) => {
+          if (tableKey(t) !== targetTableKey) return t;
+          return {
+            ...t,
+            columns: t.columns.map((c) => {
+              if (c.column !== columnName) return c;
+              return {
+                ...c,
+                fk_override: false,
+                action: 'keep',
+                key_name: null,
+                transform_params: null,
+                preset_id: null,
+              };
+            }),
+          };
+        }),
+      }));
+      setMessage({
+        tone: 'ok',
+        text: `Reverted ${targetTableKey}.${columnName} to inherited FK rule.`,
+      });
+    },
+    [editable, isLinkedChild, effectivePolicyOriginsByColumn, updateDraftState, setMessage],
+  );
 
   const liveOverrideCount = useMemo(() => {
     let count = 0;
@@ -3283,7 +3298,11 @@ function PolicyVersionEditor({
           includedTargets.add(key);
         }
       } else if (autoIncludeExcludedTables) {
-        excludedTargets.push(key);
+        if (isLinkedChild && isTableLockedByParent(effectivePolicyOriginsByColumn, key)) {
+          skippedLockedCount += 1;
+        } else {
+          excludedTargets.push(key);
+        }
       }
     }
     const totalAffected = includedTargets.size + excludedTargets.length;
@@ -3823,6 +3842,24 @@ function PolicyVersionEditor({
       return;
     }
 
+    if (isLinkedChild) {
+      const parentLockConflicts = findImportedParentLockConflicts(
+        parsed.definition,
+        effectivePolicyOriginsByColumn,
+        displayedDefinition.tables,
+      );
+      if (parentLockConflicts.length > 0) {
+        const extra =
+          parentLockConflicts.length > 1
+            ? ` (+${formatNumber(parentLockConflicts.length - 1)} more parent-lock ${parentLockConflicts.length - 1 === 1 ? 'conflict' : 'conflicts'})`
+            : '';
+        const conflictMsg = `Cannot import policy JSON: ${parentLockConflicts[0]}${extra}`;
+        setMessage({ tone: 'error', text: conflictMsg });
+        announce(conflictMsg);
+        return;
+      }
+    }
+
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     updateDraftState(parsed.definition);
 
@@ -3992,6 +4029,12 @@ function PolicyVersionEditor({
       const targetColumn = targetTable.columns.find((c) => c.column === paramTarget.column);
       if (!targetColumn) return;
       const targetTableKey = tableKey(targetTable);
+      if (
+        isLinkedChild &&
+        isColumnLockedByParent(effectivePolicyOriginsByColumn, targetTableKey, targetColumn.column)
+      ) {
+        return;
+      }
       update((tables) =>
         tables.map((t) =>
           tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
@@ -4005,7 +4048,16 @@ function PolicyVersionEditor({
         ),
       );
     },
-    [activeKey, editable, editorViewMode, paramTarget, tableRuleByKey, update],
+    [
+      activeKey,
+      editable,
+      editorViewMode,
+      effectivePolicyOriginsByColumn,
+      isLinkedChild,
+      paramTarget,
+      tableRuleByKey,
+      update,
+    ],
   );
 
   const applyParamColumnRulePairPatch = useCallback(
@@ -4015,7 +4067,18 @@ function PolicyVersionEditor({
       const targetTable = tableRuleByKey.get(paramTarget.tableKey);
       if (!targetTable || targetTable.mode === 'preserve_destination') return;
       const targetTableKey = tableKey(targetTable);
-      const patchByColumn = new Map(updates.map((u) => [u.column, u.patch]));
+      const patchByColumn = new Map(
+        updates
+          .filter(
+            (u) =>
+              !(
+                isLinkedChild &&
+                isColumnLockedByParent(effectivePolicyOriginsByColumn, targetTableKey, u.column)
+              ),
+          )
+          .map((u) => [u.column, u.patch]),
+      );
+      if (patchByColumn.size === 0) return;
       update((tables) =>
         tables.map((t) =>
           tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
@@ -4030,7 +4093,16 @@ function PolicyVersionEditor({
         ),
       );
     },
-    [activeKey, editable, editorViewMode, paramTarget, tableRuleByKey, update],
+    [
+      activeKey,
+      editable,
+      editorViewMode,
+      effectivePolicyOriginsByColumn,
+      isLinkedChild,
+      paramTarget,
+      tableRuleByKey,
+      update,
+    ],
   );
 
   const inheritanceBlockedReason =
@@ -6203,7 +6275,18 @@ function PolicyVersionEditor({
               }
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
-              editable={editable && overrideRule.mode !== 'preserve_destination'}
+              editable={
+                editable &&
+                overrideRule.mode !== 'preserve_destination' &&
+                !(
+                  isLinkedChild &&
+                  isColumnLockedByParent(
+                    effectivePolicyOriginsByColumn,
+                    tableKey(overrideRule),
+                    overrideTarget.column,
+                  )
+                )
+              }
               canAuthor={canAuthor}
               canPreview={canPreview}
               onUpdateColumn={() => {
@@ -6221,6 +6304,16 @@ function PolicyVersionEditor({
                   const targetTableKey = tableKey(overrideRule);
                   const targetRowIdx = overrideTarget.rowRuleIndex;
                   const targetCol = overrideTarget.column;
+                  if (
+                    isLinkedChild &&
+                    isColumnLockedByParent(
+                      effectivePolicyOriginsByColumn,
+                      targetTableKey,
+                      targetCol,
+                    )
+                  ) {
+                    return;
+                  }
                   const compacted: RowColumnOverride = compactRowOverride(nextOverride);
                   update((tables) =>
                     tables.map((t) => {
@@ -6972,6 +7065,7 @@ function TableRuleEditor({
   );
 
   const currentTableRef = tableKey(rule);
+  const tableModeLockNoteId = useId();
 
   const tableFkStats = useMemo(() => {
     const scoped = new Map<string, ColumnFkInheritanceDto>();
@@ -7615,6 +7709,7 @@ function TableRuleEditor({
                 </div>
                 <Select
                   aria-label={`Table mode for ${tableKey(rule)}`}
+                  aria-describedby={tableModeLockReason ? tableModeLockNoteId : undefined}
                   disabled={!editable || Boolean(tableModeLockReason)}
                   title={tableModeLockReason ?? undefined}
                   value={rule.mode ?? 'de_identify'}
@@ -7646,6 +7741,7 @@ function TableRuleEditor({
               </div>
               {tableModeLockReason && (
                 <p
+                  id={tableModeLockNoteId}
                   data-testid="table-mode-parent-lock-note"
                   className="flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900"
                 >
@@ -8057,7 +8153,15 @@ function TableRuleEditor({
                               {overrideEntries.map(([colName, ov]) => {
                                 const isColActive =
                                   isRuleActive && activeOverrideTarget?.column === colName;
-                                const actionVerb = rulesEditable ? 'Edit' : 'View';
+                                const isOverrideColLocked =
+                                  isLinkedChild &&
+                                  isColumnLockedByParent(
+                                    policyInheritanceByColumn,
+                                    currentTableRef,
+                                    colName,
+                                  );
+                                const actionVerb =
+                                  rulesEditable && !isOverrideColLocked ? 'Edit' : 'View';
                                 const visibleLabel =
                                   overrideEntries.length > 1
                                     ? `${actionVerb} ${colName}`
@@ -8095,6 +8199,11 @@ function TableRuleEditor({
                                         type="button"
                                         aria-label={`${actionVerb} ${colName} override in row rule ${idx + 1}`}
                                         aria-pressed={isColActive}
+                                        title={
+                                          isOverrideColLocked
+                                            ? getRowOverrideLockReason(currentTableRef, colName)
+                                            : undefined
+                                        }
                                         onClick={(e) =>
                                           onConfigureRowOverride(idx, colName, e.currentTarget)
                                         }

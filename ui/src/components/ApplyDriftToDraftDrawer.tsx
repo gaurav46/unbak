@@ -627,13 +627,15 @@ function ApplyDriftToDraftDrawerContent({
       ? 'Target policy must have an existing version before staging drift changes.'
       : inheritanceReadiness.status === 'loading' || inheritanceReadiness.status === 'error'
         ? inheritanceReadiness.reason
-        : hasPreviewError
-          ? 'Resolve the preview error before staging drift changes.'
-          : isPreviewLoading || previewQuery.isFetching
-            ? 'Waiting for authoritative drift preview from server.'
-            : eligibleSchemaChangeIds.length === 0
-              ? 'All selected schema changes target parent-locked rules and cannot be modified in this child policy.'
-              : undefined;
+        : inheritanceQuery.isFetching
+          ? 'Refreshing parent inheritance rules before staging drift changes.'
+          : hasPreviewError
+            ? 'Resolve the preview error before staging drift changes.'
+            : isPreviewLoading || previewQuery.isFetching
+              ? 'Waiting for authoritative drift preview from server.'
+              : eligibleSchemaChangeIds.length === 0
+                ? 'All selected schema changes target parent-locked rules and cannot be modified in this child policy.'
+                : undefined;
 
   return (
     <SlideOverDrawer

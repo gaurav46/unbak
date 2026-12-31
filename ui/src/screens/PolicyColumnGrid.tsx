@@ -820,6 +820,7 @@ export function PolicyColumnGrid({
     null,
   );
   const commentPopoverId = useId();
+  const parentLockSelectNoteId = useId();
   const activeCommentTargetRef = useRef<ActiveCommentPopoverState | null>(null);
   const pendingCommentFocusRestoreRef = useRef<HTMLButtonElement | null | undefined>(undefined);
 
@@ -1042,6 +1043,9 @@ export function PolicyColumnGrid({
         ariaLabel={scrollContainerAriaLabel}
         className={scrollContainerClassName}
       >
+        <span id={parentLockSelectNoteId} className="sr-only">
+          Locked by parent policy — mandatory parent rule cannot be selected for bulk edits.
+        </span>
         <div
           role="table"
           aria-labelledby={tableAriaLabelledBy}
@@ -1227,6 +1231,7 @@ export function PolicyColumnGrid({
                     <div role="cell" aria-colindex={1}>
                       <Checkbox
                         aria-label={`Select column ${ariaLabelName}`}
+                        aria-describedby={isParentLocked ? parentLockSelectNoteId : undefined}
                         checked={selected && !isParentLocked}
                         disabled={isParentLocked}
                         title={
