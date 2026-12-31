@@ -11,7 +11,7 @@ import {
   setProbePollIntervalMs,
   setProbePollTimeoutMs,
 } from '../api/hooks';
-import type { ConnectionTestResponse } from '../api/types';
+import type { ConnectionTestResponse, SecretStorageBackend } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import {
@@ -26,6 +26,7 @@ import {
   type ConnectionFormState,
 } from '../lib/connectorFormState';
 import { ConnectionStructuredFields, SinkStructuredFields } from './ConnectorFormFields';
+import { SecretProvenanceSummary } from './SecretProvenanceSummary';
 import { truncateExternalRef } from '../lib/secretMetadata';
 import { TestResultBox } from './TestResultBox';
 
@@ -3483,5 +3484,60 @@ describe('ConnectorFormFields polite confirmation live regions', () => {
     });
     await user.click(gcpRefButton);
     expect(screen.getByText(gcpRef)).toBeInTheDocument();
+  });
+});
+
+describe('SecretProvenanceSummary', () => {
+  it('handles unknown storage_backend strings and empty or whitespace external_ref without rendering a popover', () => {
+    const { rerender } = render(
+      <SecretProvenanceSummary
+        secret={{
+          name: 'custom-kms-cred',
+          storage_backend: 'custom_kms' as SecretStorageBackend,
+          external_ref: '   \t\n  ',
+        }}
+      />,
+    );
+
+    const summary = screen.getByTestId('secret-provenance-summary');
+    expect(within(summary).getByText('custom_kms')).toBeInTheDocument();
+    expect(
+      within(summary).getByText(
+        'Unbak stores only a reference pointer; resolved from custom_kms at runtime.',
+      ),
+    ).toBeInTheDocument();
+    expect(within(summary).queryByRole('button')).not.toBeInTheDocument();
+
+    // Empty string external_ref on an unknown backend also suppresses the popover.
+    rerender(
+      <SecretProvenanceSummary
+        secret={{
+          name: 'custom-kms-cred',
+          storage_backend: 'custom_kms' as SecretStorageBackend,
+          external_ref: '',
+        }}
+      />,
+    );
+    expect(
+      within(screen.getByTestId('secret-provenance-summary')).queryByRole('button'),
+    ).not.toBeInTheDocument();
+
+    // Internal envelope never renders a popover even if external_ref is populated.
+    rerender(
+      <SecretProvenanceSummary
+        secret={{
+          name: 'local-cred',
+          storage_backend: 'internal_envelope',
+          external_ref: 'should-not-render',
+        }}
+      />,
+    );
+    const internalSummary = screen.getByTestId('secret-provenance-summary');
+    expect(within(internalSummary).getByText('Internal Envelope')).toBeInTheDocument();
+    expect(
+      within(internalSummary).getByText('Envelope-encrypted in Unbak under UNBAK_KEK_FILE.'),
+    ).toBeInTheDocument();
+    expect(within(internalSummary).queryByRole('button')).not.toBeInTheDocument();
+    expect(screen.queryByText('should-not-render')).not.toBeInTheDocument();
   });
 });

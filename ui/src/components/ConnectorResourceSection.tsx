@@ -171,11 +171,6 @@ function configSummary(config: unknown): string {
   return parts.join(' · ');
 }
 
-function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): string {
-  const key = keysById.get(secretId);
-  return key ? formatSecretResourceCardLabel(key) : secretId;
-}
-
 function ConnectorSecretRow({
   label,
   secretId,
@@ -191,7 +186,7 @@ function ConnectorSecretRow({
   return (
     <div className={`${className} flex flex-wrap items-center gap-1.5 text-xs text-slate-500`}>
       <span>{label}</span>
-      <span className="font-mono">{formatSecretLabel(secretId, keysById)}</span>
+      <span className="font-mono">{key ? formatSecretResourceCardLabel(key) : secretId}</span>
       {key && <SecretBackendBadge backend={key.storage_backend} />}
     </div>
   );
