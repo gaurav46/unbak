@@ -190,7 +190,10 @@ async fn run_benchmark() {
             unsubscribed_kinds[i % unsubscribed_kinds.len()]
         };
         let t = Instant::now();
-        legacy_hub.publish(make_draft(kind, i));
+        legacy_hub.publish_in_workspace(
+            Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+            make_draft(kind, i),
+        );
         legacy_publish_ns.push(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
     while let Ok(ev) = legacy_rx.try_recv() {
@@ -233,7 +236,10 @@ async fn run_benchmark() {
             unsubscribed_kinds[i % unsubscribed_kinds.len()]
         };
         let t = Instant::now();
-        filtered_hub.publish(make_draft(kind, i));
+        filtered_hub.publish_in_workspace(
+            Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+            make_draft(kind, i),
+        );
         filtered_publish_ns.push(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
     }
     while let Ok(ev) = filtered_rx.try_recv() {

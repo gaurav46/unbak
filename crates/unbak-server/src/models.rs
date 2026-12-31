@@ -9874,6 +9874,9 @@ pub struct ProbeJobTargetSpec {
 pub struct ProbeJob {
     /// Unique probe job identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Whether this probe targets a source connection or a target sink.
     pub target_kind: ProbeJobTargetKind,
     /// Saved connection or sink ID, or `None` for a draft probe.
@@ -10811,6 +10814,9 @@ pub enum NotificationDeliveryStatus {
 pub struct NotificationDelivery {
     /// Unique delivery UUID (also sent in `X-Unbak-Delivery`).
     pub id: Uuid,
+    /// Owning workspace identifier captured from the target channel at delivery time.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Target notification channel UUID.
     pub channel_id: Uuid,
     /// Channel display name captured at delivery time.

@@ -141,14 +141,17 @@ async fn collect_snapshot_change_ids(
     let mut offset = 0usize;
     loop {
         let page = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_id),
-                snapshot_id: Some(snapshot_id),
-                status: None,
-                severity: None,
-                limit: Some(MAX_SCHEMA_CHANGES_PAGE_LIMIT),
-                offset: Some(offset),
-            })
+            .list_schema_changes(
+                unbak_server::models::DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_id),
+                    snapshot_id: Some(snapshot_id),
+                    status: None,
+                    severity: None,
+                    limit: Some(MAX_SCHEMA_CHANGES_PAGE_LIMIT),
+                    offset: Some(offset),
+                },
+            )
             .await
             .expect("list schema changes");
         let count = page.len();

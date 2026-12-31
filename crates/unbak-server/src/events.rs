@@ -288,6 +288,41 @@ impl RealtimeEventKind {
         }
     }
 
+    /// Returns `true` when this event kind is explicitly instance-wide (not bound to a single
+    /// workspace) and may legitimately be published with `workspace_id: None`.
+    ///
+    /// Every other variant is workspace-scoped and [`can_receive_event`] fails closed whenever
+    /// `event.workspace_id` is `None` or does not match the subscriber's active workspace.
+    #[must_use]
+    pub const fn is_instance_wide(self) -> bool {
+        matches!(
+            self,
+            Self::PqcKeysRotated
+                | Self::WorkerFleetUpdated
+                | Self::WorkspaceCreated
+                | Self::WorkspaceUpdated
+                | Self::WorkspaceMembershipUpdated
+                | Self::UserCreated
+                | Self::UserUpdated
+                | Self::UserDeleted
+                | Self::UserPasswordReset
+                | Self::UserSessionsRevoked
+                | Self::RoleCreated
+                | Self::RoleUpdated
+                | Self::RoleDeleted
+                | Self::GroupCreated
+                | Self::GroupUpdated
+                | Self::GroupDeleted
+        )
+    }
+
+    /// Returns `true` when this event kind belongs to a specific workspace and must carry a
+    /// matching `workspace_id` to be delivered over WebSocket.
+    #[must_use]
+    pub const fn is_workspace_scoped(self) -> bool {
+        !self.is_instance_wide()
+    }
+
     /// Returns `true` when this event can alter active user sessions or resolved permissions.
     pub const fn affects_auth_state(self) -> bool {
         matches!(
@@ -491,8 +526,8 @@ impl AtomicNotificationSubscriptionMask {
     }
 }
 
-/// Read-only, lock-free subscription filter handle attached to [`EventHub`] so `EventHub::publish`
-/// can skip cloning and queueing unsubscribed event kinds in O(1).
+/// Read-only, lock-free subscription filter handle attached to [`EventHub`] so
+/// [`EventHub::publish_in_workspace`] can skip cloning and queueing unsubscribed event kinds in O(1).
 #[derive(Debug, Clone)]
 pub struct NotificationSubscriptionFilter {
     mask: Arc<AtomicNotificationSubscriptionMask>,
@@ -612,7 +647,7 @@ pub struct RealtimeEvent {
     pub severity: EventSeverity,
 }
 
-/// Input builder passed to [`EventHub::publish`].
+/// Input builder passed to [`EventHub::publish_in_workspace`] or [`EventHub::publish_global`].
 #[derive(Debug, Clone)]
 pub struct RealtimeEventDraft {
     /// Mutation event kind.
@@ -754,8 +789,8 @@ pub struct BroadcastEvent {
     pub frame_json: Option<Utf8Bytes>,
 }
 
-/// Borrowed serializer mirroring [`WsServerFrame::Event`] so [`EventHub::publish`] can encode
-/// `&RealtimeEvent` without cloning.
+/// Borrowed serializer mirroring [`WsServerFrame::Event`] so [`EventHub::publish_in_workspace`]
+/// can encode `&RealtimeEvent` without cloning.
 #[derive(Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WsEventFrameRef<'a> {
@@ -889,9 +924,9 @@ impl EventHub {
         }
     }
 
-    /// Attach a store-owned [`NotificationSubscriptionFilter`] so [`EventHub::publish`] checks the
-    /// atomic subscription bitmask in O(1) before cloning or enqueueing events onto the bounded
-    /// notification queue.
+    /// Attach a store-owned [`NotificationSubscriptionFilter`] so
+    /// [`EventHub::publish_in_workspace`] checks the atomic subscription bitmask in O(1) before
+    /// cloning or enqueueing events onto the bounded notification queue.
     #[must_use]
     pub fn with_notification_filter(mut self, filter: NotificationSubscriptionFilter) -> Self {
         self.notification_filter = Some(filter);
@@ -960,10 +995,18 @@ impl EventHub {
         self.auth_recheck_interval
     }
 
-    /// Publish a typed [`RealtimeEvent`] to all currently connected subscribers.
+    /// Publish an explicitly instance-wide [`RealtimeEvent`] (`workspace_id: None`) to all
+    /// currently connected subscribers.
     ///
-    /// Publishing never fails when zero subscribers are connected.
-    pub fn publish(&self, draft: RealtimeEventDraft) -> RealtimeEvent {
+    /// Callers emitting workspace-scoped event kinds MUST use [`EventHub::publish_in_workspace`]
+    /// with `Some(workspace_id)` instead. Publishing never fails when zero subscribers are
+    /// connected.
+    pub fn publish_global(&self, draft: RealtimeEventDraft) -> RealtimeEvent {
+        debug_assert!(
+            draft.kind.is_instance_wide(),
+            "workspace-scoped event kind {:?} must be published via EventHub::publish_in_workspace",
+            draft.kind
+        );
         self.publish_in_workspace(None, draft)
     }
 
@@ -1130,7 +1173,11 @@ impl EventHub {
 /// Enforce deny-by-default per-subscriber workspace isolation and RBAC filtering on every
 /// outgoing [`RealtimeEvent`].
 pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
-    if let Some(event_ws_id) = event.workspace_id
+    if event.kind.is_workspace_scoped() {
+        if event.workspace_id != Some(user.workspace_id) {
+            return false;
+        }
+    } else if let Some(event_ws_id) = event.workspace_id
         && event_ws_id != user.workspace_id
     {
         return false;
@@ -2101,24 +2148,27 @@ mod tests {
             Permission::KeysManage,
         ]);
 
-        let policy_ev = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::PolicyVersionSubmitted,
-            actor_id: None,
-            actor_username: "alex.steward".to_owned(),
-            actor_role: "data_steward".to_owned(),
-            resource_kind: "policy_version".to_owned(),
-            resource_id: "pol-1".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Submitted policy v2".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Info,
-        });
+        let policy_ev = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::PolicyVersionSubmitted,
+                actor_id: None,
+                actor_username: "alex.steward".to_owned(),
+                actor_role: "data_steward".to_owned(),
+                resource_kind: "policy_version".to_owned(),
+                resource_id: "pol-1".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Submitted policy v2".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            },
+        );
         assert_eq!(policy_ev.screen, "approvals");
         assert!(can_receive_event(&viewer, &policy_ev));
         assert!(can_receive_event(&approver, &policy_ev));
 
-        let user_ev = hub.publish(RealtimeEventDraft {
+        let user_ev = hub.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::UserCreated,
             actor_id: None,
             actor_username: "casey.admin".to_owned(),
@@ -2135,24 +2185,27 @@ mod tests {
         assert!(can_receive_event(&approver, &user_ev));
         assert!(can_receive_event(&admin, &user_ev));
 
-        let unmask_ev = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::SampleUnmasked,
-            actor_id: None,
-            actor_username: "morgan.approver".to_owned(),
-            actor_role: "approver".to_owned(),
-            resource_kind: "sample".to_owned(),
-            resource_id: "s-1".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Audited unmask recorded".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        let unmask_ev = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::SampleUnmasked,
+                actor_id: None,
+                actor_username: "morgan.approver".to_owned(),
+                actor_role: "approver".to_owned(),
+                resource_kind: "sample".to_owned(),
+                resource_id: "s-1".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Audited unmask recorded".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         assert!(!can_receive_event(&viewer, &unmask_ev));
         assert!(can_receive_event(&approver, &unmask_ev));
         assert!(!can_receive_event(&admin, &unmask_ev));
 
-        let pqc_ev = hub.publish(RealtimeEventDraft {
+        let pqc_ev = hub.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::PqcKeysRotated,
             actor_id: None,
             actor_username: "casey.admin".to_owned(),
@@ -2194,12 +2247,94 @@ mod tests {
     }
 
     #[test]
+    fn can_receive_event_fails_closed_for_unscoped_workspace_events_and_allows_global_events() {
+        let hub = EventHub::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+
+        let mut user_b = user_with_permissions(vec![
+            Permission::CatalogRead,
+            Permission::NotificationsManage,
+            Permission::PipelinesManage,
+            Permission::KeysManage,
+            Permission::AuditRead,
+            Permission::SamplesUnmask,
+        ]);
+        user_b.workspace_id = ws_b;
+        user_b.profile.active_workspace_id = Some(ws_b);
+
+        let mk_draft = |kind: RealtimeEventKind| RealtimeEventDraft {
+            kind,
+            actor_id: None,
+            actor_username: "system:test".to_owned(),
+            actor_role: "system:test".to_owned(),
+            resource_kind: "resource".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!("test {kind:?}"),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        };
+
+        // Workspace-scoped event kinds MUST fail closed when workspace_id is None or mismatched,
+        // even when the subscriber holds the matching role permission.
+        for kind in [
+            RealtimeEventKind::NotificationChannelCreated,
+            RealtimeEventKind::NotificationChannelUpdated,
+            RealtimeEventKind::NotificationChannelDeleted,
+            RealtimeEventKind::NotificationDeliveryRecorded,
+            RealtimeEventKind::RunStarted,
+            RealtimeEventKind::RunFailed,
+            RealtimeEventKind::PipelineUpdated,
+            RealtimeEventKind::DiscoveryJobUpdated,
+        ] {
+            assert!(
+                kind.is_workspace_scoped(),
+                "{kind:?} should be workspace-scoped"
+            );
+
+            let unscoped = hub.publish_in_workspace(None, mk_draft(kind));
+            assert!(
+                !can_receive_event(&user_b, &unscoped),
+                "{kind:?} with workspace_id=None must be rejected"
+            );
+
+            let foreign = hub.publish_in_workspace(Some(ws_a), mk_draft(kind));
+            assert!(
+                !can_receive_event(&user_b, &foreign),
+                "{kind:?} from foreign workspace must be rejected"
+            );
+
+            let local = hub.publish_in_workspace(Some(ws_b), mk_draft(kind));
+            assert!(
+                can_receive_event(&user_b, &local),
+                "{kind:?} from subscriber workspace should be delivered"
+            );
+        }
+
+        // Explicitly instance-wide global events still deliver with workspace_id: None.
+        for kind in [
+            RealtimeEventKind::PqcKeysRotated,
+            RealtimeEventKind::WorkerFleetUpdated,
+        ] {
+            assert!(kind.is_instance_wide(), "{kind:?} should be instance-wide");
+            let global_ev = hub.publish_global(mk_draft(kind));
+            assert_eq!(global_ev.workspace_id, None);
+            assert!(
+                can_receive_event(&user_b, &global_ev),
+                "global {kind:?} must still reach authenticated subscribers"
+            );
+        }
+    }
+
+    #[test]
     fn auth_event_targets_user_respects_affected_user_ids() {
         let hub = EventHub::new();
         let target_id = Uuid::new_v4();
         let other_id = Uuid::new_v4();
 
-        let targeted = hub.publish(RealtimeEventDraft {
+        let targeted = hub.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::UserUpdated,
             actor_id: None,
             actor_username: "casey.admin".to_owned(),
@@ -2215,7 +2350,7 @@ mod tests {
         assert!(auth_event_targets_user(&targeted, target_id));
         assert!(!auth_event_targets_user(&targeted, other_id));
 
-        let global_role = hub.publish(RealtimeEventDraft {
+        let global_role = hub.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::RoleUpdated,
             actor_id: None,
             actor_username: "casey.admin".to_owned(),
@@ -2425,19 +2560,22 @@ mod tests {
         let hub = EventHub::new();
 
         // Publishing with zero subscribers still increments sequence numbers without error.
-        let idle_event = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::ConnectionCreated,
-            actor_id: None,
-            actor_username: "alex.steward".to_owned(),
-            actor_role: "data_steward".to_owned(),
-            resource_kind: "connection".to_owned(),
-            resource_id: "conn-idle".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Idle publish".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Info,
-        });
+        let idle_event = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::ConnectionCreated,
+                actor_id: None,
+                actor_username: "alex.steward".to_owned(),
+                actor_role: "data_steward".to_owned(),
+                resource_kind: "connection".to_owned(),
+                resource_id: "conn-idle".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Idle publish".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            },
+        );
         assert_eq!(idle_event.seq, 1);
 
         let mut rx_a = hub.subscribe();
@@ -2447,7 +2585,7 @@ mod tests {
         // Publish an event with all optional fields populated.
         let actor_id = Uuid::new_v4();
         let affected_id = Uuid::new_v4();
-        let full_event = hub.publish(RealtimeEventDraft {
+        let full_event = hub.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::UserUpdated,
             actor_id: Some(actor_id),
             actor_username: "casey.admin".to_owned(),
@@ -2481,19 +2619,22 @@ mod tests {
         );
 
         // Publish an event with optional fields omitted (`None`).
-        let sparse_event = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::PolicyCreated,
-            actor_id: None,
-            actor_username: "alex.steward".to_owned(),
-            actor_role: "data_steward".to_owned(),
-            resource_kind: "policy".to_owned(),
-            resource_id: "pol-1".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Created policy".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Success,
-        });
+        let sparse_event = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::PolicyCreated,
+                actor_id: None,
+                actor_username: "alex.steward".to_owned(),
+                actor_role: "data_steward".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: "pol-1".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Created policy".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Success,
+            },
+        );
 
         let sparse_a = rx_a.try_recv().expect("subscriber A receives sparse event");
         let sparse_b = rx_b.try_recv().expect("subscriber B receives sparse event");
@@ -2630,8 +2771,12 @@ mod tests {
         // 1. Default EventHub::new() keeps pass-through behavior (except NotificationDeliveryRecorded).
         let unfiltered = EventHub::new();
         let mut unfiltered_rx = unfiltered.take_notification_receiver().expect("rx");
-        unfiltered.publish(mk_draft(RealtimeEventKind::RunUpdated));
-        unfiltered.publish(mk_draft(RealtimeEventKind::NotificationDeliveryRecorded));
+        let default_ws = Some(crate::models::DEFAULT_WORKSPACE_ID);
+        unfiltered.publish_in_workspace(default_ws, mk_draft(RealtimeEventKind::RunUpdated));
+        unfiltered.publish_in_workspace(
+            default_ws,
+            mk_draft(RealtimeEventKind::NotificationDeliveryRecorded),
+        );
         let received = unfiltered_rx
             .try_recv()
             .expect("unfiltered enqueues RunUpdated");
@@ -2652,18 +2797,21 @@ mod tests {
 
         // Publish more than NOTIFICATION_QUEUE_CAPACITY unsubscribed events.
         for _ in 0..(NOTIFICATION_QUEUE_CAPACITY * 2) {
-            filtered.publish(mk_draft(RealtimeEventKind::RunUpdated));
-            filtered.publish(mk_draft(RealtimeEventKind::WorkerFleetUpdated));
+            filtered.publish_in_workspace(default_ws, mk_draft(RealtimeEventKind::RunUpdated));
+            filtered.publish_global(mk_draft(RealtimeEventKind::WorkerFleetUpdated));
         }
         // Even if NotificationDeliveryRecorded bit were set, loop prevention still blocks it.
-        filtered.publish(mk_draft(RealtimeEventKind::NotificationDeliveryRecorded));
+        filtered.publish_in_workspace(
+            default_ws,
+            mk_draft(RealtimeEventKind::NotificationDeliveryRecorded),
+        );
         assert!(
             filtered_rx.try_recv().is_err(),
             "no unsubscribed or delivery-recorded events should be enqueued"
         );
 
         // Subscribed event is enqueued cleanly with full queue headroom.
-        filtered.publish(mk_draft(RealtimeEventKind::RunFailed));
+        filtered.publish_in_workspace(default_ws, mk_draft(RealtimeEventKind::RunFailed));
         let alert = filtered_rx.try_recv().expect("RunFailed must be enqueued");
         assert_eq!(alert.kind, RealtimeEventKind::RunFailed);
         assert!(filtered_rx.try_recv().is_err());

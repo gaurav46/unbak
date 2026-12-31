@@ -243,7 +243,12 @@ async fn run_benchmark() {
         .expect("approve pv_archive");
 
     let primary_pv_id = store
-        .list_policy_versions(pipeline_scheduled.policy_id, None, false)
+        .list_policy_versions(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            pipeline_scheduled.policy_id,
+            None,
+            false,
+        )
         .await
         .expect("list policy versions")[0]
         .id;

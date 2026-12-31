@@ -4339,6 +4339,8 @@ export interface components {
             request_payload_preview?: string | null;
             response_body_snippet?: string | null;
             status: components["schemas"]["NotificationDeliveryStatus"];
+            /** Format: uuid */
+            workspace_id: string;
         };
         /** @enum {string} */
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";

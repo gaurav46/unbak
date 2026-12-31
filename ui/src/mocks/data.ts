@@ -3660,6 +3660,7 @@ export function createInitialMockState(): MockState {
   const notificationDeliveries: NotificationDelivery[] = [
     {
       id: mockId(ID.notificationDelivery, 4),
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: emailChannelId,
       channel_name: 'On-Call Data Ops Email',
       channel_kind: 'email',
@@ -3687,6 +3688,7 @@ export function createInitialMockState(): MockState {
     },
     {
       id: mockId(ID.notificationDelivery, 1),
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: slackChannelId,
       channel_name: 'Slack #data-platform-ops',
       channel_kind: 'slack_webhook',
@@ -3712,6 +3714,7 @@ export function createInitialMockState(): MockState {
     },
     {
       id: mockId(ID.notificationDelivery, 2),
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: webhookChannelId,
       channel_name: 'PagerDuty Security Webhook',
       channel_kind: 'generic_webhook',
@@ -3738,6 +3741,7 @@ export function createInitialMockState(): MockState {
     },
     {
       id: mockId(ID.notificationDelivery, 3),
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: slackChannelId,
       channel_name: 'Slack #data-platform-ops',
       channel_kind: 'slack_webhook',

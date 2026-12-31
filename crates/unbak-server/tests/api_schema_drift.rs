@@ -3078,6 +3078,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
     let store_started = Instant::now();
     let direct_preview = store
         .preview_schema_changes_for_draft(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
             unbak_server::models::PreviewSchemaChangesForDraftRequest {
                 policy_id: policy.id,
                 schema_change_ids: change_ids.clone(),

@@ -980,7 +980,7 @@ fn emit_event_with_route_context(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
-    let event_workspace_id = if kind.affects_auth_state() {
+    let event_workspace_id = if kind.is_instance_wide() {
         None
     } else {
         Some(actor.workspace_id)
@@ -2188,6 +2188,7 @@ async fn list_system_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<RuntimeEnvironmentSettingsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     let overrides = state.store.list_runtime_setting_overrides().await?;
     let live = state.runtime_settings_snapshot();
@@ -2201,6 +2202,7 @@ async fn update_system_setting(
     ApiPath(key): ApiPath<String>,
     ApiJson(req): ApiJson<UpdateRuntimeEnvironmentSettingRequest>,
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     let validated = validate_live_runtime_setting_update(&key, &req.value)?;
     if matches!(
@@ -2246,6 +2248,7 @@ async fn reset_system_setting(
     State(state): State<AppState>,
     ApiPath(key): ApiPath<String>,
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::SystemSettingsManage)?;
     ensure_live_setting_key(&key)?;
     let (overrides, live) = {
@@ -2372,6 +2375,7 @@ async fn rotate_pqc_keys(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<RotatePqcKeysRequest>,
 ) -> Result<Json<PqcPublicKeysResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::KeysManage)?;
     let updated = state.store.rotate_pqc_keys(&user, req).await?;
     emit_event(
@@ -2545,6 +2549,7 @@ async fn get_oidc_admin_config(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<OidcAdminConfigResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     match state.oidc.as_ref() {
         Some(oidc) => Ok(Json(oidc.config.admin_config_response())),
@@ -3092,6 +3097,7 @@ async fn list_oauth_applications(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<OAuthApplicationSummary>>> {
     user.require_interactive_session()?;
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_oauth_applications().await?))
 }
@@ -3518,6 +3524,7 @@ async fn list_users(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UserProfile>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_users().await?))
 }
@@ -3670,6 +3677,7 @@ async fn list_user_invitations(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ListUserInvitationsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let invitations = state.store.list_user_invitations().await?;
     let smtp = state.store.get_smtp_settings().await?;
@@ -3833,7 +3841,7 @@ async fn accept_user_invitation(
         .accept_user_invitation(&token, password_hash, pqc_transport, &device)
         .await?;
 
-    state.events.publish(RealtimeEventDraft {
+    state.events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserCreated,
         actor_id: Some(login_res.user.id),
         actor_username: login_res.user.username.clone(),
@@ -3941,7 +3949,7 @@ async fn signup(
         )
         .await?;
 
-    state.events.publish(RealtimeEventDraft {
+    state.events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserCreated,
         actor_id: Some(login_res.user.id),
         actor_username: login_res.user.username.clone(),
@@ -4197,6 +4205,7 @@ async fn list_scim_tokens(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ScimTokenSummary>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_scim_tokens().await?))
 }
@@ -4227,6 +4236,7 @@ async fn list_scim_groups(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ScimGroupSummary>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     Ok(Json(state.store.list_scim_group_summaries().await?))
 }
@@ -4266,6 +4276,7 @@ async fn list_scim_activity(
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<ScimActivityQuery>,
 ) -> Result<Json<Vec<ScimActivityEntry>>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let limit = query.limit.unwrap_or(50);
     Ok(Json(state.store.list_scim_activity(limit).await?))
@@ -4275,6 +4286,7 @@ async fn list_roles(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<RoleRecord>>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.list_roles().await?))
 }
@@ -4369,6 +4381,7 @@ async fn list_groups(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<UserGroupRecord>>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.list_groups().await?))
 }
@@ -4378,6 +4391,7 @@ async fn get_group(
     State(state): State<AppState>,
     ApiPath(group_id): ApiPath<Uuid>,
 ) -> Result<Json<UserGroupRecord>> {
+    user.require_platform_admin()?;
     user.require_any_permission(&[Permission::UsersManage, Permission::RolesManage])?;
     Ok(Json(state.store.get_group(group_id).await?))
 }
@@ -4778,7 +4792,9 @@ async fn get_governance_readiness(
     State(state): State<AppState>,
 ) -> Result<Json<GovernanceReadiness>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.governance_readiness().await?))
+    Ok(Json(
+        state.store.governance_readiness(user.workspace_id).await?,
+    ))
 }
 
 async fn create_connection(
@@ -4901,7 +4917,7 @@ async fn dispatch_and_wait_probe(
         tokio::time::Instant::now() + state.runtime_settings_snapshot().probe_long_poll_timeout;
     let mut latest_job: Option<ProbeJob> = None;
     'poll: loop {
-        if let Ok(current) = state.store.get_probe_job(job_id).await {
+        if let Ok(current) = state.store.get_probe_job(user.workspace_id, job_id).await {
             if matches!(
                 current.status,
                 ProbeJobStatus::Completed | ProbeJobStatus::Failed
@@ -4931,7 +4947,12 @@ async fn dispatch_and_wait_probe(
         .ok()
         .flatten()
         .is_some();
-    let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
+    let current_job = state
+        .store
+        .get_probe_job(user.workspace_id, job_id)
+        .await
+        .ok()
+        .or(latest_job);
     if let Some(current) = current_job {
         if matches!(
             current.status,
@@ -4992,46 +5013,47 @@ async fn authorize_draft_probe_secret_binding(
     if secret_id.is_none() && ssh_tunnel_secret_id.is_none() && tls_client_secret_id.is_none() {
         return Ok(());
     }
+    let supplied_secret_ids = [secret_id, ssh_tunnel_secret_id, tls_client_secret_id];
     if user.has_permission(Permission::KeysManage) {
+        for sid in supplied_secret_ids.into_iter().flatten() {
+            if let Some(meta) = state.store.get_secret_metadata(sid).await?
+                && meta.workspace_id != user.workspace_id
+            {
+                return Err(ServerError::NotFound {
+                    resource: "secret",
+                    id: sid.to_string(),
+                });
+            }
+        }
         return Ok(());
     }
+    let mut all_secrets_in_workspace = true;
+    for sid in supplied_secret_ids.into_iter().flatten() {
+        let in_workspace = state
+            .store
+            .get_secret_metadata(sid)
+            .await?
+            .is_some_and(|meta| meta.workspace_id == user.workspace_id);
+        if !in_workspace {
+            all_secrets_in_workspace = false;
+            break;
+        }
+    }
     let draft_binding = extract_secret_target_binding(target_kind, kind, object_store_url, config);
-    let is_bound = match target_kind {
-        ProbeJobTargetKind::Connection => {
-            let connections = state.store.list_connections().await?;
-            draft_binding.as_ref().is_some_and(|expected| {
-                let primary_ok = secret_id.is_none_or(|sid| {
-                    connections.iter().any(|conn| {
-                        conn.secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Connection,
-                                &conn.kind,
-                                None,
-                                &conn.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
-                    connections.iter().any(|conn| {
-                        conn.ssh_tunnel_secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Connection,
-                                &conn.kind,
-                                None,
-                                &conn.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tls_ok = tls_client_secret_id.is_none_or(|sid| {
-                    kind.trim().eq_ignore_ascii_case("postgres")
-                        && connections.iter().any(|conn| {
-                            conn.kind.trim().eq_ignore_ascii_case("postgres")
-                                && extract_tls_client_secret_id(&conn.config).ok().flatten()
-                                    == Some(sid)
+    let is_bound = all_secrets_in_workspace
+        && match target_kind {
+            ProbeJobTargetKind::Connection => {
+                let connections: Vec<Connection> = state
+                    .store
+                    .list_connections()
+                    .await?
+                    .into_iter()
+                    .filter(|conn| conn.workspace_id == user.workspace_id)
+                    .collect();
+                draft_binding.as_ref().is_some_and(|expected| {
+                    let primary_ok = secret_id.is_none_or(|sid| {
+                        connections.iter().any(|conn| {
+                            conn.secret_id == Some(sid)
                                 && extract_secret_target_binding(
                                     ProbeJobTargetKind::Connection,
                                     &conn.kind,
@@ -5041,44 +5063,79 @@ async fn authorize_draft_probe_secret_binding(
                                 .as_ref()
                                     == Some(expected)
                         })
-                });
-                primary_ok && tunnel_ok && tls_ok
-            })
-        }
-        ProbeJobTargetKind::Sink => {
-            let sinks = state.store.list_sinks().await?;
-            draft_binding.as_ref().is_some_and(|expected| {
-                let primary_ok = secret_id.is_none_or(|sid| {
-                    sinks.iter().any(|sink| {
-                        sink.secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Sink,
-                                &sink.kind,
-                                sink.object_store_url.as_deref(),
-                                &sink.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
-                    sinks.iter().any(|sink| {
-                        sink.ssh_tunnel_secret_id == Some(sid)
-                            && extract_secret_target_binding(
-                                ProbeJobTargetKind::Sink,
-                                &sink.kind,
-                                sink.object_store_url.as_deref(),
-                                &sink.config,
-                            )
-                            .as_ref()
-                                == Some(expected)
-                    })
-                });
-                let tls_ok = tls_client_secret_id.is_none();
-                primary_ok && tunnel_ok && tls_ok
-            })
-        }
-    };
+                    });
+                    let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                        connections.iter().any(|conn| {
+                            conn.ssh_tunnel_secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Connection,
+                                    &conn.kind,
+                                    None,
+                                    &conn.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tls_ok = tls_client_secret_id.is_none_or(|sid| {
+                        kind.trim().eq_ignore_ascii_case("postgres")
+                            && connections.iter().any(|conn| {
+                                conn.kind.trim().eq_ignore_ascii_case("postgres")
+                                    && extract_tls_client_secret_id(&conn.config).ok().flatten()
+                                        == Some(sid)
+                                    && extract_secret_target_binding(
+                                        ProbeJobTargetKind::Connection,
+                                        &conn.kind,
+                                        None,
+                                        &conn.config,
+                                    )
+                                    .as_ref()
+                                        == Some(expected)
+                            })
+                    });
+                    primary_ok && tunnel_ok && tls_ok
+                })
+            }
+            ProbeJobTargetKind::Sink => {
+                let sinks: Vec<SinkRecord> = state
+                    .store
+                    .list_sinks()
+                    .await?
+                    .into_iter()
+                    .filter(|sink| sink.workspace_id == user.workspace_id)
+                    .collect();
+                draft_binding.as_ref().is_some_and(|expected| {
+                    let primary_ok = secret_id.is_none_or(|sid| {
+                        sinks.iter().any(|sink| {
+                            sink.secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Sink,
+                                    &sink.kind,
+                                    sink.object_store_url.as_deref(),
+                                    &sink.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tunnel_ok = ssh_tunnel_secret_id.is_none_or(|sid| {
+                        sinks.iter().any(|sink| {
+                            sink.ssh_tunnel_secret_id == Some(sid)
+                                && extract_secret_target_binding(
+                                    ProbeJobTargetKind::Sink,
+                                    &sink.kind,
+                                    sink.object_store_url.as_deref(),
+                                    &sink.config,
+                                )
+                                .as_ref()
+                                    == Some(expected)
+                        })
+                    });
+                    let tls_ok = tls_client_secret_id.is_none();
+                    primary_ok && tunnel_ok && tls_ok
+                })
+            }
+        };
     if !is_bound {
         let resource = match target_kind {
             ProbeJobTargetKind::Connection => "connection",
@@ -5168,6 +5225,12 @@ async fn execute_probe(
             target_id,
         } => {
             let conn = state.store.get_connection(target_id).await?;
+            if conn.workspace_id != user.workspace_id {
+                return Err(ServerError::NotFound {
+                    resource: "connection",
+                    id: target_id.to_string(),
+                });
+            }
             if conn.is_sample {
                 return Ok(ConnectionTestResponse {
                     ok: true,
@@ -5202,6 +5265,12 @@ async fn execute_probe(
             target_id,
         } => {
             let sink = state.store.get_sink(target_id).await?;
+            if sink.workspace_id != user.workspace_id {
+                return Err(ServerError::NotFound {
+                    resource: "sink",
+                    id: target_id.to_string(),
+                });
+            }
             if sink.is_sample {
                 return Ok(ConnectionTestResponse {
                     ok: true,
@@ -5446,7 +5515,12 @@ async fn list_sink_policy_tables(
     ApiPath(sink_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<SinkPolicyTablesEntry>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_sink_policy_tables(sink_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_sink_policy_tables(user.workspace_id, sink_id)
+            .await?,
+    ))
 }
 
 async fn seed_sample_dataset(
@@ -5605,7 +5679,9 @@ async fn get_probe_job(
     ApiPath(job_id): ApiPath<Uuid>,
 ) -> Result<Json<ProbeJob>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    Ok(Json(state.store.get_probe_job(job_id).await?))
+    Ok(Json(
+        state.store.get_probe_job(user.workspace_id, job_id).await?,
+    ))
 }
 
 async fn list_snapshots(
@@ -5614,7 +5690,12 @@ async fn list_snapshots(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<SourceSnapshot>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_snapshots(connection_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_snapshots(user.workspace_id, connection_id)
+            .await?,
+    ))
 }
 
 async fn enqueue_discovery_job(
@@ -5647,7 +5728,12 @@ async fn list_discovery_jobs(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<DiscoveryJob>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_discovery_jobs(connection_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_discovery_jobs(user.workspace_id, connection_id)
+            .await?,
+    ))
 }
 
 async fn cancel_discovery_job(
@@ -5688,7 +5774,12 @@ async fn get_catalog(
     ApiPath(snapshot_id): ApiPath<Uuid>,
 ) -> Result<Json<CatalogResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_catalog(snapshot_id).await?))
+    Ok(Json(
+        state
+            .store
+            .get_catalog(user.workspace_id, snapshot_id)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5710,14 +5801,17 @@ async fn list_schema_changes(
     Ok(Json(
         state
             .store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: query.connection_id,
-                snapshot_id: query.snapshot_id,
-                status: query.status,
-                severity: query.severity,
-                limit: query.limit,
-                offset: query.offset,
-            })
+            .list_schema_changes(
+                user.workspace_id,
+                SchemaChangeListParams {
+                    connection_id: query.connection_id,
+                    snapshot_id: query.snapshot_id,
+                    status: query.status,
+                    severity: query.severity,
+                    limit: query.limit,
+                    offset: query.offset,
+                },
+            )
             .await?,
     ))
 }
@@ -5736,9 +5830,12 @@ async fn get_schema_changes_summary(
     Ok(Json(
         state
             .store
-            .get_schema_changes_summary(SchemaChangesSummaryParams {
-                connection_id: query.connection_id,
-            })
+            .get_schema_changes_summary(
+                user.workspace_id,
+                SchemaChangesSummaryParams {
+                    connection_id: query.connection_id,
+                },
+            )
             .await?,
     ))
 }
@@ -5763,7 +5860,10 @@ async fn preview_schema_changes_for_draft(
     ApiJson(req): ApiJson<PreviewSchemaChangesForDraftRequest>,
 ) -> Result<Json<PreviewSchemaChangesForDraftResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
-    let preview = state.store.preview_schema_changes_for_draft(req).await?;
+    let preview = state
+        .store
+        .preview_schema_changes_for_draft(user.workspace_id, req)
+        .await?;
     Ok(Json(preview))
 }
 
@@ -5851,6 +5951,7 @@ async fn list_classifications(
         state
             .store
             .list_classifications(
+                user.workspace_id,
                 snapshot_id,
                 include_masked_samples,
                 ClassificationListParams {
@@ -6118,10 +6219,13 @@ async fn list_transform_preset_usage(
     Ok(Json(
         state
             .store
-            .list_transform_preset_usage(crate::store::TransformPresetUsageParams {
-                include_occurrences: query.include_occurrences,
-                preset_id: query.preset_id,
-            })
+            .list_transform_preset_usage(
+                user.workspace_id,
+                crate::store::TransformPresetUsageParams {
+                    include_occurrences: query.include_occurrences,
+                    preset_id: query.preset_id,
+                },
+            )
             .await?,
     ))
 }
@@ -6157,7 +6261,10 @@ async fn export_transform_presets(
         _ => None,
     };
     Ok(Json(
-        state.store.export_transform_presets(parsed_ids).await?,
+        state
+            .store
+            .export_transform_presets(user.workspace_id, parsed_ids)
+            .await?,
     ))
 }
 
@@ -6447,7 +6554,12 @@ async fn get_policy_inheritance(
     ApiPath(policy_id): ApiPath<Uuid>,
 ) -> Result<Json<PolicyInheritanceStatusResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_policy_inheritance(policy_id).await?))
+    Ok(Json(
+        state
+            .store
+            .get_policy_inheritance(user.workspace_id, policy_id)
+            .await?,
+    ))
 }
 
 async fn sync_policy_with_parent(
@@ -6574,7 +6686,12 @@ async fn list_policy_versions(
     Ok(Json(
         state
             .store
-            .list_policy_versions(policy_id, query.state, query.include_definition)
+            .list_policy_versions(
+                user.workspace_id,
+                policy_id,
+                query.state,
+                query.include_definition,
+            )
             .await?,
     ))
 }
@@ -6703,7 +6820,10 @@ async fn export_policy(
 ) -> Result<Json<PolicyExport>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(
-        state.store.export_policy(policy_id, query.version).await?,
+        state
+            .store
+            .export_policy(user.workspace_id, policy_id, query.version)
+            .await?,
     ))
 }
 
@@ -6853,6 +6973,7 @@ async fn list_approval_queue(
         state
             .store
             .list_approval_queue(
+                user.workspace_id,
                 query.show_all,
                 &query.include_policy_ids,
                 query.version_id,
@@ -6903,7 +7024,7 @@ async fn policy_privacy_summary(
     user.require_permission(Permission::CatalogRead)?;
     let ctx = state
         .store
-        .load_policy_privacy_summary_context(policy_id, &req)
+        .load_policy_privacy_summary_context(user.workspace_id, policy_id, &req)
         .await?;
     let resp = tokio::task::spawn_blocking(move || {
         crate::privacy::compute_policy_privacy_summary(&ctx.as_input())
@@ -6922,7 +7043,7 @@ async fn policy_subset_estimate(
     user.require_permission(Permission::CatalogRead)?;
     let ctx = state
         .store
-        .load_policy_subset_estimate_context(policy_id, &req)
+        .load_policy_subset_estimate_context(user.workspace_id, policy_id, &req)
         .await?;
     let resp = tokio::task::spawn_blocking(move || {
         crate::subset_estimate::compute_policy_subset_estimate(&ctx.as_input())
@@ -7089,12 +7210,11 @@ async fn list_pipelines(
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
 }
 
-async fn get_pipeline(
-    user: AuthUser,
-    State(state): State<AppState>,
-    ApiPath(pipeline_id): ApiPath<Uuid>,
-) -> Result<Json<Pipeline>> {
-    user.require_permission(Permission::CatalogRead)?;
+async fn require_pipeline_in_workspace(
+    state: &AppState,
+    user: &AuthUser,
+    pipeline_id: Uuid,
+) -> Result<Pipeline> {
     let pipeline = state.store.get_pipeline(pipeline_id).await?;
     if pipeline.workspace_id != user.workspace_id {
         return Err(ServerError::NotFound {
@@ -7102,6 +7222,27 @@ async fn get_pipeline(
             id: pipeline_id.to_string(),
         });
     }
+    Ok(pipeline)
+}
+
+async fn require_run_in_workspace(state: &AppState, user: &AuthUser, run_id: Uuid) -> Result<Run> {
+    let run = state.store.get_run(run_id).await?;
+    if run.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        });
+    }
+    Ok(run)
+}
+
+async fn get_pipeline(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(pipeline_id): ApiPath<Uuid>,
+) -> Result<Json<Pipeline>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let pipeline = require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(pipeline))
 }
 
@@ -7430,6 +7571,7 @@ async fn dry_run_pipeline(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<DryRunResponse>> {
     user.require_permission(Permission::PipelinesDryRun)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(state.store.dry_run_pipeline(pipeline_id).await?))
 }
 
@@ -7446,6 +7588,7 @@ async fn get_pipeline_sync_summary(
     ApiQuery(query): ApiQuery<PipelineSyncSummaryQuery>,
 ) -> Result<Json<PipelineSyncSummaryResponse>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state
             .store
@@ -7497,6 +7640,7 @@ async fn get_pipeline_timeline(
             }
         }
     };
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state
             .store
@@ -7520,6 +7664,7 @@ async fn list_pipeline_watermarks(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<TableWatermarkListResponse>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     Ok(Json(
         state.store.list_pipeline_watermarks(pipeline_id).await?,
     ))
@@ -7531,6 +7676,7 @@ async fn get_pipeline_table_watermark(
     ApiPath((pipeline_id, schema_name, table_name)): ApiPath<(Uuid, String, String)>,
 ) -> Result<Json<TableWatermark>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
     let Some(wm) = state
         .store
         .get_pipeline_table_watermark(pipeline_id, &schema_name, &table_name)
@@ -7670,13 +7816,7 @@ async fn get_run(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::CatalogRead)?;
-    let run = state.store.get_run(run_id).await?;
-    if run.workspace_id != user.workspace_id {
-        return Err(ServerError::NotFound {
-            resource: "run",
-            id: run_id.to_string(),
-        });
-    }
+    let run = require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(run))
 }
 
@@ -7870,6 +8010,7 @@ async fn get_compliance_report(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<ComplianceReport>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(state.store.get_compliance_report(run_id).await?))
 }
 
@@ -7932,6 +8073,7 @@ async fn get_privacy_report(
         }
     };
 
+    require_run_in_workspace(&state, &user, run_id).await?;
     let report = state.store.get_privacy_report(run_id).await?;
     if format == "csv" {
         let csv = render_privacy_report_csv(&report);
@@ -7958,6 +8100,7 @@ async fn get_run_lineage(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<LineageEdge>>> {
     user.require_permission(Permission::CatalogRead)?;
+    require_run_in_workspace(&state, &user, run_id).await?;
     Ok(Json(state.store.get_lineage(run_id).await?))
 }
 
@@ -8007,6 +8150,7 @@ async fn list_run_logs(
         })?),
         None => None,
     };
+    require_run_in_workspace(&state, &user, run_id).await?;
     let resp = state
         .store
         .list_run_logs(
@@ -8153,6 +8297,7 @@ async fn download_run_logs(
         }
     };
 
+    require_run_in_workspace(&state, &user, run_id).await?;
     let download = state.store.list_run_logs_for_download(run_id, mode).await?;
     if mode == RunLogMode::Diagnostic {
         state
@@ -9047,7 +9192,10 @@ async fn get_lake_duckdb_views(
     ApiPath(sink_ref): ApiPath<String>,
 ) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
-    let sql = state.store.render_duckdb_views(&sink_ref).await?;
+    let sql = state
+        .store
+        .render_duckdb_views(user.workspace_id, &sink_ref)
+        .await?;
     Ok((
         StatusCode::OK,
         [(
@@ -9666,6 +9814,7 @@ async fn get_workspace_signup_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let mut settings = state.store.get_signup_settings().await?;
     settings.overridden_by_sso = state
@@ -9680,6 +9829,7 @@ async fn update_workspace_signup_settings(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<UpdateWorkspaceSignupSettingsRequest>,
 ) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let mut updated = state.store.update_signup_settings(&user, req).await?;
     updated.overridden_by_sso = state
@@ -9693,6 +9843,7 @@ async fn get_workspace_smtp_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     Ok(Json(state.store.get_smtp_settings().await?))
 }
@@ -9702,6 +9853,7 @@ async fn update_workspace_smtp_settings(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<UpdateWorkspaceSmtpSettingsRequest>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let updated = state.store.update_smtp_settings(&user, req).await?;
     Ok(Json(updated))
@@ -9711,6 +9863,7 @@ async fn clear_workspace_smtp_settings(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<WorkspaceSmtpSettings>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let cleared = state.store.clear_smtp_settings(&user).await?;
     Ok(Json(cleared))
@@ -9721,6 +9874,7 @@ async fn test_workspace_smtp_settings_handler(
     State(state): State<AppState>,
     ApiJson(req): ApiJson<TestWorkspaceSmtpSettingsRequest>,
 ) -> Result<Json<TestWorkspaceSmtpSettingsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::NotificationsManage)?;
     let _permit = Arc::clone(&state.probe_semaphore)
         .try_acquire_owned()
@@ -9800,22 +9954,25 @@ async fn create_notification_channel(
 ) -> Result<(StatusCode, Json<NotificationChannel>)> {
     user.require_permission(Permission::NotificationsManage)?;
     let created = state.store.create_notification_channel(&user, req).await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelCreated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: created.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} created alert channel {}",
-            user.profile.username, created.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Success,
-    });
+    state.events.publish_in_workspace(
+        Some(created.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelCreated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: created.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} created alert channel {}",
+                user.profile.username, created.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        },
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -9830,22 +9987,25 @@ async fn update_notification_channel(
         .store
         .update_notification_channel(&user, channel_id, req)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelUpdated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: updated.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} updated alert channel {}",
-            user.profile.username, updated.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Info,
-    });
+    state.events.publish_in_workspace(
+        Some(updated.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelUpdated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: updated.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} updated alert channel {}",
+                user.profile.username, updated.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
     Ok(Json(updated))
 }
 
@@ -9859,22 +10019,25 @@ async fn delete_notification_channel(
         .store
         .delete_notification_channel(&user, channel_id)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelDeleted,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: deleted.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} deleted alert channel {}",
-            user.profile.username, deleted.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    state.events.publish_in_workspace(
+        Some(user.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelDeleted,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: deleted.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} deleted alert channel {}",
+                user.profile.username, deleted.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
     Ok(Json(deleted))
 }
 
@@ -9892,6 +10055,12 @@ async fn test_notification_channel(
             )
         })?;
     let channel = state.store.get_notification_channel(channel_id).await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: channel_id.to_string(),
+        });
+    }
     let delivery = send_test_notification(
         state.store.as_ref(),
         &channel,
@@ -9919,7 +10088,7 @@ async fn list_notification_deliveries(
     user.require_permission(Permission::NotificationsManage)?;
     let deliveries = state
         .store
-        .list_notification_deliveries(query.channel_id, query.limit)
+        .list_notification_deliveries(user.workspace_id, query.channel_id, query.limit)
         .await?;
     Ok(Json(deliveries))
 }
@@ -9938,10 +10107,22 @@ async fn retry_notification_delivery(
             )
         })?;
     let original = state.store.get_notification_delivery(delivery_id).await?;
+    if original.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_delivery",
+            id: delivery_id.to_string(),
+        });
+    }
     let channel = state
         .store
         .get_notification_channel(original.channel_id)
         .await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: original.channel_id.to_string(),
+        });
+    }
     let replayed = replay_notification_delivery(
         state.store.as_ref(),
         &channel,

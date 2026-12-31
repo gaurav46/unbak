@@ -293,7 +293,12 @@ async fn bench_case(partition_count: usize) {
         .await
         .expect("configure run timeout");
         let pv_id = st
-            .list_policy_versions(p.policy_id, None, false)
+            .list_policy_versions(
+                unbak_server::models::DEFAULT_WORKSPACE_ID,
+                p.policy_id,
+                None,
+                false,
+            )
             .await
             .expect("list pv")[0]
             .id;
@@ -340,7 +345,12 @@ async fn bench_case(partition_count: usize) {
         .await
         .expect("configure part timeout");
         let pv_id = st
-            .list_policy_versions(p.policy_id, None, false)
+            .list_policy_versions(
+                unbak_server::models::DEFAULT_WORKSPACE_ID,
+                p.policy_id,
+                None,
+                false,
+            )
             .await
             .expect("list pv")[0]
             .id;

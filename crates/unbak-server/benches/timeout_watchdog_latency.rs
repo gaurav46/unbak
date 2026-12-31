@@ -229,7 +229,12 @@ async fn setup_seeded_store(
         .expect("configure pipeline timeouts");
 
     let pv_id = store
-        .list_policy_versions(pipeline.policy_id, None, false)
+        .list_policy_versions(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            pipeline.policy_id,
+            None,
+            false,
+        )
         .await
         .expect("list policy versions")[0]
         .id;
