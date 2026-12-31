@@ -347,7 +347,7 @@ describe('ApplicationsTab in Users & Access', () => {
     await openApplicationsTab(user);
 
     // 1. No hover-only title attributes on non-focusable table cells (descriptions or timestamps).
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: 'Workspace OAuth2 applications' });
     expect(table.querySelectorAll('div[title], span[title], code[title], p[title]')).toHaveLength(
       0,
     );

@@ -21416,6 +21416,11 @@ impl MetadataStore for InMemoryStore {
             }
 
             let material = if let Some(envelope) = req.pqc_encrypted_secret.as_ref() {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let challenge = envelope
                     .challenge
                     .as_deref()
@@ -21451,6 +21456,11 @@ impl MetadataStore for InMemoryStore {
                 StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
             } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
             {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let ciphertext =
                     Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
                         ServerError::Validation("invalid hex ciphertext".to_owned())
@@ -21466,6 +21476,11 @@ impl MetadataStore for InMemoryStore {
                 }
                 StoredSecretMaterial::PreWrapped
             } else {
+                if !is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` with `internal_envelope` storage requires secret material; supply `pqc_encrypted_secret` (encrypted via GET /api/crypto/pqc-keys and POST /api/crypto/pqc-challenge) or use an external `storage_backend` with `external_ref`",
+                    )));
+                }
                 let cipher = EnvelopeCipher::new(Arc::new(RequestedKekProvider {
                     inner: Arc::clone(&self.kek_provider),
                     kek_id: kek_id.clone(),
@@ -44685,6 +44700,136 @@ mod tests {
         assert_eq!(unwrapped_after_rotate.expose_secret(), plaintext.as_bytes());
     }
 
+    #[tokio::test]
+    async fn create_secret_rejects_empty_internal_envelope_for_credential_purposes_and_allows_server_generated()
+     {
+        use base64::Engine as _;
+        use unbak_keys::encapsulate_seal;
+
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "key-gate-admin", vec![Role::Admin]).await;
+
+        // Non-server-generated credential purposes must be rejected when payload fields are omitted.
+        for purpose in [
+            "connection_credential",
+            "sink_credential",
+            "ssh_tunnel_credential",
+        ] {
+            let err = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("empty-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect_err("empty internal_envelope credential secret must be rejected");
+            match err {
+                ServerError::Validation(msg) => {
+                    assert!(
+                        msg.contains("pqc_encrypted_secret") && msg.contains("external_ref"),
+                        "validation message for `{purpose}` should name remedies, got: {msg}"
+                    );
+                }
+                other => panic!("expected ServerError::Validation for `{purpose}`, got {other:?}"),
+            }
+        }
+
+        // Server-generated purposes continue generating random 32-byte keys when payload fields are omitted.
+        for purpose in ["tokenization", "date_shift", "fake_seed"] {
+            let created = store
+                .create_secret(
+                    &admin,
+                    CreateSecretRequest {
+                        storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                        external_ref: None,
+                        name: format!("generated-{purpose}"),
+                        purpose: purpose.to_owned(),
+                        kek_id: None,
+                        ciphertext_hex: None,
+                        wrapped_dek_hex: None,
+                        pqc_encrypted_secret: None,
+                    },
+                )
+                .await
+                .expect("server-generated purpose should succeed with empty payload");
+            let raw = store
+                .unwrap_secret_for_test(created.id)
+                .await
+                .expect("unwrap generated key");
+            assert_eq!(
+                raw.expose_secret().len(),
+                32,
+                "generated key for `{purpose}` must be 32 bytes"
+            );
+        }
+
+        // Server-generated purposes must reject uploaded pqc_encrypted_secret payloads.
+        let pqc_keys = store.pqc_public_keys().await.expect("pqc keys");
+        let challenge = store.issue_pqc_challenge().await.expect("pqc challenge");
+        let kem_pk = base64::engine::general_purpose::STANDARD
+            .decode(&pqc_keys.credential_kem.public_key_b64)
+            .expect("decode kem pk");
+        let aad = format!("keys.create:bad-tok:tokenization:{}", challenge.challenge);
+        let mut env = encapsulate_seal(
+            &kem_pk,
+            &pqc_keys.credential_kem.key_id,
+            aad.as_bytes(),
+            b"user-supplied-key-material",
+        )
+        .expect("seal");
+        env.challenge = Some(challenge.challenge);
+        let upload_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: None,
+                    wrapped_dek_hex: None,
+                    pqc_encrypted_secret: Some(env),
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pqc_encrypted_secret");
+        assert!(
+            matches!(upload_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {upload_err:?}"
+        );
+
+        // Server-generated purposes must also reject pre-wrapped ciphertext/wrapped_dek payloads.
+        let prewrapped_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok-prewrapped".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("aabbccdd".to_owned()),
+                    wrapped_dek_hex: Some("11223344".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pre-wrapped payload");
+        assert!(
+            matches!(prewrapped_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated, got {prewrapped_err:?}"
+        );
+    }
+
     fn simple_public_table_rules() -> Vec<PolicyTableRule> {
         vec![PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
@@ -56076,8 +56221,8 @@ mod tests {
                     name: "webhook-sign-key".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59882,8 +60027,8 @@ mod tests {
                     name: "ch-tls-cred".to_owned(),
                     purpose: "sink_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -59898,8 +60043,8 @@ mod tests {
                     name: "pg-tls-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60084,8 +60229,8 @@ mod tests {
                     name: "pg-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60100,8 +60245,8 @@ mod tests {
                     name: "ch-ssh-tunnel-cred".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -60116,8 +60261,8 @@ mod tests {
                     name: "wrong-purpose-cred".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: Some("kek-synthetic-01".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -71913,7 +72058,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71931,7 +72076,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-alpha".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -71953,7 +72098,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "mask-beta".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72155,7 +72300,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-v1".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -72171,7 +72316,7 @@ mod tests {
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     name: "key-rotated".to_owned(),
-                    purpose: "hmac_key".to_owned(),
+                    purpose: "tokenization".to_owned(),
                     kek_id: Some("local-dev-kek".to_owned()),
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
@@ -74356,8 +74501,8 @@ mod tests {
                     name: "wh-hmac-signing".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -74372,8 +74517,8 @@ mod tests {
                     name: "wh-bearer-header".to_owned(),
                     purpose: "webhook_signing".to_owned(),
                     kek_id: Some("default".to_owned()),
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )

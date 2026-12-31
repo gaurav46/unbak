@@ -59,7 +59,9 @@ import {
   ClearableTextInput,
   FieldError,
   focusFieldById,
+  OutlinedButton,
   Select,
+  SoftDisabledButton,
   TextInput,
 } from './FormControls';
 import { LazyInlineSection } from './LazyInlineSection';
@@ -436,6 +438,7 @@ function SubsetVolumeTable({
       className="max-h-[420px] rounded-md border border-slate-200 bg-white"
     >
       <table
+        aria-label="Subset volume"
         aria-rowcount={rows.length === 0 ? 2 : rows.length + 1}
         className="w-full border-collapse text-left text-xs"
       >
@@ -1051,11 +1054,10 @@ function CascadePreviewBody({
               >
                 Graph
               </button>
-              <button
+              <SoftDisabledButton
                 type="button"
                 disabled={hasCycle}
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
-                title={
+                disabledReason={
                   hasCycle
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
@@ -1065,16 +1067,17 @@ function CascadePreviewBody({
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   activeViewMode === 'waves'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 enabled:hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-50`}
+                    : hasCycle
+                      ? 'text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
                 Waves
-              </button>
-              <button
+              </SoftDisabledButton>
+              <SoftDisabledButton
                 type="button"
                 disabled={hasCycle}
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
-                title={
+                disabledReason={
                   hasCycle
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
@@ -1084,11 +1087,13 @@ function CascadePreviewBody({
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   activeViewMode === 'table'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 enabled:hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-50`}
+                    : hasCycle
+                      ? 'text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
                 Table
-              </button>
+              </SoftDisabledButton>
             </div>
             {preview.valid && (
               <span className="text-[11px] text-slate-500">
@@ -1332,7 +1337,7 @@ function CascadePreviewBody({
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                     activeRoleFilter === null
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   {`All (${totalTableCount})`}
@@ -1356,7 +1361,7 @@ function CascadePreviewBody({
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
                           : isDisabled
                             ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       {`${label} (${count})`}
@@ -1388,7 +1393,7 @@ function CascadePreviewBody({
                 />
 
                 {activeViewMode === 'graph' && (
-                  <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
+                  <div className="inline-flex items-center rounded-lg border border-outline bg-white divide-x divide-slate-200">
                     <button
                       ref={zoomOutBtnRef}
                       type="button"
@@ -2729,16 +2734,15 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                     <span>Column pair</span>
                   </button>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
+                    <OutlinedButton
+                      size="sm"
                       onClick={() => {
                         armVfkEditorCloseFocus();
                         setVfkDraft(null);
                       }}
-                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
                       Cancel
-                    </button>
+                    </OutlinedButton>
                     <ActionButton tone="primary" size="sm" onClick={handleSaveVirtualFk}>
                       Save
                     </ActionButton>

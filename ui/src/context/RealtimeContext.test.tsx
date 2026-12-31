@@ -134,7 +134,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
     expect(
       within(dialog).getByRole('button', { name: /mark all notifications read/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
 
     // Clearing the activity feed empties the list cleanly.
     await user.click(within(dialog).getByRole('button', { name: /clear live activity/i }));
@@ -588,10 +588,10 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBeInTheDocument();
   });
 
-  it('exposes role="group" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
+  it('exposes role="button" on sync status pill and matches visible bell badge text for 1 and 105 unread', async () => {
     renderAppAs('alex.steward', 'connections');
 
-    const syncGroup = await screen.findByRole('group', { name: /live sync status: connected/i });
+    const syncGroup = await screen.findByRole('button', { name: /live sync status: connected/i });
     expect(syncGroup).toBeInTheDocument();
 
     act(() => {
@@ -643,7 +643,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
   it('manages focus on dialog open, Clear activity, dialog jump, toast jump, and keyboard toast dismiss', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     const firstEvent = remoteEvent({
       kind: 'policy_version_submitted',
@@ -730,7 +730,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
   it('pauses toast auto-dismiss while focused (including internal focus moves) and resumes after blur', async () => {
     renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     vi.useFakeTimers();
 
@@ -794,7 +794,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
   it('persists "Keep toasts open" preference in localStorage and falls back cleanly when storage throws', async () => {
     const user = userEvent.setup();
     const { unmount } = renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     const bell = screen.getByRole('button', { name: /^live notifications$/i });
     await user.click(bell);
@@ -811,7 +811,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     // Remount and confirm persisted preference keeps new toasts open past TOAST_TTL_MS.
     unmount();
     const { unmount: unmountSecond } = renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     vi.useFakeTimers();
     act(() => {
@@ -842,7 +842,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     });
 
     renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
     await user.click(screen.getByRole('button', { name: /^live notifications$/i }));
     const fallbackToggle = screen.getByRole('button', { name: /keep toasts open/i });
     expect(fallbackToggle).toHaveAttribute('aria-pressed', 'false');
@@ -852,7 +852,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
   it('keeps toast paused on blur while pointer is still hovering and resumes only after mouse leave', async () => {
     renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     vi.useFakeTimers();
 
@@ -915,7 +915,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const user = userEvent.setup();
     window.localStorage.setItem('unbak.realtime.persistToasts', 'true');
     renderAppAs('alex.steward', 'connections');
-    await screen.findByRole('group', { name: /live sync status: connected/i });
+    await screen.findByRole('button', { name: /live sync status: connected/i });
 
     // Open popover so the toggle is mounted before switching to fake timers.
     await user.click(screen.getByRole('button', { name: /^live notifications$/i }));

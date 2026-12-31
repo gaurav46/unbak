@@ -3,7 +3,7 @@
 //!
 //! Enable the `test-support` Cargo feature for the in-memory `EnvelopeKeyProvider`
 //! ([`unbak_core::KeyProvider`] implementation), batched `EnvelopeCipher::rewrap_deks`,
-//! and PQC sealing helpers (`encapsulate_seal`, `encapsulate_seal_deterministic`) used by
+//! and the deterministic PQC sealing helper (`encapsulate_seal_deterministic`) used by
 //! workspace tests and benchmarks.
 //!
 //! # Security design
@@ -45,13 +45,14 @@ pub use kek::{
     DEFAULT_KEK_ID, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, MAX_KEK_FILE_BYTES,
     UNBAK_KEK_FILE_ENV,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use pqc::encapsulate_seal_deterministic;
 pub use pqc::{
     ML_DSA_65_SIG_LEN, ML_DSA_65_VK_LEN, ML_KEM_768_CT_LEN, ML_KEM_768_EK_LEN, MlDsa65Keypair,
     MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
     PQC_CREDENTIAL_INFO_PREFIX, PQC_HYBRID_KEK_INFO_PREFIX, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
     PQC_TOKEN_SIG_CONTEXT, PqcEncryptedEnvelope, decapsulate_open, derive_hybrid_kek,
+    encapsulate_seal,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use pqc::{encapsulate_seal, encapsulate_seal_deterministic};
 #[cfg(feature = "test-support")]
 pub use provider::EnvelopeKeyProvider;
