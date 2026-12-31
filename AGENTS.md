@@ -59,7 +59,8 @@ and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
 tests (including `prune_main_caches.py` retention of the newest two `v0-rust-integration-full-*`,
-`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, and `node-cache-Linux-x64-npm-*` entries on
+`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, `node-cache-Linux-x64-npm-*`, and `setup-go-*`
+(per `setup-go-<os>-<arch>-` prefix, configurable via `--go-keep`) entries on
 `refs/heads/main`, plus pruning of verified closed PR caches) on `.github/workflows/*`, `.github/actions/*`,
 `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
