@@ -325,6 +325,25 @@ const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES = [
   },
 ];
 
+const INTERACTIVE_CONTROL_CLASSNAME_SELECTOR =
+  'JSXOpeningElement[name.name=/^(input|select|textarea|button)$/] > JSXAttribute[name.name="className"]';
+
+const LOW_CONTRAST_BORDER_SLATE_300_REGEX = '(?:^|\\s)border-slate-300(?=$|\\s)';
+
+const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE =
+  'Do not use low-contrast `border-slate-300` (--md-outline-variant, < 3:1) on interactive <input>, <select>, <textarea>, or <button> elements; use shared FormControls primitives (TextInput, Select, TextArea, OutlinedButton) or `border-outline` (--md-outline, >= 3:1) instead (WCAG 2.2 SC 1.4.11).';
+
+const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES = [
+  {
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} Literal[value=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
+  },
+  {
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
+  },
+];
+
 const RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR =
   'JSXOpeningElement[name.name="button"]:not(:has(JSXAttribute[name.name=/^(aria-pressed|aria-current)$/])):not(:has(JSXAttribute[name.name="role"][value.value=/^(tab|switch|option|menuitem|radio)$/])) > JSXAttribute[name.name="className"]';
 
@@ -524,6 +543,7 @@ function buildRestrictedSyntaxRules({
     NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
     ...(includeRawButtonDisabledTitle ? [NO_RAW_BUTTON_DISABLED_TITLE_RULE] : []),
     ...NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES,
+    ...NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES,
     ...(includeRawPrimaryButton ? NO_RAW_PRIMARY_BUTTON_RULES : []),
     ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
     ...NO_CONDITIONAL_ROLE_STATUS_RULES,

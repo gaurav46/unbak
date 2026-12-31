@@ -2113,7 +2113,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                 className={`flex min-h-[42px] flex-wrap items-center gap-1.5 rounded-lg border bg-white px-2.5 py-2 transition-colors focus-within:ring-2 ${
                   fieldErrors.recipients
                     ? 'border-rose-600 focus-within:ring-rose-600/20'
-                    : 'border-slate-300 focus-within:border-indigo-500 focus-within:ring-indigo-500/20'
+                    : 'border-outline focus-within:border-indigo-500 focus-within:ring-indigo-500/20'
                 }`}
               >
                 {recipients.map((email) => (

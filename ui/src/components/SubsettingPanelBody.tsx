@@ -59,6 +59,7 @@ import {
   ClearableTextInput,
   FieldError,
   focusFieldById,
+  OutlinedButton,
   Select,
   SoftDisabledButton,
   TextInput,
@@ -1336,7 +1337,7 @@ function CascadePreviewBody({
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                     activeRoleFilter === null
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
-                      : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                      : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
                 >
                   {`All (${totalTableCount})`}
@@ -1360,7 +1361,7 @@ function CascadePreviewBody({
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
                           : isDisabled
                             ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
                       {`${label} (${count})`}
@@ -1392,7 +1393,7 @@ function CascadePreviewBody({
                 />
 
                 {activeViewMode === 'graph' && (
-                  <div className="inline-flex items-center rounded-lg border border-slate-300 bg-white divide-x divide-slate-200">
+                  <div className="inline-flex items-center rounded-lg border border-outline bg-white divide-x divide-slate-200">
                     <button
                       ref={zoomOutBtnRef}
                       type="button"
@@ -2733,16 +2734,15 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                     <span>Column pair</span>
                   </button>
                   <div className="flex items-center gap-2">
-                    <button
-                      type="button"
+                    <OutlinedButton
+                      size="sm"
                       onClick={() => {
                         armVfkEditorCloseFocus();
                         setVfkDraft(null);
                       }}
-                      className="rounded-md border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                     >
                       Cancel
-                    </button>
+                    </OutlinedButton>
                     <ActionButton tone="primary" size="sm" onClick={handleSaveVirtualFk}>
                       Save
                     </ActionButton>
