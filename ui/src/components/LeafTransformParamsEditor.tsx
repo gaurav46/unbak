@@ -171,6 +171,7 @@ function castTypeKey(target: LogicalTypeParam | null | undefined): CastTypeKey {
 
 export interface KeyReferenceFieldProps {
   id?: string;
+  testId?: string;
   label: string;
   emptyOptionLabel: string;
   placeholder: string;
@@ -191,6 +192,7 @@ export interface KeyReferenceFieldProps {
 
 export function KeyReferenceField({
   id,
+  testId,
   label,
   emptyOptionLabel,
   placeholder,
@@ -241,6 +243,7 @@ export function KeyReferenceField({
       {useSelect ? (
         <QueryBackedSelect
           id={controlId}
+          data-testid={testId}
           aria-describedby={describedBy}
           errorId={errorBannerId}
           isLoading={keysQueryStatus?.isLoading}
@@ -252,6 +255,7 @@ export function KeyReferenceField({
           fallbackContent={
             <TextInput
               id={controlId}
+              data-testid={testId}
               aria-describedby={fallbackDescribedBy}
               disabled={!editable}
               value={value ?? ''}
@@ -284,6 +288,7 @@ export function KeyReferenceField({
       ) : (
         <TextInput
           id={controlId}
+          data-testid={testId}
           aria-describedby={describedBy}
           disabled={!editable}
           value={value ?? ''}
