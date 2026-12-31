@@ -720,8 +720,8 @@ macro_rules! impl_noop_discovery_and_probe {
 impl_noop_discovery_and_probe!(MockLeaseClient);
 
 #[tokio::test]
-async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idle_limit_and_cancel()
-{
+async fn run_lease_loop_with_checkpoints_executes_completes_fails_and_observes_idle_limit_and_cancel()
+ {
     let mut cfg = WorkerConfig::new("w-loop");
     cfg.poll_interval = Duration::from_millis(5);
     let runner = WorkerRunner::new(cfg).expect("runner");
@@ -1012,7 +1012,7 @@ fn transient_http_err(context: &'static str) -> WorkerError {
 }
 
 #[tokio::test]
-async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_errors() {
+async fn run_lease_loop_with_checkpoints_retries_transient_discovery_and_lease_errors() {
     let mut cfg = WorkerConfig::new("w-disc-backoff");
     cfg.poll_interval = Duration::from_millis(1);
     let runner = WorkerRunner::new(cfg).expect("runner");
@@ -1074,7 +1074,7 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
 }
 
 #[tokio::test]
-async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
+async fn run_lease_loop_with_checkpoints_handles_cancelled_and_complete_errors() {
     let mut cfg = WorkerConfig::new("w-disc-resilient");
     cfg.poll_interval = Duration::from_millis(1);
     let runner = WorkerRunner::new(cfg).expect("runner");

@@ -2548,7 +2548,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lease_loop_with_discovery_fails_fast_on_401_and_403_across_all_poll_endpoints() {
+    async fn run_lease_loop_with_checkpoints_fails_fast_on_401_and_403_across_all_poll_endpoints() {
         use tokio_util::sync::CancellationToken;
         use unbak_core::{Sensitive, Zeroizing};
 
@@ -2696,7 +2696,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lease_loop_with_discovery_credentials_refresh_and_exit_on_failed_relogin() {
+    async fn run_lease_loop_with_checkpoints_credentials_refresh_and_exit_on_failed_relogin() {
         use tokio_util::sync::CancellationToken;
         use unbak_core::{Sensitive, Zeroizing};
 
@@ -2796,8 +2796,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lease_loop_with_discovery_logs_status_and_transport_category_on_transient_errors()
-    {
+    async fn run_lease_loop_with_checkpoints_logs_status_and_transport_category_on_transient_errors()
+     {
         use tokio::net::TcpListener;
         use tokio_util::sync::CancellationToken;
         use unbak_core::{Sensitive, Zeroizing};
@@ -3007,7 +3007,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lease_loop_with_discovery_sends_two_posts_per_partition_plus_final_idle_claim() {
+    async fn run_lease_loop_with_checkpoints_sends_two_posts_per_partition_plus_final_idle_claim() {
         use tokio_util::sync::CancellationToken;
         use unbak_core::{Sensitive, Zeroizing};
 
@@ -3112,7 +3112,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn run_lease_loop_with_discovery_idle_poll_sends_one_post_and_falls_back_on_404() {
+    async fn run_lease_loop_with_checkpoints_idle_poll_sends_one_post_and_falls_back_on_404() {
         use tokio_util::sync::CancellationToken;
         use unbak_core::{Sensitive, Zeroizing};
 
