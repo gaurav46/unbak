@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest';
-import type { ComplianceReport, LineageEdge, PolicyPrivacySummaryResponse } from '../api/types';
+import type {
+  ComplianceReport,
+  LineageEdge,
+  PolicyPrivacySummaryResponse,
+  RunPrivacyReport,
+} from '../api/types';
 import {
   formatComplianceReportCsv,
   formatComplianceReportJson,
@@ -7,6 +12,8 @@ import {
   formatLineageJson,
   formatPrivacyReportCsv,
   formatPrivacyReportJson,
+  formatRunPrivacyReportCsv,
+  formatRunPrivacyReportJson,
   sanitizeCsvCell,
   toCsv,
 } from './export';
@@ -324,5 +331,120 @@ describe('compliance report and lineage exports', () => {
     };
     expect(parsed.columns[0]?.policy_comment).toBe('=CMD("calc") deterministic join rationale');
     expect(parsed.columns[1]?.policy_comment).toBeNull();
+  });
+});
+
+describe('per-run immutable privacy report exports', () => {
+  const sampleRunPrivacyReport: RunPrivacyReport = {
+    id: '11111111-1111-4111-8111-111111111111',
+    run_id: '8f4c12a9-1111-4111-8111-111111111111',
+    policy_id: '22222222-2222-4222-8222-222222222222',
+    policy_version_id: '33333333-3333-4333-8333-333333333333',
+    policy_version: 14,
+    environment: 'prod-analytics',
+    snapshot_hash: 'sha256:snap-001',
+    total_columns: 3,
+    at_risk_columns: 1,
+    protected_columns: 2,
+    not_sensitive_columns: 0,
+    rank_counts: {
+      rank_1: 1,
+      rank_2: 0,
+      rank_3: 1,
+      rank_4: 0,
+      rank_5: 0,
+      rank_6: 1,
+    },
+    columns: [
+      {
+        table: 'dbo.patients',
+        column: '=ssn',
+        classification: 'phi.direct',
+        privacy_status: 'protected',
+        action: 'drop',
+        privacy_rank: 1,
+        rationale: 'Column removed from output',
+      },
+      {
+        table: 'dbo.patients',
+        column: 'member_id',
+        classification: 'phi.direct',
+        privacy_status: 'protected',
+        action: 'tokenize',
+        privacy_rank: 3,
+        rationale: 'Deterministic keyed tokenization',
+      },
+      {
+        table: 'dbo.patients',
+        column: 'postal_code',
+        classification: 'phi.quasi',
+        privacy_status: 'at_risk',
+        action: 'keep',
+        privacy_rank: 6,
+        rationale: 'Sensitive column passed through unchanged',
+      },
+    ],
+    report_hash: '9c41e8b20000000000000000000000000000000000000000000000000000abcd',
+    created_at: '2026-12-30T18:00:00Z',
+  };
+
+  it('preserves exact RFC 4180 CSV column order and full JSON structure for full exports', () => {
+    const csv = formatRunPrivacyReportCsv(sampleRunPrivacyReport);
+    const lines = csv.trimEnd().split('\r\n');
+    expect(lines[0]).toBe(
+      'table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id',
+    );
+    expect(lines).toHaveLength(4);
+    expect(lines[1]).toContain("dbo.patients,'=ssn,phi.direct,protected,drop,1");
+    expect(lines[3]).toContain(
+      `dbo.patients,postal_code,phi.quasi,at_risk,keep,6,Sensitive column passed through unchanged,${sampleRunPrivacyReport.report_hash},14,${sampleRunPrivacyReport.run_id}`,
+    );
+
+    const parsed = JSON.parse(formatRunPrivacyReportJson(sampleRunPrivacyReport)) as Record<
+      string,
+      unknown
+    >;
+    expect(parsed).toEqual(sampleRunPrivacyReport);
+    expect(parsed).not.toHaveProperty('filtered');
+    expect(parsed).not.toHaveProperty('exported_columns');
+  });
+
+  it('exports filtered CSV and JSON subsets while preserving full snapshot report_hash and total_columns', () => {
+    const atRiskOnly = sampleRunPrivacyReport.columns.filter(
+      (col) => col.privacy_status === 'at_risk',
+    );
+
+    const csv = formatRunPrivacyReportCsv(sampleRunPrivacyReport, {
+      columns: atRiskOnly,
+      filtered: true,
+    });
+    const lines = csv.trimEnd().split('\r\n');
+    expect(lines[0]).toBe(
+      'table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id',
+    );
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toContain(
+      `dbo.patients,postal_code,phi.quasi,at_risk,keep,6,Sensitive column passed through unchanged,${sampleRunPrivacyReport.report_hash},14,${sampleRunPrivacyReport.run_id}`,
+    );
+    expect(csv).not.toContain('member_id');
+
+    const parsed = JSON.parse(
+      formatRunPrivacyReportJson(sampleRunPrivacyReport, {
+        columns: atRiskOnly,
+        filtered: true,
+        filters: { status: 'at_risk' },
+      }),
+    ) as RunPrivacyReport & {
+      filtered: boolean;
+      exported_columns: number;
+      filters?: { status?: string };
+    };
+
+    expect(parsed.report_hash).toBe(sampleRunPrivacyReport.report_hash);
+    expect(parsed.total_columns).toBe(3);
+    expect(parsed.filtered).toBe(true);
+    expect(parsed.exported_columns).toBe(1);
+    expect(parsed.filters).toEqual({ status: 'at_risk' });
+    expect(parsed.columns).toEqual(atRiskOnly);
   });
 });
