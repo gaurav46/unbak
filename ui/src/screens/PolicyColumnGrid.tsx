@@ -1622,7 +1622,7 @@ export function PolicyColumnGrid({
                               triggerTestId={`rule-source-badge-${tKey}-${name}`}
                               scrollContainerRef={scrollContainerRef}
                               resetKey={badgePopoverResetKey}
-                              triggerClassName="inline-flex w-fit items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
+                              triggerClassName="inline-flex min-h-6 w-fit items-center gap-1 rounded-full border border-amber-600 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
                             >
                               <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                               <span>Locked by parent</span>
