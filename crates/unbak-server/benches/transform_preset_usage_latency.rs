@@ -239,17 +239,23 @@ async fn bench_scenario(label: &str, dense: bool) {
 
     // Warmup
     let warm = store
-        .list_transform_preset_usage(TransformPresetUsageParams::default())
+        .list_transform_preset_usage(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            TransformPresetUsageParams::default(),
+        )
         .await
         .expect("warmup");
     assert!(!warm.is_empty());
     let full_payload_bytes = serde_json::to_vec(&warm).expect("serialize full").len();
 
     let warm_summary = store
-        .list_transform_preset_usage(TransformPresetUsageParams {
-            include_occurrences: Some(false),
-            preset_id: None,
-        })
+        .list_transform_preset_usage(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            TransformPresetUsageParams {
+                include_occurrences: Some(false),
+                preset_id: None,
+            },
+        )
         .await
         .expect("warmup summary");
     assert_eq!(warm_summary.len(), warm.len());
@@ -259,10 +265,13 @@ async fn bench_scenario(label: &str, dense: bool) {
         .len();
 
     let warm_detail = store
-        .list_transform_preset_usage(TransformPresetUsageParams {
-            include_occurrences: Some(true),
-            preset_id: Some(target_preset_id),
-        })
+        .list_transform_preset_usage(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            TransformPresetUsageParams {
+                include_occurrences: Some(true),
+                preset_id: Some(target_preset_id),
+            },
+        )
         .await
         .expect("warmup detail");
     assert_eq!(warm_detail.len(), 1);
@@ -276,7 +285,10 @@ async fn bench_scenario(label: &str, dense: bool) {
         let t = Instant::now();
         let res = black_box(
             store
-                .list_transform_preset_usage(TransformPresetUsageParams::default())
+                .list_transform_preset_usage(
+                    unbak_server::models::DEFAULT_WORKSPACE_ID,
+                    TransformPresetUsageParams::default(),
+                )
                 .await
                 .expect("full"),
         );
@@ -294,10 +306,13 @@ async fn bench_scenario(label: &str, dense: bool) {
         let t = Instant::now();
         let res = black_box(
             store
-                .list_transform_preset_usage(TransformPresetUsageParams {
-                    include_occurrences: Some(false),
-                    preset_id: None,
-                })
+                .list_transform_preset_usage(
+                    unbak_server::models::DEFAULT_WORKSPACE_ID,
+                    TransformPresetUsageParams {
+                        include_occurrences: Some(false),
+                        preset_id: None,
+                    },
+                )
                 .await
                 .expect("summary"),
         );
@@ -317,10 +332,13 @@ async fn bench_scenario(label: &str, dense: bool) {
         let t = Instant::now();
         let res = black_box(
             store
-                .list_transform_preset_usage(TransformPresetUsageParams {
-                    include_occurrences: Some(true),
-                    preset_id: Some(target_preset_id),
-                })
+                .list_transform_preset_usage(
+                    unbak_server::models::DEFAULT_WORKSPACE_ID,
+                    TransformPresetUsageParams {
+                        include_occurrences: Some(true),
+                        preset_id: Some(target_preset_id),
+                    },
+                )
                 .await
                 .expect("detail"),
         );
@@ -344,9 +362,12 @@ async fn bench_scenario(label: &str, dense: bool) {
         readers.push(tokio::spawn(async move {
             while !flag.load(Ordering::Relaxed) {
                 let _ = black_box(
-                    st.list_transform_preset_usage(TransformPresetUsageParams::default())
-                        .await
-                        .expect("read"),
+                    st.list_transform_preset_usage(
+                        unbak_server::models::DEFAULT_WORKSPACE_ID,
+                        TransformPresetUsageParams::default(),
+                    )
+                    .await
+                    .expect("read"),
                 );
                 tokio::task::yield_now().await;
             }
@@ -393,10 +414,13 @@ async fn bench_scenario(label: &str, dense: bool) {
         summary_readers.push(tokio::spawn(async move {
             while !flag.load(Ordering::Relaxed) {
                 let _ = black_box(
-                    st.list_transform_preset_usage(TransformPresetUsageParams {
-                        include_occurrences: Some(false),
-                        preset_id: None,
-                    })
+                    st.list_transform_preset_usage(
+                        unbak_server::models::DEFAULT_WORKSPACE_ID,
+                        TransformPresetUsageParams {
+                            include_occurrences: Some(false),
+                            preset_id: None,
+                        },
+                    )
                     .await
                     .expect("read summary"),
                 );

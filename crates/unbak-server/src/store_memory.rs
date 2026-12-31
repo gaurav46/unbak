@@ -984,6 +984,7 @@ fn validate_notification_secret_references(
         let stored = guard
             .secrets
             .get(&secret_id)
+            .filter(|s| s.meta.workspace_id == actor.workspace_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
@@ -2436,6 +2437,7 @@ fn sanitize_probe_steps(steps: Vec<ProbeStepResult>) -> Vec<ProbeStepResult> {
 }
 
 struct StoredProbeJob {
+    workspace_id: Uuid,
     job: ProbeJob,
     target: ProbeJobTargetSpec,
 }
@@ -6132,6 +6134,152 @@ impl StoreInner {
                 .is_empty()
     }
 
+    fn connection_workspace_id(&self, connection_id: Uuid) -> Option<Uuid> {
+        self.connections.get(&connection_id).map(|c| c.workspace_id)
+    }
+
+    fn require_connection_in_workspace(
+        &self,
+        connection_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&Connection> {
+        self.connections
+            .get(&connection_id)
+            .filter(|conn| conn.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "connection",
+                id: connection_id.to_string(),
+            })
+    }
+
+    fn require_sink_in_workspace(&self, sink_id: Uuid, workspace_id: Uuid) -> Result<&SinkRecord> {
+        self.sinks
+            .get(&sink_id)
+            .filter(|sink| sink.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "sink",
+                id: sink_id.to_string(),
+            })
+    }
+
+    fn snapshot_workspace_id(&self, snapshot: &SourceSnapshot) -> Option<Uuid> {
+        self.connection_workspace_id(snapshot.connection_id)
+    }
+
+    fn require_snapshot_in_workspace(
+        &self,
+        snapshot_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&SourceSnapshot> {
+        self.snapshots
+            .get(&snapshot_id)
+            .filter(|snap| self.snapshot_workspace_id(snap) == Some(workspace_id))
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            })
+    }
+
+    fn require_probe_job_in_workspace(
+        &self,
+        job_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&StoredProbeJob> {
+        self.probe_jobs
+            .get(&job_id)
+            .filter(|entry| entry.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "probe_job",
+                id: job_id.to_string(),
+            })
+    }
+
+    fn suggestion_workspace_id(&self, suggestion: &ClassificationSuggestion) -> Option<Uuid> {
+        self.snapshots
+            .get(&suggestion.snapshot_id)
+            .and_then(|snap| self.snapshot_workspace_id(snap))
+    }
+
+    fn require_suggestion_in_workspace(
+        &self,
+        suggestion_id: Uuid,
+        workspace_id: Uuid,
+        resource: &'static str,
+    ) -> Result<&ClassificationSuggestion> {
+        self.suggestions
+            .get(&suggestion_id)
+            .filter(|s| self.suggestion_workspace_id(s) == Some(workspace_id))
+            .ok_or_else(|| ServerError::NotFound {
+                resource,
+                id: suggestion_id.to_string(),
+            })
+    }
+
+    fn schema_change_workspace_id(&self, change: &SchemaChange) -> Option<Uuid> {
+        self.connection_workspace_id(change.connection_id)
+    }
+
+    fn require_schema_change_in_workspace(
+        &self,
+        change_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&SchemaChange> {
+        self.schema_changes
+            .get(&change_id)
+            .filter(|change| self.schema_change_workspace_id(change) == Some(workspace_id))
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "schema_change",
+                id: change_id.to_string(),
+            })
+    }
+
+    fn require_policy_in_workspace(&self, policy_id: Uuid, workspace_id: Uuid) -> Result<&Policy> {
+        self.policies
+            .get(&policy_id)
+            .filter(|policy| policy.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })
+    }
+
+    fn user_has_permission_in_workspace(
+        &self,
+        workspace_id: Uuid,
+        user: &StoredUser,
+        permission: Permission,
+    ) -> bool {
+        if !user.active {
+            return false;
+        }
+        let is_platform_admin = user.roles.iter().any(|r| r == Role::Admin.as_str());
+        if !self.user_has_workspace_access(workspace_id, user.id, is_platform_admin) {
+            return false;
+        }
+        let direct_roles = self.workspace_direct_roles(workspace_id, user.id);
+        let group_roles = self.workspace_group_inherited_roles(workspace_id, user.id);
+        let direct_perms = self.collect_role_permissions(&direct_roles, None);
+        let group_perms = self.collect_role_permissions(&group_roles, None);
+        let platform_perms = if is_platform_admin {
+            self.collect_role_permissions(&[Role::Admin.as_str().to_owned()], None)
+        } else {
+            Vec::new()
+        };
+        let ws_overrides = self
+            .workspace_permission_overrides
+            .get(&(workspace_id, user.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        crate::auth::resolve_workspace_effective_permissions(
+            direct_perms,
+            group_perms,
+            platform_perms,
+            &user.permission_overrides,
+            ws_overrides,
+        )
+        .contains(&permission)
+    }
+
     fn workspace_summary(&self, ws: &Workspace, actor: &AuthUser) -> WorkspaceSummary {
         let pipeline_count = u32::try_from(
             self.pipelines
@@ -8186,13 +8334,12 @@ impl StoreInner {
             .collect()
     }
 
-    fn list_discovery_jobs_for_connection(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
-        if !self.connections.contains_key(&connection_id) {
-            return Err(ServerError::NotFound {
-                resource: "connection",
-                id: connection_id.to_string(),
-            });
-        }
+    fn list_discovery_jobs_for_connection(
+        &self,
+        workspace_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<Vec<DiscoveryJob>> {
+        self.require_connection_in_workspace(connection_id, workspace_id)?;
         let jobs = self
             .discovery_jobs_by_connection
             .get(&connection_id)
@@ -8732,6 +8879,16 @@ impl StoreInner {
         selected_tables: Option<Vec<String>>,
     ) -> Result<(Run, AuditEvent)> {
         let (pipeline, conn_kind, pv) = {
+            let belongs = self
+                .pipelines
+                .get(&pipeline_id)
+                .is_some_and(|p| p.workspace_id == actor.workspace_id);
+            if !belongs {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            }
             let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
             (
                 ctx.pipeline.clone(),
@@ -8829,6 +8986,7 @@ impl StoreInner {
         });
 
         let audit_event = AuditEvent {
+            workspace_id: actor.workspace_id,
             actor_id: Some(actor.id()),
             actor_role: actor.primary_role_label(),
             action: "pipeline.clear".to_owned(),
@@ -10804,15 +10962,14 @@ impl StoreInner {
             .map(|record| record.label)
     }
 
-    fn collect_catalog_hydration(&self, snapshot_id: Uuid) -> Result<CatalogHydrationSnapshot> {
+    fn collect_catalog_hydration(
+        &self,
+        workspace_id: Uuid,
+        snapshot_id: Uuid,
+    ) -> Result<CatalogHydrationSnapshot> {
         let snapshot = self
-            .snapshots
-            .get(&snapshot_id)
-            .cloned()
-            .ok_or(ServerError::NotFound {
-                resource: "snapshot",
-                id: snapshot_id.to_string(),
-            })?;
+            .require_snapshot_in_workspace(snapshot_id, workspace_id)?
+            .clone();
         let tables_arc = self.catalog_tables.get(&snapshot_id).map(Arc::clone);
         let json_schemas_arc = self.snapshot_json_schemas.get(&snapshot_id).map(Arc::clone);
         let mut table_doc_overrides = Vec::new();
@@ -10931,12 +11088,51 @@ impl StoreInner {
             .and_then(|entries| entries.last().map(|(_, snap_id)| *snap_id))
     }
 
+    #[cfg(test)]
     fn get_policy(&self, policy_id: Uuid) -> Result<&Policy> {
         self.policies
             .get(&policy_id)
             .ok_or_else(|| ServerError::NotFound {
                 resource: "policy",
                 id: policy_id.to_string(),
+            })
+    }
+
+    fn get_policy_in_workspace(&self, policy_id: Uuid, workspace_id: Uuid) -> Result<&Policy> {
+        self.policies
+            .get(&policy_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })
+    }
+
+    fn get_custom_rule_pack_in_workspace(
+        &self,
+        pack_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&ClassificationRulePackRecord> {
+        self.custom_rule_packs
+            .get(&pack_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "classification_rule_pack",
+                id: pack_id.to_string(),
+            })
+    }
+
+    fn get_custom_transform_preset_in_workspace(
+        &self,
+        preset_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<&TransformPresetRecord> {
+        self.custom_transform_presets
+            .get(&preset_id)
+            .filter(|p| p.workspace_id == workspace_id)
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "transform_preset",
+                id: preset_id.to_string(),
             })
     }
 
@@ -10952,6 +11148,17 @@ impl StoreInner {
                 id: snapshot_id.to_string(),
             });
         };
+        let target_ws = self.connections.get(&connection_id).map(|c| c.workspace_id);
+        let snap_ws = self
+            .connections
+            .get(&snap.connection_id)
+            .map(|c| c.workspace_id);
+        if target_ws.is_some() && snap_ws != target_ws {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        }
         if snap.connection_id != connection_id {
             return Err(ServerError::Validation(format!(
                 "snapshot `{snapshot_id}` does not belong to {owner_label} `{connection_id}`"
@@ -11160,11 +11367,12 @@ impl StoreInner {
         })
     }
 
-    fn resolve_draft_target_policy(&self, policy_id: Uuid) -> Result<DraftTargetPolicy> {
-        let policy = self.policies.get(&policy_id).ok_or(ServerError::NotFound {
-            resource: "policy",
-            id: policy_id.to_string(),
-        })?;
+    fn resolve_draft_target_policy(
+        &self,
+        workspace_id: Uuid,
+        policy_id: Uuid,
+    ) -> Result<DraftTargetPolicy> {
+        let policy = self.require_policy_in_workspace(policy_id, workspace_id)?;
         if policy.archived_at.is_some() {
             return Err(ServerError::Conflict(format!(
                 "archived policy `{}` cannot be modified",
@@ -11184,6 +11392,7 @@ impl StoreInner {
 
     fn load_validated_draft_schema_changes(
         &self,
+        workspace_id: Uuid,
         deduped_ids: &[Uuid],
         policy_connection_id: Uuid,
         policy_name: &str,
@@ -11191,14 +11400,9 @@ impl StoreInner {
         let mut changes: Vec<SchemaChange> = Vec::with_capacity(deduped_ids.len());
         let mut first_connection_id: Option<Uuid> = None;
         for &change_id in deduped_ids {
-            let change =
-                self.schema_changes
-                    .get(&change_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "schema_change",
-                        id: change_id.to_string(),
-                    })?;
+            let change = self
+                .require_schema_change_in_workspace(change_id, workspace_id)?
+                .clone();
             if change.status == SchemaChangeStatus::Resolved {
                 return Err(ServerError::Validation(format!(
                     "schema change `{change_id}` is already resolved"
@@ -15550,13 +15754,20 @@ struct PrecomputedPresetPropagation {
 
 fn capture_preset_propagation_snapshot(
     guard: &StoreInner,
+    workspace_id: Uuid,
     preset_id: Uuid,
     deduped_policy_ids: &[Uuid],
 ) -> Result<PresetPropagationSnapshot> {
     let preset = builtin_transform_presets()
         .into_iter()
         .find(|p| p.id == preset_id)
-        .or_else(|| guard.custom_transform_presets.get(&preset_id).cloned())
+        .or_else(|| {
+            guard
+                .custom_transform_presets
+                .get(&preset_id)
+                .filter(|p| p.workspace_id == workspace_id)
+                .cloned()
+        })
         .ok_or_else(|| ServerError::NotFound {
             resource: "transform_preset",
             id: preset_id.to_string(),
@@ -15584,13 +15795,7 @@ fn capture_preset_propagation_snapshot(
     let mut lower_env_classifications: LowerEnvClassificationSnapshot = BTreeMap::new();
 
     for &policy_id in deduped_policy_ids {
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or_else(|| ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         if policy.archived_at.is_some() {
             return Err(ServerError::Conflict(format!(
                 "archived policy `{}` cannot be modified",
@@ -15979,12 +16184,17 @@ fn precompute_preset_propagation(
 
 fn preset_propagation_snapshot_is_fresh(
     guard: &StoreInner,
+    workspace_id: Uuid,
     preset_fp: &PresetPropagationFingerprint,
     target_fps: &[TargetPolicyFingerprint],
     lower_env_classifications: &LowerEnvClassificationSnapshot,
 ) -> bool {
     if !preset_fp.built_in {
-        let Some(current) = guard.custom_transform_presets.get(&preset_fp.preset_id) else {
+        let Some(current) = guard
+            .custom_transform_presets
+            .get(&preset_fp.preset_id)
+            .filter(|p| p.workspace_id == workspace_id)
+        else {
             return false;
         };
         if current.name != preset_fp.preset_name
@@ -16006,7 +16216,11 @@ fn preset_propagation_snapshot_is_fresh(
     }
 
     for target in target_fps {
-        let Some(policy) = guard.policies.get(&target.policy_id) else {
+        let Some(policy) = guard
+            .policies
+            .get(&target.policy_id)
+            .filter(|p| p.workspace_id == workspace_id)
+        else {
             return false;
         };
         if policy.archived_at.is_some()
@@ -16115,6 +16329,7 @@ fn commit_precomputed_preset_propagation(
     let audit_event = AuditEvent {
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
+        workspace_id: actor.workspace_id,
         action: "transform_preset.propagate".to_owned(),
         resource_kind: "transform_preset".to_owned(),
         resource_id: preset_id.to_string(),
@@ -16721,8 +16936,12 @@ impl InMemoryStore {
                 // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
                 // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
                 // column classifications, capturing concurrency fingerprints for Phase 3 validation.
-                let snapshot =
-                    capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                let snapshot = capture_preset_propagation_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    preset_id,
+                    &deduped_policy_ids,
+                )?;
                 let meta = (
                     snapshot.preset_fingerprint.clone(),
                     snapshot.target_fingerprints.clone(),
@@ -16744,6 +16963,7 @@ impl InMemoryStore {
                 // atomically.
                 let is_fresh = preset_propagation_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     &preset_fingerprint,
                     &target_fingerprints,
                     &lower_env_classifications,
@@ -16753,8 +16973,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                    let fresh_snapshot = capture_preset_propagation_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        preset_id,
+                        &deduped_policy_ids,
+                    )?;
                     let fresh_preset_name = fresh_snapshot.preset.name.clone();
                     let fresh_precomputed =
                         precompute_preset_propagation(fresh_snapshot, actor_id, include_overrides)?;
@@ -16844,6 +17068,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: actor.workspace_id,
                 action: "policy.version.draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: enriched_pv.id.to_string(),
@@ -16884,13 +17109,7 @@ impl InMemoryStore {
 
                 // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short
                 // read lock.
-                let policy = guard
-                    .policies
-                    .get(&policy_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                 if policy.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -17028,7 +17247,8 @@ impl InMemoryStore {
                 // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
                 let is_fresh =
                     guard.policies.get(&policy_id).is_some_and(|policy| {
-                        policy.archived_at.is_none()
+                        policy.workspace_id == actor.workspace_id
+                            && policy.archived_at.is_none()
                             && policy.connection_id == fingerprint.connection_id
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
@@ -17049,13 +17269,7 @@ impl InMemoryStore {
                     }
                     let (fresh_connection_id, fresh_environment) = {
                         let policy =
-                            guard
-                                .policies
-                                .get(&policy_id)
-                                .ok_or(ServerError::NotFound {
-                                    resource: "policy",
-                                    id: policy_id.to_string(),
-                                })?;
+                            guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                         if policy.archived_at.is_some() {
                             return Err(ServerError::Conflict(format!(
                                 "archived policy `{}` cannot be modified",
@@ -17177,6 +17391,7 @@ impl InMemoryStore {
 
         fn capture_apply_schema_changes_snapshot(
             guard: &StoreInner,
+            workspace_id: Uuid,
             policy_id: Uuid,
             deduped_ids: &[Uuid],
         ) -> Result<ApplySchemaChangesSnapshot> {
@@ -17185,7 +17400,7 @@ impl InMemoryStore {
                 connection_id: policy_connection_id,
                 environment,
                 base_version,
-            } = guard.resolve_draft_target_policy(policy_id)?;
+            } = guard.resolve_draft_target_policy(workspace_id, policy_id)?;
 
             let policy = guard
                 .policies
@@ -17248,6 +17463,7 @@ impl InMemoryStore {
                 };
 
             let changes = guard.load_validated_draft_schema_changes(
+                workspace_id,
                 deduped_ids,
                 policy_connection_id,
                 &policy_name,
@@ -17926,6 +18142,7 @@ impl InMemoryStore {
             )?;
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "schema_change.apply_to_draft".to_owned(),
@@ -17994,8 +18211,12 @@ impl InMemoryStore {
             |guard| {
                 // Phase 1: Snapshot policy, base version, schema changes, needed catalog tables,
                 // drift labels, and LowerEnv classifications under a short read lock.
-                let snapshot =
-                    capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                let snapshot = capture_apply_schema_changes_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    policy_id,
+                    &deduped_ids,
+                )?;
                 let meta = (
                     snapshot.fingerprint.clone(),
                     snapshot.drift_column_labels.clone(),
@@ -18024,8 +18245,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                    let fresh_snapshot = capture_apply_schema_changes_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        policy_id,
+                        &deduped_ids,
+                    )?;
                     let fresh_ready =
                         precompute_apply_schema_changes(fresh_snapshot, &overrides_by_col)?;
                     let (resp, audit_event) = commit_apply_schema_changes(
@@ -18104,22 +18329,15 @@ impl InMemoryStore {
 
         fn capture_clone_policy_snapshot(
             guard: &StoreInner,
+            workspace_id: Uuid,
             source_policy_id: Uuid,
             req: &ClonePolicyRequest,
         ) -> Result<ClonePolicySnapshot> {
-            let source = guard
-                .policies
-                .get(&source_policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: source_policy_id.to_string(),
-                })?;
+            let source = guard.get_policy_in_workspace(source_policy_id, workspace_id)?;
 
-            if guard
-                .policies
-                .values()
-                .any(|p| p.archived_at.is_none() && p.name == req.name)
-            {
+            if guard.policies.values().any(|p| {
+                p.workspace_id == workspace_id && p.archived_at.is_none() && p.name == req.name
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` already exists",
                     req.name
@@ -18127,7 +18345,11 @@ impl InMemoryStore {
             }
 
             let target_sink_id = req.sink_id.unwrap_or(source.sink_id);
-            if !guard.sinks.contains_key(&target_sink_id) {
+            if !guard
+                .sinks
+                .get(&target_sink_id)
+                .is_some_and(|s| s.workspace_id == workspace_id)
+            {
                 return Err(ServerError::NotFound {
                     resource: "sink",
                     id: target_sink_id.to_string(),
@@ -18299,11 +18521,16 @@ impl InMemoryStore {
 
         fn clone_policy_snapshot_is_fresh(
             guard: &StoreInner,
+            workspace_id: Uuid,
             source_policy_id: Uuid,
             fp: &ClonePolicyFingerprint,
             lower_env_classifications: &LowerEnvClassificationSnapshot,
         ) -> bool {
-            let Some(source) = guard.policies.get(&source_policy_id) else {
+            let Some(source) = guard
+                .policies
+                .get(&source_policy_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if source.connection_id != fp.source_connection_id
@@ -18317,7 +18544,11 @@ impl InMemoryStore {
             {
                 return false;
             }
-            if !guard.sinks.contains_key(&fp.target_sink_id) {
+            if !guard
+                .sinks
+                .get(&fp.target_sink_id)
+                .is_some_and(|s| s.workspace_id == workspace_id)
+            {
                 return false;
             }
             if let Some(ref expected_pv) = fp.source_pv {
@@ -18406,6 +18637,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: cloned.workspace_id,
                 action: "policy.clone".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: cloned.id.to_string(),
@@ -18431,7 +18663,12 @@ impl InMemoryStore {
             |guard| {
                 // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
                 // LowerEnv classifications under a short read lock.
-                let snapshot = capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                let snapshot = capture_clone_policy_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    source_policy_id,
+                    &req,
+                )?;
                 let meta = (
                     snapshot.fingerprint.clone(),
                     snapshot.lower_env_classifications.clone(),
@@ -18444,11 +18681,11 @@ impl InMemoryStore {
             |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
                 // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints
                 // under the write lock and commit atomically.
-                if guard
-                    .policies
-                    .values()
-                    .any(|p| p.archived_at.is_none() && p.name == req.name)
-                {
+                if guard.policies.values().any(|p| {
+                    p.workspace_id == actor.workspace_id
+                        && p.archived_at.is_none()
+                        && p.name == req.name
+                }) {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` already exists",
                         req.name
@@ -18457,6 +18694,7 @@ impl InMemoryStore {
 
                 let is_fresh = clone_policy_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     source_policy_id,
                     &fingerprint,
                     &lower_env_classifications,
@@ -18466,8 +18704,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                    let fresh_snapshot = capture_clone_policy_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        source_policy_id,
+                        &req,
+                    )?;
                     let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
                     let (cloned, audit_event) =
                         commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
@@ -18579,16 +18821,11 @@ impl InMemoryStore {
 
         fn capture_sync_policy_with_parent_snapshot(
             guard: &StoreInner,
+            workspace_id: Uuid,
             policy_id: Uuid,
             req: &SyncPolicyWithParentRequest,
         ) -> Result<SyncPolicyWithParentSnapshot> {
-            let child = guard
-                .policies
-                .get(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
+            let child = guard.get_policy_in_workspace(policy_id, workspace_id)?;
             if child.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "archived policy `{}` cannot be synced with parent",
@@ -18601,13 +18838,7 @@ impl InMemoryStore {
                     child.name
                 ))
             })?;
-            let parent = guard
-                .policies
-                .get(&parent_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: parent_id.to_string(),
-                })?;
+            let parent = guard.get_policy_in_workspace(parent_id, workspace_id)?;
 
             let target_parent_ver = match req.parent_version {
                 Some(v) => v,
@@ -18887,12 +19118,17 @@ impl InMemoryStore {
 
         fn sync_policy_with_parent_snapshot_is_fresh(
             guard: &StoreInner,
+            workspace_id: Uuid,
             policy_id: Uuid,
             req_parent_version: Option<u32>,
             fp: &SyncPolicyWithParentFingerprint,
             lower_env_classifications: &LowerEnvClassificationSnapshot,
         ) -> bool {
-            let Some(child) = guard.policies.get(&policy_id) else {
+            let Some(child) = guard
+                .policies
+                .get(&policy_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if child.archived_at.is_some()
@@ -18905,7 +19141,11 @@ impl InMemoryStore {
             {
                 return false;
             }
-            let Some(parent) = guard.policies.get(&fp.parent_id) else {
+            let Some(parent) = guard
+                .policies
+                .get(&fp.parent_id)
+                .filter(|p| p.workspace_id == workspace_id)
+            else {
                 return false;
             };
             if parent.latest_approved_version != fp.parent_latest_approved_version {
@@ -18989,6 +19229,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated_policy.workspace_id,
                 action: "policy.sync_parent".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy_id.to_string(),
@@ -19031,7 +19272,12 @@ impl InMemoryStore {
                 // Phase 1: Validate child/parent preconditions, resolve target parent version,
                 // clone inputs, and capture fingerprints and LowerEnv classifications under a
                 // short read lock.
-                let snapshot = capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                let snapshot = capture_sync_policy_with_parent_snapshot(
+                    guard,
+                    actor.workspace_id,
+                    policy_id,
+                    &req,
+                )?;
                 let meta = (
                     snapshot.fingerprint.clone(),
                     snapshot.lower_env_classifications.clone(),
@@ -19047,6 +19293,7 @@ impl InMemoryStore {
                 // atomically, retrying or falling back synchronously if concurrent writes raced.
                 let is_fresh = sync_policy_with_parent_snapshot_is_fresh(
                     guard,
+                    actor.workspace_id,
                     policy_id,
                     req.parent_version,
                     &fingerprint,
@@ -19057,8 +19304,12 @@ impl InMemoryStore {
                     if can_retry {
                         return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-                    let fresh_snapshot =
-                        capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                    let fresh_snapshot = capture_sync_policy_with_parent_snapshot(
+                        guard,
+                        actor.workspace_id,
+                        policy_id,
+                        &req,
+                    )?;
                     let fresh_ready = precompute_sync_policy_with_parent(fresh_snapshot)?;
                     let (resp, audit_event) =
                         commit_sync_policy_with_parent(guard, actor, policy_id, fresh_ready)?;
@@ -19234,6 +19485,7 @@ impl InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: actor.workspace_id,
                 action: "policy.version.approve".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: pv_id.to_string(),
@@ -19266,13 +19518,7 @@ impl InMemoryStore {
             |guard| {
                 // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications
                 // under a short read lock, enforcing four-eyes and InReview state checks.
-                let policy = guard
-                    .policies
-                    .get(&policy_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                 if policy.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -19340,7 +19586,8 @@ impl InMemoryStore {
             |guard, (fingerprint, lower_env_classifications), response_definition, can_retry| {
                 // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
                 let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
-                    policy.archived_at.is_none()
+                    policy.workspace_id == actor.workspace_id
+                        && policy.archived_at.is_none()
                         && policy.connection_id == fingerprint.connection_id
                         && policy.environment == fingerprint.environment
                         && policy.latest_version == fingerprint.latest_version
@@ -19362,13 +19609,7 @@ impl InMemoryStore {
                     }
                     let (fresh_connection_id, fresh_environment) = {
                         let policy =
-                            guard
-                                .policies
-                                .get(&policy_id)
-                                .ok_or(ServerError::NotFound {
-                                    resource: "policy",
-                                    id: policy_id.to_string(),
-                                })?;
+                            guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
                         if policy.archived_at.is_some() {
                             return Err(ServerError::Conflict(format!(
                                 "archived policy `{}` cannot be modified",
@@ -20465,23 +20706,22 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.build_connections_overview(params))
     }
 
-    async fn governance_readiness(&self) -> Result<GovernanceReadiness> {
+    async fn governance_readiness(&self, workspace_id: Uuid) -> Result<GovernanceReadiness> {
         let guard = self.read()?;
+        let has_connections = guard
+            .connections
+            .values()
+            .any(|c| c.workspace_id == workspace_id);
+        let has_snapshots = guard
+            .snapshots
+            .values()
+            .any(|s| guard.snapshot_workspace_id(s) == Some(workspace_id));
         let has_approver = guard.users.values().any(|user| {
-            user.active
-                && guard
-                    .effective_permissions_for_user(
-                        Some(user.id),
-                        &user.roles,
-                        &user.permission_overrides,
-                        None,
-                        None,
-                    )
-                    .contains(&Permission::PoliciesApprove)
+            guard.user_has_permission_in_workspace(workspace_id, user, Permission::PoliciesApprove)
         });
         Ok(GovernanceReadiness {
-            has_connections: !guard.connections.is_empty(),
-            has_snapshots: !guard.snapshots.is_empty(),
+            has_connections,
+            has_snapshots,
             has_approver,
         })
     }
@@ -21107,18 +21347,21 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn list_sink_policy_tables(&self, sink_id: Uuid) -> Result<Vec<SinkPolicyTablesEntry>> {
+    async fn list_sink_policy_tables(
+        &self,
+        workspace_id: Uuid,
+        sink_id: Uuid,
+    ) -> Result<Vec<SinkPolicyTablesEntry>> {
         let guard = self.read()?;
-        if !guard.sinks.contains_key(&sink_id) {
-            return Err(ServerError::NotFound {
-                resource: "sink",
-                id: sink_id.to_string(),
-            });
-        }
+        guard.require_sink_in_workspace(sink_id, workspace_id)?;
         let unique_pairs: BTreeSet<(Uuid, u32)> = guard
             .pipelines
             .values()
-            .filter(|pipe| pipe.sink_id == sink_id && pipe.policy_version > 0)
+            .filter(|pipe| {
+                pipe.workspace_id == workspace_id
+                    && pipe.sink_id == sink_id
+                    && pipe.policy_version > 0
+            })
             .map(|pipe| (pipe.policy_id, pipe.policy_version))
             .collect();
         let mut entries = Vec::with_capacity(unique_pairs.len());
@@ -21989,10 +22232,14 @@ impl MetadataStore for InMemoryStore {
 
         let existing_backend = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             stored.meta.storage_backend
         };
 
@@ -22019,7 +22266,14 @@ impl MetadataStore for InMemoryStore {
                         guard
                             .secrets
                             .get(&secret_id)
-                            .and_then(|s| s.meta.external_ref.clone())
+                            .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                            .ok_or(ServerError::NotFound {
+                                resource: "secret",
+                                id: secret_id.to_string(),
+                            })?
+                            .meta
+                            .external_ref
+                            .clone()
                             .ok_or_else(|| {
                                 ServerError::Validation("external_ref must be provided".to_owned())
                             })?
@@ -22048,15 +22302,20 @@ impl MetadataStore for InMemoryStore {
         let prepared_crypto = if req.pqc_encrypted_secret.is_some() || requested_kek_id.is_some() {
             let (existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
                 let guard = self.read()?;
-                let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if let Some(ref candidate_name) = next_name {
-                    if guard
-                        .secret_by_name(candidate_name)
-                        .is_some_and(|s| s.meta.id != secret_id)
-                    {
+                    if guard.secrets.values().any(|s| {
+                        s.meta.workspace_id == actor.workspace_id
+                            && s.meta.id != secret_id
+                            && s.meta.name == *candidate_name
+                    }) {
                         return Err(ServerError::Conflict(format!(
                             "secret `{candidate_name}` already exists",
                         )));
@@ -22172,6 +22431,7 @@ impl MetadataStore for InMemoryStore {
             let current_name = guard
                 .secrets
                 .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
                 .map(|s| s.meta.name.clone())
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "secret",
@@ -22179,10 +22439,11 @@ impl MetadataStore for InMemoryStore {
                 })?;
 
             if let Some(ref candidate_name) = next_name {
-                if guard
-                    .secret_by_name(candidate_name)
-                    .is_some_and(|s| s.meta.id != secret_id)
-                {
+                if guard.secrets.values().any(|s| {
+                    s.meta.workspace_id == actor.workspace_id
+                        && s.meta.id != secret_id
+                        && s.meta.name == *candidate_name
+                }) {
                     return Err(ServerError::Conflict(format!(
                         "secret `{candidate_name}` already exists",
                     )));
@@ -22206,10 +22467,14 @@ impl MetadataStore for InMemoryStore {
                 || prepared_external_update.is_some();
 
             let previous_name = {
-                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get_mut(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if let Some((next_backend, next_ref)) = prepared_external_update {
                     stored.meta.storage_backend = next_backend;
                     stored.meta.external_ref = Some(next_ref.clone());
@@ -22250,6 +22515,7 @@ impl MetadataStore for InMemoryStore {
             let updated_meta = guard
                 .secrets
                 .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
                 .map(|s| s.meta.clone())
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "secret",
@@ -22260,6 +22526,7 @@ impl MetadataStore for InMemoryStore {
             updated.used_by = compute_secret_used_by(guard, secret_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.update".to_owned(),
@@ -22332,6 +22599,7 @@ impl MetadataStore for InMemoryStore {
 
             guard.remove_secret(secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.delete".to_owned(),
@@ -22371,10 +22639,14 @@ impl MetadataStore for InMemoryStore {
 
         let (expected_version, existing_envelope) = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             if stored.meta.storage_backend.is_external() {
                 return Err(ServerError::Validation(
                     "external secret references are rotated in the external secret store, not via Unbak KEK rotation"
@@ -22404,10 +22676,14 @@ impl MetadataStore for InMemoryStore {
 
         self.audited_write(|guard| {
             let mut updated = {
-                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get_mut(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if stored.meta.version != expected_version {
                     return Err(ServerError::Conflict(format!(
                         "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the rotation",
@@ -22426,6 +22702,7 @@ impl MetadataStore for InMemoryStore {
             };
             updated.used_by = compute_secret_used_by(guard, secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.rotate".to_owned(),
@@ -22439,14 +22716,13 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>> {
+    async fn list_snapshots(
+        &self,
+        workspace_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<Vec<SourceSnapshot>> {
         let guard = self.read()?;
-        if !guard.connections.contains_key(&connection_id) {
-            return Err(ServerError::NotFound {
-                resource: "connection",
-                id: connection_id.to_string(),
-            });
-        }
+        guard.require_connection_in_workspace(connection_id, workspace_id)?;
         Ok(guard
             .snapshots_by_connection
             .get(&connection_id)
@@ -22465,13 +22741,7 @@ impl MetadataStore for InMemoryStore {
         connection_id: Uuid,
     ) -> Result<DiscoveryJob> {
         self.audited_write(|guard| {
-            let conn = guard
-                .connections
-                .get(&connection_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                })?;
+            let conn = guard.require_connection_in_workspace(connection_id, actor.workspace_id)?;
             if conn.is_sample {
                 return Err(ServerError::Validation(
                     "synthetic sample connections use pre-seeded snapshots and do not run external worker discovery scans"
@@ -22550,17 +22820,21 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>> {
+    async fn list_discovery_jobs(
+        &self,
+        workspace_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<Vec<DiscoveryJob>> {
         let now = Timestamp::now();
         {
             let guard = self.read()?;
             if !guard.has_expired_pending_discovery_job(now) {
-                return guard.list_discovery_jobs_for_connection(connection_id);
+                return guard.list_discovery_jobs_for_connection(workspace_id, connection_id);
             }
         }
         let mut guard = self.write()?;
         let _ = guard.reap_expired_pending_discovery_jobs(now);
-        guard.list_discovery_jobs_for_connection(connection_id)
+        guard.list_discovery_jobs_for_connection(workspace_id, connection_id)
     }
 
     async fn cancel_discovery_job(
@@ -22570,12 +22844,7 @@ impl MetadataStore for InMemoryStore {
         job_id: Uuid,
     ) -> Result<DiscoveryJob> {
         self.audited_write(|guard| {
-            if !guard.connections.contains_key(&connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: connection_id.to_string(),
-                });
-            }
+            guard.require_connection_in_workspace(connection_id, actor.workspace_id)?;
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
             let (previous_status, lease_owner, old_exp, created_at, job) = {
@@ -23348,6 +23617,7 @@ impl MetadataStore for InMemoryStore {
         let job_id = Uuid::new_v4();
         let job = ProbeJob {
             id: job_id,
+            workspace_id: actor.workspace_id,
             target_kind: target.target_kind,
             target_id: target.target_id,
             connector_kind: target.connector_kind.clone(),
@@ -23366,6 +23636,7 @@ impl MetadataStore for InMemoryStore {
         guard.probe_jobs.insert(
             job_id,
             StoredProbeJob {
+                workspace_id: actor.workspace_id,
                 job: job.clone(),
                 target,
             },
@@ -23374,16 +23645,12 @@ impl MetadataStore for InMemoryStore {
         Ok(job)
     }
 
-    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob> {
+    async fn get_probe_job(&self, workspace_id: Uuid, job_id: Uuid) -> Result<ProbeJob> {
         let guard = self.read()?;
-        guard
-            .probe_jobs
-            .get(&job_id)
-            .map(|entry| entry.job.clone())
-            .ok_or(ServerError::NotFound {
-                resource: "probe_job",
-                id: job_id.to_string(),
-            })
+        Ok(guard
+            .require_probe_job_in_workspace(job_id, workspace_id)?
+            .job
+            .clone())
     }
 
     async fn lease_next_probe_job(
@@ -23471,16 +23738,17 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse> {
+    async fn get_catalog(&self, workspace_id: Uuid, snapshot_id: Uuid) -> Result<CatalogResponse> {
         let hydration = {
             let guard = self.read()?;
-            guard.collect_catalog_hydration(snapshot_id)?
+            guard.collect_catalog_hydration(workspace_id, snapshot_id)?
         };
         Ok(hydration.into_response())
     }
 
     async fn list_schema_changes(
         &self,
+        workspace_id: Uuid,
         params: SchemaChangeListParams,
     ) -> Result<Vec<SchemaChange>> {
         let limit = params
@@ -23490,7 +23758,21 @@ impl MetadataStore for InMemoryStore {
         let offset = params.offset.unwrap_or(0);
         let guard = self.read()?;
 
+        if let Some(connection_id) = params.connection_id
+            && guard.connection_workspace_id(connection_id) != Some(workspace_id)
+        {
+            return Ok(Vec::new());
+        }
+
         if let Some(snapshot_id) = params.snapshot_id {
+            if guard
+                .snapshots
+                .get(&snapshot_id)
+                .and_then(|snap| guard.snapshot_workspace_id(snap))
+                != Some(workspace_id)
+            {
+                return Ok(Vec::new());
+            }
             let Some(keys) = guard.schema_changes_by_snapshot.get(&snapshot_id) else {
                 return Ok(Vec::new());
             };
@@ -23498,9 +23780,10 @@ impl MetadataStore for InMemoryStore {
                 .iter()
                 .filter_map(|key| guard.schema_changes.get(&key.5))
                 .filter(|c| {
-                    params
-                        .connection_id
-                        .is_none_or(|cid| c.connection_id == cid)
+                    guard.schema_change_workspace_id(c) == Some(workspace_id)
+                        && params
+                            .connection_id
+                            .is_none_or(|cid| c.connection_id == cid)
                         && params.status.is_none_or(|st| c.status == st)
                         && params.severity.is_none_or(|sev| c.severity == sev)
                 })
@@ -23521,7 +23804,8 @@ impl MetadataStore for InMemoryStore {
             .iter()
             .filter_map(|key| guard.schema_changes.get(&key.5))
             .filter(|c| {
-                params.status.is_none_or(|st| c.status == st)
+                guard.schema_change_workspace_id(c) == Some(workspace_id)
+                    && params.status.is_none_or(|st| c.status == st)
                     && params.severity.is_none_or(|sev| c.severity == sev)
             })
             .skip(offset)
@@ -23532,30 +23816,39 @@ impl MetadataStore for InMemoryStore {
 
     async fn get_schema_changes_summary(
         &self,
+        workspace_id: Uuid,
         params: SchemaChangesSummaryParams,
     ) -> Result<SchemaChangesSummary> {
         let guard = self.read()?;
         let (unresolved_count, unresolved_breaking_count) = match params.connection_id {
-            Some(connection_id) => (
-                guard
-                    .unresolved_schema_changes_by_connection
-                    .get(&connection_id)
-                    .map_or(0, BTreeSet::len),
-                guard
-                    .unresolved_breaking_schema_changes_by_connection
-                    .get(&connection_id)
-                    .map_or(0, BTreeSet::len),
-            ),
+            Some(connection_id) => {
+                if guard.connection_workspace_id(connection_id) != Some(workspace_id) {
+                    (0, 0)
+                } else {
+                    (
+                        guard
+                            .unresolved_schema_changes_by_connection
+                            .get(&connection_id)
+                            .map_or(0, BTreeSet::len),
+                        guard
+                            .unresolved_breaking_schema_changes_by_connection
+                            .get(&connection_id)
+                            .map_or(0, BTreeSet::len),
+                    )
+                }
+            }
             None => (
                 guard
                     .unresolved_schema_changes_by_connection
-                    .values()
-                    .map(BTreeSet::len)
+                    .iter()
+                    .filter(|(cid, _)| guard.connection_workspace_id(**cid) == Some(workspace_id))
+                    .map(|(_, ids)| ids.len())
                     .sum(),
                 guard
                     .unresolved_breaking_schema_changes_by_connection
-                    .values()
-                    .map(BTreeSet::len)
+                    .iter()
+                    .filter(|(cid, _)| guard.connection_workspace_id(**cid) == Some(workspace_id))
+                    .map(|(_, ids)| ids.len())
                     .sum(),
             ),
         };
@@ -23596,13 +23889,8 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write_optional(|guard| {
-            let existing = guard
-                .schema_changes
-                .get(&change_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "schema_change",
-                    id: change_id.to_string(),
-                })?;
+            let existing =
+                guard.require_schema_change_in_workspace(change_id, actor.workspace_id)?;
             if req.status == SchemaChangeStatus::Acknowledged
                 && existing.status == SchemaChangeStatus::Acknowledged
                 && clean_note.is_none()
@@ -23623,6 +23911,7 @@ impl MetadataStore for InMemoryStore {
                     id: change_id.to_string(),
                 })?;
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: action.to_owned(),
@@ -23648,6 +23937,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn preview_schema_changes_for_draft(
         &self,
+        workspace_id: Uuid,
         req: PreviewSchemaChangesForDraftRequest,
     ) -> Result<PreviewSchemaChangesForDraftResponse> {
         let deduped_ids = dedupe_schema_change_ids(&req.schema_change_ids)?;
@@ -23658,12 +23948,13 @@ impl MetadataStore for InMemoryStore {
             connection_id: policy_connection_id,
             environment,
             base_version,
-        } = guard.resolve_draft_target_policy(req.policy_id)?;
+        } = guard.resolve_draft_target_policy(workspace_id, req.policy_id)?;
         let base_definition = base_version
             .and_then(|v| guard.policy_versions.get(&(req.policy_id, v)))
             .map(|pv| &pv.definition);
 
         let changes = guard.load_validated_draft_schema_changes(
+            workspace_id,
             &deduped_ids,
             policy_connection_id,
             &policy_name,
@@ -24006,6 +24297,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_classifications(
         &self,
+        workspace_id: Uuid,
         snapshot_id: Uuid,
         include_masked_samples: bool,
         params: ClassificationListParams,
@@ -24026,12 +24318,7 @@ impl MetadataStore for InMemoryStore {
         let search_is_ascii = normalized_search.as_deref().is_some_and(str::is_ascii);
 
         let guard = self.read()?;
-        if !guard.snapshots.contains_key(&snapshot_id) {
-            return Err(ServerError::NotFound {
-                resource: "snapshot",
-                id: snapshot_id.to_string(),
-            });
-        }
+        guard.require_snapshot_in_workspace(snapshot_id, workspace_id)?;
         let Some(entries) = guard.suggestions_by_snapshot.get(&snapshot_id) else {
             return Ok(ClassificationListResponse {
                 items: Vec::new(),
@@ -24154,14 +24441,11 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<ClassificationRecord> {
         self.audited_write(|guard| {
             let (column_id, snapshot_id, table_ref, column_name, resolved_label, new_status) = {
-                let suggestion =
-                    guard
-                        .suggestions
-                        .get(&suggestion_id)
-                        .ok_or(ServerError::NotFound {
-                            resource: "classification_suggestion",
-                            id: suggestion_id.to_string(),
-                        })?;
+                let suggestion = guard.require_suggestion_in_workspace(
+                    suggestion_id,
+                    actor.workspace_id,
+                    "classification_suggestion",
+                )?;
                 let (resolved_label, new_status) = match req.decision {
                     ReviewDecision::Accept => {
                         (suggestion.suggested_label, SuggestionStatus::Accepted)
@@ -24275,6 +24559,7 @@ impl MetadataStore for InMemoryStore {
                 }
             }
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "classification.review".to_owned(),
@@ -24306,14 +24591,11 @@ impl MetadataStore for InMemoryStore {
         }
         let (table_ref, column_name, samples) = {
             let guard = self.read()?;
-            let suggestion =
-                guard
-                    .suggestions
-                    .get(&suggestion_id)
-                    .ok_or(ServerError::NotFound {
-                        resource: "sample",
-                        id: suggestion_id.to_string(),
-                    })?;
+            let suggestion = guard.require_suggestion_in_workspace(
+                suggestion_id,
+                actor.workspace_id,
+                "sample",
+            )?;
             let samples = guard
                 .unmasked_samples
                 .get(&suggestion_id)
@@ -24332,6 +24614,7 @@ impl MetadataStore for InMemoryStore {
         // Audit metadata records identifiers, count, and reason — NEVER the sample values!
         let audit_entry = self
             .append_audit_event(AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "sample.unmask".to_owned(),
@@ -24415,19 +24698,27 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_CUSTOM_RULE_PACKS} custom rule packs reached"
                 )));
             }
-            if guard
-                .custom_rule_packs
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
-            {
+            if guard.custom_rule_packs.values().any(|existing| {
+                existing.workspace_id == actor.workspace_id
+                    && existing.name.eq_ignore_ascii_case(&name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom rule pack `{name}` already exists"
                 )));
             }
-            validate_rule_pack_preset_references(
-                &mut candidate.rules,
-                &guard.custom_transform_presets,
-            )?;
+            if candidate
+                .rules
+                .iter()
+                .any(|r| r.recommended_preset_id.is_some())
+            {
+                let workspace_presets: BTreeMap<Uuid, TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .iter()
+                    .filter(|(_, p)| p.workspace_id == actor.workspace_id)
+                    .map(|(&id, p)| (id, p.clone()))
+                    .collect();
+                validate_rule_pack_preset_references(&mut candidate.rules, &workspace_presets)?;
+            }
             let now = Timestamp::now();
             let id = Uuid::new_v4();
             let record = ClassificationRulePackRecord {
@@ -24448,6 +24739,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: record.workspace_id,
                 action: "classification_rule_pack.create".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: id.to_string(),
@@ -24481,13 +24773,8 @@ impl MetadataStore for InMemoryStore {
         let existing = {
             let guard = self.read()?;
             guard
-                .custom_rule_packs
-                .get(&pack_id)
-                .cloned()
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "classification_rule_pack",
-                    id: pack_id.to_string(),
-                })?
+                .get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?
+                .clone()
         };
 
         let next_name = req
@@ -24514,25 +24801,29 @@ impl MetadataStore for InMemoryStore {
         validate_custom_rule_pack(&candidate)?;
 
         self.audited_write(|guard| {
-            if !guard.custom_rule_packs.contains_key(&pack_id) {
-                return Err(ServerError::NotFound {
-                    resource: "classification_rule_pack",
-                    id: pack_id.to_string(),
-                });
-            }
-            if guard
-                .custom_rule_packs
-                .values()
-                .any(|other| other.id != pack_id && other.name.eq_ignore_ascii_case(&next_name))
-            {
+            let _ = guard.get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?;
+            if guard.custom_rule_packs.values().any(|other| {
+                other.workspace_id == actor.workspace_id
+                    && other.id != pack_id
+                    && other.name.eq_ignore_ascii_case(&next_name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom rule pack `{next_name}` already exists"
                 )));
             }
-            validate_rule_pack_preset_references(
-                &mut candidate.rules,
-                &guard.custom_transform_presets,
-            )?;
+            if candidate
+                .rules
+                .iter()
+                .any(|r| r.recommended_preset_id.is_some())
+            {
+                let workspace_presets: BTreeMap<Uuid, TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .iter()
+                    .filter(|(_, p)| p.workspace_id == actor.workspace_id)
+                    .map(|(&id, p)| (id, p.clone()))
+                    .collect();
+                validate_rule_pack_preset_references(&mut candidate.rules, &workspace_presets)?;
+            }
             let entry =
                 guard
                     .custom_rule_packs
@@ -24553,6 +24844,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "classification_rule_pack.update".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: pack_id.to_string(),
@@ -24581,6 +24873,7 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
+            let _ = guard.get_custom_rule_pack_in_workspace(pack_id, actor.workspace_id)?;
             let removed =
                 guard
                     .custom_rule_packs
@@ -24592,6 +24885,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: removed.workspace_id,
                 action: "classification_rule_pack.delete".to_owned(),
                 resource_kind: "classification_rule_pack".to_owned(),
                 resource_id: pack_id.to_string(),
@@ -24654,11 +24948,10 @@ impl MetadataStore for InMemoryStore {
                     "maximum of {MAX_CUSTOM_TRANSFORM_PRESETS} custom transform presets reached"
                 )));
             }
-            if guard
-                .custom_transform_presets
-                .values()
-                .any(|existing| existing.name.eq_ignore_ascii_case(&name))
-            {
+            if guard.custom_transform_presets.values().any(|existing| {
+                existing.workspace_id == actor.workspace_id
+                    && existing.name.eq_ignore_ascii_case(&name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom transform preset `{name}` already exists"
                 )));
@@ -24683,6 +24976,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: record.workspace_id,
                 action: "transform_preset.create".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: id.to_string(),
@@ -24714,13 +25008,8 @@ impl MetadataStore for InMemoryStore {
 
         self.audited_write(|guard| {
             let existing = guard
-                .custom_transform_presets
-                .get(&preset_id)
-                .cloned()
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "transform_preset",
-                    id: preset_id.to_string(),
-                })?;
+                .get_custom_transform_preset_in_workspace(preset_id, actor.workspace_id)?
+                .clone();
 
             let prev_config = (
                 existing.action,
@@ -24761,11 +25050,11 @@ impl MetadataStore for InMemoryStore {
                 next_params.as_ref(),
             )?;
 
-            if guard
-                .custom_transform_presets
-                .values()
-                .any(|other| other.id != preset_id && other.name.eq_ignore_ascii_case(&next_name))
-            {
+            if guard.custom_transform_presets.values().any(|other| {
+                other.workspace_id == actor.workspace_id
+                    && other.id != preset_id
+                    && other.name.eq_ignore_ascii_case(&next_name)
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "custom transform preset `{next_name}` already exists"
                 )));
@@ -24808,6 +25097,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "transform_preset.update".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: preset_id.to_string(),
@@ -24837,6 +25127,8 @@ impl MetadataStore for InMemoryStore {
         let audit_permit = self.reserve_audit_slot().await?;
         let audit_rx = {
             let mut guard = self.write()?;
+            let _ =
+                guard.get_custom_transform_preset_in_workspace(preset_id, actor.workspace_id)?;
             let removed = guard
                 .custom_transform_presets
                 .remove(&preset_id)
@@ -24848,6 +25140,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: removed.workspace_id,
                 action: "transform_preset.delete".to_owned(),
                 resource_kind: "transform_preset".to_owned(),
                 resource_id: preset_id.to_string(),
@@ -24868,6 +25161,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_transform_preset_usage(
         &self,
+        workspace_id: Uuid,
         params: TransformPresetUsageParams,
     ) -> Result<Vec<TransformPresetUsage>> {
         let include_occurrences = params.include_occurrences.unwrap_or(true);
@@ -24879,15 +25173,23 @@ impl MetadataStore for InMemoryStore {
                     .find(|p| p.id == target_id)
                 {
                     vec![builtin]
-                } else if let Some(custom) = guard.custom_transform_presets.get(&target_id) {
+                } else if let Some(custom) = guard
+                    .custom_transform_presets
+                    .get(&target_id)
+                    .filter(|p| p.workspace_id == workspace_id)
+                {
                     vec![custom.clone()]
                 } else {
                     return Ok(Vec::new());
                 }
             } else {
                 let mut presets = builtin_transform_presets();
-                let mut custom: Vec<TransformPresetRecord> =
-                    guard.custom_transform_presets.values().cloned().collect();
+                let mut custom: Vec<TransformPresetRecord> = guard
+                    .custom_transform_presets
+                    .values()
+                    .filter(|p| p.workspace_id == workspace_id)
+                    .cloned()
+                    .collect();
                 custom.sort_by(|a, b| {
                     cmp_ascii_case_insensitive(&a.name, &b.name).then_with(|| a.id.cmp(&b.id))
                 });
@@ -24907,7 +25209,10 @@ impl MetadataStore for InMemoryStore {
                         let Some(policy) = guard.policies.get(&policy_id) else {
                             continue;
                         };
-                        if policy.archived_at.is_some() || policy.latest_version == 0 {
+                        if policy.workspace_id != workspace_id
+                            || policy.archived_at.is_some()
+                            || policy.latest_version == 0
+                        {
                             continue;
                         }
                         let Some(pv) = guard
@@ -25033,6 +25338,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn export_transform_presets(
         &self,
+        workspace_id: Uuid,
         ids: Option<Vec<Uuid>>,
     ) -> Result<TransformPresetExportBundle> {
         let guard = self.read()?;
@@ -25041,9 +25347,10 @@ impl MetadataStore for InMemoryStore {
             .custom_transform_presets
             .values()
             .filter(|preset| {
-                filter_set
-                    .as_ref()
-                    .is_none_or(|allowed| allowed.contains(&preset.id))
+                preset.workspace_id == workspace_id
+                    && filter_set
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(&preset.id))
             })
             .collect();
         custom.sort_by(|a, b| {
@@ -25384,6 +25691,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy.workspace_id,
                 action: "policy.create".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy.id.to_string(),
@@ -25409,16 +25717,9 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-                let existing =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .filter(|p| p.workspace_id == actor.workspace_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
+                let existing = guard
+                    .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                    .clone();
                 if existing.archived_at.is_some() {
                     return Err(ServerError::Conflict(format!(
                         "archived policy `{}` cannot be modified",
@@ -25430,7 +25731,10 @@ impl MetadataStore for InMemoryStore {
                     match req.name {
                         Some(name) => {
                             if guard.policies.values().any(|p| {
-                                p.id != policy_id && p.archived_at.is_none() && p.name == name
+                                p.workspace_id == actor.workspace_id
+                                    && p.id != policy_id
+                                    && p.archived_at.is_none()
+                                    && p.name == name
                             }) {
                                 return Err(ServerError::Conflict(format!(
                                     "policy `{name}` already exists"
@@ -25470,13 +25774,21 @@ impl MetadataStore for InMemoryStore {
                             existing.name, pipeline.name
                         )));
                     }
-                    if !guard.connections.contains_key(&next_connection_id) {
+                    if !guard
+                        .connections
+                        .get(&next_connection_id)
+                        .is_some_and(|c| c.workspace_id == actor.workspace_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "connection",
                             id: next_connection_id.to_string(),
                         });
                     }
-                    if !guard.sinks.contains_key(&next_sink_id) {
+                    if !guard
+                        .sinks
+                        .get(&next_sink_id)
+                        .is_some_and(|s| s.workspace_id == actor.workspace_id)
+                    {
                         return Err(ServerError::NotFound {
                             resource: "sink",
                             id: next_sink_id.to_string(),
@@ -25497,6 +25809,7 @@ impl MetadataStore for InMemoryStore {
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: updated.workspace_id,
                     action: "policy.update".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -25523,16 +25836,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn archive_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .policies
-                    .get(&policy_id)
-                    .filter(|p| p.workspace_id == actor.workspace_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+            let existing = guard
+                .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                .clone();
             if existing.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` is already archived",
@@ -25603,15 +25909,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn restore_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-                let existing =
-                    guard
-                        .policies
-                        .get(&policy_id)
-                        .cloned()
-                        .ok_or(ServerError::NotFound {
-                            resource: "policy",
-                            id: policy_id.to_string(),
-                        })?;
+                let existing = guard
+                    .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                    .clone();
                 if existing.archived_at.is_none() {
                     return Err(ServerError::Conflict(format!(
                         "policy `{}` is not archived",
@@ -25619,7 +25919,10 @@ impl MetadataStore for InMemoryStore {
                     )));
                 }
                 if guard.policies.values().any(|p| {
-                    p.id != policy_id && p.archived_at.is_none() && p.name == existing.name
+                    p.workspace_id == actor.workspace_id
+                        && p.id != policy_id
+                        && p.archived_at.is_none()
+                        && p.name == existing.name
                 }) {
                     return Err(ServerError::Conflict(format!(
                         "cannot restore policy `{}` because an active policy with the same name already exists",
@@ -25648,6 +25951,7 @@ impl MetadataStore for InMemoryStore {
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: restored.workspace_id,
                     action: "policy.restore".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -25660,16 +25964,11 @@ impl MetadataStore for InMemoryStore {
 
     async fn get_policy_inheritance(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
     ) -> Result<PolicyInheritanceStatusResponse> {
         let guard = self.read()?;
-        let policy = guard
-            .policies
-            .get(&policy_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let Some(parent_id) = policy.parent_policy_id else {
             return Ok(PolicyInheritanceStatusResponse {
                 policy_id,
@@ -25685,13 +25984,7 @@ impl MetadataStore for InMemoryStore {
                 column_origins: Vec::new(),
             });
         };
-        let parent = guard
-            .policies
-            .get(&parent_id)
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: parent_id.to_string(),
-            })?;
+        let parent = guard.get_policy_in_workspace(parent_id, workspace_id)?;
         let parent_latest_approved_version = guard
             .policy_versions
             .range((parent_id, 0)..=(parent_id, u32::MAX))
@@ -25795,15 +26088,9 @@ impl MetadataStore for InMemoryStore {
 
     async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
         self.audited_write(|guard| {
-            let existing =
-                guard
-                    .policies
-                    .get(&policy_id)
-                    .cloned()
-                    .ok_or(ServerError::NotFound {
-                        resource: "policy",
-                        id: policy_id.to_string(),
-                    })?;
+            let existing = guard
+                .get_policy_in_workspace(policy_id, actor.workspace_id)?
+                .clone();
             if existing.archived_at.is_some() {
                 return Err(ServerError::Conflict(format!(
                     "archived policy `{}` cannot be detached",
@@ -25830,6 +26117,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: detached.workspace_id,
                 action: "policy.detach".to_owned(),
                 resource_kind: "policy".to_owned(),
                 resource_id: policy_id.to_string(),
@@ -25862,14 +26150,16 @@ impl MetadataStore for InMemoryStore {
         version: u32,
     ) -> Result<PolicyVersion> {
         self.audited_write(|guard| {
-            if let Some(policy) = guard.policies.get(&policy_id)
-                && policy.archived_at.is_some()
-            {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be modified",
-                    policy.name
-                )));
-            }
+            let policy_workspace_id = {
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                policy.workspace_id
+            };
             let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                 ServerError::NotFound {
                     resource: "policy_version",
@@ -25894,6 +26184,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy_workspace_id,
                 action: "policy.version.submit".to_owned(),
                 resource_kind: "policy_version".to_owned(),
                 resource_id: updated.id.to_string(),
@@ -25924,14 +26215,16 @@ impl MetadataStore for InMemoryStore {
         req: ApprovalDecisionRequest,
     ) -> Result<PolicyDecisionResponse> {
         self.audited_write(|guard| {
-            if let Some(policy) = guard.policies.get(&policy_id)
-                && policy.archived_at.is_some()
-            {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be modified",
-                    policy.name
-                )));
-            }
+            let policy_workspace_id = {
+                let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
+                if policy.archived_at.is_some() {
+                    return Err(ServerError::Conflict(format!(
+                        "archived policy `{}` cannot be modified",
+                        policy.name
+                    )));
+                }
+                policy.workspace_id
+            };
             let pv = guard.policy_versions.get_mut(&(policy_id, version)).ok_or(
                 ServerError::NotFound {
                     resource: "policy_version",
@@ -25975,6 +26268,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: policy_workspace_id,
                 action: "policy.version.reject".to_owned(),
                 status: AuditStatus::Failed,
                 error_message: Some(if approval.comment.trim().is_empty() {
@@ -25989,7 +26283,6 @@ impl MetadataStore for InMemoryStore {
                     "version": version,
                     "approval_id": approval.id
                 }),
-                ..Default::default()
             };
             Ok((
                 PolicyDecisionResponse {
@@ -26004,17 +26297,13 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_policy_versions(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         state: Option<PolicyVersionState>,
         include_definition: bool,
     ) -> Result<Vec<PolicyVersionSummary>> {
         let guard = self.read()?;
-        if !guard.policies.contains_key(&policy_id) {
-            return Err(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            });
-        }
+        let _ = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let versions = guard
             .policy_versions
             .range((policy_id, 0)..=(policy_id, u32::MAX))
@@ -26025,16 +26314,16 @@ impl MetadataStore for InMemoryStore {
         Ok(versions)
     }
 
-    async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport> {
+    async fn export_policy(
+        &self,
+        workspace_id: Uuid,
+        policy_id: Uuid,
+        version: Option<u32>,
+    ) -> Result<PolicyExport> {
         let guard = self.read()?;
         let policy = guard
-            .policies
-            .get(&policy_id)
-            .cloned()
-            .ok_or(ServerError::NotFound {
-                resource: "policy",
-                id: policy_id.to_string(),
-            })?;
+            .get_policy_in_workspace(policy_id, workspace_id)?
+            .clone();
         let target_ver = match version {
             Some(v) => v,
             None => guard
@@ -26055,6 +26344,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_approval_queue(
         &self,
+        workspace_id: Uuid,
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
@@ -26072,7 +26362,7 @@ impl MetadataStore for InMemoryStore {
         // historical matched_ver_for_policy preserves descending version order per policy.
         let mut candidates: Vec<(Uuid, u32)> = Vec::new();
         for policy in guard.policies.values() {
-            if policy.latest_version == 0 {
+            if policy.workspace_id != workspace_id || policy.latest_version == 0 {
                 continue;
             }
             let matched_ver_for_policy =
@@ -26187,6 +26477,7 @@ impl MetadataStore for InMemoryStore {
         );
 
         let (
+            policy_workspace_id,
             environment,
             snapshot_id,
             catalog_columns,
@@ -26196,7 +26487,7 @@ impl MetadataStore for InMemoryStore {
             unmasked_access_records,
         ) = {
             let guard = self.read()?;
-            let policy = guard.get_policy(policy_id)?;
+            let policy = guard.get_policy_in_workspace(policy_id, actor.workspace_id)?;
             let snapshot_id = guard.resolve_snapshot_id_for_connection(
                 req.snapshot_id,
                 policy.connection_id,
@@ -26344,6 +26635,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             (
+                policy.workspace_id,
                 policy.environment,
                 snapshot_id,
                 catalog_columns,
@@ -26368,6 +26660,7 @@ impl MetadataStore for InMemoryStore {
                 .append_audit_event(AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
+                    workspace_id: policy_workspace_id,
                     action: "sample.preview_unmasked".to_owned(),
                     resource_kind: "policy".to_owned(),
                     resource_id: policy_id.to_string(),
@@ -26400,11 +26693,12 @@ impl MetadataStore for InMemoryStore {
 
     async fn load_policy_privacy_summary_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext> {
         let guard = self.read()?;
-        let policy = guard.get_policy(policy_id)?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let environment = policy.environment;
 
         let snapshot_id = guard.resolve_snapshot_id_for_connection(
@@ -26458,7 +26752,7 @@ impl MetadataStore for InMemoryStore {
         let mut custom_rule_packs: Vec<ClassificationRulePackRecord> = guard
             .custom_rule_packs
             .values()
-            .filter(|pack| pack.enabled)
+            .filter(|pack| pack.enabled && pack.workspace_id == workspace_id)
             .cloned()
             .collect();
         custom_rule_packs.sort_by(|a, b| {
@@ -26469,7 +26763,13 @@ impl MetadataStore for InMemoryStore {
         });
 
         let mut transform_presets = builtin_transform_presets();
-        transform_presets.extend(guard.custom_transform_presets.values().cloned());
+        transform_presets.extend(
+            guard
+                .custom_transform_presets
+                .values()
+                .filter(|preset| preset.workspace_id == workspace_id)
+                .cloned(),
+        );
 
         Ok(crate::privacy::PolicyPrivacySummaryContext {
             policy_id,
@@ -26486,11 +26786,12 @@ impl MetadataStore for InMemoryStore {
 
     async fn load_policy_subset_estimate_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext> {
         let guard = self.read()?;
-        let policy = guard.get_policy(policy_id)?;
+        let policy = guard.get_policy_in_workspace(policy_id, workspace_id)?;
         let environment = policy.environment;
         let connection_id = policy.connection_id;
 
@@ -29320,7 +29621,11 @@ impl MetadataStore for InMemoryStore {
                 let guard = self.read()?;
                 let mut pairs = HashSet::new();
                 for &pipeline_id in &unique_ids {
-                    let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                    let Some(pipeline) = guard
+                        .pipelines
+                        .get(&pipeline_id)
+                        .filter(|p| p.workspace_id == actor.workspace_id)
+                    else {
                         continue;
                     };
                     let has_schedule =
@@ -29369,31 +29674,34 @@ impl MetadataStore for InMemoryStore {
             let mut errors = Vec::new();
 
             for pipeline_id in unique_ids {
-                let (policy_id, has_cron, all_enabled, any_enabled) =
-                    match guard.pipelines.get(&pipeline_id) {
-                        Some(p) => {
-                            let has_schedule = !p.schedules.is_empty() || p.schedule_cron.is_some();
-                            let all_en = if p.schedules.is_empty() {
-                                p.schedule_enabled
-                            } else {
-                                p.schedules.iter().all(|s| s.enabled)
-                            };
-                            let any_en = if p.schedules.is_empty() {
-                                p.schedule_enabled
-                            } else {
-                                p.schedules.iter().any(|s| s.enabled)
-                            };
-                            (p.policy_id, has_schedule, all_en, any_en)
-                        }
-                        None => {
-                            errors.push(BulkPipelineScheduleError {
-                                pipeline_id,
-                                code: "not_found".to_owned(),
-                                message: format!("pipeline `{pipeline_id}` not found"),
-                            });
-                            continue;
-                        }
-                    };
+                let (policy_id, has_cron, all_enabled, any_enabled) = match guard
+                    .pipelines
+                    .get(&pipeline_id)
+                    .filter(|p| p.workspace_id == actor.workspace_id)
+                {
+                    Some(p) => {
+                        let has_schedule = !p.schedules.is_empty() || p.schedule_cron.is_some();
+                        let all_en = if p.schedules.is_empty() {
+                            p.schedule_enabled
+                        } else {
+                            p.schedules.iter().all(|s| s.enabled)
+                        };
+                        let any_en = if p.schedules.is_empty() {
+                            p.schedule_enabled
+                        } else {
+                            p.schedules.iter().any(|s| s.enabled)
+                        };
+                        (p.policy_id, has_schedule, all_en, any_en)
+                    }
+                    None => {
+                        errors.push(BulkPipelineScheduleError {
+                            pipeline_id,
+                            code: "not_found".to_owned(),
+                            message: format!("pipeline `{pipeline_id}` not found"),
+                        });
+                        continue;
+                    }
+                };
 
                 if !has_cron {
                     skipped.push(BulkPipelineScheduleSkipped {
@@ -29481,6 +29789,7 @@ impl MetadataStore for InMemoryStore {
                 let skipped_ids: Vec<Uuid> = skipped.iter().map(|s| s.pipeline_id).collect();
                 let error_ids: Vec<Uuid> = errors.iter().map(|e| e.pipeline_id).collect();
                 Some(AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "pipeline.schedule.bulk_update".to_owned(),
@@ -31067,7 +31376,11 @@ impl MetadataStore for InMemoryStore {
         let schema_owned = schema_name.to_owned();
         let table_owned = table_name.to_owned();
         self.audited_write(|guard| {
-            let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+            let Some(pipeline) = guard
+                .pipelines
+                .get(&pipeline_id)
+                .filter(|p| p.workspace_id == actor.workspace_id)
+            else {
                 return Err(ServerError::NotFound {
                     resource: "pipeline",
                     id: pipeline_id.to_string(),
@@ -31083,6 +31396,7 @@ impl MetadataStore for InMemoryStore {
             let reset_at = Timestamp::now();
             let cleared = removed.is_some();
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_reset".to_owned(),
@@ -31151,6 +31465,16 @@ impl MetadataStore for InMemoryStore {
         let schema_owned = schema_name.to_owned();
         let table_owned = table_name.to_owned();
         self.audited_write(|guard| {
+            if guard
+                .pipelines
+                .get(&pipeline_id)
+                .is_none_or(|p| p.workspace_id != actor.workspace_id)
+            {
+                return Err(ServerError::NotFound {
+                    resource: "pipeline",
+                    id: pipeline_id.to_string(),
+                });
+            }
             let target = resolve_incremental_watermark_target(
                 guard,
                 pipeline_id,
@@ -31199,6 +31523,7 @@ impl MetadataStore for InMemoryStore {
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.watermark_updated".to_owned(),
@@ -32364,18 +32689,30 @@ impl MetadataStore for InMemoryStore {
         let mut final_run = self
             .audited_write(|guard| {
                 let now = Timestamp::now();
-                let latest_partition_finished_at = if guard.runs.get(&run_id).is_some_and(|run| {
-                    run.status != RunStatus::PostJob && run.commit_started_at.is_none()
-                }) {
-                    guard.latest_partition_finished_at(run_id, now)
-                } else {
-                    None
+                let latest_partition_finished_at = {
+                    let run = guard
+                        .runs
+                        .get(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
+                    if run.status != RunStatus::PostJob && run.commit_started_at.is_none() {
+                        guard.latest_partition_finished_at(run_id, now)
+                    } else {
+                        None
+                    }
                 };
                 let (pipeline_id, execution, mut final_run, entered_post_job) = {
-                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get_mut(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
                         return Err(ServerError::Conflict(format!(
                             "cannot record post-job result for terminal run `{run_id}` in state {:?}",
@@ -32419,10 +32756,14 @@ impl MetadataStore for InMemoryStore {
             .audited_write(|guard| {
                 let now = Timestamp::now();
                 let was_active = {
-                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                        resource: "run",
-                        id: run_id.to_string(),
-                    })?;
+                    let run = guard
+                        .runs
+                        .get_mut(&run_id)
+                        .filter(|r| r.workspace_id == actor.workspace_id)
+                        .ok_or(ServerError::NotFound {
+                            resource: "run",
+                            id: run_id.to_string(),
+                        })?;
                     if run.status == RunStatus::Committed
                         || run.status == RunStatus::PostJob
                         || run.data_committed
@@ -32487,6 +32828,7 @@ impl MetadataStore for InMemoryStore {
                         id: run_id.to_string(),
                     })?;
                 let audit_event = AuditEvent {
+                    workspace_id: actor.workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.abort".to_owned(),
@@ -32499,7 +32841,6 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({"reason": req.reason}),
-                    ..Default::default()
                 };
                 Ok((run, audit_event))
             })
@@ -32856,10 +33197,14 @@ impl MetadataStore for InMemoryStore {
         }
 
         self.audited_write(|guard| {
-            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
-                resource: "run",
-                id: run_id.to_string(),
-            })?;
+            let run = guard
+                .runs
+                .get(&run_id)
+                .filter(|r| r.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run",
+                    id: run_id.to_string(),
+                })?;
             if !matches!(run.status, RunStatus::Running | RunStatus::Failed) {
                 return Err(ServerError::Conflict(format!(
                     "cannot reset partition checkpoint on run `{run_id}` with status `{:?}`",
@@ -32918,6 +33263,7 @@ impl MetadataStore for InMemoryStore {
             updated_run.partitions = guard.run_partitions_for(run_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "run.reset_partition_checkpoint".to_owned(),
@@ -34095,12 +34441,15 @@ impl MetadataStore for InMemoryStore {
             .await
     }
 
-    async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String> {
+    async fn render_duckdb_views(&self, workspace_id: Uuid, sink_ref: &str) -> Result<String> {
         let guard = self.read()?;
         let sink = guard
             .sinks
             .values()
-            .find(|s| s.name == sink_ref || s.id.to_string() == sink_ref)
+            .find(|s| {
+                s.workspace_id == workspace_id
+                    && (s.name == sink_ref || s.id.to_string() == sink_ref)
+            })
             .ok_or(ServerError::NotFound {
                 resource: "sink",
                 id: sink_ref.to_owned(),
@@ -34114,7 +34463,7 @@ impl MetadataStore for InMemoryStore {
         let tables: Vec<(String, String)> = guard
             .policies
             .values()
-            .filter(|p| p.sink_id == sink.id)
+            .filter(|p| p.workspace_id == workspace_id && p.sink_id == sink.id)
             .filter_map(|p| {
                 guard
                     .policy_versions
@@ -35198,6 +35547,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: RotatePqcKeysRequest,
     ) -> Result<PqcPublicKeysResponse> {
+        actor.require_platform_admin()?;
         if req.reason.trim().is_empty() {
             return Err(ServerError::Validation(
                 "rotation reason must be non-empty".to_owned(),
@@ -38908,7 +39258,11 @@ impl MetadataStore for InMemoryStore {
                 false,
             )?;
             for &pipeline_id in &pipeline_ids {
-                if !guard.pipelines.contains_key(&pipeline_id) {
+                if guard
+                    .pipelines
+                    .get(&pipeline_id)
+                    .is_none_or(|p| p.workspace_id != actor.workspace_id)
+                {
                     return Err(ServerError::NotFound {
                         resource: "pipeline",
                         id: pipeline_id.to_string(),
@@ -38954,6 +39308,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: channel.workspace_id,
                 action: "notification.channel.create".to_owned(),
                 resource_kind: "notification_channel".to_owned(),
                 resource_id: channel.id.to_string(),
@@ -39090,7 +39445,10 @@ impl MetadataStore for InMemoryStore {
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
                     if !existing_pipeline_ids.contains(&pipeline_id)
-                        && !guard.pipelines.contains_key(&pipeline_id)
+                        && guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .is_none_or(|p| p.workspace_id != actor.workspace_id)
                     {
                         return Err(ServerError::NotFound {
                             resource: "pipeline",
@@ -39156,6 +39514,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "notification.channel.update".to_owned(),
                 resource_kind: "notification_channel".to_owned(),
                 resource_id: updated.id.to_string(),
@@ -39269,6 +39628,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_notification_deliveries(
         &self,
+        workspace_id: Uuid,
         channel_id: Option<Uuid>,
         limit: Option<usize>,
     ) -> Result<Vec<NotificationDelivery>> {
@@ -39282,6 +39642,7 @@ impl MetadataStore for InMemoryStore {
         let items = queue
             .iter()
             .rev()
+            .filter(|d| d.workspace_id == workspace_id)
             .filter(|d| channel_id.is_none_or(|cid| d.channel_id == cid))
             .take(cap)
             .cloned()
@@ -39360,6 +39721,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: UpdateWorkspaceSignupSettingsRequest,
     ) -> Result<WorkspaceSignupSettings> {
+        actor.require_platform_admin()?;
         let normalized_domains = validate_signup_allowed_domains(&req.allowed_domains)?;
         if req.enabled && normalized_domains.is_empty() {
             return Err(ServerError::Validation(
@@ -39571,6 +39933,7 @@ impl MetadataStore for InMemoryStore {
         actor: &AuthUser,
         req: UpdateWorkspaceSmtpSettingsRequest,
     ) -> Result<WorkspaceSmtpSettings> {
+        actor.require_platform_admin()?;
         let host = validate_smtp_host(&req.host)?;
         let port = validate_smtp_port(req.port)?;
         let from_address = validate_email_address(&req.from_address, "SMTP sender address")?;
@@ -39626,6 +39989,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn clear_smtp_settings(&self, actor: &AuthUser) -> Result<WorkspaceSmtpSettings> {
+        actor.require_platform_admin()?;
         self.audited_write(|guard| {
             let cleared = WorkspaceSmtpSettings::default();
             guard.smtp_settings = cleared.clone();
@@ -39656,6 +40020,7 @@ impl MetadataStore for InMemoryStore {
         key: &str,
         value: serde_json::Value,
     ) -> Result<RuntimeEnvironmentSettingOverride> {
+        actor.require_platform_admin()?;
         let key_owned = key.to_owned();
         self.audited_write(|guard| {
             let previous_override = guard
@@ -39690,6 +40055,7 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn delete_runtime_setting_override(&self, actor: &AuthUser, key: &str) -> Result<bool> {
+        actor.require_platform_admin()?;
         let key_owned = key.to_owned();
         self.audited_write(|guard| {
             let removed = guard.runtime_setting_overrides.remove(&key_owned);
@@ -39748,7 +40114,12 @@ impl MetadataStore for InMemoryStore {
         custom_headers: &[crate::models::WebhookCustomHeader],
     ) -> Result<()> {
         let guard = self.read()?;
-        let existing = channel_id.and_then(|id| guard.notification_channels.get(&id));
+        let existing = channel_id.and_then(|id| {
+            guard
+                .notification_channels
+                .get(&id)
+                .filter(|c| c.workspace_id == actor.workspace_id)
+        });
         let existing_signing_secret_id = existing.and_then(|c| c.secret_id);
         let existing_header_bindings = existing
             .map(|c| collect_header_secret_bindings(&c.custom_headers))
@@ -41678,6 +42049,7 @@ fn post_job_execution_audit_event(
     execution: &PostJobScriptExecution,
 ) -> AuditEvent {
     AuditEvent {
+        workspace_id: actor.workspace_id,
         actor_id: Some(actor.id()),
         actor_role: actor.primary_role_label(),
         action: "run.post_job_script.executed".to_owned(),
@@ -44580,7 +44952,7 @@ mod tests {
 
         // Draft v1 must not appear in DuckDB views.
         let sql_draft = store
-            .render_duckdb_views("lake-unapproved")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-unapproved")
             .await
             .expect("render draft");
         assert!(!sql_draft.contains("CREATE OR REPLACE VIEW"));
@@ -44593,7 +44965,7 @@ mod tests {
             .await
             .expect("submit v1");
         let sql_review = store
-            .render_duckdb_views("lake-unapproved")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-unapproved")
             .await
             .expect("render in_review");
         assert!(!sql_review.contains("CREATE OR REPLACE VIEW"));
@@ -44612,7 +44984,7 @@ mod tests {
             .await
             .expect("reject v1");
         let sql_rejected = store
-            .render_duckdb_views("lake-unapproved")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-unapproved")
             .await
             .expect("render rejected");
         assert!(!sql_rejected.contains("CREATE OR REPLACE VIEW"));
@@ -44664,7 +45036,7 @@ mod tests {
             .await
             .expect("v2");
         let sql_with_draft = store
-            .render_duckdb_views("lake-v1-fallback")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-v1-fallback")
             .await
             .expect("render with draft v2");
         assert!(sql_with_draft.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
@@ -44687,7 +45059,7 @@ mod tests {
             .await
             .expect("reject v2");
         let sql_with_rejected = store
-            .render_duckdb_views("lake-v1-fallback")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-v1-fallback")
             .await
             .expect("render with rejected v2");
         assert!(sql_with_rejected.contains("CREATE OR REPLACE VIEW \"dbo_v1_approved_tbl\""));
@@ -44754,7 +45126,7 @@ mod tests {
             .expect("approve v2");
 
         let sql = store
-            .render_duckdb_views("lake-v2-supersedes")
+            .render_duckdb_views(DEFAULT_WORKSPACE_ID, "lake-v2-supersedes")
             .await
             .expect("render v2");
         assert!(sql.contains("CREATE OR REPLACE VIEW \"dbo_v2_current_tbl\""));
@@ -49471,7 +49843,7 @@ mod tests {
         assert_discovery_indexes_consistent(&store);
 
         let listed_a = store
-            .list_discovery_jobs(conn_a.id)
+            .list_discovery_jobs(DEFAULT_WORKSPACE_ID, conn_a.id)
             .await
             .expect("list conn_a");
         let listed_a_ids: Vec<Uuid> = listed_a.into_iter().map(|j| j.id).collect();
@@ -50395,7 +50767,10 @@ mod tests {
         assert_snapshot_and_suggestion_indexes_consistent(&store);
 
         // Both list_snapshots and list_connections_overview must return (discovered_at, id) ascending order.
-        let listed = store.list_snapshots(conn.id).await.expect("list_snapshots");
+        let listed = store
+            .list_snapshots(DEFAULT_WORKSPACE_ID, conn.id)
+            .await
+            .expect("list_snapshots");
         assert_eq!(
             listed.iter().map(|s| s.id).collect::<Vec<_>>(),
             vec![low_id, high_id]
@@ -50570,6 +50945,7 @@ mod tests {
         // Review the completed suggestion and also register a manual suggestion on reg_snap.
         let completed_sugs = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 completed.snapshot.id,
                 true,
                 ClassificationListParams::default(),
@@ -50594,6 +50970,7 @@ mod tests {
             .expect("review classification");
         let after_review = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 completed.snapshot.id,
                 false,
                 ClassificationListParams::default(),
@@ -50700,12 +51077,22 @@ mod tests {
         }
 
         let without_samples = store
-            .list_classifications(snap_a.id, false, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap_a.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list without samples")
             .items;
         let with_samples = store
-            .list_classifications(snap_a.id, true, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap_a.id,
+                true,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list with samples")
             .items;
@@ -50908,7 +51295,12 @@ mod tests {
         let t_list = Instant::now();
         for _ in 0..ITERS {
             let page = store
-                .list_classifications(target_snap.id, false, ClassificationListParams::default())
+                .list_classifications(
+                    DEFAULT_WORKSPACE_ID,
+                    target_snap.id,
+                    false,
+                    ClassificationListParams::default(),
+                )
                 .await
                 .expect("list_classifications");
             assert_eq!(page.items.len(), 10);
@@ -51109,7 +51501,12 @@ mod tests {
 
         // Default page limit (100), has_reviewed == false, sorted distinct tables.
         let default_page = store
-            .list_classifications(snap.id, true, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap.id,
+                true,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("default page");
         assert_eq!(default_page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
@@ -51137,6 +51534,7 @@ mod tests {
         // Max clamping (> 500 -> 500) and min clamping (0 -> 1).
         let max_clamped = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51158,6 +51556,7 @@ mod tests {
 
         let min_clamped = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51174,6 +51573,7 @@ mod tests {
         // Tail page sets has_more == false.
         let tail_page = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51191,6 +51591,7 @@ mod tests {
         // Table range seek returns only rows for dbo.table_03 (100 of 600) while preserving snapshot metadata.
         let table_page = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51232,6 +51633,7 @@ mod tests {
         // and case-insensitive search on table_ref.column_name.
         let filtered = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 true,
                 ClassificationListParams {
@@ -51256,6 +51658,7 @@ mod tests {
         // Score rounding boundary: 0.794 rounds to 79 (< 80) and must be excluded at min_score=80.
         let boundary = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51342,6 +51745,7 @@ mod tests {
         for offset in [0usize, 2, 10] {
             let with_table_ref = store
                 .list_classifications(
+                    DEFAULT_WORKSPACE_ID,
                     snap.id,
                     false,
                     ClassificationListParams {
@@ -51358,6 +51762,7 @@ mod tests {
                 .expect("filtered with table_ref");
             let without_table_ref = store
                 .list_classifications(
+                    DEFAULT_WORKSPACE_ID,
                     snap.id,
                     false,
                     ClassificationListParams {
@@ -51397,6 +51802,7 @@ mod tests {
         // Unfiltered offset past total returns empty items with accurate total and has_more: false.
         let unfiltered_past_end = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51415,6 +51821,7 @@ mod tests {
         // Missing table_ref returns empty items, total 0, and has_more: false.
         let missing_table = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 false,
                 ClassificationListParams {
@@ -51490,7 +51897,12 @@ mod tests {
         }
 
         let default_page = store
-            .list_classifications(snap.id, true, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap.id,
+                true,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("default page");
         assert_eq!(default_page.items.len(), DEFAULT_CLASSIFICATIONS_PAGE_LIMIT);
@@ -51500,6 +51912,7 @@ mod tests {
 
         let table_page = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 true,
                 ClassificationListParams {
@@ -51516,6 +51929,7 @@ mod tests {
 
         let max_page = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 snap.id,
                 true,
                 ClassificationListParams {
@@ -54633,10 +55047,13 @@ mod tests {
 
         // Manually acknowledge `phone` (ColumnAdded) on conn_a.
         let conn_a_changes = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_a.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_a.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list conn_a changes");
         let phone_change = conn_a_changes
@@ -54687,11 +55104,14 @@ mod tests {
         assert_schema_change_indexes_consistent(&store);
 
         let remaining_unresolved_a = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_a.id),
-                status: Some(SchemaChangeStatus::Unresolved),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_a.id),
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list unresolved a");
         assert!(remaining_unresolved_a.is_empty());
@@ -54712,18 +55132,24 @@ mod tests {
             .expect("delete conn_b");
         assert_schema_change_indexes_consistent(&store);
         let after_del_b = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_b.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_b.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list conn_b after delete");
         assert!(after_del_b.is_empty());
         let after_del_a = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_a.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_a.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list conn_a after delete");
         assert_eq!(after_del_a.len(), 2);
@@ -54757,10 +55183,13 @@ mod tests {
         assert_eq!(snap2.schema_changes_detected, 1);
 
         let changes = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list changes");
         let change_id = changes[0].id;
@@ -54991,10 +55420,13 @@ mod tests {
         assert_eq!(completed.breaking_changes_detected, 1);
 
         let changes = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(completed.snapshot.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(completed.snapshot.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list changes");
         assert_eq!(changes.len(), 1);
@@ -55557,6 +55989,7 @@ mod tests {
 
         let suggestions = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 initial.snapshot.id,
                 false,
                 ClassificationListParams::default(),
@@ -55770,7 +56203,42 @@ mod tests {
         };
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_conn(&mut guard, conn_b);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_2, conn_a);
             // Insert out of canonical order to verify BTreeSet index ordering.
             guard.insert_schema_change(mk_change(
                 20,
@@ -55841,18 +56309,21 @@ mod tests {
             .map(Uuid::from_u128)
             .collect();
         let all = store
-            .list_schema_changes(SchemaChangeListParams::default())
+            .list_schema_changes(DEFAULT_WORKSPACE_ID, SchemaChangeListParams::default())
             .await
             .expect("list all");
         assert_eq!(all.iter().map(|c| c.id).collect::<Vec<_>>(), expected_ids);
 
         // Pagination slices.
         let page1 = store
-            .list_schema_changes(SchemaChangeListParams {
-                limit: Some(2),
-                offset: Some(0),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    limit: Some(2),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("page1");
         assert_eq!(
@@ -55860,11 +56331,14 @@ mod tests {
             expected_ids[0..2]
         );
         let page2 = store
-            .list_schema_changes(SchemaChangeListParams {
-                limit: Some(2),
-                offset: Some(2),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    limit: Some(2),
+                    offset: Some(2),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("page2");
         assert_eq!(
@@ -55872,11 +56346,14 @@ mod tests {
             expected_ids[2..4]
         );
         let page3 = store
-            .list_schema_changes(SchemaChangeListParams {
-                limit: Some(2),
-                offset: Some(4),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    limit: Some(2),
+                    offset: Some(4),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("page3");
         assert_eq!(
@@ -55886,12 +56363,15 @@ mod tests {
 
         // Snapshot-filtered pagination must preserve the same canonical ordering.
         let snap2_page = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_2),
-                limit: Some(2),
-                offset: Some(1),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_2),
+                    limit: Some(2),
+                    offset: Some(1),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("snap2 page");
         assert_eq!(
@@ -55901,10 +56381,13 @@ mod tests {
 
         // Clamping: limit=0 clamps to 1.
         let zero_limit = store
-            .list_schema_changes(SchemaChangeListParams {
-                limit: Some(0),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    limit: Some(0),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("zero limit");
         assert_eq!(zero_limit.len(), 1);
@@ -55928,16 +56411,19 @@ mod tests {
             }
         }
         let default_page = store
-            .list_schema_changes(SchemaChangeListParams::default())
+            .list_schema_changes(DEFAULT_WORKSPACE_ID, SchemaChangeListParams::default())
             .await
             .expect("default page");
         assert_eq!(default_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
 
         let max_clamped = store
-            .list_schema_changes(SchemaChangeListParams {
-                limit: Some(10_000),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    limit: Some(10_000),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("max clamped");
         assert_eq!(max_clamped.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
@@ -55991,7 +56477,41 @@ mod tests {
 
         // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_other, conn_a);
             // Other snapshot record (must be excluded by snapshot_id filter).
             guard.insert_schema_change(mk_change(
                 99,
@@ -56106,10 +56626,13 @@ mod tests {
 
         // Snapshot-only query returns exact 6-field canonical order.
         let all_snap = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_1),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_1),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list snap_1");
         assert_eq!(
@@ -56119,11 +56642,14 @@ mod tests {
 
         // Combined snapshot_id + matching connection_id returns the same records.
         let matched_conn = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_a),
-                snapshot_id: Some(snap_1),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_a),
+                    snapshot_id: Some(snap_1),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("matched conn + snap");
         assert_eq!(
@@ -56133,25 +56659,31 @@ mod tests {
 
         // Combined snapshot_id + mismatched connection_id must return empty.
         let mismatched_conn = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_b),
-                snapshot_id: Some(snap_1),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_b),
+                    snapshot_id: Some(snap_1),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("mismatched conn + snap");
         assert!(mismatched_conn.is_empty());
 
         // Combined snapshot_id + status + severity + pagination.
         let filtered_page = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn_a),
-                snapshot_id: Some(snap_1),
-                status: Some(SchemaChangeStatus::Unresolved),
-                severity: Some(SchemaChangeSeverity::Breaking),
-                limit: Some(2),
-                offset: Some(1),
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn_a),
+                    snapshot_id: Some(snap_1),
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    severity: Some(SchemaChangeSeverity::Breaking),
+                    limit: Some(2),
+                    offset: Some(1),
+                },
+            )
             .await
             .expect("filtered snapshot page");
         assert_eq!(
@@ -56161,22 +56693,28 @@ mod tests {
 
         // Offset past the end returns empty.
         let past_end = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_1),
-                offset: Some(100),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_1),
+                    offset: Some(100),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("past end");
         assert!(past_end.is_empty());
 
         // Clamping on snapshot branch: limit=0 clamps to 1.
         let zero_limit = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_1),
-                limit: Some(0),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_1),
+                    limit: Some(0),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("snap zero limit");
         assert_eq!(zero_limit.len(), 1);
@@ -56202,20 +56740,26 @@ mod tests {
         assert_schema_change_indexes_consistent(&store);
 
         let default_snap_page = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_1),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_1),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("default snap page");
         assert_eq!(default_snap_page.len(), DEFAULT_SCHEMA_CHANGES_PAGE_LIMIT);
 
         let max_clamped_snap = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_1),
-                limit: Some(10_000),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_1),
+                    limit: Some(10_000),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("max clamped snap");
         assert_eq!(max_clamped_snap.len(), MAX_SCHEMA_CHANGES_PAGE_LIMIT);
@@ -56269,7 +56813,43 @@ mod tests {
         let id_other = Uuid::from_u128(103);
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write initial");
+            fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
+                guard
+                    .snapshots
+                    .entry(snap_id)
+                    .or_insert_with(|| SourceSnapshot {
+                        id: snap_id,
+                        connection_id,
+                        snapshot_key: format!("test-snap-{snap_id}.bak"),
+                        database_name: Some("synth".to_owned()),
+                        backup_lsn: None,
+                        content_hash: None,
+                        discovered_at: Timestamp::now(),
+                        is_sample: false,
+                    });
+            }
+            seed_test_conn(&mut guard, conn_a);
+            seed_test_conn(&mut guard, conn_b);
+            seed_test_snap(&mut guard, snap_1, conn_a);
+            seed_test_snap(&mut guard, snap_2, conn_a);
+            seed_test_snap(&mut guard, snap_b, conn_b);
             guard.insert_schema_change(mk_change(
                 id_move,
                 conn_a,
@@ -56314,10 +56894,13 @@ mod tests {
 
         // id_move now has newer detected_at (t2) so it sorts before id_stay (t1) in snap_2.
         let snap2_list = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_2),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_2),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list snap_2");
         assert_eq!(
@@ -56342,11 +56925,14 @@ mod tests {
         assert_schema_change_indexes_consistent(&store);
 
         let snap2_unresolved = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_2),
-                status: Some(SchemaChangeStatus::Unresolved),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_2),
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("snap_2 unresolved");
         assert_eq!(
@@ -56367,19 +56953,25 @@ mod tests {
         assert_schema_change_indexes_consistent(&store);
 
         let snap2_after = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_2),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_2),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("snap_2 after cleanup");
         assert!(snap2_after.is_empty());
 
         let snap_b_after = store
-            .list_schema_changes(SchemaChangeListParams {
-                snapshot_id: Some(snap_b),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    snapshot_id: Some(snap_b),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("snap_b after cleanup");
         assert_eq!(
@@ -56600,25 +57192,31 @@ mod tests {
 
         // Verify paginated list_schema_changes with 10,001 records.
         let page = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn.id),
-                limit: Some(50),
-                offset: Some(0),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list page");
         assert_eq!(page.len(), 50);
 
         // Verify snapshot-filtered paginated list_schema_changes with 10,000 snapshot records.
         let snap_page = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn.id),
-                snapshot_id: Some(snap1.snapshot.id),
-                limit: Some(50),
-                offset: Some(0),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    snapshot_id: Some(snap1.snapshot.id),
+                    limit: Some(50),
+                    offset: Some(0),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list snapshot page");
         assert_eq!(snap_page.len(), 50);
@@ -56672,7 +57270,10 @@ mod tests {
         // Initially zero globally and per connection.
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams::default()
+                )
                 .await
                 .expect("initial global summary"),
             SchemaChangesSummary {
@@ -56682,9 +57283,12 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams {
-                    connection_id: Some(Uuid::new_v4()),
-                })
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams {
+                        connection_id: Some(Uuid::new_v4()),
+                    }
+                )
                 .await
                 .expect("unknown connection summary"),
             SchemaChangesSummary {
@@ -56779,7 +57383,10 @@ mod tests {
         // Verify global and per-connection counts after insert.
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams::default()
+                )
                 .await
                 .expect("global summary after insert"),
             SchemaChangesSummary {
@@ -56789,9 +57396,12 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams {
-                    connection_id: Some(conn_a.id),
-                })
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams {
+                        connection_id: Some(conn_a.id),
+                    }
+                )
                 .await
                 .expect("conn_a summary after insert"),
             SchemaChangesSummary {
@@ -56801,9 +57411,12 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams {
-                    connection_id: Some(conn_b.id),
-                })
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams {
+                        connection_id: Some(conn_b.id),
+                    }
+                )
                 .await
                 .expect("conn_b summary after insert"),
             SchemaChangesSummary {
@@ -56826,9 +57439,12 @@ mod tests {
             .expect("resolve a_breaking");
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams {
-                    connection_id: Some(conn_a.id),
-                })
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams {
+                        connection_id: Some(conn_a.id),
+                    }
+                )
                 .await
                 .expect("conn_a summary after resolve"),
             SchemaChangesSummary {
@@ -56838,7 +57454,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams::default()
+                )
                 .await
                 .expect("global summary after resolve"),
             SchemaChangesSummary {
@@ -56861,9 +57480,12 @@ mod tests {
             .expect("acknowledge a_non_breaking");
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams {
-                    connection_id: Some(conn_a.id),
-                })
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams {
+                        connection_id: Some(conn_a.id),
+                    }
+                )
                 .await
                 .expect("conn_a summary after acknowledge"),
             SchemaChangesSummary {
@@ -56873,7 +57495,10 @@ mod tests {
         );
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams::default()
+                )
                 .await
                 .expect("global summary after acknowledge"),
             SchemaChangesSummary {
@@ -56889,7 +57514,10 @@ mod tests {
         }
         assert_eq!(
             store
-                .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+                .get_schema_changes_summary(
+                    DEFAULT_WORKSPACE_ID,
+                    SchemaChangesSummaryParams::default()
+                )
                 .await
                 .expect("global summary after connection cleanup"),
             SchemaChangesSummary {
@@ -56963,10 +57591,13 @@ mod tests {
 
         // Full list fetch (default limit 100) + JSON serialization.
         let list = store
-            .list_schema_changes(SchemaChangeListParams {
-                status: Some(SchemaChangeStatus::Unresolved),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    status: Some(SchemaChangeStatus::Unresolved),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list unresolved");
         let list_json_bytes = serde_json::to_vec(&list).expect("serialize list").len();
@@ -56974,7 +57605,7 @@ mod tests {
 
         // Lightweight summary fetch + JSON serialization.
         let summary = store
-            .get_schema_changes_summary(SchemaChangesSummaryParams::default())
+            .get_schema_changes_summary(DEFAULT_WORKSPACE_ID, SchemaChangesSummaryParams::default())
             .await
             .expect("summary unresolved");
         let summary_json_bytes = serde_json::to_vec(&summary)
@@ -58739,10 +59370,13 @@ mod tests {
             .expect("propagate preset A");
         assert_eq!(prop.drafts_created, 1);
         let usage_after_prop = store
-            .list_transform_preset_usage(TransformPresetUsageParams {
-                include_occurrences: Some(false),
-                preset_id: Some(preset_a.id),
-            })
+            .list_transform_preset_usage(
+                DEFAULT_WORKSPACE_ID,
+                TransformPresetUsageParams {
+                    include_occurrences: Some(false),
+                    preset_id: Some(preset_a.id),
+                },
+            )
             .await
             .expect("usage after prop");
         assert_eq!(usage_after_prop[0].baseline_count, 1);
@@ -59188,10 +59822,13 @@ mod tests {
         // Usage accounts for the baseline column, baseline row override, and overridden row override,
         // while skipping RowColumnOverride::Action and unrelated preset entries.
         let usage = store
-            .list_transform_preset_usage(TransformPresetUsageParams {
-                include_occurrences: Some(true),
-                preset_id: Some(target_preset.id),
-            })
+            .list_transform_preset_usage(
+                DEFAULT_WORKSPACE_ID,
+                TransformPresetUsageParams {
+                    include_occurrences: Some(true),
+                    preset_id: Some(target_preset.id),
+                },
+            )
             .await
             .expect("usage");
         assert_eq!(usage.len(), 1);
@@ -59249,7 +59886,7 @@ mod tests {
         assert_eq!(prop_baseline.total_columns_updated, 2);
 
         let versions_after_baseline = store
-            .list_policy_versions(policy.id, None, true)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, true)
             .await
             .expect("versions after baseline");
         let table = &versions_after_baseline[0]
@@ -59344,7 +59981,7 @@ mod tests {
         assert_eq!(prop_overrides.total_columns_updated, 1);
 
         let versions_after_overrides = store
-            .list_policy_versions(policy.id, None, true)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, true)
             .await
             .expect("versions after overrides");
         let overrides_after = &versions_after_overrides[0]
@@ -61253,8 +61890,10 @@ mod tests {
                 guard.probe_jobs.insert(
                     id,
                     StoredProbeJob {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
                         job: ProbeJob {
                             id,
+                            workspace_id: DEFAULT_WORKSPACE_ID,
                             target_kind: ProbeJobTargetKind::Connection,
                             target_id: None,
                             connector_kind: "postgres".to_owned(),
@@ -61362,8 +62001,10 @@ mod tests {
             guard.probe_jobs.insert(
                 expired_id,
                 StoredProbeJob {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
                     job: ProbeJob {
                         id: expired_id,
+                        workspace_id: DEFAULT_WORKSPACE_ID,
                         target_kind: ProbeJobTargetKind::Connection,
                         target_id: None,
                         connector_kind: "postgres".to_owned(),
@@ -62023,7 +62664,7 @@ mod tests {
         let now = Timestamp::now();
 
         let empty_readiness = store
-            .governance_readiness()
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
             .await
             .expect("empty governance_readiness");
         assert_eq!(
@@ -62130,7 +62771,7 @@ mod tests {
         );
 
         let readiness = store
-            .governance_readiness()
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
             .await
             .expect("governance_readiness");
         let readiness_bytes = serde_json::to_vec(&readiness)
@@ -62861,7 +63502,10 @@ mod tests {
         let admin_auth = AuthUser::interactive(admin);
 
         // Single-admin bootstrap has no active Approver.
-        let r0 = store.governance_readiness().await.expect("readiness 0");
+        let r0 = store
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
+            .await
+            .expect("readiness 0");
         assert!(!r0.has_approver);
 
         // Creating an active user with Role::Approver flips has_approver to true.
@@ -62874,7 +63518,10 @@ mod tests {
             })
             .await
             .expect("approver user");
-        let r1 = store.governance_readiness().await.expect("readiness 1");
+        let r1 = store
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
+            .await
+            .expect("readiness 1");
         assert!(r1.has_approver);
 
         // Explicitly denying policies:approve on the only Approver flips has_approver to false.
@@ -62896,7 +63543,10 @@ mod tests {
             )
             .await
             .expect("deny override");
-        let r2 = store.governance_readiness().await.expect("readiness 2");
+        let r2 = store
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
+            .await
+            .expect("readiness 2");
         assert!(!r2.has_approver);
 
         // Clearing the deny override restores has_approver, then deactivating flips it back to false.
@@ -62916,7 +63566,7 @@ mod tests {
             .expect("clear override");
         assert!(
             store
-                .governance_readiness()
+                .governance_readiness(DEFAULT_WORKSPACE_ID)
                 .await
                 .expect("readiness restored")
                 .has_approver
@@ -62936,7 +63586,10 @@ mod tests {
             )
             .await
             .expect("deactivate approver");
-        let r3 = store.governance_readiness().await.expect("readiness 3");
+        let r3 = store
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
+            .await
+            .expect("readiness 3");
         assert!(!r3.has_approver);
 
         // Granting policies:approve via per-user override on an active Viewer flips has_approver to true.
@@ -62967,7 +63620,10 @@ mod tests {
             )
             .await
             .expect("grant override");
-        let r4 = store.governance_readiness().await.expect("readiness 4");
+        let r4 = store
+            .governance_readiness(DEFAULT_WORKSPACE_ID)
+            .await
+            .expect("readiness 4");
         assert!(r4.has_approver);
     }
 
@@ -65561,14 +66217,22 @@ mod tests {
 
         // 1. Verify export_policy (default approved version selection).
         let exported = store
-            .export_policy(target_policy_id, None)
+            .export_policy(DEFAULT_WORKSPACE_ID, target_policy_id, None)
             .await
             .expect("export_policy");
         assert_eq!(exported.version.version, 9);
 
         // 2. Verify list_approval_queue (default queue + version_id lookup).
         let queue = store
-            .list_approval_queue(false, &[], Some(target_v9_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(target_v9_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("list_approval_queue");
         assert_eq!(queue.len(), 2);
@@ -65578,7 +66242,7 @@ mod tests {
 
         // 2b. Verify show_all=true full vs summary mode serialized byte reduction.
         let full_queue = store
-            .list_approval_queue(true, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, true, None, None)
             .await
             .expect("list_approval_queue show_all full");
         assert_eq!(full_queue.len(), 200);
@@ -65587,7 +66251,7 @@ mod tests {
             .len();
 
         let summary_queue = store
-            .list_approval_queue(true, &[], None, false, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, false, None, None)
             .await
             .expect("list_approval_queue show_all summary");
         assert_eq!(summary_queue.len(), 200);
@@ -66137,20 +66801,29 @@ mod tests {
             p.latest_version_state = Some(PolicyVersionState::Draft);
         }
 
-        let export_a_default = store.export_policy(pol_a, None).await.expect("export A");
+        let export_a_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_a, None)
+            .await
+            .expect("export A");
         assert_eq!(export_a_default.version.version, 2);
 
         let export_a_explicit = store
-            .export_policy(pol_a, Some(1))
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_a, Some(1))
             .await
             .expect("export A v1");
         assert_eq!(export_a_explicit.version.version, 1);
 
-        let export_b_default = store.export_policy(pol_b, None).await.expect("export B");
+        let export_b_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_b, None)
+            .await
+            .expect("export B");
         assert_eq!(export_b_default.version.version, 1);
 
         // Policy C has no Approved version -> falls back to latest_version (1).
-        let export_c_default = store.export_policy(pol_c, None).await.expect("export C");
+        let export_c_default = store
+            .export_policy(DEFAULT_WORKSPACE_ID, pol_c, None)
+            .await
+            .expect("export C");
         assert_eq!(export_c_default.version.version, 1);
     }
 
@@ -66292,7 +66965,7 @@ mod tests {
 
         // Default queue: only active InReview policy (skips zero-version, Draft, and Archived).
         let default_q = store
-            .list_approval_queue(false, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, false, &[], None, true, None, None)
             .await
             .expect("default queue");
         assert_eq!(default_q.len(), 1);
@@ -66306,7 +66979,7 @@ mod tests {
 
         // show_all: includes active non-zero policies (pol_in_review and pol_approved_draft), still skips zero and archived.
         let show_all_q = store
-            .list_approval_queue(true, &[], None, true, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, true, None, None)
             .await
             .expect("show_all queue");
         let show_all_ids: HashSet<Uuid> = show_all_q.iter().map(|e| e.policy.id).collect();
@@ -66317,7 +66990,15 @@ mod tests {
 
         // include_policy_ids: explicitly requested archived policy is included; zero-version policy remains skipped.
         let inc_q = store
-            .list_approval_queue(false, &[pol_archived, pol_zero], None, true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[pol_archived, pol_zero],
+                None,
+                true,
+                None,
+                None,
+            )
             .await
             .expect("include_policy_ids queue");
         let inc_ids: HashSet<Uuid> = inc_q.iter().map(|e| e.policy.id).collect();
@@ -66325,7 +67006,15 @@ mod tests {
 
         // version_id pointing to archived policy's version includes it.
         let archived_ver_q = store
-            .list_approval_queue(false, &[], Some(archived_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(archived_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("archived version_id queue");
         let archived_ver_ids: HashSet<Uuid> = archived_ver_q.iter().map(|e| e.policy.id).collect();
@@ -66336,7 +67025,15 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_approved_draft includes only v1 (not Draft v2).
         let non_latest_q = store
-            .list_approval_queue(false, &[], Some(approved_draft_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(approved_draft_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("non-latest version_id queue");
         let draft_entries: Vec<u32> = non_latest_q
@@ -66348,7 +67045,15 @@ mod tests {
 
         // version_id pointing to non-latest v1 of pol_in_review includes both latest v2 and matched v1.
         let both_q = store
-            .list_approval_queue(false, &[], Some(in_review_v1_id), true, None, None)
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                false,
+                &[],
+                Some(in_review_v1_id),
+                true,
+                None,
+                None,
+            )
             .await
             .expect("both latest and matched version_id queue");
         let in_review_versions: Vec<u32> = both_q
@@ -66360,7 +67065,7 @@ mod tests {
 
         // Summary mode (`include_definitions = false`) omits full definitions and populates `table_count`.
         let summary_q = store
-            .list_approval_queue(true, &[], None, false, None, None)
+            .list_approval_queue(DEFAULT_WORKSPACE_ID, true, &[], None, false, None, None)
             .await
             .expect("summary queue");
         assert_eq!(summary_q.len(), 2);
@@ -66381,15 +67086,39 @@ mod tests {
 
         // Pagination (`limit` and `offset`) slices the deterministic order cleanly.
         let page0 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(0))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(0),
+            )
             .await
             .expect("page 0");
         let page1 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(1))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(1),
+            )
             .await
             .expect("page 1");
         let page2 = store
-            .list_approval_queue(true, &[], None, false, Some(1), Some(2))
+            .list_approval_queue(
+                DEFAULT_WORKSPACE_ID,
+                true,
+                &[],
+                None,
+                false,
+                Some(1),
+                Some(2),
+            )
             .await
             .expect("page 2");
         assert_eq!(page0.len(), 1);
@@ -69174,7 +69903,7 @@ mod tests {
         // Missing snapshot returns NotFound.
         let missing_id = Uuid::new_v4();
         let err = store
-            .get_catalog(missing_id)
+            .get_catalog(DEFAULT_WORKSPACE_ID, missing_id)
             .await
             .expect_err("missing snapshot must return NotFound");
         assert!(matches!(
@@ -69190,7 +69919,24 @@ mod tests {
         // Snapshot without a catalog_tables entry returns an empty tables vector.
         let empty_snap_id = Uuid::new_v4();
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            seed_test_conn(&mut guard, conn_id);
             guard.snapshots.insert(
                 empty_snap_id,
                 SourceSnapshot {
@@ -69206,7 +69952,7 @@ mod tests {
             );
         }
         let empty_catalog = store
-            .get_catalog(empty_snap_id)
+            .get_catalog(DEFAULT_WORKSPACE_ID, empty_snap_id)
             .await
             .expect("empty catalog should succeed");
         assert_eq!(empty_catalog.snapshot.id, empty_snap_id);
@@ -69256,7 +70002,7 @@ mod tests {
 
         // Fast path: empty doc_entries and empty classifications preserve stored values.
         let baseline = store
-            .get_catalog(snap_id)
+            .get_catalog(DEFAULT_WORKSPACE_ID, snap_id)
             .await
             .expect("baseline get_catalog");
         assert_eq!(baseline.tables.len(), 2);
@@ -69354,7 +70100,7 @@ mod tests {
         }
 
         let hydrated = store
-            .get_catalog(snap_id)
+            .get_catalog(DEFAULT_WORKSPACE_ID, snap_id)
             .await
             .expect("hydrated get_catalog");
         assert_eq!(
@@ -69422,7 +70168,24 @@ mod tests {
         }
 
         {
+            fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
+                guard.connections.entry(id).or_insert_with(|| Connection {
+                    workspace_id: DEFAULT_WORKSPACE_ID,
+                    id,
+                    name: format!("test-conn-{id}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: None,
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
             let mut guard = store.write().expect("write");
+            seed_test_conn(&mut guard, conn_id);
             guard.snapshots.insert(
                 snap_id,
                 SourceSnapshot {
@@ -69542,7 +70305,7 @@ mod tests {
             legacy_get_catalog_under_lock(&guard, snap_id).expect("legacy get_catalog")
         };
         let actual = store
-            .get_catalog(snap_id)
+            .get_catalog(DEFAULT_WORKSPACE_ID, snap_id)
             .await
             .expect("optimized get_catalog");
         assert_eq!(actual, expected);
@@ -77141,6 +77904,7 @@ mod tests {
 
         let suggestions = store
             .list_classifications(
+                DEFAULT_WORKSPACE_ID,
                 completed.snapshot.id,
                 false,
                 ClassificationListParams::default(),
@@ -78082,7 +78846,10 @@ mod tests {
         assert_eq!(low_entry.discovery_jobs.len(), 1);
 
         // Full snapshot history remains intact in list_snapshots.
-        let all_snapshots = store.list_snapshots(conn_id).await.expect("list_snapshots");
+        let all_snapshots = store
+            .list_snapshots(DEFAULT_WORKSPACE_ID, conn_id)
+            .await
+            .expect("list_snapshots");
         assert_eq!(all_snapshots.len(), 130);
     }
 
@@ -80070,11 +80837,14 @@ mod tests {
         )
         .await;
         let changes = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(policy.connection_id),
-                snapshot_id: Some(snap2_id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(policy.connection_id),
+                    snapshot_id: Some(snap2_id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list changes");
         assert!(!changes.is_empty());
@@ -80379,7 +81149,12 @@ mod tests {
             .snapshot;
 
         let sug_a = store
-            .list_classifications(snap1.id, false, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap1.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list classifications")
             .items
@@ -80728,7 +81503,7 @@ mod tests {
         assert_eq!(decision.policy_version.version, 2);
         assert_eq!(decision.policy_version.state, PolicyVersionState::Approved);
         let v1_after = store
-            .list_policy_versions(policy.id, None, false)
+            .list_policy_versions(DEFAULT_WORKSPACE_ID, policy.id, None, false)
             .await
             .expect("list versions")
             .into_iter()
@@ -80811,7 +81586,12 @@ mod tests {
             .snapshot;
 
         let sug_a = store
-            .list_classifications(snap1.id, false, ClassificationListParams::default())
+            .list_classifications(
+                DEFAULT_WORKSPACE_ID,
+                snap1.id,
+                false,
+                ClassificationListParams::default(),
+            )
             .await
             .expect("list cls")
             .items
@@ -81011,11 +81791,14 @@ mod tests {
             .expect("complete 2")
             .snapshot;
         let change_b = store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: Some(conn.id),
-                snapshot_id: Some(snap2.id),
-                ..Default::default()
-            })
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(conn.id),
+                    snapshot_id: Some(snap2.id),
+                    ..Default::default()
+                },
+            )
             .await
             .expect("list changes 2")
             .into_iter()

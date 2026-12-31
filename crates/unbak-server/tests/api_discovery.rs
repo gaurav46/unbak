@@ -279,7 +279,7 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(
         store
-            .list_snapshots(conn_id)
+            .list_snapshots(unbak_server::models::DEFAULT_WORKSPACE_ID, conn_id)
             .await
             .expect("list snapshots")
             .is_empty(),
@@ -385,7 +385,14 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     let retried: CompleteDiscoveryJobResponse =
         serde_json::from_value(retry_val).expect("retry complete resp");
     assert_eq!(retried.snapshot.id, completed.snapshot.id);
-    assert_eq!(store.list_snapshots(conn_id).await.expect("snaps").len(), 1);
+    assert_eq!(
+        store
+            .list_snapshots(unbak_server::models::DEFAULT_WORKSPACE_ID, conn_id)
+            .await
+            .expect("snaps")
+            .len(),
+        1
+    );
 
     // Snapshots, catalog, and classifications endpoints now return the discovered snapshot.
     let (status, snaps_val) = send_json(

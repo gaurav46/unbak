@@ -141,6 +141,7 @@ fn make_postgres_tls_lease(port: u16) -> LeasedProbeJob {
         external_tls_secret: None,
         job: ProbeJob {
             id: Uuid::new_v4(),
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             target_kind: ProbeJobTargetKind::Connection,
             target_id: None,
             connector_kind: "postgres".to_owned(),
@@ -185,6 +186,7 @@ fn make_clickhouse_lease(url: &str) -> LeasedProbeJob {
         external_tls_secret: None,
         job: ProbeJob {
             id: Uuid::new_v4(),
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             target_kind: ProbeJobTargetKind::Sink,
             target_id: None,
             connector_kind: "clickhouse".to_owned(),

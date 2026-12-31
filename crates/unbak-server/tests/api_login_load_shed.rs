@@ -627,7 +627,7 @@ async fn websocket_route_is_excluded_from_global_http_request_timeout() {
 
     // Sleep longer than `request_timeout` (150ms) and verify the WebSocket stays alive.
     tokio::time::sleep(Duration::from_millis(300)).await;
-    events.publish(RealtimeEventDraft {
+    events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserCreated,
         actor_id: None,
         actor_username: "system".to_owned(),

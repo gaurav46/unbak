@@ -16814,6 +16814,7 @@ export const handlers: HttpHandler[] = [
     const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const delivery: NotificationDelivery = {
       id: deliveryId,
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: channel.id,
       channel_name: channel.name,
       channel_kind: channel.kind,
@@ -16874,6 +16875,7 @@ export const handlers: HttpHandler[] = [
     const smtpUnconfigured = isEmail && !state.smtpSettings.configured;
     const replayed: NotificationDelivery = {
       id: deliveryId,
+      workspace_id: DEFAULT_WORKSPACE_ID,
       channel_id: channel.id,
       channel_name: channel.name,
       channel_kind: channel.kind,

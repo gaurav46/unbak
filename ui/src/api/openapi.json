@@ -5467,10 +5467,15 @@
           },
           "status": {
             "$ref": "#/components/schemas/NotificationDeliveryStatus"
+          },
+          "workspace_id": {
+            "format": "uuid",
+            "type": "string"
           }
         },
         "required": [
           "id",
+          "workspace_id",
           "channel_id",
           "channel_name",
           "channel_kind",
