@@ -120,15 +120,22 @@ describe('WorkspacesTab accessibility', () => {
     const sandboxBtn = within(tabpanel).getByRole('button', { name: /Sandbox/i });
 
     expect(defaultBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(defaultBtn.className).toContain('border-emerald-600');
+    expect(defaultBtn.className).not.toContain('border-emerald-600/60');
     expect(financeBtn).toHaveAttribute('aria-pressed', 'false');
     expect(sandboxBtn).toHaveAttribute('aria-pressed', 'false');
     expect(financeBtn.className).toContain('border-outline');
+    expect(financeBtn.className).toContain('hover:border-primary');
     expect(sandboxBtn.className).toContain('border-outline');
+    expect(sandboxBtn.className).toContain('hover:border-primary');
 
     await user.click(financeBtn);
     expect(financeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(financeBtn.className).toContain('border-emerald-600');
+    expect(financeBtn.className).not.toContain('border-emerald-600/60');
     expect(defaultBtn).toHaveAttribute('aria-pressed', 'false');
     expect(defaultBtn.className).toContain('border-outline');
+    expect(defaultBtn.className).toContain('hover:border-primary');
 
     const memberUserSelect = document.getElementById('ws-member-user');
     const memberRoleSelect = document.getElementById('ws-member-role');
@@ -193,6 +200,10 @@ describe('WorkspacesTab accessibility', () => {
       name: /^Remove .+ from workspace$/i,
     });
     expect(removeButtons).toHaveLength(2);
+    for (const btn of removeButtons) {
+      expect(btn.className).toContain('min-h-6');
+      expect(btn.className).toContain('min-w-6');
+    }
     const secondLabel = removeButtons[1]!.getAttribute('aria-label')!;
 
     // Removing first member focuses the surviving second member's remove button
@@ -273,6 +284,10 @@ describe('WorkspacesTab accessibility', () => {
     const removeButtons = within(groupsSection).getAllByRole('button', {
       name: /^Remove group .+ from workspace$/i,
     });
+    for (const btn of removeButtons) {
+      expect(btn.className).toContain('min-h-6');
+      expect(btn.className).toContain('min-w-6');
+    }
     const secondLabel = removeButtons[1]!.getAttribute('aria-label')!;
 
     // Removing first group binding focuses surviving second group remove button
