@@ -443,6 +443,10 @@ impl CatalogAccumulator {
                 rowsets_by_obj.entry(rs.object_id).or_default().push(rs);
             }
         }
+        // Keep `primary_hobt` and added-column default selection independent of page scan order.
+        for obj_rowsets in rowsets_by_obj.values_mut() {
+            obj_rowsets.sort_by_key(|rs| (rs.index_id, rs.hobt_id));
+        }
 
         let mapper = MssqlTypeMapper;
         let mut table_metas: Vec<TableMeta> = Vec::new();

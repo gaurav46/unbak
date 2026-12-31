@@ -1920,3 +1920,43 @@ async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() 
     assert_eq!(schema.sample_documents.len(), 1);
     drop(store);
 }
+
+#[tokio::test]
+async fn discovery_complete_sheds_load_before_reading_body() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let sem = state.discovery_complete_semaphore();
+    let app = build_router(state);
+
+    let operator_tok =
+        create_and_login(&app, &store, "op-load", "OpPass!1234", vec![Role::Operator]).await;
+    let held_permits = sem
+        .try_acquire_many_owned(
+            u32::try_from(unbak_server::api::DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT)
+                .expect("limit fits u32"),
+        )
+        .expect("acquire all discovery completion permits");
+
+    // Even invalid JSON must get 429 rather than 422 because load shedding precedes body reads.
+    let uri = format!("/api/worker/discovery/{}/complete", Uuid::new_v4());
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &uri,
+        Some(&operator_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    drop(held_permits);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &uri,
+        Some(&operator_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+}

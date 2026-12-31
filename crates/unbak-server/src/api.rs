@@ -409,6 +409,10 @@ pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 /// columns takes about 26 MiB, far above Axum's 2 MiB default.
 pub const DISCOVERY_COMPLETE_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
+/// Default maximum simultaneous in-flight `POST /api/worker/discovery/{job_id}/complete` requests
+/// before load shedding with HTTP 429.
+pub const DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT: usize = 2;
+
 /// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
 const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
 
@@ -478,6 +482,7 @@ pub struct AppState {
     usage_export_semaphore: Arc<Semaphore>,
     /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
     pub usage_export_max_bytes: usize,
+    discovery_complete_semaphore: Arc<Semaphore>,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -539,6 +544,9 @@ impl AppState {
                 DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
             )),
             usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
+            discovery_complete_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT,
+            )),
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
@@ -788,6 +796,13 @@ impl AppState {
     #[must_use]
     pub fn probe_semaphore(&self) -> Arc<Semaphore> {
         Arc::clone(&self.probe_semaphore)
+    }
+
+    /// Access the discovery completion concurrency semaphore (for diagnostics and tests).
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn discovery_complete_semaphore(&self) -> Arc<Semaphore> {
+        Arc::clone(&self.discovery_complete_semaphore)
     }
 
     /// Override the maximum number of simultaneous in-flight `POST /api/auth/login` requests
@@ -8881,6 +8896,13 @@ async fn complete_discovery_job(
 ) -> axum::response::Result<Json<CompleteDiscoveryJobResponse>> {
     // Checked before the body is read, because this route accepts much larger bodies than others.
     user.require_permission(Permission::WorkerExecute)?;
+    let _permit = Arc::clone(&state.discovery_complete_semaphore)
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "discovery completion concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
     let ApiJson(req) =
         ApiJson::<CompleteDiscoveryJobRequest>::from_request(request, &state).await?;
     let completed = state
