@@ -4001,7 +4001,11 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<Pipeline>;
 
     /// Export a pipeline's portable configuration as a versioned JSON bundle.
-    async fn export_pipeline(&self, pipeline_id: Uuid) -> Result<PipelineExport>;
+    async fn export_pipeline(
+        &self,
+        workspace_id: Uuid,
+        pipeline_id: Uuid,
+    ) -> Result<PipelineExport>;
 
     /// Import a versioned pipeline JSON bundle to create or update a pipeline atomically
     /// and append an audit entry.
