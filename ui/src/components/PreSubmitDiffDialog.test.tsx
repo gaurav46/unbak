@@ -344,10 +344,7 @@ describe('PreSubmitDiffDialog', () => {
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
     expect(submitButton).not.toBeDisabled();
     expect(submitButton).toHaveAttribute('aria-disabled', 'true');
-    expect(submitButton).toHaveAttribute(
-      'title',
-      'Retry loading the baseline diff before submitting.',
-    );
+    expect(submitButton).not.toHaveAttribute('title');
     const errorReasonId = submitButton.getAttribute('aria-describedby');
     expect(errorReasonId).toBeTruthy();
     expect(document.getElementById(errorReasonId!)).toHaveTextContent(
@@ -374,10 +371,7 @@ describe('PreSubmitDiffDialog', () => {
     expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
     expect(submitButton).not.toBeDisabled();
     expect(submitButton).toHaveAttribute('aria-disabled', 'true');
-    expect(submitButton).toHaveAttribute(
-      'title',
-      'Wait for the baseline diff to finish loading before submitting.',
-    );
+    expect(submitButton).not.toHaveAttribute('title');
     const retryLoadingReasonId = submitButton.getAttribute('aria-describedby');
     expect(retryLoadingReasonId).toBeTruthy();
     expect(document.getElementById(retryLoadingReasonId!)).toHaveTextContent(
@@ -431,10 +425,7 @@ describe('PreSubmitDiffDialog', () => {
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
     expect(submitButton).not.toBeDisabled();
     expect(submitButton).toHaveAttribute('aria-disabled', 'true');
-    expect(submitButton).toHaveAttribute(
-      'title',
-      'Wait for the baseline diff to finish loading before submitting.',
-    );
+    expect(submitButton).not.toHaveAttribute('title');
     const loadingReasonId = submitButton.getAttribute('aria-describedby');
     expect(loadingReasonId).toBeTruthy();
     expect(document.getElementById(loadingReasonId!)).toHaveTextContent(

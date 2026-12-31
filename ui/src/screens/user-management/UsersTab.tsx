@@ -560,6 +560,12 @@ export function UsersTab({
   const hasPausedRoleFilter = Boolean(showRoleFilterErrorControls && roleFilter !== 'all');
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const roleFilterSelectRef = useRef<HTMLSelectElement | null>(null);
+  const roleFilterStatusId = useId();
+  const roleFilterDisabledReason = rolesQuery.error
+    ? 'Role filter is unavailable while roles fail to load.'
+    : rolesQuery.isLoading
+      ? 'Loading roles…'
+      : undefined;
   const armFilterResetFocus = useDismissFocusRestore({
     isVisible: hasActiveFilters,
     returnFocusRef: searchInputRef,
@@ -849,36 +855,42 @@ export function UsersTab({
                           <option value="active">Active only</option>
                           <option value="inactive">Inactive only</option>
                         </Select>
-                        <Select
-                          ref={roleFilterSelectRef}
-                          aria-label="Filter by role"
-                          value={effectiveRoleFilter}
-                          disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
-                          title={
-                            rolesQuery.error
-                              ? 'Role filter is unavailable while roles fail to load'
-                              : rolesQuery.isLoading
-                                ? 'Loading roles…'
-                                : undefined
-                          }
-                          onChange={(e) => handleRoleFilterChange(e.target.value)}
-                          className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
-                        >
-                          <option value="all">
-                            {rolesQuery.error
-                              ? 'Roles unavailable'
-                              : rolesQuery.isLoading
-                                ? 'Loading roles…'
-                                : 'All roles'}
-                          </option>
-                          {!rolesQuery.error &&
-                            !rolesQuery.isLoading &&
-                            roles.map((r) => (
-                              <option key={r.id} value={r.name}>
-                                {r.display_name}
-                              </option>
-                            ))}
-                        </Select>
+                        <div className="flex flex-col gap-0.5">
+                          <Select
+                            ref={roleFilterSelectRef}
+                            aria-label="Filter by role"
+                            aria-describedby={
+                              roleFilterDisabledReason ? roleFilterStatusId : undefined
+                            }
+                            value={effectiveRoleFilter}
+                            disabled={Boolean(rolesQuery.error || rolesQuery.isLoading)}
+                            onChange={(e) => handleRoleFilterChange(e.target.value)}
+                            className="rounded-lg px-3 py-2 text-sm disabled:cursor-not-allowed disabled:opacity-60"
+                          >
+                            <option value="all">
+                              {rolesQuery.error
+                                ? 'Roles unavailable'
+                                : rolesQuery.isLoading
+                                  ? 'Loading roles…'
+                                  : 'All roles'}
+                            </option>
+                            {!rolesQuery.error &&
+                              !rolesQuery.isLoading &&
+                              roles.map((r) => (
+                                <option key={r.id} value={r.name}>
+                                  {r.display_name}
+                                </option>
+                              ))}
+                          </Select>
+                          {roleFilterDisabledReason && (
+                            <span
+                              id={roleFilterStatusId}
+                              className="text-[11px] leading-tight text-slate-600"
+                            >
+                              {roleFilterDisabledReason}
+                            </span>
+                          )}
+                        </div>
                         <Select
                           aria-label="Filter by auth source"
                           value={authSourceFilter}

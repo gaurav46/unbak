@@ -285,7 +285,8 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByText('Threshold exceeded')).toBeInTheDocument();
   });
 
-  it('renders summary banner and fallback notice without an empty table when rows_rejected > 0 and partitions is empty', () => {
+  it('renders summary banner and fallback notice without an empty table when rows_rejected > 0 and partitions is empty', async () => {
+    const user = userEvent.setup();
     const { container } = render(
       <RunRejectedRecordsPanel
         run={buildRun({
@@ -300,10 +301,20 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByTestId('run-rejected-records-fallback')).toHaveTextContent(
       /12 rejected records were recorded at the run level/i,
     );
-    expect(screen.getByText('Transform: Invalid date')).toHaveAttribute(
-      'title',
-      'transform:invalid_date',
-    );
+    const reasonTrigger = screen.getByRole('button', { name: 'Transform: Invalid date' });
+    expect(reasonTrigger).not.toHaveAttribute('title');
+    reasonTrigger.focus();
+    await user.keyboard('{Enter}');
+    const popover = screen.getByRole('dialog', {
+      name: /raw rejection reason codes for transform: invalid date/i,
+    });
+    expect(popover).toHaveTextContent('transform:invalid_date');
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: /raw rejection reason codes for transform: invalid date/i,
+      }),
+    ).toBeNull();
     expect(container.querySelector('table')).toBeNull();
     expect(container.querySelector('tbody')).toBeNull();
   });

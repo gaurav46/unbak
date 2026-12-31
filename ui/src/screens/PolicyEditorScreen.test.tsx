@@ -97,10 +97,7 @@ describe('PolicyEditorScreen', () => {
 
       const newPolicyBtn = screen.getByRole('button', { name: /new policy/i });
       expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(newPolicyBtn).toHaveAttribute(
-        'title',
-        'Creating policies requires the Data Steward or Admin role.',
-      );
+      expect(newPolicyBtn).not.toHaveAttribute('title');
       expect(newPolicyBtn).toHaveAccessibleDescription(
         'Creating policies requires the Data Steward or Admin role.',
       );
@@ -1289,10 +1286,7 @@ describe('PolicyEditorScreen', () => {
 
     const newPolicyBtn = within(sidebar).getByRole('button', { name: /new policy/i });
     expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(newPolicyBtn).toHaveAttribute(
-      'title',
-      'Creating policies requires the Data Steward or Admin role.',
-    );
+    expect(newPolicyBtn).not.toHaveAttribute('title');
     expect(newPolicyBtn).toHaveAccessibleDescription(
       'Creating policies requires the Data Steward or Admin role.',
     );
@@ -4493,15 +4487,20 @@ describe('PolicyEditorScreen', () => {
     const mrnPreview = within(grid).getByRole('button', { name: 'Preview dbo.Patients.mrn' });
 
     expect(mrnAllow).toBeDisabled();
-    expect(mrnAllow).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnAllow).not.toHaveAttribute('title');
+    expect(mrnAllow).toHaveAccessibleDescription(/preserve destination/i);
     expect(mrnClass).toBeDisabled();
-    expect(mrnClass).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnClass).not.toHaveAttribute('title');
+    expect(mrnClass).toHaveAccessibleDescription(/preserve destination/i);
     expect(mrnAction).toBeDisabled();
-    expect(mrnAction).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnAction).not.toHaveAttribute('title');
+    expect(mrnAction).toHaveAccessibleDescription(/preserve destination/i);
     expect(mrnKey).toBeDisabled();
-    expect(mrnKey).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnKey).not.toHaveAttribute('title');
+    expect(mrnKey).toHaveAccessibleDescription(/preserve destination/i);
     expect(mrnParams).toHaveAttribute('aria-disabled', 'true');
-    expect(mrnParams).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
+    expect(mrnParams).not.toHaveAttribute('title');
+    expect(mrnParams).toHaveAccessibleDescription(/preserve destination/i);
     // Preview button remains active on preserved tables.
     expect(mrnPreview).toBeEnabled();
 

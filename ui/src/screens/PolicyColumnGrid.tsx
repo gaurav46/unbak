@@ -459,7 +459,7 @@ interface OutputNameCellProps {
   outputName: string | null | undefined;
   allowed: boolean;
   editable: boolean;
-  readOnlyTitle?: string;
+  readOnlyDescribedBy?: string;
   conflictMessage?: string;
   onChangeOutputName: (nextOutputName: string | undefined) => void;
 }
@@ -471,7 +471,7 @@ function OutputNameCell({
   outputName,
   allowed,
   editable,
-  readOnlyTitle,
+  readOnlyDescribedBy,
   conflictMessage,
   onChangeOutputName,
 }: OutputNameCellProps) {
@@ -486,6 +486,10 @@ function OutputNameCell({
   const isRenamed = trimmedDisplayed.length > 0 && trimmedDisplayed !== sourceName;
   const formatError = isRenamed ? validateOutputColumnNameFormat(trimmedDisplayed) : undefined;
   const errorMessage = formatError ?? conflictMessage;
+  const describedBy =
+    [errorMessage ? errorId : null, !editable ? readOnlyDescribedBy : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
 
   if (!allowed) {
     return (
@@ -516,8 +520,7 @@ function OutputNameCell({
         containerClassName="gap-1"
         aria-label={`Output name for ${ariaLabelName}`}
         aria-invalid={errorMessage ? true : undefined}
-        aria-describedby={errorMessage ? errorId : undefined}
-        title={!editable ? readOnlyTitle : undefined}
+        aria-describedby={describedBy}
         onFocus={() => {
           setDraft(propValue);
           setFocused(true);
@@ -821,6 +824,8 @@ export function PolicyColumnGrid({
     null,
   );
   const commentPopoverId = useId();
+  const gridDisabledReasonId = useId();
+  const readOnlyReasonId = `${gridDisabledReasonId}-readonly`;
   const activeCommentTargetRef = useRef<ActiveCommentPopoverState | null>(null);
   const pendingCommentFocusRestoreRef = useRef<HTMLButtonElement | null | undefined>(undefined);
 
@@ -1167,6 +1172,27 @@ export function PolicyColumnGrid({
                   : isParentLocked
                     ? 'Locked by parent policy — mandatory parent rule cannot be overridden or removed.'
                     : undefined;
+                const rowReasonBaseId = `${gridDisabledReasonId}-row-${virtualRow.index}`;
+                const parentLockSelectReason = isParentLocked
+                  ? 'Locked by parent policy — mandatory parent rule cannot be selected for bulk edits.'
+                  : undefined;
+                const parentLockSelectReasonId = parentLockSelectReason
+                  ? `${rowReasonBaseId}-select-lock`
+                  : undefined;
+                const rowControlDisabledReasonId =
+                  !rowEditable && preservedControlTitle
+                    ? `${rowReasonBaseId}-control-disabled`
+                    : undefined;
+                const allowDisabledReason = allowDisabledTitle ?? preservedControlTitle;
+                const allowDisabledReasonId =
+                  (!rowEditable || !tableIncluded) && allowDisabledReason
+                    ? allowDisabledReason === preservedControlTitle && rowControlDisabledReasonId
+                      ? rowControlDisabledReasonId
+                      : `${rowReasonBaseId}-allow-disabled`
+                    : undefined;
+                const outputReadOnlyDescribedBy = !rowEditable
+                  ? (rowControlDisabledReasonId ?? readOnlyReasonId)
+                  : undefined;
                 const badgePopoverResetKey = `${rowKey}:${rowCount}:${isRowPreserved ? 'p' : 'e'}:${fkInheritance?.status ?? 'none'}:${col?.action ?? 'denied'}`;
                 const forbiddenActions = col
                   ? getLowerEnvForbiddenActions(environment, col.classification)
@@ -1230,22 +1256,23 @@ export function PolicyColumnGrid({
                         aria-label={`Select column ${ariaLabelName}`}
                         checked={selected && !isParentLocked}
                         disabled={isParentLocked}
-                        title={
-                          isParentLocked
-                            ? 'Locked by parent policy — mandatory parent rule cannot be selected for bulk edits.'
-                            : undefined
-                        }
+                        aria-describedby={parentLockSelectReasonId}
                         onChange={() => {
                           if (!isParentLocked) onToggleSelectRow(rowKey);
                         }}
                       />
+                      {parentLockSelectReason && parentLockSelectReasonId && (
+                        <span id={parentLockSelectReasonId} className="sr-only">
+                          {parentLockSelectReason}
+                        </span>
+                      )}
                     </div>
                     <div role="cell" aria-colindex={2}>
                       <Checkbox
                         aria-label={`Allow column ${ariaLabelName}`}
                         checked={Boolean(col)}
                         disabled={!rowEditable || !tableIncluded}
-                        title={allowDisabledTitle ?? preservedControlTitle}
+                        aria-describedby={allowDisabledReasonId}
                         onChange={(e) => {
                           const label = asLabel(catalogLabel);
                           onSetColumn(
@@ -1261,6 +1288,18 @@ export function PolicyColumnGrid({
                           );
                         }}
                       />
+                      {rowControlDisabledReasonId && preservedControlTitle && (
+                        <span id={rowControlDisabledReasonId} className="sr-only">
+                          {preservedControlTitle}
+                        </span>
+                      )}
+                      {allowDisabledReasonId &&
+                        allowDisabledReasonId !== rowControlDisabledReasonId &&
+                        allowDisabledReason && (
+                          <span id={allowDisabledReasonId} className="sr-only">
+                            {allowDisabledReason}
+                          </span>
+                        )}
                     </div>
                     {tableColumn && (
                       <div
@@ -1292,11 +1331,24 @@ export function PolicyColumnGrid({
                             <span className="sr-only">details for {ariaLabelName}</span>
                           </DetailPopover>
                         )}
-                        {!tableIncluded && (
-                          <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
-                            excl
-                          </span>
-                        )}
+                        {!tableIncluded &&
+                          (allowDisabledTitle ? (
+                            <DetailPopover
+                              heading="Excluded table"
+                              content={allowDisabledTitle}
+                              ariaLabel={`Excluded table details for ${ariaLabelName}`}
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex min-h-6 min-w-6 shrink-0 items-center justify-center rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-200 cursor-pointer"
+                            >
+                              <span>excl</span>{' '}
+                              <span className="sr-only">details for {ariaLabelName}</span>
+                            </DetailPopover>
+                          ) : (
+                            <span className="shrink-0 rounded bg-slate-100 px-1 py-0.5 text-[10px] font-medium text-slate-600">
+                              excl
+                            </span>
+                          ))}
                       </div>
                     )}
                     <div
@@ -1452,7 +1504,7 @@ export function PolicyColumnGrid({
                         outputName={col?.output_name}
                         allowed={Boolean(col && col.action !== 'drop')}
                         editable={rowEditable}
-                        readOnlyTitle={preservedControlTitle ?? 'Policy version is read-only.'}
+                        readOnlyDescribedBy={outputReadOnlyDescribedBy}
                         conflictMessage={resolvedOutputNameConflict}
                         onChangeOutputName={(nextOutputName) =>
                           onPatchColumn(tKey, name, { output_name: nextOutputName })
@@ -1534,7 +1586,7 @@ export function PolicyColumnGrid({
                         <Select
                           aria-label={`Classification for ${ariaLabelName}`}
                           disabled={!rowEditable}
-                          title={preservedControlTitle}
+                          aria-describedby={rowControlDisabledReasonId}
                           value={col.classification ?? ''}
                           onChange={(e) =>
                             onPatchColumn(tKey, name, { classification: asLabel(e.target.value) })
@@ -1560,13 +1612,21 @@ export function PolicyColumnGrid({
                       >
                         {policyInheritance?.origin === 'locked_by_parent' ? (
                           <>
-                            <span
-                              data-testid={`rule-source-badge-${tKey}-${name}`}
-                              className="inline-flex w-fit items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900"
+                            <DetailPopover
+                              heading="Locked by parent policy"
+                              content={
+                                preservedControlTitle ??
+                                'Locked by parent policy — mandatory parent rule cannot be overridden or removed.'
+                              }
+                              ariaLabel={`Parent policy lock details for ${ariaLabelName}`}
+                              triggerTestId={`rule-source-badge-${tKey}-${name}`}
+                              scrollContainerRef={scrollContainerRef}
+                              resetKey={badgePopoverResetKey}
+                              triggerClassName="inline-flex w-fit items-center gap-1 rounded-full border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900 hover:bg-amber-100 cursor-pointer"
                             >
                               <Lock className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-                              Locked by parent
-                            </span>
+                              <span>Locked by parent</span>
+                            </DetailPopover>
                             <span className="truncate text-[10px] text-slate-500">
                               Mandatory parent rule
                             </span>
@@ -1691,7 +1751,7 @@ export function PolicyColumnGrid({
                                 forbiddenSet={forbiddenSet}
                                 isCurrentActionForbidden={isCurrentActionForbidden}
                                 disabled={!rowEditable}
-                                title={preservedControlTitle}
+                                extraDescribedBy={rowControlDisabledReasonId}
                                 onChange={(nextValue) => {
                                   const nextAction = nextValue as ColumnAction;
                                   onPatchColumn(
@@ -1879,7 +1939,7 @@ export function PolicyColumnGrid({
                             <TextInput
                               aria-label={`Key name for ${ariaLabelName}`}
                               disabled={!rowEditable}
-                              title={preservedControlTitle}
+                              aria-describedby={rowControlDisabledReasonId}
                               value={col.key_name ?? ''}
                               onChange={(e) =>
                                 onPatchColumn(tKey, name, {
@@ -1893,7 +1953,7 @@ export function PolicyColumnGrid({
                             <Select
                               aria-label={`Key name for ${ariaLabelName}`}
                               disabled
-                              title={preservedControlTitle}
+                              aria-describedby={rowControlDisabledReasonId}
                               value={col.key_name ?? ''}
                               onChange={() => {}}
                               className="w-full min-w-[7.5rem] rounded-md px-2 py-1 font-mono text-xs"
@@ -1908,7 +1968,7 @@ export function PolicyColumnGrid({
                             <Select
                               aria-label={`Key name for ${ariaLabelName}`}
                               disabled={!rowEditable}
-                              title={preservedControlTitle}
+                              aria-describedby={rowControlDisabledReasonId}
                               value={col.key_name ?? ''}
                               onChange={(e) =>
                                 onPatchColumn(tKey, name, {
@@ -2038,6 +2098,11 @@ export function PolicyColumnGrid({
           />
         )}
       </ScrollableRegion>
+      {!editable && (
+        <span id={readOnlyReasonId} className="sr-only">
+          Policy version is read-only.
+        </span>
+      )}
       {announceFkStatus && (
         <LiveStatusRegion
           message={fkStatusMessage}

@@ -3615,9 +3615,15 @@ export function RunDetail({
                                     className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
                                   >
                                     {formattedReason !== reason ? (
-                                      <abbr title={reason} className="no-underline">
+                                      <DetailPopover
+                                        heading="Raw rejection reason"
+                                        content={reason}
+                                        ariaLabel={`Raw rejection reason code for ${formattedReason}`}
+                                        contentMonospace
+                                        triggerClassName="inline-flex items-center rounded px-0.5 text-left text-amber-900 underline decoration-dotted underline-offset-2 hover:bg-amber-100/70 cursor-pointer"
+                                      >
                                         {formattedReason}
-                                      </abbr>
+                                      </DetailPopover>
                                     ) : (
                                       formattedReason
                                     )}
