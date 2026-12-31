@@ -75,7 +75,7 @@ jobs:
   rust:
     name: Rust · build and test
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'
     runs-on: ${{ fromJSON(needs.detect.outputs.runner) }}
     timeout-minutes: 30
     steps:
@@ -123,10 +123,14 @@ jobs:
             fuzz
           shared-key: rust-workspace
           save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-      - run: cargo fmt --all --check
-      - run: cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
-      - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+      - if: needs.detect.outputs.rust == 'true'
+        run: cargo fmt --all --check
+      - if: needs.detect.outputs.rust == 'true'
+        run: cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
+      - if: needs.detect.outputs.rust == 'true'
+        run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - name: Check ignored test and benchmark hygiene
+        if: needs.detect.outputs.rust == 'true'
         run: python3 .github/scripts/check_ignored_tests.py
       - name: Check fuzz formatting
         if: needs.detect.outputs.fuzz == 'true'
@@ -134,8 +138,10 @@ jobs:
       - name: Check fuzz clippy
         if: needs.detect.outputs.fuzz == 'true'
         run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings
-      - run: cargo test --workspace --all-features --locked
-      - run: cargo doc --workspace --all-features --no-deps --locked
+      - if: needs.detect.outputs.rust == 'true'
+        run: cargo test --workspace --all-features --locked
+      - if: needs.detect.outputs.rust == 'true'
+        run: cargo doc --workspace --all-features --no-deps --locked
         env:
           RUSTDOCFLAGS: -D warnings
 
@@ -150,14 +156,15 @@ jobs:
         env:
           DETECT_RESULT: ${{ needs.detect.result }}
           RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          FUZZ_ENABLED: ${{ needs.detect.outputs.fuzz }}
           RUST_RESULT: ${{ needs.rust.result }}
         run: |
           if [ "$DETECT_RESULT" != "success" ]; then
             echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
             exit 1
           fi
-          if [ "$RUST_ENABLED" != "true" ]; then
-            echo "Rust checks not enabled; skipping."
+          if [ "$RUST_ENABLED" != "true" ] && [ "$FUZZ_ENABLED" != "true" ]; then
+            echo "Rust and fuzz checks not enabled; skipping."
             exit 0
           fi
           if [ "$RUST_RESULT" = "success" ]; then
@@ -199,7 +206,7 @@ jobs:
   deny:
     name: cargo-deny · check
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'
     # Kept on ubuntu-latest: EmbarkStudios/cargo-deny-action is a Docker container action (Linux-only).
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -207,7 +214,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      - if: needs.detect.outputs.rust == 'true'
+        uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
         with:
           command: check
           arguments: --all-features --locked
@@ -230,14 +238,15 @@ jobs:
         env:
           DETECT_RESULT: ${{ needs.detect.result }}
           RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          FUZZ_ENABLED: ${{ needs.detect.outputs.fuzz }}
           DENY_RESULT: ${{ needs.deny.result }}
         run: |
           if [ "$DETECT_RESULT" != "success" ]; then
             echo "::error::detect job did not succeed (result: $DETECT_RESULT)"
             exit 1
           fi
-          if [ "$RUST_ENABLED" != "true" ]; then
-            echo "Rust checks not enabled; skipping cargo-deny."
+          if [ "$RUST_ENABLED" != "true" ] && [ "$FUZZ_ENABLED" != "true" ]; then
+            echo "Rust and fuzz checks not enabled; skipping cargo-deny."
             exit 0
           fi
           if [ "$DENY_RESULT" = "success" ]; then

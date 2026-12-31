@@ -458,15 +458,62 @@ class WorkflowWiringContractTest(unittest.TestCase):
 
         # Worker job ID 'rust' stays intact for check_toolchain_sync.py and test_select_runner.py,
         # and runs check_ignored_tests.py so Rust-only PRs cannot bypass test/benchmark hygiene.
-        self.assertEqual(jobs["rust"]["name"], "Rust · build and test")
-        self.assertEqual(jobs["rust"]["if"], "needs.detect.outputs.rust == 'true'")
-        rust_runs = [
-            step.get("run", "") for step in jobs["rust"]["steps"] if isinstance(step, dict)
-        ]
-        self.assertTrue(
-            any("python3 .github/scripts/check_ignored_tests.py" in r for r in rust_runs),
-            msg="jobs.rust must run check_ignored_tests.py",
+        rust_or_fuzz_if = (
+            "needs.detect.outputs.rust == 'true' || needs.detect.outputs.fuzz == 'true'"
         )
+        self.assertEqual(jobs["rust"]["name"], "Rust · build and test")
+        self.assertEqual(jobs["rust"]["if"], rust_or_fuzz_if)
+        rust_steps = [step for step in jobs["rust"]["steps"] if isinstance(step, dict)]
+        expected_root_rust_runs = (
+            "cargo fmt --all --check",
+            "cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker",
+            "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
+            "python3 .github/scripts/check_ignored_tests.py",
+            "cargo test --workspace --all-features --locked",
+            "cargo doc --workspace --all-features --no-deps --locked",
+        )
+        for cmd in expected_root_rust_runs:
+            matching = [step for step in rust_steps if cmd in step.get("run", "")]
+            self.assertEqual(len(matching), 1, msg=f"expected one jobs.rust step for {cmd!r}")
+            self.assertEqual(
+                matching[0].get("if"),
+                "needs.detect.outputs.rust == 'true'",
+                msg=f"jobs.rust step {cmd!r} must be gated on rust == 'true'",
+            )
+        expected_fuzz_rust_runs = (
+            "cargo fmt --manifest-path fuzz/Cargo.toml --all --check",
+            "cargo clippy --manifest-path fuzz/Cargo.toml --all-targets --locked -- -D warnings",
+        )
+        for cmd in expected_fuzz_rust_runs:
+            matching = [step for step in rust_steps if cmd in step.get("run", "")]
+            self.assertEqual(len(matching), 1, msg=f"expected one jobs.rust step for {cmd!r}")
+            self.assertEqual(
+                matching[0].get("if"),
+                "needs.detect.outputs.fuzz == 'true'",
+                msg=f"jobs.rust step {cmd!r} must be gated on fuzz == 'true'",
+            )
+
+        self.assertEqual(jobs["deny"]["needs"], "detect")
+        self.assertEqual(jobs["deny"]["if"], rust_or_fuzz_if)
+        deny_action_steps = [
+            step
+            for step in jobs["deny"]["steps"]
+            if isinstance(step, dict)
+            and str(step.get("uses", "")).startswith("EmbarkStudios/cargo-deny-action@")
+        ]
+        self.assertEqual(len(deny_action_steps), 2)
+        root_deny_steps = [
+            step for step in deny_action_steps if "manifest-path" not in step.get("with", {})
+        ]
+        fuzz_deny_steps = [
+            step
+            for step in deny_action_steps
+            if step.get("with", {}).get("manifest-path") == "fuzz/Cargo.toml"
+        ]
+        self.assertEqual(len(root_deny_steps), 1)
+        self.assertEqual(root_deny_steps[0].get("if"), "needs.detect.outputs.rust == 'true'")
+        self.assertEqual(len(fuzz_deny_steps), 1)
+        self.assertEqual(fuzz_deny_steps[0].get("if"), "needs.detect.outputs.fuzz == 'true'")
 
         # Required check pass-through aggregators.
         expected_gates = {
@@ -482,6 +529,24 @@ class WorkflowWiringContractTest(unittest.TestCase):
             self.assertEqual(gate["runs-on"], "ubuntu-latest")
             self.assertIsInstance(gate["timeout-minutes"], int)
             self.assertGreater(gate["timeout-minutes"], 0)
+
+        for gate_id in ("rust-gate", "deny-gate"):
+            gate_step = jobs[gate_id]["steps"][0]
+            self.assertEqual(
+                gate_step["env"]["RUST_ENABLED"],
+                "${{ needs.detect.outputs.rust }}",
+                msg=gate_id,
+            )
+            self.assertEqual(
+                gate_step["env"]["FUZZ_ENABLED"],
+                "${{ needs.detect.outputs.fuzz }}",
+                msg=gate_id,
+            )
+            self.assertIn(
+                'if [ "$RUST_ENABLED" != "true" ] && [ "$FUZZ_ENABLED" != "true" ]',
+                gate_step["run"],
+                msg=gate_id,
+            )
 
         # Gated optional jobs.
         expected_gated = {
