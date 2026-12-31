@@ -1349,6 +1349,14 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(balInput).toHaveAttribute('placeholder', 'AcctBalAmt');
     expect(ssnInput).toBeDisabled();
 
+    // Output name inputs preserve the solid global :focus-visible outline in renamed and default states.
+    for (const input of [patIdInput, balInput]) {
+      expect(input.className).not.toContain('focus:outline-hidden');
+      expect(input.className).not.toContain('focus:ring-2');
+      expect(input.className).not.toContain('focus:ring-indigo-500/25');
+      expect(input.className).not.toContain('focus:ring-rose-600/20');
+    }
+
     // Renamed column exposes a side-by-side 28x28px reset button following the input in DOM order (WCAG 2.2 SC 2.5.8 / SC 2.4.3).
     const patIdResetBtn = screen.getByRole('button', { name: 'Reset output name for PatID' });
     expect(patIdResetBtn).toHaveClass('h-7', 'w-7', 'min-h-7', 'min-w-7', 'shrink-0');
@@ -1375,6 +1383,9 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(patIdConflict).toHaveTextContent('Duplicate output name "patient_id"');
     expect(balConflict).toHaveTextContent('Duplicate output name "PATIENT_ID"');
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
+    expect(balInput.className).not.toContain('focus:outline-hidden');
+    expect(balInput.className).not.toContain('focus:ring-rose-600/20');
+    expect(balInput.className).toContain('border-rose-600');
     const balErrorId = balInput.getAttribute('aria-describedby');
     expect(balErrorId).toBeTruthy();
     const balLiveRegion = balErrorId ? document.getElementById(balErrorId) : null;

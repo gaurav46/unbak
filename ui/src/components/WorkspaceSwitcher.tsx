@@ -175,6 +175,7 @@ export function WorkspaceSwitcher({
                   Unable to load workspaces. Check your connection and try again.
                 </p>
                 <OutlinedButton
+                  role="menuitem"
                   tone="danger"
                   size="sm"
                   className="mt-2"

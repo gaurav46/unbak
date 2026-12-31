@@ -378,7 +378,7 @@ docker compose -f deploy/docker-compose.yml up -d
 | Service | Address | Default user / password (override in a `.env`) |
 |---|---|---|
 | Postgres | `127.0.0.1:5432`, db `unbak` (mounted `migrations/*.up.sql` files applied on first start; recreate `postgres_data` with `down -v` after new migrations or a Postgres major upgrade, see [deploy/README.md](../deploy/README.md)) | `unbak_dev` / `dev_only_change_me` |
-| ClickHouse | HTTP `127.0.0.1:8123`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
+| ClickHouse | HTTP `127.0.0.1:8125`, native `127.0.0.1:9000` | `unbak_dev` / `dev_only_change_me` |
 | Object store (RustFS, service `minio`) | S3 API `127.0.0.1:9002` (path-style), console `http://127.0.0.1:9001/rustfs/console/` | `unbak_dev_minio` / `dev_only_minio_change_me` |
 
 > **Native Test Connection / Test Sink against `127.0.0.1`:** Because both binaries block loopback probes by default, if you run `unbak-server` and `unbak-worker` natively (§5.2–§5.3) and want to test the Compose services above on `127.0.0.1`, start `unbak-server --probe-allow-loopback` and `unbak-worker --allow-loopback-probes` (dev-only; both log a startup warning and still block link-local and cloud metadata addresses). When running the whole stack in containers (`--profile app`), use the Compose service hostnames (`postgres`, `clickhouse`, `minio`) instead.
@@ -687,6 +687,6 @@ rules and the DCO are in [CONTRIBUTING.md](../CONTRIBUTING.md).
 | A clippy warning about `std::env::var` (`disallowed_methods`) | Library code must not read environment variables ad hoc. Take the value as configuration from the binary instead; see the coding guidelines. |
 | Decoder or E2E tests say the factory cache is missing | Run `python3 testdata/factory/generate.py` (needs Docker), or set `UNBAK_TESTDATA_CACHE` to where your cache lives. |
 | `smoke_*` tests fail to start a container | Make sure Docker is running and your user can run `docker` without `sudo`. |
-| Port 5432, 8123, 9000, 9001, 9002 or 8080 is already in use | Stop the other service, or change the host port in a compose override file. |
+| Port 5432, 8125, 9000, 9001, 9002 or 8080 is already in use | Stop the other service, or change the host port in a compose override file. |
 | The UI shows mock data while the server is running | Start it with `VITE_USE_MOCKS=false`. |
 | The KEK file is rejected | The mode must not allow group write or any world access: `chmod 0400` it. |
