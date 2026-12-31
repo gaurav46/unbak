@@ -2545,6 +2545,7 @@ async fn get_oidc_admin_config(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<OidcAdminConfigResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     match state.oidc.as_ref() {
         Some(oidc) => Ok(Json(oidc.config.admin_config_response())),
@@ -3672,6 +3673,7 @@ async fn list_user_invitations(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<ListUserInvitationsResponse>> {
+    user.require_platform_admin()?;
     user.require_permission(Permission::UsersManage)?;
     let invitations = state.store.list_user_invitations().await?;
     let smtp = state.store.get_smtp_settings().await?;

@@ -951,6 +951,27 @@ async fn create_platform_read_markers(fx: &Fixture) -> String {
     .await;
     assert_eq!(status, StatusCode::CREATED, "create scim token: {body}");
 
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users/invitations",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "email": "platform-invite-marker@example.test",
+            "display_name": "Platform Invite Marker",
+            "username": "platform-invite-marker",
+            "roles": ["viewer"],
+            "expires_in_hours": 48
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create user invitation: {body}"
+    );
+
     let (status, group) = send_json(
         &fx.app,
         Method::POST,
@@ -1048,7 +1069,9 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
     let group_path = format!("/api/groups/{}", pfx.group_id);
     let endpoints = [
         "/api/users",
+        "/api/users/invitations",
         "/api/auth/applications",
+        "/api/auth/oidc/config",
         "/api/scim/tokens",
         "/api/scim/groups",
         "/api/scim/activity",
@@ -1059,7 +1082,7 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
         "/api/notifications/smtp",
     ];
 
-    // Workspace-scoped admin in Workspace B must receive 403 on all ten endpoints.
+    // Workspace-scoped admin in Workspace B must receive 403 on all twelve endpoints.
     for path in endpoints {
         let (status, body) = send_json(
             &fx.app,
@@ -1082,6 +1105,7 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
         );
         for marker in [
             "tenant-a-victim",
+            "platform-invite-marker@example.test",
             "platform-ci-marker-app",
             "platform-idp-marker-token",
             "platform-marker-group",
@@ -1093,7 +1117,7 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
         }
     }
 
-    // Platform administrator continues to read all ten endpoints with 200 OK.
+    // Platform administrator continues to read all twelve endpoints with 200 OK.
     for path in endpoints {
         let (status, body) = send_json(
             &fx.app,
@@ -1112,6 +1136,8 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
         let serialized = body.to_string();
         if path == "/api/users" {
             assert!(serialized.contains("tenant-a-victim"));
+        } else if path == "/api/users/invitations" {
+            assert!(serialized.contains("platform-invite-marker@example.test"));
         } else if path == "/api/auth/applications" {
             assert!(serialized.contains("platform-ci-marker-app"));
         } else if path == "/api/scim/tokens" {
