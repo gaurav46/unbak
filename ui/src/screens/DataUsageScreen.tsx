@@ -1302,7 +1302,7 @@ export function DataUsageScreen({
                   data-testid={`usage-range-${preset.id}`}
                   className={
                     active
-                      ? 'px-3 py-1.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 transition-colors focus-ring-visible cursor-pointer'
+                      ? 'px-3 py-1.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-800 border border-primary transition-colors focus-ring-visible cursor-pointer'
                       : 'px-3 py-1.5 rounded-full text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
                   }
                 >
@@ -1328,7 +1328,7 @@ export function DataUsageScreen({
               aria-label="Filter pipelines or tables"
               leadingIcon={<Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />}
               containerClassName="w-full sm:w-64"
-              className="h-8 w-full rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400"
+              className="h-8 w-full rounded-lg bg-white text-xs text-slate-900 placeholder:text-slate-400"
               data-testid="usage-search-input"
             />
 
@@ -1337,7 +1337,7 @@ export function DataUsageScreen({
               aria-label="Filter by pipeline"
               value={activePipelineId}
               onChange={(e) => handlePipelineChange(e.target.value)}
-              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 w-full sm:w-48"
+              className="h-8 rounded-lg bg-white px-2.5 text-xs text-slate-900 w-full sm:w-48"
               data-testid="usage-pipeline-filter"
             >
               <option value="">All pipelines</option>
@@ -1366,7 +1366,7 @@ export function DataUsageScreen({
                 data-testid="usage-view-pipeline"
                 className={
                   breakdownMode === 'pipeline'
-                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
+                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-outline transition-colors focus-ring-visible cursor-pointer'
                     : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
                 }
               >
@@ -1382,7 +1382,7 @@ export function DataUsageScreen({
                 data-testid="usage-view-table"
                 className={
                   breakdownMode === 'table'
-                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
+                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-outline transition-colors focus-ring-visible cursor-pointer'
                     : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
                 }
               >

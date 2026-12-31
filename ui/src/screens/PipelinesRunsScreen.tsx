@@ -2631,7 +2631,7 @@ const PipelineCard = memo(function PipelineCard({
                                 .join('\n')}
                               ariaLabel={`All schedules for ${pipe.name}`}
                               triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
-                              triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                              triggerClassName="inline-flex items-center rounded-full border border-primary bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
                             >
                               +{scheduleSummary.totalCount - 1} more
                             </DetailPopover>

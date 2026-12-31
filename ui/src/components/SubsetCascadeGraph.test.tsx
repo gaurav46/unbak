@@ -254,7 +254,7 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     const patientsOutgoingBtn = within(patientsOutgoing).getByRole('button', {
       name: /dbo\.Encounters/i,
     });
-    expect(patientsOutgoingBtn).toHaveClass('border-slate-200', 'bg-white');
+    expect(patientsOutgoingBtn).toHaveClass('border-outline', 'bg-white');
     expect(patientsOutgoingBtn.querySelector('svg')).toHaveClass('text-sky-700');
     expect(within(patientsOutgoingBtn).queryByText('Virtual')).not.toBeInTheDocument();
     expect(within(patientsOutgoingBtn).getByText('patient_id → id')).toBeInTheDocument();
@@ -267,7 +267,7 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     const encountersIncomingBtn = within(encountersIncoming).getByRole('button', {
       name: /dbo\.Patients/i,
     });
-    expect(encountersIncomingBtn).toHaveClass('border-slate-200', 'bg-white');
+    expect(encountersIncomingBtn).toHaveClass('border-outline', 'bg-white');
     expect(encountersIncomingBtn.querySelector('svg')).toHaveClass('text-indigo-700');
     expect(within(encountersIncomingBtn).queryByText('Virtual')).not.toBeInTheDocument();
     expect(within(encountersIncomingBtn).getByText('patient_id → id')).toBeInTheDocument();

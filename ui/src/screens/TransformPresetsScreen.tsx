@@ -1391,7 +1391,7 @@ export function TransformPresetsScreen({
                           setDeleteError(null);
                         }}
                         size="sm"
-                        className="text-rose-700 border-rose-200 hover:bg-rose-50"
+                        tone="danger"
                       >
                         <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete

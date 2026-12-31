@@ -286,7 +286,7 @@ export function WorkspacesTab() {
                 className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                   isSelected
                     ? 'border-emerald-600/60 bg-emerald-50/60'
-                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                    : 'border-outline bg-white hover:border-primary hover:bg-slate-50/60'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -444,7 +444,7 @@ export function WorkspacesTab() {
                       id="ws-member-user"
                       value={addMemberUserId}
                       onChange={(e) => setAddMemberUserId(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-on-surface"
                     >
                       <option value="">Select user…</option>
                       {(usersQuery.data ?? []).map((u) => (
@@ -465,7 +465,7 @@ export function WorkspacesTab() {
                       id="ws-member-role"
                       value={addMemberRole}
                       onChange={(e) => setAddMemberRole(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-on-surface"
                     >
                       {roleOptions.map((role) => (
                         <option key={role} value={role}>
@@ -542,7 +542,7 @@ export function WorkspacesTab() {
                       id="ws-group-select"
                       value={addGroupId}
                       onChange={(e) => setAddGroupId(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-on-surface"
                     >
                       <option value="">Select group…</option>
                       {(groupsQuery.data ?? []).map((g) => (
@@ -563,7 +563,7 @@ export function WorkspacesTab() {
                       id="ws-group-role"
                       value={addGroupRole}
                       onChange={(e) => setAddGroupRole(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-on-surface"
                     >
                       {roleOptions.map((role) => (
                         <option key={role} value={role}>

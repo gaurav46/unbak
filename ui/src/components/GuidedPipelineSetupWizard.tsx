@@ -2029,7 +2029,7 @@ export function GuidedPipelineSetupWizard({
                       className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                         selected
                           ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                          : 'border-outline bg-white hover:bg-slate-50 text-slate-800'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -2318,7 +2318,7 @@ export function GuidedPipelineSetupWizard({
                       className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                         selected
                           ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
-                          : 'border-slate-200 bg-white hover:bg-slate-50 text-slate-800'
+                          : 'border-outline bg-white hover:bg-slate-50 text-slate-800'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
@@ -2366,7 +2366,7 @@ export function GuidedPipelineSetupWizard({
                   onClick={() => setPolicyModeOverride('existing')}
                   className={`px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                     policyMode === 'existing'
-                      ? 'bg-white text-indigo-800 border border-slate-200'
+                      ? 'bg-white text-indigo-800 border border-outline'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -2378,7 +2378,7 @@ export function GuidedPipelineSetupWizard({
                   onClick={() => setPolicyModeOverride('create')}
                   className={`px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                     policyMode === 'create'
-                      ? 'bg-white text-indigo-800 border border-slate-200'
+                      ? 'bg-white text-indigo-800 border border-outline'
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
@@ -2447,7 +2447,7 @@ export function GuidedPipelineSetupWizard({
                           className={`w-full text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                             selected
                               ? 'border-indigo-600 bg-indigo-50/70'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
+                              : 'border-outline bg-white hover:bg-slate-50'
                           }`}
                         >
                           <div className="flex flex-wrap items-center justify-between gap-2">
@@ -3038,7 +3038,7 @@ export function GuidedPipelineSetupWizard({
                       void refetchPolicies();
                     }}
                     title="Check approval status now"
-                    className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-indigo-200 text-xs font-medium text-indigo-800 hover:bg-indigo-50/60 transition-colors shrink-0 self-start cursor-pointer"
+                    className="inline-flex items-center gap-2 px-3 py-1 rounded-full bg-white border border-primary text-xs font-medium text-indigo-800 hover:bg-indigo-50/60 transition-colors shrink-0 self-start cursor-pointer"
                   >
                     <StatusIndicator tone="active" visual="dot" />
                     <span>

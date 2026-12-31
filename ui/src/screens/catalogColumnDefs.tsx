@@ -58,7 +58,7 @@ export function buildCatalogTableColumns({
             type="button"
             onClick={() => onSelectTable(row.original.table)}
             title={`Focus ${row.original.tableRef} in schema tree`}
-            className="inline-flex max-w-full items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors cursor-pointer"
+            className="inline-flex max-w-full items-center gap-1 rounded-md border border-primary bg-indigo-50 px-2 py-0.5 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 transition-colors cursor-pointer"
           >
             <span className="truncate">{row.original.tableRef}</span>
           </button>

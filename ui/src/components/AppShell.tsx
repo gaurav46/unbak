@@ -628,7 +628,7 @@ export function AppShell({
                 aria-expanded={commandPaletteOpen}
                 aria-controls={commandPaletteOpen ? COMMAND_PALETTE_DIALOG_ID : undefined}
                 aria-keyshortcuts="Control+K Meta+K"
-                className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+                className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
               >
                 <span className="flex items-center gap-2 min-w-0">
                   <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
