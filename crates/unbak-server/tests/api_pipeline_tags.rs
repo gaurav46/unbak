@@ -240,6 +240,7 @@ async fn create_pipeline_with_tags(
     schedule_cron: Option<&str>,
     tag_ids: Option<Vec<Uuid>>,
 ) -> Pipeline {
+    let table_prefix = format!("{}_", name.to_ascii_lowercase().replace('-', "_"));
     let mut payload = json!({
         "name": name,
         "connection_id": fx.connection_id,
@@ -247,7 +248,8 @@ async fn create_pipeline_with_tags(
         "policy_id": fx.policy_id,
         "policy_version": 1,
         "target_mode": "raw",
-        "schedule_cron": schedule_cron
+        "schedule_cron": schedule_cron,
+        "destination_table_prefix": table_prefix
     });
     if let Some(ids) = tag_ids {
         payload["tag_ids"] = json!(ids);
@@ -487,7 +489,10 @@ async fn pipeline_tag_assignment_propagation_filtering_and_limits() {
         Method::POST,
         &format!("/api/pipelines/{}/clone", p1.id),
         Some(&fx.operator_tok),
-        Some(json!({ "name": "clinical-lowerenv-clone" })),
+        Some(json!({
+            "name": "clinical-lowerenv-clone",
+            "destination_table_prefix": "clinical_clone_"
+        })),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);

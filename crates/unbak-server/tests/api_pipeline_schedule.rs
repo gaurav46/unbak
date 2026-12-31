@@ -1471,6 +1471,7 @@ async fn pipeline_execution_limits_crud_validation_and_null_clearing() {
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "lake",
+            "destination_table_prefix": "bounded_",
             "max_concurrent_partitions": 4,
             "run_timeout_secs": 3600,
             "partition_timeout_secs": 600
@@ -1602,7 +1603,8 @@ async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers()
             "sink_id": fx.sink_id,
             "policy_id": fx.policy_id,
             "policy_version": 1,
-            "target_mode": "lake"
+            "target_mode": "lake",
+            "destination_table_prefix": "small_"
         })),
     )
     .await;
@@ -1920,6 +1922,7 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "lake",
+            "destination_table_prefix": "run_to_",
             "run_timeout_secs": 120,
             "partition_timeout_secs": 60
         })),
@@ -2630,7 +2633,8 @@ async fn pipeline_memory_limit_bytes_propagated_on_partition_lease() {
             "sink_id": fx.sink_id,
             "policy_id": fx.policy_id,
             "policy_version": 1,
-            "target_mode": "lake"
+            "target_mode": "lake",
+            "destination_table_prefix": "mem_def_"
         })),
     )
     .await;
