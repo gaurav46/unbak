@@ -1519,13 +1519,16 @@ describe('LeafTransformParamsEditor', () => {
       await user.clear(groupInput);
       await user.clear(orderInput);
       await user.type(orderInput, '65536');
-      const orderErrorAlert = screen.getByRole('alert');
-      expect(orderErrorAlert).toHaveTextContent(/between 1 and 65535/i);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const orderErrorText = screen.getByText(/between 1 and 65535/i);
+      const orderErrorRegion = orderErrorText.closest('[aria-live="polite"][aria-atomic="true"]');
+      expect(orderErrorRegion).not.toBeNull();
+      expect(orderErrorRegion?.id).toMatch(/-sequence-order-error$/);
       expect(statusRegion).toHaveTextContent(/Enter a sequence group name/i);
       expect(groupInput).toHaveAttribute('aria-describedby', statusRegion.id);
       expect(orderInput).toHaveAttribute(
         'aria-describedby',
-        `${orderErrorAlert.id} ${statusRegion.id}`,
+        `${orderErrorRegion?.id} ${statusRegion.id}`,
       );
     });
 
@@ -1533,7 +1536,7 @@ describe('LeafTransformParamsEditor', () => {
       const user = userEvent.setup();
       const onChange = vi.fn();
 
-      render(
+      const { container } = render(
         <LeafTransformParamsEditor
           action="event_timestamps"
           params={{ sequence_group: 'encounter_flow', sequence_order: 1 }}
@@ -1549,6 +1552,12 @@ describe('LeafTransformParamsEditor', () => {
       const orderInput = screen.getByLabelText('Stage order');
       expect(orderInput).toHaveAttribute('max', '65535');
 
+      const orderErrorRegion = container.querySelector(
+        '[id$="-sequence-order-error"][aria-live="polite"][aria-atomic="true"]',
+      );
+      expect(orderErrorRegion).not.toBeNull();
+      expect(orderErrorRegion).toBeEmptyDOMElement();
+
       await user.clear(orderInput);
       await user.type(orderInput, '65535');
       expect(onChange).toHaveBeenLastCalledWith(
@@ -1558,10 +1567,14 @@ describe('LeafTransformParamsEditor', () => {
         }),
       );
       expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(orderErrorRegion).toBeEmptyDOMElement();
 
       await user.clear(orderInput);
       await user.type(orderInput, '65536');
-      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(orderErrorRegion).toHaveTextContent(/between 1 and 65535/i);
+      expect(orderInput).toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).toHaveAttribute('aria-describedby', orderErrorRegion?.id);
     });
 
     it('filters hidden, non-keep/categorical, and lower-env sensitive columns out of event_timestamps partition_by picker without (hidden) suffix', () => {
@@ -2134,6 +2147,222 @@ describe('LeafTransformParamsEditor', () => {
       expect(minInput).toHaveAttribute('aria-describedby', errorId);
       expect(maxInput).toHaveAttribute('aria-describedby', errorId);
       expect(onChange).not.toHaveBeenCalledWith({ min_int: 900, max_int: 500 });
+    });
+  });
+
+  describe('persistent polite keystroke validation live regions', () => {
+    it('keeps a persistent polite FieldError for compact noise Scale validation', async () => {
+      const user = userEvent.setup();
+
+      function CompactNoiseHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          noise_mode: 'additive',
+          scale: 10,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="noise"
+            params={params}
+            compact
+            editable
+            maxKeepLast={4}
+            draftSourceKey="noise-compact-scale"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="salary"
+            onChange={setParams}
+          />
+        );
+      }
+
+      const { container } = render(<CompactNoiseHarness />);
+
+      const scaleInput = screen.getByLabelText('Scale');
+      const liveRegion = container.querySelector(
+        '[id$="-noise-scale-error"][aria-live="polite"][aria-atomic="true"]',
+      );
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(scaleInput).not.toHaveAttribute('aria-describedby');
+      expect(scaleInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.clear(scaleInput);
+      await user.type(scaleInput, '0');
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const errorText = screen.getByText(/scale must be a positive number greater than 0/i);
+      expect(errorText.closest('[aria-live="polite"][aria-atomic="true"]')).toBe(liveRegion);
+      expect(scaleInput).toHaveAttribute('aria-invalid', 'true');
+      expect(scaleInput).toHaveAttribute('aria-describedby', liveRegion?.id);
+
+      await user.clear(scaleInput);
+      await user.type(scaleInput, '5');
+
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(scaleInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(scaleInput).not.toHaveAttribute('aria-describedby');
+    });
+
+    it('keeps a persistent polite FieldError for custom_categorical row value and weight validation', async () => {
+      const user = userEvent.setup();
+
+      function CustomCategoricalHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          values: [{ value: 'Gold', weight: 2 }],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="custom_categorical"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="custom-cat-row-error"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="tier"
+            onChange={setParams}
+          />
+        );
+      }
+
+      const { container } = render(<CustomCategoricalHarness />);
+
+      const valueInput = screen.getByLabelText('Category value 1');
+      const weightInput = screen.getByLabelText('Category weight 1');
+      const liveRegion = container.querySelector(
+        '[id$="-category-row-error-0"][aria-live="polite"][aria-atomic="true"]',
+      );
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(valueInput).not.toHaveAttribute('aria-describedby');
+      expect(weightInput).not.toHaveAttribute('aria-describedby');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      // Invalid value populates the persistent live region in place.
+      await user.clear(valueInput);
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent(/category value is required/i);
+      expect(valueInput).toHaveAttribute('aria-invalid', 'true');
+      expect(valueInput).toHaveAttribute('aria-describedby', liveRegion?.id);
+      expect(weightInput).not.toHaveAttribute('aria-describedby');
+
+      // Invalid weight in the same row combines inside the same persistent container.
+      await user.clear(weightInput);
+      await user.type(weightInput, '0');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent(/category value is required/i);
+      expect(liveRegion).toHaveTextContent(/weight must be at least 1/i);
+      expect(weightInput).toHaveAttribute('aria-invalid', 'true');
+      expect(weightInput).toHaveAttribute('aria-describedby', liveRegion?.id);
+
+      // Fixing both clears the live region and removes aria-invalid and aria-describedby.
+      await user.type(valueInput, 'Platinum');
+      await user.clear(weightInput);
+      await user.type(weightInput, '3');
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(valueInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(valueInput).not.toHaveAttribute('aria-describedby');
+      expect(weightInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(weightInput).not.toHaveAttribute('aria-describedby');
+    });
+
+    it('keeps a persistent polite FieldError for event_timestamps sequence group validation', async () => {
+      const user = userEvent.setup();
+
+      function EventTimestampsGroupHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          sequence_group: 'encounter_flow',
+          sequence_order: 1,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="event-ts-group-error"
+            tableColumns={[]}
+            currentColumnName="triage_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      const { container } = render(<EventTimestampsGroupHarness />);
+
+      const groupInput = screen.getByLabelText('Sequence group');
+      const liveRegion = container.querySelector(
+        '[id$="-sequence-group-error"][aria-live="polite"][aria-atomic="true"]',
+      );
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(groupInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.clear(groupInput);
+      await user.type(groupInput, 'bad group!');
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent(/letters, numbers, underscores, and hyphens/i);
+      expect(groupInput).toHaveAttribute('aria-invalid', 'true');
+      expect(groupInput).toHaveAttribute('aria-describedby', liveRegion?.id);
+
+      await user.clear(groupInput);
+      await user.type(groupInput, 'encounter_flow');
+
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(groupInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+    });
+
+    it('keeps a persistent polite FieldError for event_timestamps stage order validation', async () => {
+      const user = userEvent.setup();
+
+      function EventTimestampsOrderHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          sequence_group: 'encounter_flow',
+          sequence_order: 1,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="event-ts-order-error"
+            tableColumns={[]}
+            currentColumnName="triage_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      const { container } = render(<EventTimestampsOrderHarness />);
+
+      const orderInput = screen.getByLabelText('Stage order');
+      const liveRegion = container.querySelector(
+        '[id$="-sequence-order-error"][aria-live="polite"][aria-atomic="true"]',
+      );
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(orderInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '0');
+
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      expect(liveRegion).toHaveTextContent(/between 1 and 65535/i);
+      expect(orderInput).toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).toHaveAttribute('aria-describedby', liveRegion?.id);
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '2');
+
+      expect(liveRegion).toBeEmptyDOMElement();
+      expect(orderInput).not.toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
     });
   });
 });
