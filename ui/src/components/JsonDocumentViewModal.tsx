@@ -1140,7 +1140,12 @@ export function JsonDocumentViewModal({
             />
           </div>
           <div className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
-          <OutlinedButton ref={cancelButtonRef} type="button" size="sm" onClick={handleRequestClose}>
+          <OutlinedButton
+            ref={cancelButtonRef}
+            type="button"
+            size="sm"
+            onClick={handleRequestClose}
+          >
             Cancel
           </OutlinedButton>
           <ActionButton

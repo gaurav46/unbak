@@ -6230,7 +6230,11 @@ function PolicyVersionEditor({
                   const targetCol = overrideTarget.column;
                   if (
                     isLinkedChild &&
-                    isColumnLockedByParent(effectivePolicyOriginsByColumn, targetTableKey, targetCol)
+                    isColumnLockedByParent(
+                      effectivePolicyOriginsByColumn,
+                      targetTableKey,
+                      targetCol,
+                    )
                   ) {
                     return;
                   }

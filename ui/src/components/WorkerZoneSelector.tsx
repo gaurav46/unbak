@@ -24,7 +24,6 @@ export interface WorkerZoneSelectorProps {
   id?: string;
   label?: string;
   hint?: string;
-  error?: string | null;
   testIdPrefix?: string;
 }
 
@@ -44,7 +43,6 @@ export function WorkerZoneSelector({
   id,
   label = 'Worker Zone (optional)',
   hint = 'Leave as Default (Unzoned) to run on unzoned workers, or pin to a specific zone for strict isolation.',
-  error = null,
   testIdPrefix = 'worker-zone',
 }: WorkerZoneSelectorProps) {
   const valueValidation = useMemo(() => validateWorkerZone(value ?? ''), [value]);

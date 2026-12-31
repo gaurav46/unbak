@@ -865,6 +865,7 @@ describe('ConnectorResourceSection', () => {
     await user.selectOptions(zoneSelect, '');
     expect(saveBtn).not.toHaveAttribute('aria-disabled');
     expect(saveBtn).toBeEnabled();
+  });
 
   it('displays backend provenance badges for primary, mTLS, and SSH tunnel secrets on connector resource cards', () => {
     const sshSecretId = '00000000-0000-4000-8013-000000000503';

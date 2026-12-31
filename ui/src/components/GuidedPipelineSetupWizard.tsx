@@ -110,7 +110,6 @@ import {
   type SinkFieldErrors,
   type SinkFormState,
 } from '../lib/connectorFormState';
-import { validateWorkerZone } from '../lib/workerZone';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -125,7 +124,6 @@ import {
   ActionButton,
   Checkbox,
   CheckboxGroup,
-  focusFieldById,
   FormErrorSummary,
   FormField,
   Heading,
@@ -138,7 +136,6 @@ import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
 import { QueryErrorBanner } from './QueryErrorBanner';
-import { PipelineZoneMismatchWarning, WorkerZoneSelector } from './WorkerZoneSelector';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
@@ -479,7 +476,6 @@ export function GuidedPipelineSetupWizard({
   const workersQuery = useSystemWorkers();
   const keysQuery = useKeys(canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canManageConnections && !canReadKeys);
-  const workersQuery = useSystemWorkers();
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);

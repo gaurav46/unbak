@@ -4290,7 +4290,14 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(within(wizard).getByRole('button', { name: /continue to schedule/i }));
 
     const step5ZoneSelect = await within(wizard).findByTestId('wizard-pipeline-worker-zone-select');
-    // Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    // Wave 103 auto-defaults to shared endpoint zone (eu-central) with no mismatch warning.
+    expect(step5ZoneSelect).toHaveValue('eu-central');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    // Selecting Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    await user.selectOptions(step5ZoneSelect, '');
     expect(
       within(wizard).getByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
     ).toHaveTextContent(/differs from source connection clinical-eu-pg \(eu-central\)/i);
@@ -4320,6 +4327,7 @@ describe('GuidedPipelineSetupWizard', () => {
       expect(capturedCreatePipelineBodies).toHaveLength(1);
     });
     expect(capturedCreatePipelineBodies[0]?.worker_zone).toBe('eu-central');
+  });
 
   it('validates duplicate schedules and invalid crons, focuses the first invalid control, uses monotonic row keys, and enforces the 10-schedule cap in Step 5', async () => {
     const user = userEvent.setup();
