@@ -2697,6 +2697,67 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     expect(chValid.ssh_tunnel_secret_id).toBe(sshCredId);
   });
 
+  it('validates raw custom workerZone drafts, maps workerZone to the custom input ID suffix, and normalizes valid tags', () => {
+    expect(CONNECTION_FIELD_ID_SUFFIX.workerZone).toBe('worker-zone-custom');
+    expect(SINK_FIELD_ID_SUFFIX.workerZone).toBe('worker-zone-custom');
+
+    for (const invalidZone of ['-bad_zone', 'us-east-']) {
+      const badConn = validateAndBuildConnectionPayload(
+        {
+          ...emptyConnectionForm(),
+          name: 'vpc-source',
+          kind: 'mssql-bak',
+          uri: 's3://synthetic-backups/vpc/',
+          workerZone: invalidZone,
+        },
+        { requireName: true, validateUuid: false },
+      );
+      expect(badConn.error).toMatch(/lowercase letters, digits, and hyphens/i);
+      expect(badConn.fieldErrors?.workerZone).toMatch(/lowercase letters, digits, and hyphens/i);
+      expect(badConn.firstInvalidField).toBe('workerZone');
+
+      const badSink = validateAndBuildSinkPayload(
+        {
+          ...emptySinkForm('clickhouse'),
+          name: 'vpc-sink',
+          endpoint: 'https://ch.synthetic.example:8443',
+          database: 'analytics',
+          workerZone: invalidZone,
+        },
+        { requireName: true, validateUuid: false },
+      );
+      expect(badSink.error).toMatch(/lowercase letters, digits, and hyphens/i);
+      expect(badSink.fieldErrors?.workerZone).toMatch(/lowercase letters, digits, and hyphens/i);
+      expect(badSink.firstInvalidField).toBe('workerZone');
+    }
+
+    const validConn = validateAndBuildConnectionPayload(
+      {
+        ...emptyConnectionForm(),
+        name: 'vpc-source',
+        kind: 'mssql-bak',
+        uri: 's3://synthetic-backups/vpc/',
+        workerZone: '  AP-South-1  ',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(validConn.error).toBeUndefined();
+    expect(validConn.worker_zone).toBe('ap-south-1');
+
+    const validSink = validateAndBuildSinkPayload(
+      {
+        ...emptySinkForm('clickhouse'),
+        name: 'vpc-sink',
+        endpoint: 'https://ch.synthetic.example:8443',
+        database: 'analytics',
+        workerZone: 'AP-South-1',
+      },
+      { requireName: true, validateUuid: false },
+    );
+    expect(validSink.error).toBeUndefined();
+    expect(validSink.worker_zone).toBe('ap-south-1');
+  });
+
   it('sanitizes kind switches by preserving name, resetting kind-specific fields, clearing incompatible secrets, and showing an inline notice', async () => {
     const user = userEvent.setup();
     const backupCertId = '00000000-0000-4000-8013-000000000401';
