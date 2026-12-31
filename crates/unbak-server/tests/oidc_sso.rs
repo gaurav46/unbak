@@ -2544,6 +2544,15 @@ fn redirect_location(resp: &axum::response::Response) -> String {
         .to_owned()
 }
 
+fn clear_cookie_header(resp: &axum::response::Response) -> String {
+    resp.headers()
+        .get(header::SET_COOKIE)
+        .expect("Set-Cookie header")
+        .to_str()
+        .expect("utf8 Set-Cookie")
+        .to_owned()
+}
+
 #[tokio::test]
 async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_origin() {
     let (issuer, _idp) = spawn_mock_idp().await;
@@ -2571,6 +2580,10 @@ async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_orig
         redirect_location(&initial_err),
         "https://startup.example.com/auth/oidc/callback?error_code=session_expired"
     );
+    assert!(
+        clear_cookie_header(&initial_err).contains("; Secure"),
+        "HTTPS startup public_url should clear tx cookie with Secure"
+    );
 
     // 2. Updating public_url at runtime updates both error and success callback redirects.
     set_live_public_url(&app, &admin_token, "https://live.example.com").await;
@@ -2588,6 +2601,10 @@ async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_orig
     assert_eq!(
         redirect_location(&live_err),
         "https://live.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+    assert!(
+        clear_cookie_header(&live_err).contains("; Secure"),
+        "HTTPS live public_url should clear tx cookie with Secure"
     );
 
     let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
@@ -2607,8 +2624,34 @@ async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_orig
         "expected live public_url on success callback redirect, got {live_ok_loc}"
     );
     assert!(live_ok_loc.contains("return_to=%2Fpipelines"));
+    assert!(
+        clear_cookie_header(&live_ok).contains("; Secure"),
+        "HTTPS live public_url should clear tx cookie with Secure on success"
+    );
 
-    // 3. Clearing the override reverts both error and success callback redirects to startup public_url.
+    // 3. Switching public_url to HTTP at runtime updates redirects and omits `; Secure` on tx cookie clearing.
+    set_live_public_url(&app, &admin_token, "http://live.example.com").await;
+
+    let live_http_err = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=abc&state=bogus")
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}=bogus"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("live http err");
+    assert_eq!(
+        redirect_location(&live_http_err),
+        "http://live.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+    assert!(
+        !clear_cookie_header(&live_http_err).contains("; Secure"),
+        "HTTP live public_url should omit Secure when clearing tx cookie"
+    );
+
+    // 4. Clearing the override reverts both error and success callback redirects (and Secure flag) to startup public_url.
     clear_live_public_url(&app, &admin_token).await;
 
     let reverted_err = app
@@ -2624,6 +2667,10 @@ async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_orig
     assert_eq!(
         redirect_location(&reverted_err),
         "https://startup.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+    assert!(
+        clear_cookie_header(&reverted_err).contains("; Secure"),
+        "reverting to HTTPS startup public_url should restore Secure when clearing tx cookie"
     );
 
     let (code2, state2, cookie2) = run_authorize_and_idp(&app, Some("/policies")).await;
@@ -2645,6 +2692,10 @@ async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_orig
         "expected startup public_url after clearing override, got {reverted_ok_loc}"
     );
     assert!(reverted_ok_loc.contains("return_to=%2Fpolicies"));
+    assert!(
+        clear_cookie_header(&reverted_ok).contains("; Secure"),
+        "reverting to HTTPS startup public_url should restore Secure on success"
+    );
 }
 
 #[tokio::test]

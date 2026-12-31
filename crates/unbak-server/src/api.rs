@@ -2450,12 +2450,25 @@ fn classify_upsert_error(err: &ServerError) -> OidcErrorCode {
     }
 }
 
+fn resolve_effective_public_url(state: &AppState) -> Option<String> {
+    let live_public_url = state.runtime_settings_snapshot().public_url;
+    live_public_url
+        .as_deref()
+        .and_then(normalize_console_origin)
+        .or_else(|| {
+            state
+                .public_url
+                .as_deref()
+                .and_then(normalize_console_origin)
+        })
+}
+
 async fn oidc_authorize(
     State(state): State<AppState>,
     query: Result<ApiQuery<OidcAuthorizeQuery>>,
 ) -> Response {
-    let live_public_url = state.runtime_settings_snapshot().public_url;
-    let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
+    let effective_public_url = resolve_effective_public_url(&state);
+    let effective_public_url = effective_public_url.as_deref();
     let return_to = query
         .ok()
         .and_then(|ApiQuery(q)| sanitize_return_to(q.return_to.as_deref()));
@@ -2564,11 +2577,11 @@ async fn oidc_callback(
     OptionalConnectInfo(connect_info): OptionalConnectInfo,
     query: Result<ApiQuery<OidcCallbackQuery>>,
 ) -> Response {
-    let live_public_url = state.runtime_settings_snapshot().public_url;
-    let effective_public_url = live_public_url.as_deref().or(state.public_url.as_deref());
+    let effective_public_url = resolve_effective_public_url(&state);
+    let effective_public_url = effective_public_url.as_deref();
+    let secure = should_use_secure_oidc_cookie(effective_public_url, &headers);
+    let clear_cookie = clear_tx_cookie_header_for_secure(secure);
     let Some(oidc) = state.oidc.as_ref() else {
-        let secure = should_use_secure_oidc_cookie(effective_public_url, &headers);
-        let clear_cookie = clear_tx_cookie_header_for_secure(secure);
         return build_oidc_error_redirect(
             effective_public_url,
             OidcErrorCode::SsoDisabled,
@@ -2576,7 +2589,6 @@ async fn oidc_callback(
             Some(&clear_cookie),
         );
     };
-    let clear_cookie = oidc.clear_tx_cookie_header();
 
     let ApiQuery(query) = match query {
         Ok(q) => q,
