@@ -1,5 +1,5 @@
 import type { Connection, SecretRef, SinkRecord } from '../api/types';
-import { normalizeWorkerZoneOrNull } from './workerZone';
+import { normalizeWorkerZoneOrNull, validateWorkerZone } from './workerZone';
 import { hasPemCertificateBlock } from './pemValidation';
 import type { SecretPurposeValue } from './secretMetadata';
 import {
@@ -495,6 +495,7 @@ export type ConnectionFieldKey =
   | 'initialSnapshotMode'
   | 'advancedJson'
   | 'secretId'
+  | 'workerZone'
   | SshTunnelFieldKey;
 
 export type ConnectionFieldErrors = Partial<Record<ConnectionFieldKey, string>>;
@@ -574,6 +575,7 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   initialSnapshotMode: 'initial-snapshot-mode',
   advancedJson: 'advanced-json',
   secretId: 'secret',
+  workerZone: 'worker-zone-custom',
   ...SSH_TUNNEL_FIELD_ID_SUFFIX,
 };
 
@@ -758,7 +760,11 @@ export function validateAndBuildConnectionPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
-  const workerZone = normalizeWorkerZoneOrNull(form.workerZone);
+  const workerZoneValidation = validateWorkerZone(form.workerZone ?? '');
+  if (!workerZoneValidation.ok) {
+    recordError('workerZone', workerZoneValidation.error);
+  }
+  const workerZone = workerZoneValidation.ok ? workerZoneValidation.value : null;
   const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {
@@ -860,6 +866,7 @@ export type SinkFieldKey =
   | 'endpointUrl'
   | 'advancedJson'
   | 'secretId'
+  | 'workerZone'
   | SshTunnelFieldKey;
 
 export type SinkFieldErrors = Partial<Record<SinkFieldKey, string>>;
@@ -875,6 +882,7 @@ export const SINK_FIELD_ID_SUFFIX: Record<SinkFieldKey, string> = {
   endpointUrl: 'endpoint-url',
   advancedJson: 'advanced-json',
   secretId: 'secret',
+  workerZone: 'worker-zone-custom',
   ...SSH_TUNNEL_FIELD_ID_SUFFIX,
 };
 
@@ -967,7 +975,11 @@ export function validateAndBuildSinkPayload(
     sshTunnelSecretId = validateAndApplySshTunnelConfig(form, config, opts, recordError);
   }
 
-  const workerZone = normalizeWorkerZoneOrNull(form.workerZone);
+  const workerZoneValidation = validateWorkerZone(form.workerZone ?? '');
+  if (!workerZoneValidation.ok) {
+    recordError('workerZone', workerZoneValidation.error);
+  }
+  const workerZone = workerZoneValidation.ok ? workerZoneValidation.value : null;
   const firstInvalidField = getFirstInvalidField();
   if (firstInvalidField) {
     return {

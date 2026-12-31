@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Database } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -80,6 +80,7 @@ function SectionHarness({
   canManageKeys,
   canRegister = true,
   items = [PG_CONNECTION],
+  keys = SAMPLE_KEYS,
   selectedItemId,
   getPipelineUsageCount,
   onOpenPipelines,
@@ -94,6 +95,7 @@ function SectionHarness({
   canManageKeys: boolean;
   canRegister?: boolean;
   items?: readonly Connection[];
+  keys?: readonly SecretRef[];
   selectedItemId?: string | null;
   getPipelineUsageCount?: (item: Connection) => number | null | undefined;
   onOpenPipelines?: (item: Connection) => void;
@@ -105,7 +107,7 @@ function SectionHarness({
   onCaptureProbeControls?: (controls: PendingProbeControls) => void;
   onCaptureRowProbeControls?: (id: string, controls: PendingProbeControls) => void;
 }) {
-  const keysById = new Map(SAMPLE_KEYS.map((k) => [k.id, k]));
+  const keysById = new Map(keys.map((k) => [k.id, k]));
   const [queryClient] = useState(
     () => new QueryClient({ defaultOptions: { queries: { retry: false } } }),
   );
@@ -830,5 +832,95 @@ describe('ConnectorResourceSection', () => {
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(announcer).toHaveTextContent('Showing 2 of 2 source connections.');
     expect(searchInput).toHaveFocus();
+  });
+
+  it('disables Save Changes and blocks submission while an edit form custom worker zone draft is invalid', async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue({});
+
+    render(<SectionHarness canManageKeys={true} items={[PG_CONNECTION]} onUpdate={onUpdate} />);
+
+    await user.click(screen.getByRole('button', { name: 'Edit prod-clinical-pg' }));
+    const editForm = screen.getByRole('form', { name: /edit source connection/i });
+    const zoneSelect = within(editForm).getByTestId(
+      `edit-conn-${PG_CONNECTION.id}-worker-zone-select`,
+    );
+    await user.selectOptions(zoneSelect, '__custom__');
+
+    const customInput = within(editForm).getByTestId(
+      `edit-conn-${PG_CONNECTION.id}-worker-zone-custom-input`,
+    );
+    await user.type(customInput, 'EU_Central');
+
+    const saveBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBtn).toHaveAccessibleDescription(/use lowercase letters, digits, and hyphens/i);
+
+    // Programmatic form submission is also blocked and focuses the invalid custom input.
+    fireEvent.submit(editForm);
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(customInput).toHaveFocus();
+
+    // Switching back to Default clears the error and re-enables submission.
+    await user.selectOptions(zoneSelect, '');
+    expect(saveBtn).not.toHaveAttribute('aria-disabled');
+    expect(saveBtn).toBeEnabled();
+  });
+
+  it('displays backend provenance badges for primary, mTLS, and SSH tunnel secrets on connector resource cards', () => {
+    const sshSecretId = '00000000-0000-4000-8013-000000000503';
+    const externalKeys: SecretRef[] = [
+      {
+        ...SAMPLE_KEYS[0]!,
+        name: 'aws-billing-creds',
+        storage_backend: 'aws_secrets_manager',
+        external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/billing-ro',
+      },
+      {
+        ...SAMPLE_KEYS[1]!,
+        name: 'azure-pg-client-cert',
+        storage_backend: 'azure_key_vault',
+        external_ref: 'https://clinical-kv.vault.azure.net/secrets/pg-client-cert',
+      },
+      {
+        id: sshSecretId,
+        name: 'vault-bastion-ssh',
+        purpose: 'ssh_tunnel_credential',
+        kek_id: '',
+        storage_backend: 'hashicorp_vault',
+        external_ref: 'secret/data/unbak/bastion#private_key',
+        algorithm: 'EXTERNAL',
+        version: 4,
+        created_by: null,
+        created_at: '2026-11-02T09:46:00Z',
+        rotated_at: null,
+        used_by: [],
+      },
+    ];
+    const connWithAllSecrets: Connection = {
+      ...PG_CONNECTION,
+      ssh_tunnel_secret_id: sshSecretId,
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={false}
+        items={[connWithAllSecrets]}
+        keys={externalKeys}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const secretRow = screen.getByText('Secret:').closest('div');
+    expect(secretRow).toHaveTextContent('aws-billing-creds (v2)');
+    expect(secretRow).toHaveTextContent('AWS Secrets Manager');
+
+    const mtlsRow = screen.getByText('mTLS Secret:').closest('div');
+    expect(mtlsRow).toHaveTextContent('azure-pg-client-cert (v2)');
+    expect(mtlsRow).toHaveTextContent('Azure Key Vault');
+
+    const sshRow = screen.getByText('SSH Tunnel Secret:').closest('div');
+    expect(sshRow).toHaveTextContent('vault-bastion-ssh (v4)');
+    expect(sshRow).toHaveTextContent('HashiCorp Vault');
   });
 });

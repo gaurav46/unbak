@@ -158,6 +158,7 @@ async fn run_benchmark() {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
@@ -213,6 +214,7 @@ async fn run_benchmark() {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     }],
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),
@@ -312,7 +314,7 @@ async fn run_benchmark() {
     let iterations = 200u32;
 
     // 1. evaluate_scheduled_pipelines
-    let mut tick_now = base_ts + SignedDuration::from_secs(120);
+    let mut tick_now = base_ts + SignedDuration::from_mins(2);
     let t_sched = Instant::now();
     for _ in 0..iterations {
         let outcomes = black_box(
@@ -322,7 +324,7 @@ async fn run_benchmark() {
                 .expect("evaluate_scheduled_pipelines"),
         );
         assert_eq!(outcomes.len(), 1);
-        tick_now += SignedDuration::from_secs(60);
+        tick_now += SignedDuration::from_mins(1);
     }
     let sched_elapsed = t_sched.elapsed();
 
@@ -360,6 +362,7 @@ async fn run_benchmark() {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,

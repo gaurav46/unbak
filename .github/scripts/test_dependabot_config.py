@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for .github/dependabot.yml GitHub Actions coverage constraints."""
+"""Unit tests for .github/dependabot.yml GitHub Actions and package ecosystem coverage."""
 
 from __future__ import annotations
 
@@ -9,6 +9,7 @@ import os
 import stat
 import subprocess
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from typing import Any
@@ -19,6 +20,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 DEPENDABOT_CONFIG = REPO_ROOT / ".github" / "dependabot.yml"
 PRE_PUSH_HOOK = REPO_ROOT / ".githooks" / "pre-push"
 ACTION_MANIFEST_NAMES = frozenset({"action.yml", "action.yaml"})
+PACKAGE_ECOSYSTEMS = ("cargo", "gomod", "npm", "pip")
+IGNORED_WALK_DIR_NAMES = frozenset({"target", "node_modules", "__pycache__", "vendor", "venv"})
 
 
 def _normalize_dir(value: str) -> str:
@@ -75,8 +78,148 @@ def discover_composite_action_dirs(repo_root: Path = REPO_ROOT) -> list[str]:
     return sorted(dirs)
 
 
-def validate_dependabot_config(data: Any, action_dirs: list[str]) -> list[str]:
-    """Validate that dependabot.yml covers root workflows and every composite action."""
+def _relative_dependabot_dir(path: Path, repo_root: Path) -> str:
+    rel = path.relative_to(repo_root).as_posix()
+    return "/" if rel == "." else _normalize_dir(f"/{rel}")
+
+
+def _is_package_pyproject(pyproject_path: Path) -> bool:
+    """Return True when pyproject.toml declares Python package metadata/dependencies."""
+    try:
+        parsed = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return False
+    if isinstance(parsed.get("project"), dict):
+        return True
+    tool = parsed.get("tool")
+    return isinstance(tool, dict) and isinstance(tool.get("poetry"), dict)
+
+
+def _cargo_workspace_member_dirs(cargo_toml: Path, repo_root: Path) -> set[str]:
+    """Return normalized Dependabot paths for members declared in a Cargo workspace."""
+    try:
+        parsed = tomllib.loads(cargo_toml.read_text(encoding="utf-8"))
+    except (OSError, tomllib.TOMLDecodeError):
+        return set()
+    workspace = parsed.get("workspace")
+    if not isinstance(workspace, dict):
+        return set()
+    raw_members = workspace.get("members")
+    if not isinstance(raw_members, list):
+        return set()
+
+    workspace_dir = cargo_toml.parent
+    excluded: set[Path] = set()
+    raw_excludes = workspace.get("exclude")
+    if isinstance(raw_excludes, list):
+        for pattern in raw_excludes:
+            if isinstance(pattern, str) and pattern.strip():
+                for candidate in workspace_dir.glob(pattern):
+                    if candidate.is_dir():
+                        excluded.add(candidate.resolve())
+
+    member_dirs: set[str] = set()
+    workspace_resolved = workspace_dir.resolve()
+    for pattern in raw_members:
+        if not isinstance(pattern, str) or not pattern.strip():
+            continue
+        for candidate in workspace_dir.glob(pattern):
+            if not candidate.is_dir():
+                continue
+            resolved = candidate.resolve()
+            if resolved == workspace_resolved or resolved in excluded:
+                continue
+            member_dirs.add(_relative_dependabot_dir(candidate, repo_root))
+    return member_dirs
+
+
+def discover_ecosystem_manifest_dirs(repo_root: Path = REPO_ROOT) -> dict[str, list[str]]:
+    """Discover Dependabot-style directory paths for cargo, gomod, npm, and pip manifests."""
+    discovered: dict[str, set[str]] = {ecosystem: set() for ecosystem in PACKAGE_ECOSYSTEMS}
+    cargo_workspace_members: set[str] = set()
+
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        dirnames[:] = sorted(
+            name
+            for name in dirnames
+            if not name.startswith(".") and name not in IGNORED_WALK_DIR_NAMES
+        )
+        current_dir = Path(dirpath)
+        norm_dir = _relative_dependabot_dir(current_dir, repo_root)
+
+        if "go.mod" in filenames:
+            discovered["gomod"].add(norm_dir)
+        if "package.json" in filenames:
+            discovered["npm"].add(norm_dir)
+        if "Cargo.toml" in filenames:
+            discovered["cargo"].add(norm_dir)
+            cargo_workspace_members.update(
+                _cargo_workspace_member_dirs(current_dir / "Cargo.toml", repo_root)
+            )
+        if any(
+            fnmatch.fnmatchcase(name, "requirements*.in")
+            or fnmatch.fnmatchcase(name, "requirements*.txt")
+            for name in filenames
+        ):
+            discovered["pip"].add(norm_dir)
+        elif "pyproject.toml" in filenames and _is_package_pyproject(current_dir / "pyproject.toml"):
+            discovered["pip"].add(norm_dir)
+
+    discovered["cargo"] -= cargo_workspace_members
+    return {ecosystem: sorted(paths) for ecosystem, paths in discovered.items()}
+
+
+def _extract_ecosystem_patterns(
+    ecosystem: str,
+    entries: list[tuple[int, dict[str, Any]]],
+    errors: list[str],
+) -> list[str]:
+    patterns: list[str] = []
+    for idx, entry in entries:
+        has_directory = "directory" in entry
+        has_directories = "directories" in entry
+        if has_directory and has_directories:
+            errors.append(
+                f"{ecosystem} update entry {idx} must not define both 'directory' and 'directories'"
+            )
+            continue
+        if not has_directory and not has_directories:
+            errors.append(
+                f"{ecosystem} update entry {idx} must define either 'directory' or 'directories'"
+            )
+            continue
+
+        if has_directory:
+            raw_dir = entry.get("directory")
+            if not isinstance(raw_dir, str) or not raw_dir.strip():
+                errors.append(
+                    f"{ecosystem} update entry {idx} has invalid 'directory': {raw_dir!r}"
+                )
+            else:
+                patterns.append(_normalize_dir(raw_dir))
+        else:
+            raw_dirs = entry.get("directories")
+            if not isinstance(raw_dirs, list) or not raw_dirs:
+                errors.append(
+                    f"{ecosystem} update entry {idx} must define a non-empty 'directories' list"
+                )
+            else:
+                for item in raw_dirs:
+                    if not isinstance(item, str) or not item.strip():
+                        errors.append(
+                            f"{ecosystem} update entry {idx} contains invalid directory entry: {item!r}"
+                        )
+                    else:
+                        patterns.append(_normalize_dir(item))
+    return patterns
+
+
+def validate_dependabot_config(
+    data: Any,
+    action_dirs: list[str],
+    ecosystem_dirs: dict[str, list[str]] | None = None,
+) -> list[str]:
+    """Validate dependabot.yml coverage for GitHub Actions and package ecosystems."""
     errors: list[str] = []
     if not isinstance(data, dict):
         return ["dependabot.yml root must be a YAML mapping"]
@@ -91,54 +234,41 @@ def validate_dependabot_config(data: Any, action_dirs: list[str]) -> list[str]:
         if isinstance(entry, dict) and entry.get("package-ecosystem") == "github-actions"
     ]
     if not ga_entries:
-        return ["dependabot.yml must define a 'github-actions' update entry"]
+        errors.append("dependabot.yml must define a 'github-actions' update entry")
+    else:
+        patterns = _extract_ecosystem_patterns("github-actions", ga_entries, errors)
 
-    patterns: list[str] = []
-    for idx, entry in ga_entries:
-        has_directory = "directory" in entry
-        has_directories = "directories" in entry
-        if has_directory and has_directories:
-            errors.append(
-                f"github-actions update entry {idx} must not define both 'directory' and 'directories'"
-            )
-            continue
-        if not has_directory and not has_directories:
-            errors.append(
-                f"github-actions update entry {idx} must define either 'directory' or 'directories'"
-            )
-            continue
+        if not any(matches_dependabot_pattern("/", pattern) for pattern in patterns):
+            errors.append("github-actions updates must cover '/' for .github/workflows")
 
-        if has_directory:
-            raw_dir = entry.get("directory")
-            if not isinstance(raw_dir, str) or not raw_dir.strip():
+        for action_dir in action_dirs:
+            if not any(matches_dependabot_pattern(action_dir, pattern) for pattern in patterns):
                 errors.append(
-                    f"github-actions update entry {idx} has invalid 'directory': {raw_dir!r}"
+                    f"github-actions updates do not cover composite action directory '{action_dir}'"
                 )
-            else:
-                patterns.append(_normalize_dir(raw_dir))
-        else:
-            raw_dirs = entry.get("directories")
-            if not isinstance(raw_dirs, list) or not raw_dirs:
-                errors.append(
-                    f"github-actions update entry {idx} must define a non-empty 'directories' list"
-                )
-            else:
-                for item in raw_dirs:
-                    if not isinstance(item, str) or not item.strip():
-                        errors.append(
-                            f"github-actions update entry {idx} contains invalid directory entry: {item!r}"
-                        )
-                    else:
-                        patterns.append(_normalize_dir(item))
 
-    if not any(matches_dependabot_pattern("/", pattern) for pattern in patterns):
-        errors.append("github-actions updates must cover '/' for .github/workflows")
+    if ecosystem_dirs is not None:
+        for ecosystem in sorted(ecosystem_dirs):
+            required_dirs = ecosystem_dirs[ecosystem]
+            if not required_dirs:
+                continue
+            eco_entries: list[tuple[int, dict[str, Any]]] = [
+                (idx, entry)
+                for idx, entry in enumerate(updates)
+                if isinstance(entry, dict) and entry.get("package-ecosystem") == ecosystem
+            ]
+            if not eco_entries:
+                errors.append(f"dependabot.yml must define a '{ecosystem}' update entry")
+                continue
 
-    for action_dir in action_dirs:
-        if not any(matches_dependabot_pattern(action_dir, pattern) for pattern in patterns):
-            errors.append(
-                f"github-actions updates do not cover composite action directory '{action_dir}'"
-            )
+            eco_patterns = _extract_ecosystem_patterns(ecosystem, eco_entries, errors)
+            for manifest_dir in required_dirs:
+                if not any(
+                    matches_dependabot_pattern(manifest_dir, pattern) for pattern in eco_patterns
+                ):
+                    errors.append(
+                        f"{ecosystem} updates do not cover manifest directory '{manifest_dir}'"
+                    )
 
     return errors
 
@@ -159,9 +289,22 @@ class DependabotConfigTest(unittest.TestCase):
     def test_repo_dependabot_config_passes(self) -> None:
         data = self._load_dependabot_config()
         action_dirs = discover_composite_action_dirs(REPO_ROOT)
+        ecosystem_dirs = discover_ecosystem_manifest_dirs(REPO_ROOT)
         self.assertIn("/.github/actions/stage-release-dist", action_dirs)
         self.assertIn("/.github/actions/run-fuzz-target", action_dirs)
-        self.assertEqual(validate_dependabot_config(data, action_dirs), [])
+        self.assertEqual(ecosystem_dirs["cargo"], ["/", "/fuzz"])
+        self.assertEqual(ecosystem_dirs["npm"], ["/ui"])
+        self.assertEqual(ecosystem_dirs["gomod"], ["/terraform-provider-unbak"])
+        self.assertEqual(
+            ecosystem_dirs["pip"],
+            [
+                "/python",
+                "/python/apache-airflow-providers-unbak",
+                "/python/dagster-unbak",
+                "/python/unbak-sdk",
+            ],
+        )
+        self.assertEqual(validate_dependabot_config(data, action_dirs, ecosystem_dirs), [])
 
     def test_missing_composite_action_coverage_rejected(self) -> None:
         mutated = copy.deepcopy(self._load_dependabot_config())
@@ -239,6 +382,109 @@ class DependabotConfigTest(unittest.TestCase):
                 discover_composite_action_dirs(root),
                 ["/.github/actions/alpha", "/.github/actions/beta/nested"],
             )
+
+    def test_missing_pip_entry_rejected(self) -> None:
+        mutated = copy.deepcopy(self._load_dependabot_config())
+        mutated["updates"] = [
+            entry for entry in mutated["updates"] if entry.get("package-ecosystem") != "pip"
+        ]
+        errors = validate_dependabot_config(
+            mutated,
+            discover_composite_action_dirs(REPO_ROOT),
+            discover_ecosystem_manifest_dirs(REPO_ROOT),
+        )
+        self.assertTrue(
+            any("must define a 'pip' update entry" in err for err in errors),
+            msg=f"expected missing pip entry error, got {errors}",
+        )
+
+    def test_missing_gomod_entry_rejected(self) -> None:
+        mutated = copy.deepcopy(self._load_dependabot_config())
+        mutated["updates"] = [
+            entry for entry in mutated["updates"] if entry.get("package-ecosystem") != "gomod"
+        ]
+        errors = validate_dependabot_config(
+            mutated,
+            discover_composite_action_dirs(REPO_ROOT),
+            discover_ecosystem_manifest_dirs(REPO_ROOT),
+        )
+        self.assertTrue(
+            any("must define a 'gomod' update entry" in err for err in errors),
+            msg=f"expected missing gomod entry error, got {errors}",
+        )
+
+    def test_uncovered_manifest_directory_rejected(self) -> None:
+        data = self._load_dependabot_config()
+        ecosystem_dirs = discover_ecosystem_manifest_dirs(REPO_ROOT)
+        ecosystem_dirs["pip"].append("/tools/extra-python-pkg")
+        ecosystem_dirs["gomod"].append("/tools/extra-go-mod")
+        errors = validate_dependabot_config(
+            data,
+            discover_composite_action_dirs(REPO_ROOT),
+            ecosystem_dirs,
+        )
+        self.assertTrue(
+            any(
+                "pip updates do not cover manifest directory '/tools/extra-python-pkg'" in err
+                for err in errors
+            ),
+            msg=f"expected uncovered pip directory error, got {errors}",
+        )
+        self.assertTrue(
+            any(
+                "gomod updates do not cover manifest directory '/tools/extra-go-mod'" in err
+                for err in errors
+            ),
+            msg=f"expected uncovered gomod directory error, got {errors}",
+        )
+
+    def test_discover_ecosystem_manifest_dirs_excludes_cargo_workspace_members(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "Cargo.toml").write_text(
+                '[workspace]\nmembers = ["crates/*"]\nexclude = ["fuzz"]\n',
+                encoding="utf-8",
+            )
+            (root / "crates" / "alpha").mkdir(parents=True)
+            (root / "crates" / "alpha" / "Cargo.toml").write_text(
+                '[package]\nname = "alpha"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (root / "fuzz").mkdir()
+            (root / "fuzz" / "Cargo.toml").write_text(
+                '[package]\nname = "fuzz"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (root / "python" / "pkg").mkdir(parents=True)
+            (root / "python" / "pyproject.toml").write_text(
+                '[tool.ruff]\nline-length = 100\n',
+                encoding="utf-8",
+            )
+            (root / "python" / "requirements-ci.in").write_text("pytest\n", encoding="utf-8")
+            (root / "python" / "pkg" / "pyproject.toml").write_text(
+                '[project]\nname = "pkg"\nversion = "0.1.0"\n',
+                encoding="utf-8",
+            )
+            (root / "tools").mkdir()
+            (root / "tools" / "pyproject.toml").write_text(
+                '[tool.pytest.ini_options]\naddopts = "-q"\n',
+                encoding="utf-8",
+            )
+            (root / "ui").mkdir()
+            (root / "ui" / "package.json").write_text('{"name": "ui"}\n', encoding="utf-8")
+            (root / "terraform").mkdir()
+            (root / "terraform" / "go.mod").write_text("module example.com/tf\n", encoding="utf-8")
+            (root / ".cursor" / "skill").mkdir(parents=True)
+            (root / ".cursor" / "skill" / "Cargo.toml").write_text(
+                '[package]\nname = "skill"\nversion = "0.0.0"\n',
+                encoding="utf-8",
+            )
+
+            discovered = discover_ecosystem_manifest_dirs(root)
+            self.assertEqual(discovered["cargo"], ["/", "/fuzz"])
+            self.assertEqual(discovered["npm"], ["/ui"])
+            self.assertEqual(discovered["gomod"], ["/terraform"])
+            self.assertEqual(discovered["pip"], ["/python", "/python/pkg"])
 
 
 class PrePushHookDependabotTriggerTest(unittest.TestCase):

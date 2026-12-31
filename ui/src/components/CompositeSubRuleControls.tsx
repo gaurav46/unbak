@@ -86,6 +86,13 @@ export interface CompositeLeafSubRuleControlsProps {
    * below the grid; when omitted, `Leaf action` and `KeyReferenceField` share the two-column grid.
    */
   leadingGridControl?: ReactNode;
+  /**
+   * Optional compact badge rendered inline to the left of the action `<Select>` (used by
+   * `regex_mask` capture groups for `Group N`). When provided, `KeyReferenceField` renders below.
+   */
+  inlineLeadingBadge?: ReactNode;
+  /** Optional `aria-label` for the action `<Select>` when rendered with `inlineLeadingBadge`. */
+  actionAriaLabel?: string;
   onChange: (patch: Partial<LeafSubRuleShape>) => void;
 }
 
@@ -107,35 +114,46 @@ export function CompositeLeafSubRuleControls({
   environment,
   draftSourceKey,
   leadingGridControl,
+  inlineLeadingBadge,
+  actionAriaLabel,
   onChange,
 }: CompositeLeafSubRuleControlsProps) {
   const subParams = transformParams ?? null;
 
+  const actionSelectElement = (
+    <Select
+      aria-label={inlineLeadingBadge ? (actionAriaLabel ?? 'Leaf action') : undefined}
+      disabled={!editable}
+      aria-invalid={isLeafActionBlocked || undefined}
+      aria-describedby={isLeafActionBlocked ? blockedActionWarningId : undefined}
+      value={action}
+      onChange={(e) =>
+        onChange({
+          action: e.target.value as ColumnAction,
+        })
+      }
+      className={
+        inlineLeadingBadge
+          ? 'min-w-0 flex-1 rounded-md bg-white px-2 py-1 text-xs'
+          : 'mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs'
+      }
+    >
+      {LEAF_COLUMN_ACTIONS.map((leaf) => {
+        const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+        return (
+          <option key={leaf} value={leaf} disabled={disabledOption}>
+            {leaf}
+            {disabledOption ? ' (blocked in lower-env)' : ''}
+          </option>
+        );
+      })}
+    </Select>
+  );
+
   const leafActionSelect = (
     <label className="block text-[11px] font-medium text-slate-700">
       Leaf action
-      <Select
-        disabled={!editable}
-        aria-invalid={isLeafActionBlocked || undefined}
-        aria-describedby={isLeafActionBlocked ? blockedActionWarningId : undefined}
-        value={action}
-        onChange={(e) =>
-          onChange({
-            action: e.target.value as ColumnAction,
-          })
-        }
-        className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
-      >
-        {LEAF_COLUMN_ACTIONS.map((leaf) => {
-          const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
-          return (
-            <option key={leaf} value={leaf} disabled={disabledOption}>
-              {leaf}
-              {disabledOption ? ' (blocked in lower-env)' : ''}
-            </option>
-          );
-        })}
-      </Select>
+      {actionSelectElement}
     </label>
   );
 
@@ -159,41 +177,54 @@ export function CompositeLeafSubRuleControls({
     />
   ) : null;
 
+  const blockedWarningBanner = isLeafActionBlocked ? (
+    <p
+      id={blockedActionWarningId}
+      role="alert"
+      data-testid={blockedActionWarningTestId}
+      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+    >
+      <TriangleExclamationPoint
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+        aria-hidden="true"
+      />
+      <span>
+        Leaf action <span className="font-mono">{action}</span> is blocked in{' '}
+        <span className="font-mono">lower-env</span> for{' '}
+        <span className="font-mono">{classification}</span> columns. Choose an allowed action before
+        saving.
+      </span>
+    </p>
+  ) : null;
+
   return (
     <>
-      {leadingGridControl ? (
+      {inlineLeadingBadge ? (
+        <>
+          <div className="flex items-center gap-2">
+            {inlineLeadingBadge}
+            {actionSelectElement}
+          </div>
+          {blockedWarningBanner}
+          {keyReferenceField}
+        </>
+      ) : leadingGridControl ? (
         <>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {leadingGridControl}
             {leafActionSelect}
           </div>
           {keyReferenceField}
+          {blockedWarningBanner}
         </>
       ) : (
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          {leafActionSelect}
-          {keyReferenceField}
-        </div>
-      )}
-
-      {isLeafActionBlocked && (
-        <p
-          id={blockedActionWarningId}
-          role="alert"
-          data-testid={blockedActionWarningTestId}
-          className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
-        >
-          <TriangleExclamationPoint
-            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
-            aria-hidden="true"
-          />
-          <span>
-            Leaf action <span className="font-mono">{action}</span> is blocked in{' '}
-            <span className="font-mono">lower-env</span> for{' '}
-            <span className="font-mono">{classification}</span> columns. Choose an allowed action
-            before saving.
-          </span>
-        </p>
+        <>
+          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+            {leafActionSelect}
+            {keyReferenceField}
+          </div>
+          {blockedWarningBanner}
+        </>
       )}
 
       <LeafTransformParamsEditor

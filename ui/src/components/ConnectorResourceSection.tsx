@@ -15,7 +15,9 @@ import {
   type GuideSectionId,
 } from '../lib/connectorSetupGuideState';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { formatSecretResourceCardLabel } from '../lib/secretMetadata';
 import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
+import { validateWorkerZone } from '../lib/workerZone';
 import { AsyncSection } from './AsyncSection';
 import { TestResultBox } from './TestResultBox';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
@@ -28,6 +30,7 @@ import {
   OutlinedButton,
 } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
+import { SecretBackendBadge } from './SecretProvenanceSummary';
 import { SampleBadge } from './StatusBadge';
 import type {
   ConnectorFieldErrors,
@@ -84,7 +87,7 @@ function readFocusedGuideSection(event: FocusEvent<HTMLElement>): GuideSectionId
 
 export interface ConnectorResourceSectionProps<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 > {
   headingId: string;
   headingRef?: RefObject<HTMLHeadingElement | null>;
@@ -171,12 +174,33 @@ function configSummary(config: unknown): string {
 
 function formatSecretLabel(secretId: string, keysById: Map<string, SecretRef>): string {
   const key = keysById.get(secretId);
-  return key ? `${key.name} (v${key.version})` : secretId;
+  return key ? formatSecretResourceCardLabel(key) : secretId;
+}
+
+function ConnectorSecretRow({
+  label,
+  secretId,
+  keysById,
+  className,
+}: {
+  label: string;
+  secretId: string;
+  keysById: Map<string, SecretRef>;
+  className: string;
+}) {
+  const key = keysById.get(secretId);
+  return (
+    <div className={`${className} flex flex-wrap items-center gap-1.5 text-xs text-slate-500`}>
+      <span>{label}</span>
+      <span className="font-mono">{formatSecretLabel(secretId, keysById)}</span>
+      {key && <SecretBackendBadge backend={key.storage_backend} />}
+    </div>
+  );
 }
 
 function ConnectorResourceRow<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 >({
   item,
   isSelected,
@@ -243,6 +267,10 @@ function ConnectorResourceRow<
   };
 
   const isEditing = crud.editingId === item.id;
+  const editWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(crud.editForm.workerZone ?? ''),
+    [crud.editForm.workerZone],
+  );
   const isProbingRow = crud.probingIds.has(item.id);
   const isSample = item.is_sample === true;
   const sampleTestDisabledReason =
@@ -339,30 +367,28 @@ function ConnectorResourceRow<
                 {configSummary(item.config)}
               </div>
               {item.secret_id && (
-                <div className="mt-1 text-xs text-slate-500">
-                  Secret:{' '}
-                  <span className="font-mono">{formatSecretLabel(item.secret_id, keysById)}</span>
-                </div>
+                <ConnectorSecretRow
+                  label="Secret:"
+                  secretId={item.secret_id}
+                  keysById={keysById}
+                  className="mt-1"
+                />
               )}
               {tlsClientSecretId && (
-                <div className={`${item.secret_id ? 'mt-0.5' : 'mt-1'} text-xs text-slate-500`}>
-                  mTLS Secret:{' '}
-                  <span className="font-mono">
-                    {formatSecretLabel(tlsClientSecretId, keysById)}
-                  </span>
-                </div>
+                <ConnectorSecretRow
+                  label="mTLS Secret:"
+                  secretId={tlsClientSecretId}
+                  keysById={keysById}
+                  className={item.secret_id ? 'mt-0.5' : 'mt-1'}
+                />
               )}
               {item.ssh_tunnel_secret_id && (
-                <div
-                  className={`${
-                    item.secret_id || tlsClientSecretId ? 'mt-0.5' : 'mt-1'
-                  } text-xs text-slate-500`}
-                >
-                  SSH Tunnel Secret:{' '}
-                  <span className="font-mono">
-                    {formatSecretLabel(item.ssh_tunnel_secret_id, keysById)}
-                  </span>
-                </div>
+                <ConnectorSecretRow
+                  label="SSH Tunnel Secret:"
+                  secretId={item.ssh_tunnel_secret_id}
+                  keysById={keysById}
+                  className={item.secret_id || tlsClientSecretId ? 'mt-0.5' : 'mt-1'}
+                />
               )}
               {item.worker_zone && (
                 <div
@@ -517,7 +543,12 @@ function ConnectorResourceRow<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTestingEdit}
+                          disabled={crud.isTestingEdit || !editWorkerZoneValidation.ok}
+                          disabledReason={
+                            !editWorkerZoneValidation.ok
+                              ? editWorkerZoneValidation.error
+                              : undefined
+                          }
                           pending={crud.isUpdating}
                           pendingLabel="Saving…"
                         >
@@ -549,7 +580,7 @@ function ConnectorResourceRow<
 
 export function ConnectorResourceSection<
   TItem extends ConnectorResourceItem,
-  TForm extends { secretId: string },
+  TForm extends { secretId: string; workerZone?: string | null },
 >({
   headingId,
   headingRef,
@@ -598,6 +629,10 @@ export function ConnectorResourceSection<
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedKind, setSelectedKind] = useState<string | null>(null);
   const addGuideId = `add-${idPrefix}-setup-guide`;
+  const addWorkerZoneValidation = useMemo(
+    () => validateWorkerZone(crud.addForm.workerZone ?? ''),
+    [crud.addForm.workerZone],
+  );
   const isAnyFormOpen = crud.showForm || crud.editingId !== null;
   const controlledGuideId = crud.showForm
     ? addGuideId
@@ -800,7 +835,10 @@ export function ConnectorResourceSection<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTestingAdd}
+                          disabled={crud.isTestingAdd || !addWorkerZoneValidation.ok}
+                          disabledReason={
+                            !addWorkerZoneValidation.ok ? addWorkerZoneValidation.error : undefined
+                          }
                           pending={crud.isCreating}
                           pendingLabel="Saving…"
                         >

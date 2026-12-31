@@ -337,6 +337,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'generalize',
   'cast',
   'character_scramble',
+  'character_substitution',
   'find_and_replace',
   'noise',
   'constant',
@@ -353,6 +354,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
  */
 export const ARRAY_MAP_ELEMENT_ACTIONS: readonly ColumnAction[] = [
   'character_scramble',
+  'character_substitution',
   'json_mask',
   'regex_mask',
   'tokenize',
@@ -421,6 +423,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'CSV mask';
     case 'character_scramble':
       return 'Character scramble';
+    case 'character_substitution':
+      return 'Character substitution';
     case 'regex_mask':
       return 'Regex mask';
     case 'find_and_replace':
@@ -1435,7 +1439,12 @@ export function actionSupportsKeyName(
   action: ColumnAction,
   params?: TransformParams | null,
 ): boolean {
-  if (action === 'tokenize' || action === 'fake' || action === 'date_shift') {
+  if (
+    action === 'tokenize' ||
+    action === 'fake' ||
+    action === 'date_shift' ||
+    action === 'character_substitution'
+  ) {
     return true;
   }
   if (
@@ -1679,6 +1688,11 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_case = params.preserve_case;
       }
       copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      break;
+    case 'character_substitution':
+      if (params.preserve_case !== undefined && params.preserve_case !== null) {
+        clean.preserve_case = params.preserve_case;
+      }
       break;
     case 'noise':
       if (params.noise_mode !== undefined && params.noise_mode !== null) {
@@ -2592,6 +2606,14 @@ export function summarizeColumnParams(
       if (params?.consistent && consistentWith) {
         parts.push(`keyed by ${consistentWith}`);
       }
+      return parts.join(' · ');
+    }
+    case 'character_substitution': {
+      const parts: string[] = [];
+      if (col.key_name) {
+        parts.push(col.key_name);
+      }
+      parts.push(params?.preserve_case === false ? 'Ignore case' : 'Preserve case');
       return parts.join(' · ');
     }
     case 'regex_mask': {

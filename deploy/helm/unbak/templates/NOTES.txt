@@ -73,13 +73,13 @@ unbak {{ .Chart.AppVersion }} has been deployed to namespace "{{ .Release.Namesp
      bytes_written=0, and artifact_ids=["noop-<id>"]. In `credentials` mode (default), workers mint
      ML-DSA-65 `unbak_pqt_` tokens via POST /api/auth/login and automatically re-authenticate on HTTP 401
      after 12-hour token expiry or server pod restarts.
-     Supported CLI flags (15): --server-url, --worker-id, --zone (falls back to UNBAK_WORKER_ZONE),
+     Supported CLI flags (16): --server-url, --worker-id, --zone (falls back to UNBAK_WORKER_ZONE),
      --username + --password-file (or --token-file), --memory-limit-bytes, --poll-interval-ms (all
      wired by the chart except --zone), optional
      --allow-private-probe-networks (wired when `probes.allowPrivateNetworks=true`, default false),
      --max-memory-limit-bytes (falls back to UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES),
-     --heartbeat-interval-ms, and --metrics-bind (falls back to UNBAK_METRICS_BIND; supported by the
-     binary, not yet wired by the chart), plus optional
+     --heartbeat-interval-ms, --stall-timeout-secs, and --metrics-bind (falls back to
+     UNBAK_METRICS_BIND; supported by the binary, not yet wired by the chart), plus optional
      fail-closed --allowed-backup-dir, --kek-file (falls back to UNBAK_KEK_FILE), and dev-only
      --allow-loopback-probes (intentionally not wired by the chart; local mssql-bak backup reads fail
      closed if --allowed-backup-dir is omitted).

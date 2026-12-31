@@ -210,7 +210,7 @@ fn build_table_ddl_with_settings(
             && matches!(field.name().as_str(), "_version" | "_is_deleted");
         let effective_nullable = match mode {
             WriteMode::Raw => field.is_nullable(),
-            WriteMode::Lake | WriteMode::Incremental => {
+            WriteMode::Lake | WriteMode::Incremental | WriteMode::FullRefreshAppend => {
                 if is_pk || is_cdc_system_col {
                     field.is_nullable()
                 } else {
@@ -233,7 +233,7 @@ fn build_table_ddl_with_settings(
     }
 
     let engine = match mode {
-        WriteMode::Raw => "MergeTree()",
+        WriteMode::Raw | WriteMode::FullRefreshAppend => "MergeTree()",
         WriteMode::Lake => "ReplacingMergeTree(`_version`)",
         WriteMode::Incremental => {
             if validated.column_names.contains("_is_deleted") {
@@ -656,6 +656,30 @@ mod tests {
                 "mode {mode:?} ddl should preserve _version: {ddl}"
             );
         }
+
+        let fra_ddl =
+            build_create_table_ddl("analytics", "orders", &schema, WriteMode::FullRefreshAppend)
+                .expect("full_refresh_append ddl");
+        assert!(
+            fra_ddl.contains("ENGINE = MergeTree()"),
+            "full_refresh_append ddl must use MergeTree(): {fra_ddl}"
+        );
+        assert!(
+            fra_ddl.contains("`id` Int64"),
+            "full_refresh_append ddl must preserve non-null PK: {fra_ddl}"
+        );
+        assert!(
+            fra_ddl.contains("`_unbak_run_id` Nullable(String)"),
+            "full_refresh_append ddl should make non-PK columns nullable: {fra_ddl}"
+        );
+        assert!(
+            fra_ddl.contains("`_unbak_extracted_at` Nullable(DateTime64(6, 'UTC'))"),
+            "full_refresh_append ddl should make _unbak_extracted_at nullable: {fra_ddl}"
+        );
+        assert!(
+            !fra_ddl.contains("`_version`"),
+            "full_refresh_append ddl must not inject _version: {fra_ddl}"
+        );
     }
 
     #[test]

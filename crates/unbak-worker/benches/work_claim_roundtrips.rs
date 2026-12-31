@@ -177,6 +177,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
@@ -463,12 +464,12 @@ fn main() {
 
         let unified_started = Instant::now();
         let unified_completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 Some(unified_run_id),
                 &CancellationToken::new(),
                 Some(1),
-                |part, _cancel| async move {
+                |part, _cancel, _tracker, _budget| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,

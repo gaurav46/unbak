@@ -77,6 +77,7 @@ async fn run_benchmark() {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                stall_timeout_secs: None,
                 rows_rejected: 0,
                 rejection_reasons: BTreeMap::new(),
                 dead_letter_artifacts: Vec::new(),

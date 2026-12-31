@@ -8,7 +8,7 @@ describe('ScrollableRegion', () => {
   it('renders a focusable region with default horizontal overflow and inset focus outline', () => {
     render(
       <ScrollableRegion ariaLabel="Run history table" data-testid="run-history">
-        <table>
+        <table aria-label="Run history">
           <tbody>
             <tr>
               <td>Row 1</td>

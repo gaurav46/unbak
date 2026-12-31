@@ -7,6 +7,7 @@
 
 pub mod client;
 pub mod config;
+pub mod mcp;
 pub mod remote;
 
 use std::collections::BTreeMap;
@@ -37,6 +38,7 @@ use unbak_types::{LogicalType, NativeType, TypeError};
 use unbak_worker::WorkerRunner;
 
 pub use crate::config::{RemoteContextEnv, RemoteOverrides};
+pub use crate::mcp::McpArgs;
 pub use crate::remote::{
     AuthArgs, ConnectionsArgs, KeysArgs, PipelinesArgs, PoliciesArgs, RunsArgs, SinksArgs,
     SystemArgs,
@@ -106,6 +108,8 @@ pub enum Command {
     Keys(KeysArgs),
     /// Inspect live `unbak-server` system status and governance readiness.
     System(SystemArgs),
+    /// Run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents.
+    Mcp(McpArgs),
 }
 
 /// Arguments for `unbak catalog` (local synthetic simulation; requires `--demo`).
@@ -266,6 +270,7 @@ pub async fn execute_with_env(cli: Cli, env: RemoteContextEnv) -> anyhow::Result
         Command::Runs(args) => remote::run_runs(args, &overrides, &env).await,
         Command::Keys(args) => remote::run_keys(args, &overrides, &env).await,
         Command::System(args) => remote::run_system(args, &overrides, &env).await,
+        Command::Mcp(args) => mcp::run_mcp(args, &overrides, &env).await,
     }
 }
 

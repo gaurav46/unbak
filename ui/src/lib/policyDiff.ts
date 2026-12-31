@@ -132,6 +132,7 @@ function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');
+  if (c.locked_for_children) parts.push('locked_for_children=true');
   parts.push(...formatTransformParamsForDiff(stripPathRules(c.transform_params)));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
@@ -212,6 +213,7 @@ function describeColumnWithoutCsvRules(c: PolicyColumnRule): string {
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');
+  if (c.locked_for_children) parts.push('locked_for_children=true');
   parts.push(...formatTransformParamsForDiff(stripCsvRules(c.transform_params)));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
@@ -270,6 +272,7 @@ function describeColumn(c: PolicyColumnRule): string {
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');
+  if (c.locked_for_children) parts.push('locked_for_children=true');
   parts.push(...formatTransformParamsForDiff(c.transform_params));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
@@ -409,6 +412,19 @@ export function diffPolicyDefinitions(
       });
     }
 
+    const prevWhereFilter = prev?.where_filter?.trim() || null;
+    const nextWhereFilter = t.where_filter?.trim() || null;
+    if (prevWhereFilter !== nextWhereFilter) {
+      entries.push({
+        changeType:
+          prevWhereFilter && nextWhereFilter ? 'changed' : nextWhereFilter ? 'added' : 'removed',
+        table: name,
+        target: 'table filter (WHERE)',
+        before: prevWhereFilter,
+        after: nextWhereFilter,
+      });
+    }
+
     const prevCols = new Map((prev?.columns ?? []).map((c) => [c.column, c]));
     const nextCols = new Map(t.columns.map((c) => [c.column, c]));
     for (const [col, c] of prevCols) {
@@ -461,14 +477,18 @@ export function diffPolicyDefinitions(
               after: pd.after,
             });
           }
-        } else if (describeColumn(p) !== describeColumn(c)) {
-          entries.push({
-            changeType: 'changed',
-            table: name,
-            target: `column ${col} · path order`,
-            before: prevPathRules.map((r) => r.path).join(' → '),
-            after: nextPathRules.map((r) => r.path).join(' → '),
-          });
+        } else {
+          const prevOrder = prevPathRules.map((r) => r.path).join(' → ');
+          const nextOrder = nextPathRules.map((r) => r.path).join(' → ');
+          if (prevOrder !== nextOrder) {
+            entries.push({
+              changeType: 'changed',
+              table: name,
+              target: `column ${col} · path order`,
+              before: prevOrder,
+              after: nextOrder,
+            });
+          }
         }
       } else if (p.action === 'csv_mask' && c.action === 'csv_mask') {
         const prevColBase = describeColumnWithoutCsvRules(p);

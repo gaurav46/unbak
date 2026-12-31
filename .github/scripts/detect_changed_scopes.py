@@ -38,12 +38,16 @@ SCOPE_NAMES: tuple[str, ...] = (
     "fuzz",
     "ui",
     "docs",
+    "openapi",
     "helm",
     "workflows",
     "compose",
     "deploy_scripts",
+    "python_sdk",
     "containers",
     "actions",
+    "python",
+    "go",
 )
 
 FULL_FALLBACK_PATHS: frozenset[str] = frozenset(
@@ -107,6 +111,13 @@ _DOCS_PREFIXES: tuple[str, ...] = (
     "migrations/",
 )
 
+_OPENAPI_EXACT: frozenset[str] = frozenset(
+    {
+        "docs/api/openapi.json",
+        "ui/src/api/openapi.json",
+    }
+)
+
 _WORKFLOWS_EXACT: frozenset[str] = frozenset(
     {
         ".github/dependabot.yml",
@@ -118,6 +129,13 @@ _WORKFLOWS_EXACT: frozenset[str] = frozenset(
         "deploy/helm/unbak/Chart.yaml",
         "ui/package.json",
         "ui/package-lock.json",
+        "python/unbak-sdk/pyproject.toml",
+        "python/unbak-sdk/src/unbak_sdk/__init__.py",
+        "python/apache-airflow-providers-unbak/pyproject.toml",
+        "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/__init__.py",
+        "python/apache-airflow-providers-unbak/src/airflow/providers/unbak/get_provider_info.py",
+        "python/dagster-unbak/pyproject.toml",
+        "python/dagster-unbak/src/dagster_unbak/__init__.py",
     }
 )
 
@@ -142,6 +160,13 @@ _COMPOSE_EXACT: frozenset[str] = frozenset(
         "deploy/docker-compose.yml",
         ".github/scripts/verify_migrations_roundtrip.py",
     }
+)
+
+_PYTHON_KNOWN_ROOTS: tuple[str, ...] = (
+    ".github/scripts/",
+    "deploy/",
+    "docs/",
+    "testdata/",
 )
 
 
@@ -169,6 +194,7 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
     has_docs = (root / "docs").is_dir() or any(
         p.is_file() and p.suffix == ".md" for p in root.iterdir()
     )
+    has_openapi = has_rust and any((root / rel_path).is_file() for rel_path in _OPENAPI_EXACT)
     has_helm = (
         (root / "deploy" / "helm" / "unbak" / "Chart.yaml").is_file()
         or (root / "deploy" / "helm" / "verify_render.py").is_file()
@@ -176,23 +202,37 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
     has_workflows = (root / ".github" / "workflows").is_dir()
     has_compose = (root / "deploy" / "docker-compose.yml").is_file()
     has_deploy_scripts = (root / "deploy" / "dev").is_dir()
+    has_python_sdk = (
+        (root / "python" / "pyproject.toml").is_file()
+        or (root / "python" / "requirements-ci.txt").is_file()
+    )
     has_containers = has_rust and (root / "Dockerfile").is_file()
     has_actions = (
         (root / ".github" / "workflows").is_dir()
         or (root / ".github" / "actions").is_dir()
     )
+    has_python = (
+        (root / "python").is_dir()
+        or (root / ".github" / "scripts").is_dir()
+        or (root / "deploy" / "dev").is_dir()
+    )
+    has_go = (root / "terraform-provider-unbak" / "go.mod").is_file()
 
     present = {
         "rust": has_rust,
         "fuzz": has_fuzz,
         "ui": has_ui,
         "docs": has_docs,
+        "openapi": has_openapi,
         "helm": has_helm,
         "workflows": has_workflows,
         "compose": has_compose,
         "deploy_scripts": has_deploy_scripts,
+        "python_sdk": has_python_sdk,
         "containers": has_containers,
         "actions": has_actions,
+        "python": has_python,
+        "go": has_go,
     }
     return present, fuzz_targets
 
@@ -253,6 +293,11 @@ def classify_paths(
             matched["docs"] = True
             path_matched = True
 
+        # OpenAPI spec drift boundary (docs/api/openapi.json and ui/src/api/openapi.json)
+        if path in _OPENAPI_EXACT:
+            matched["openapi"] = True
+            path_matched = True
+
         # Helm boundary (.githooks/pre-push:L87-L91)
         if path.startswith("deploy/helm/") or path in _HELM_EXACT:
             matched["helm"] = True
@@ -273,6 +318,11 @@ def classify_paths(
             matched["deploy_scripts"] = True
             path_matched = True
 
+        # Python SDK boundary (python/ and OpenAPI spec consumed by contract tests)
+        if path.startswith("python/") or path == "docs/api/openapi.json":
+            matched["python_sdk"] = True
+            path_matched = True
+
         # Containers boundary (Dockerfile / .dockerignore / Rust workspace changes)
         if path in {"Dockerfile", ".dockerignore"}:
             matched["containers"] = True
@@ -281,6 +331,18 @@ def classify_paths(
         # CodeQL Actions boundary
         if path.startswith((".github/workflows/", ".github/actions/")):
             matched["actions"] = True
+            path_matched = True
+
+        # Python boundary (SDK/orchestrators and .py files under known roots)
+        if path.startswith("python/") or (
+            path.endswith(".py") and path.startswith(_PYTHON_KNOWN_ROOTS)
+        ):
+            matched["python"] = True
+            path_matched = True
+
+        # Go / Terraform provider boundary
+        if path.startswith("terraform-provider-unbak/"):
+            matched["go"] = True
             path_matched = True
 
         if not path_matched:

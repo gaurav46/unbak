@@ -1,4 +1,4 @@
-import { TriangleExclamationPoint } from 'lucide-react';
+import { Activity, CircleCheck, CircleDashed, Pause, TriangleExclamationPoint } from 'lucide-react';
 import type { PipelineHealthItem, PipelineHealthStatus, RunStatus } from '../api/types';
 import { formatRelativeTime } from '../lib/format';
 import type { HealthQueryState } from './WorkspaceHealthStrip';
@@ -25,22 +25,46 @@ const ERROR_PLACEHOLDER_HEIGHTS = [
   'h-3',
 ] as const;
 
-export function healthStatusDotClass(status: PipelineHealthStatus): string {
+function healthStatusBadgeClass(status: PipelineHealthStatus): string {
   switch (status) {
     case 'failing':
-      return 'bg-rose-600';
+      return 'border-rose-600 bg-rose-50 text-rose-800';
     case 'running':
-      return 'bg-sky-600';
+      return 'border-sky-600 bg-sky-50 text-sky-800';
     case 'healthy':
-      return 'bg-indigo-600';
+      return 'border-indigo-600 bg-indigo-50 text-indigo-800';
     case 'paused':
-      return 'bg-amber-600';
+      return 'border-amber-600 bg-amber-50 text-amber-800';
     case 'never_run':
-      return 'bg-slate-400';
+      return 'border-slate-500 bg-slate-100 text-slate-900';
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
   }
 }
 
-export function healthStatusLabel(status: PipelineHealthStatus): string {
+function renderHealthStatusIcon(status: PipelineHealthStatus) {
+  const iconClass = 'h-3 w-3 shrink-0';
+  switch (status) {
+    case 'failing':
+      return <TriangleExclamationPoint className={iconClass} aria-hidden="true" />;
+    case 'running':
+      return <Activity className={iconClass} aria-hidden="true" />;
+    case 'healthy':
+      return <CircleCheck className={iconClass} aria-hidden="true" />;
+    case 'paused':
+      return <Pause className={iconClass} aria-hidden="true" />;
+    case 'never_run':
+      return <CircleDashed className={iconClass} aria-hidden="true" />;
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
+  }
+}
+
+function healthStatusLabel(status: PipelineHealthStatus): string {
   switch (status) {
     case 'failing':
       return 'Failing';
@@ -52,7 +76,29 @@ export function healthStatusLabel(status: PipelineHealthStatus): string {
       return 'Paused';
     case 'never_run':
       return 'Never run';
+    default: {
+      const _exhaustive: never = status;
+      return _exhaustive;
+    }
   }
+}
+
+export interface PipelineHealthBadgeProps {
+  status: PipelineHealthStatus;
+  testId?: string;
+}
+
+export function PipelineHealthBadge({ status, testId }: PipelineHealthBadgeProps) {
+  return (
+    <span
+      data-testid={testId}
+      className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-semibold shrink-0 ${healthStatusBadgeClass(status)}`}
+    >
+      {renderHealthStatusIcon(status)}
+      <span className="sr-only">Health status: </span>
+      {healthStatusLabel(status)}
+    </span>
+  );
 }
 
 function runBarClass(status: RunStatus): string {

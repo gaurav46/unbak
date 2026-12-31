@@ -1,11 +1,10 @@
 import { useId } from 'react';
-import { ArrowRight, ListTree, Plus, Trash, TriangleExclamationPoint } from 'lucide-react';
+import { ArrowRight, ListTree, TriangleExclamationPoint } from 'lucide-react';
 import type {
   ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   ParseErrorFallback,
-  PathRuleParam,
   PolicyEnvironment,
   PreviewSamplePair,
   SecretRef,
@@ -20,14 +19,18 @@ import {
 import {
   ARRAY_MAP_ELEMENT_ACTIONS,
   actionSupportsKeyName,
-  allowedLowerEnvLeafActions,
   defaultArrayMapParams,
-  defaultPathRuleForAction,
   formatColumnActionLabel,
   seedTransformParamsForAction,
 } from '../lib/transformParams';
-import { Checkbox, OutlinedButton, Select, TextInput } from './FormControls';
-import { LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import {
+  CsvMaskRulesEditor,
+  RegexMaskRulesEditor,
+  SemiStructuredPathRulesEditor,
+} from './CompositeRuleEditors';
+import { Checkbox, Select } from './FormControls';
+import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
+import type { PickerQueryStatus } from './PickerQueryState';
 
 const ON_ELEMENT_ERROR_OPTIONS: ReadonlyArray<{
   value: ParseErrorFallback;
@@ -48,6 +51,8 @@ export interface ArrayMapEditorSectionProps {
   isLowerEnvPhiDirect: boolean;
   draftSourceKey: string;
   availableKeys?: readonly SecretRef[];
+  canReadKeys?: boolean;
+  keysQueryStatus?: PickerQueryStatus;
   onChange: (next: TransformParams) => void;
 }
 
@@ -60,6 +65,8 @@ export function ArrayMapEditorSection({
   isLowerEnvPhiDirect,
   draftSourceKey,
   availableKeys = [],
+  canReadKeys = false,
+  keysQueryStatus,
   onChange,
 }: ArrayMapEditorSectionProps) {
   const preserveNullsId = useId();
@@ -96,7 +103,6 @@ export function ArrayMapEditorSection({
   );
 
   const columnContext = { environment, classification: classification ?? null };
-  const allowedLeafSubActions = allowedLowerEnvLeafActions(columnContext);
 
   const emit = (patch: Partial<TransformParams>) => {
     onChange({
@@ -141,8 +147,6 @@ export function ArrayMapEditorSection({
     };
     emit({ element_rule: nextElem });
   };
-
-  const currentPathRules: PathRuleParam[] = elemParams?.path_rules ?? [];
 
   return (
     <div className="space-y-3" data-testid="array-map-editor-section">
@@ -279,187 +283,79 @@ export function ArrayMapEditorSection({
 
         {/* Semi-structured inner generator (json_mask / xml_mask / html_mask) */}
         {isElemSemiStructured && (
-          <div className="space-y-2" data-testid="array-map-nested-path-rules">
-            <div className="flex items-center justify-between">
-              <span className="text-[11px] font-medium text-slate-700">Path rules</span>
-              {editable && (
-                <OutlinedButton
-                  type="button"
-                  size="sm"
-                  onClick={() => {
-                    const nextRule = defaultPathRuleForAction(
-                      elemAction,
-                      elemAction === 'json_mask' ? '$.email' : '/record/email',
-                      columnContext,
-                    );
-                    handleElementParamsChange({
-                      ...elemParams,
-                      path_rules: [...currentPathRules, nextRule],
-                      on_parse_error: elemParams?.on_parse_error ?? 'null',
-                    });
-                  }}
-                >
-                  <Plus className="h-3 w-3" aria-hidden="true" />
-                  Add path
-                </OutlinedButton>
-              )}
-            </div>
-            {currentPathRules.map((rule, idx) => (
-              <div
-                key={`elem-path-${idx}`}
-                className="flex items-center gap-1.5 rounded-md border border-slate-200 bg-white p-2"
-              >
-                <TextInput
-                  aria-label={`Element path ${idx + 1}`}
-                  disabled={!editable}
-                  value={rule.path}
-                  placeholder="$.email"
-                  onChange={(e) => {
-                    const next = currentPathRules.map((r, i) =>
-                      i === idx ? { ...r, path: e.target.value } : r,
-                    );
-                    handleElementParamsChange({
-                      ...elemParams,
-                      path_rules: next,
-                      on_parse_error: elemParams?.on_parse_error ?? 'null',
-                    });
-                  }}
-                  className="min-w-0 flex-1 rounded px-2 py-1 font-mono text-xs"
-                />
-                <Select
-                  aria-label={`Element path ${idx + 1} action`}
-                  disabled={!editable}
-                  value={rule.action}
-                  onChange={(e) => {
-                    const nextAct = e.target.value as ColumnAction;
-                    const next = currentPathRules.map((r, i) =>
-                      i === idx ? { ...r, action: nextAct } : r,
-                    );
-                    handleElementParamsChange({
-                      ...elemParams,
-                      path_rules: next,
-                      on_parse_error: elemParams?.on_parse_error ?? 'null',
-                    });
-                  }}
-                  className="rounded px-2 py-1 text-xs"
-                >
-                  {allowedLeafSubActions.map((act) => (
-                    <option key={act} value={act}>
-                      {formatColumnActionLabel(act)}
-                    </option>
-                  ))}
-                </Select>
-                {editable && currentPathRules.length > 1 && (
-                  <button
-                    type="button"
-                    aria-label={`Remove element path ${idx + 1}`}
-                    onClick={() => {
-                      const next = currentPathRules.filter((_, i) => i !== idx);
-                      handleElementParamsChange({
-                        ...elemParams,
-                        path_rules: next,
-                        on_parse_error: elemParams?.on_parse_error ?? 'null',
-                      });
-                    }}
-                    className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-700"
-                  >
-                    <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
+          <SemiStructuredPathRulesEditor
+            action={elemAction}
+            params={elemParams}
+            editable={editable}
+            environment={environment}
+            classification={classification}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            tokenizationKeys={availableKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            draftSourceKey={`${draftSourceKey}:array_map:${elemAction}`}
+            compact
+            testId="array-map-nested-path-rules"
+            onChange={handleElementParamsChange}
+          />
         )}
 
         {/* Regex mask inner generator */}
         {isElemRegex && (
-          <div className="space-y-2" data-testid="array-map-nested-regex-rules">
-            {(elemParams?.regex_rules ?? []).map((rule, idx) => (
-              <div
-                key={`elem-regex-${idx}`}
-                className="space-y-1.5 rounded-md border border-slate-200 bg-white p-2"
-              >
-                <TextInput
-                  aria-label={`Element regex pattern ${idx + 1}`}
-                  disabled={!editable}
-                  value={rule.pattern}
-                  placeholder="([0-9]{3}-[0-9]{2}-[0-9]{4})"
-                  onChange={(e) => {
-                    const nextRules = (elemParams?.regex_rules ?? []).map((r, i) =>
-                      i === idx ? { ...r, pattern: e.target.value } : r,
-                    );
-                    handleElementParamsChange({
-                      ...elemParams,
-                      regex_rules: nextRules,
-                      replace_all: elemParams?.replace_all ?? true,
-                      on_no_match: elemParams?.on_no_match ?? 'null',
-                    });
-                  }}
-                  className="w-full rounded px-2 py-1 font-mono text-xs"
-                />
-              </div>
-            ))}
-          </div>
+          <RegexMaskRulesEditor
+            params={elemParams}
+            editable={editable}
+            environment={environment}
+            classification={classification}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            tokenizationKeys={availableKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            draftSourceKey={`${draftSourceKey}:array_map:regex_mask`}
+            compact
+            testId="array-map-nested-regex-rules"
+            onChange={handleElementParamsChange}
+          />
         )}
 
         {/* CSV mask inner generator */}
         {isElemCsv && (
-          <div className="space-y-1.5" data-testid="array-map-nested-csv">
-            <label className="block text-[11px] font-medium text-slate-600">
-              Delimiter
-              <TextInput
-                disabled={!editable}
-                value={elemParams?.delimiter ?? ','}
-                onChange={(e) =>
-                  handleElementParamsChange({
-                    ...elemParams,
-                    delimiter: e.target.value.slice(0, 1) || ',',
-                    on_parse_error: elemParams?.on_parse_error ?? 'null',
-                  })
-                }
-                className="mt-1 w-20 rounded-md bg-white px-2 py-1 font-mono text-xs"
-              />
-            </label>
-          </div>
+          <CsvMaskRulesEditor
+            params={elemParams}
+            editable={editable}
+            environment={environment}
+            classification={classification}
+            maxKeepLast={maxKeepLast}
+            isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+            tokenizationKeys={availableKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            draftSourceKey={`${draftSourceKey}:array_map:csv_mask`}
+            compact
+            testId="array-map-nested-csv"
+            onChange={handleElementParamsChange}
+          />
         )}
 
         {/* Key name for inner element action */}
         {elemSupportsKey && (
-          <div className="space-y-1">
-            <label
-              htmlFor={elementKeyNameId}
-              className="block text-[11px] font-medium text-slate-600"
-            >
-              Key name
-            </label>
-            {availableKeys.length > 0 ? (
-              <Select
-                id={elementKeyNameId}
-                data-testid="array-map-element-key-name"
-                value={elemKeyName}
-                disabled={!editable}
-                onChange={(e) => handleElementKeyChange(e.target.value)}
-                className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-              >
-                <option value="">Workspace default key</option>
-                {availableKeys.map((k) => (
-                  <option key={k.name} value={k.name}>
-                    {k.name}
-                  </option>
-                ))}
-              </Select>
-            ) : (
-              <TextInput
-                id={elementKeyNameId}
-                data-testid="array-map-element-key-name"
-                value={elemKeyName}
-                disabled={!editable}
-                placeholder="patient-token-key"
-                onChange={(e) => handleElementKeyChange(e.target.value)}
-                className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-              />
-            )}
-          </div>
+          <KeyReferenceField
+            id={elementKeyNameId}
+            testId="array-map-element-key-name"
+            label="Key reference"
+            emptyOptionLabel="Workspace default key"
+            placeholder="patient-token-key"
+            value={elemKeyName}
+            tokenizationKeys={availableKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            editable={editable}
+            compact
+            showUnregisteredBadge
+            onChange={(nextKey) => handleElementKeyChange(nextKey ?? '')}
+          />
         )}
       </div>
     </div>

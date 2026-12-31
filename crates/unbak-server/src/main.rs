@@ -16,7 +16,10 @@ use tokio_util::sync::CancellationToken;
 use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{SecretBytes, Zeroizing};
-use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
+use unbak_server::models::{
+    MAX_SESSION_INACTIVITY_TIMEOUT_SECS, MAX_SESSION_MAX_LENGTH_HOURS, Role, SmtpTlsMode,
+    SystemStatusResponse,
+};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
     AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
@@ -229,6 +232,8 @@ struct StorageEnvPresence {
     signup_enabled: Option<std::ffi::OsString>,
     signup_allowed_domains: Option<std::ffi::OsString>,
     signup_default_role: Option<std::ffi::OsString>,
+    session_inactivity_timeout_secs: Option<std::ffi::OsString>,
+    session_max_length_hours: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -256,6 +261,10 @@ impl StorageEnvPresence {
             signup_enabled: std::env::var_os("UNBAK_SIGNUP_ENABLED"),
             signup_allowed_domains: std::env::var_os("UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS"),
             signup_default_role: std::env::var_os("UNBAK_SIGNUP_DEFAULT_ROLE"),
+            session_inactivity_timeout_secs: std::env::var_os(
+                "UNBAK_SESSION_INACTIVITY_TIMEOUT_SECS",
+            ),
+            session_max_length_hours: std::env::var_os("UNBAK_SESSION_MAX_LENGTH_HOURS"),
         }
     }
 }
@@ -416,6 +425,62 @@ fn resolve_startup_public_url(
     Ok(None)
 }
 
+fn parse_optional_env_u64_range(
+    name: &str,
+    raw_os: Option<&std::ffi::OsStr>,
+    min: u64,
+    max: u64,
+) -> anyhow::Result<Option<u64>> {
+    let Some(raw_os) = raw_os else {
+        return Ok(None);
+    };
+    let raw = raw_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid {name}: value must be valid UTF-8"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: u64 = trimmed.parse().with_context(|| {
+        format!("invalid {name} `{trimmed}`: expected an integer between {min} and {max}")
+    })?;
+    if !(min..=max).contains(&parsed) {
+        anyhow::bail!("invalid {name} `{parsed}`: expected an integer between {min} and {max}");
+    }
+    Ok(Some(parsed))
+}
+
+fn resolve_startup_session_inactivity_timeout_secs(
+    raw_os: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<u64>> {
+    parse_optional_env_u64_range(
+        "UNBAK_SESSION_INACTIVITY_TIMEOUT_SECS",
+        raw_os,
+        0,
+        MAX_SESSION_INACTIVITY_TIMEOUT_SECS,
+    )
+}
+
+fn resolve_startup_session_max_length_hours(
+    primary: Option<&std::ffi::OsStr>,
+    fallback: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<u64>> {
+    if let Some(hours) = parse_optional_env_u64_range(
+        "UNBAK_SESSION_MAX_LENGTH_HOURS",
+        primary,
+        1,
+        MAX_SESSION_MAX_LENGTH_HOURS,
+    )? {
+        return Ok(Some(hours));
+    }
+    parse_optional_env_u64_range(
+        "UNBAK_SESSION_TTL_HOURS",
+        fallback,
+        1,
+        MAX_SESSION_MAX_LENGTH_HOURS,
+    )
+}
+
 fn env_var_is_non_empty(name: &str) -> bool {
     std::env::var_os(name).is_some_and(|val| !val.to_string_lossy().trim().is_empty())
 }
@@ -478,6 +543,13 @@ where
     let resolved_public_url = resolve_startup_public_url(
         args.public_url.as_deref(),
         env_presence.public_url.as_deref(),
+    )?;
+    let resolved_session_inactivity_timeout_secs = resolve_startup_session_inactivity_timeout_secs(
+        env_presence.session_inactivity_timeout_secs.as_deref(),
+    )?;
+    let resolved_session_max_length_hours = resolve_startup_session_max_length_hours(
+        env_presence.session_max_length_hours.as_deref(),
+        env_presence.oidc.legacy_session_ttl_hours.as_deref(),
     )?;
     let oidc_runtime = match OidcConfig::from_env_input(&env_presence.oidc)
         .map_err(|err| anyhow::anyhow!("invalid OIDC configuration: {err}"))?
@@ -705,6 +777,12 @@ where
         .with_metrics(metrics.clone());
     if let Some(ref public_url) = resolved_public_url {
         app_state = app_state.with_public_url(public_url.clone());
+    }
+    if let Some(secs) = resolved_session_inactivity_timeout_secs {
+        app_state = app_state.with_session_inactivity_timeout_secs(secs);
+    }
+    if let Some(hours) = resolved_session_max_length_hours {
+        app_state = app_state.with_session_max_length_hours(hours);
     }
     if let Some(oidc) = oidc_runtime {
         app_state = app_state.with_oidc(oidc);
@@ -2775,5 +2853,59 @@ mod tests {
             kek_msg.contains("UNBAK_KEK_FILE"),
             "KEK error should mention UNBAK_KEK_FILE, got: {kek_msg}"
         );
+    }
+
+    #[test]
+    fn startup_session_timeout_env_parsers_validate_ranges_and_fallbacks() {
+        use std::ffi::OsStr;
+
+        // Inactivity timeout: unset/blank -> None, 0..=86400 -> Some, out-of-range/non-int -> Err.
+        assert_eq!(
+            resolve_startup_session_inactivity_timeout_secs(None).expect("unset"),
+            None
+        );
+        assert_eq!(
+            resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("  "))).expect("blank"),
+            None
+        );
+        assert_eq!(
+            resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("0"))).expect("zero"),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("1800")))
+                .expect("1800"),
+            Some(1800)
+        );
+        assert_eq!(
+            resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("86400")))
+                .expect("max"),
+            Some(86_400)
+        );
+        assert!(
+            resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("86401"))).is_err()
+        );
+        assert!(resolve_startup_session_inactivity_timeout_secs(Some(OsStr::new("-5"))).is_err());
+
+        // Max length hours: UNBAK_SESSION_MAX_LENGTH_HOURS takes precedence over UNBAK_SESSION_TTL_HOURS.
+        assert_eq!(
+            resolve_startup_session_max_length_hours(None, None).expect("both unset"),
+            None
+        );
+        assert_eq!(
+            resolve_startup_session_max_length_hours(None, Some(OsStr::new("24")))
+                .expect("fallback"),
+            Some(24)
+        );
+        assert_eq!(
+            resolve_startup_session_max_length_hours(
+                Some(OsStr::new("8")),
+                Some(OsStr::new("24")),
+            )
+            .expect("primary wins"),
+            Some(8)
+        );
+        assert!(resolve_startup_session_max_length_hours(Some(OsStr::new("0")), None).is_err());
+        assert!(resolve_startup_session_max_length_hours(Some(OsStr::new("169")), None).is_err());
     }
 }

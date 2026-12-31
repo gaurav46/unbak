@@ -1,6 +1,6 @@
 //! Thorough tests for `WorkerRunner` config validation, error handling, mid-stream cancellation,
 //! budget enforcement, early sink drop, worker panic recovery + sink abort, and
-//! `run_lease_loop_with_discovery`.
+//! `run_lease_loop_with_checkpoints`.
 
 #![expect(clippy::expect_used, clippy::panic)]
 
@@ -564,6 +564,7 @@ fn mk_run_partition(pid: &str) -> RunPartition {
         wave_index: None,
         attempt_history: Vec::new(),
         memory_limit_bytes: None,
+        stall_timeout_secs: None,
         rows_rejected: 0,
         rejection_reasons: std::collections::BTreeMap::new(),
         dead_letter_artifacts: Vec::new(),
@@ -733,12 +734,12 @@ async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idl
     ]);
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &cancel,
             Some(2),
-            |part, _cancel| async move {
+            |part, _cancel, _tracker, _budget| async move {
                 if part.partition_id == "part-ok" {
                     Ok((
                         PartitionWriteManifest {
@@ -778,12 +779,12 @@ async fn run_lease_loop_with_discovery_executes_completes_fails_and_observes_idl
         cancel_trigger.cancel();
     });
     let completed2 = slow_runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &empty_client,
             None,
             &cancel2,
             None,
-            |_part, _cancel| async move { unreachable!("no partitions") },
+            |_part, _cancel, _tracker, _budget| async move { unreachable!("no partitions") },
         )
         .await
         .expect("cancelled idle loop");
@@ -1033,12 +1034,14 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &cancel,
             Some(4),
-            |part, _cancel| async move { Ok((mk_manifest(part.partition_id), vec![])) },
+            |part, _cancel, _tracker, _budget| async move {
+                Ok((mk_manifest(part.partition_id), vec![]))
+            },
         )
         .await
         .expect("discovery loop should recover from transient errors");
@@ -1058,12 +1061,12 @@ async fn run_lease_loop_with_discovery_retries_transient_discovery_and_lease_err
         Err(transient_http_err("lease_next_discovery")),
     ]);
     let completed_err_limit = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &err_only_client,
             None,
             &cancel,
             Some(2),
-            |_part, _cancel| async move { unreachable!("no partitions") },
+            |_part, _cancel, _tracker, _budget| async move { unreachable!("no partitions") },
         )
         .await
         .expect("loop should exit at max_idle_polls");
@@ -1088,12 +1091,12 @@ async fn run_lease_loop_with_discovery_handles_cancelled_and_complete_errors() {
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &cancel,
             Some(1),
-            |part, _cancel| async move {
+            |part, _cancel, _tracker, _budget| async move {
                 match part.partition_id.as_str() {
                     "part-cancelled" => Err(WorkerError::Core(Error::Cancelled)),
                     "part-exec-err" => Err(WorkerError::Core(Error::transient("exec", "boom"))),
@@ -1235,19 +1238,25 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
 
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(&client, None, &cancel, Some(1), move |part, _cancel| {
-            let pw = secret_pw_clone.clone();
-            async move {
-                if part.partition_id == "part-ok" {
-                    Ok((mk_manifest(part.partition_id), vec![]))
-                } else {
-                    Err(WorkerError::Core(Error::transient(
-                        "sink",
-                        format!("sink rejected postgres://svc:{pw}@db.example.com/app"),
-                    )))
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |part, _cancel, _tracker, _budget| {
+                let pw = secret_pw_clone.clone();
+                async move {
+                    if part.partition_id == "part-ok" {
+                        Ok((mk_manifest(part.partition_id), vec![]))
+                    } else {
+                        Err(WorkerError::Core(Error::transient(
+                            "sink",
+                            format!("sink rejected postgres://svc:{pw}@db.example.com/app"),
+                        )))
+                    }
                 }
-            }
-        })
+            },
+        )
         .await
         .expect("lease loop should succeed");
 
@@ -1279,12 +1288,12 @@ async fn worker_emits_redacted_lifecycle_logs_before_complete_and_fail_and_fails
         1,
     );
     let fail_open_completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &fail_open_client,
             None,
             &cancel,
             Some(1),
-            |part, _cancel| async move {
+            |part, _cancel, _tracker, _budget| async move {
                 if part.partition_id == "part-cancelled-fail-open" {
                     Err(WorkerError::Core(Error::Cancelled))
                 } else {

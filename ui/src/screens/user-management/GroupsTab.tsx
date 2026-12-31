@@ -16,11 +16,16 @@ import {
   useGroups,
   useRemoveGroupMember,
   useRoles,
-  useSetGroupRoles,
   useUpdateGroup,
   useUsers,
 } from '../../api/hooks';
-import type { Permission, RoleRecord, UserGroupRecord, UserProfile } from '../../api/types';
+import type {
+  Permission,
+  RoleRecord,
+  UpdateGroupRequest,
+  UserGroupRecord,
+  UserProfile,
+} from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
 import { EmptyState } from '../../components/EmptyState';
 import {
@@ -44,9 +49,25 @@ import {
   type RequestNavigation,
 } from '../../lib/dirtyGuard';
 import { useListRemovalFocus } from '../../lib/useDismissFocusRestore';
-import { InlineErrorAlert, type FeedbackMessage } from './shared';
+import { ConcurrentUpdateBanner, InlineErrorAlert, type FeedbackMessage } from './shared';
 
 const GROUP_SLUG_RE = /^[a-z][a-z0-9_-]{1,63}$/;
+
+interface GroupBaseline {
+  display_name: string;
+  description: string;
+  external_claim: string | null;
+  roles: string[];
+}
+
+function snapshotGroup(group: UserGroupRecord): GroupBaseline {
+  return {
+    display_name: group.display_name,
+    description: group.description,
+    external_claim: group.external_claim ?? null,
+    roles: [...group.roles],
+  };
+}
 
 function roleGrantsSodPrivilege(role: RoleRecord): boolean {
   return (
@@ -83,7 +104,6 @@ export function GroupsTab({
   const deleteGroup = useDeleteGroup();
   const addGroupMember = useAddGroupMember();
   const removeGroupMember = useRemoveGroupMember();
-  const setGroupRoles = useSetGroupRoles();
 
   const groups = useMemo(() => groupsQuery.data ?? [], [groupsQuery.data]);
   const roles = useMemo(() => rolesQuery.data ?? [], [rolesQuery.data]);
@@ -91,7 +111,9 @@ export function GroupsTab({
 
   const [search, setSearch] = useState('');
   const [localSelectedGroupId, setLocalSelectedGroupId] = useState<string | null>(routeGroupId);
-  const selectedGroupId = onSelectGroup ? routeGroupId : localSelectedGroupId;
+  const effectiveSelectedGroupId = onSelectGroup
+    ? (routeGroupId ?? localSelectedGroupId)
+    : localSelectedGroupId;
   const selectGroup = useCallback(
     (groupId: string | null) => {
       setLocalSelectedGroupId(groupId);
@@ -126,12 +148,21 @@ export function GroupsTab({
     );
   }, [groups, search]);
 
-  const selectedGroup =
-    filteredGroups.find((g) => g.id === selectedGroupId) ??
-    groups.find((g) => g.id === selectedGroupId) ??
-    filteredGroups[0] ??
-    groups[0] ??
-    null;
+  const selectedGroup = groups.find((g) => g.id === effectiveSelectedGroupId) ?? groups[0] ?? null;
+
+  if (!routeGroupId && selectedGroup && localSelectedGroupId !== selectedGroup.id) {
+    setLocalSelectedGroupId(selectedGroup.id);
+  }
+
+  const handleDirtyChange = useCallback(
+    (dirty: boolean) => {
+      setIsEditorDirty(dirty);
+      if (dirty && !routeGroupId && selectedGroup && localSelectedGroupId !== selectedGroup.id) {
+        setLocalSelectedGroupId(selectedGroup.id);
+      }
+    },
+    [localSelectedGroupId, routeGroupId, selectedGroup],
+  );
 
   return (
     <AsyncSection
@@ -196,6 +227,10 @@ export function GroupsTab({
                 <div {...panelProps}>
                   <CreateGroupForm
                     roles={roles}
+                    rolesLoading={rolesQuery.isLoading}
+                    rolesError={rolesQuery.error}
+                    rolesFetching={rolesQuery.isFetching}
+                    onRetryRoles={() => void rolesQuery.refetch()}
                     canManageRoles={canManageRoles}
                     pending={createGroup.isPending}
                     onSubmit={async (body) => {
@@ -317,35 +352,36 @@ export function GroupsTab({
                   key={selectedGroup.id}
                   group={selectedGroup}
                   roles={roles}
+                  rolesLoading={rolesQuery.isLoading}
+                  rolesError={rolesQuery.error}
+                  rolesFetching={rolesQuery.isFetching}
+                  onRetryRoles={() => void rolesQuery.refetch()}
                   users={users}
+                  usersLoading={usersQuery.isLoading}
+                  usersError={usersQuery.error}
+                  usersFetching={usersQuery.isFetching}
+                  onRetryUsers={() => void usersQuery.refetch()}
                   currentUserId={currentUserId}
                   canManageUsers={canManageUsers}
                   canManageRoles={canManageRoles}
-                  saving={updateGroup.isPending || setGroupRoles.isPending}
+                  saving={updateGroup.isPending}
                   deleting={deleteGroup.isPending}
                   addingMember={addGroupMember.isPending}
                   removingMemberId={removingMemberId}
                   groupsHeadingRef={groupsHeadingRef}
-                  onDirtyChange={setIsEditorDirty}
+                  onDirtyChange={handleDirtyChange}
                   onRegisterDirtyGuard={onRegisterDirtyGuard}
-                  onSave={async (metaPatch, nextRoles) => {
+                  onSave={async (patch) => {
                     try {
-                      if (metaPatch) {
-                        await updateGroup.mutateAsync({
-                          groupId: selectedGroup.id,
-                          body: metaPatch,
-                        });
-                      }
-                      if (nextRoles !== null) {
-                        await setGroupRoles.mutateAsync({
-                          groupId: selectedGroup.id,
-                          body: { roles: nextRoles },
-                        });
-                      }
+                      const updated = await updateGroup.mutateAsync({
+                        groupId: selectedGroup.id,
+                        body: patch,
+                      });
                       setFeedback({
                         kind: 'ok',
-                        text: `Saved changes for "${metaPatch?.display_name ?? selectedGroup.display_name}".`,
+                        text: `Saved changes for "${updated.display_name}".`,
                       });
+                      return updated;
                     } catch (err) {
                       setFeedback({ kind: 'err', text: errorMessage(err) });
                       throw err;
@@ -412,6 +448,10 @@ export function GroupsTab({
 
 interface CreateGroupFormProps {
   roles: readonly RoleRecord[];
+  rolesLoading: boolean;
+  rolesError: unknown;
+  rolesFetching: boolean;
+  onRetryRoles: () => void;
   canManageRoles: boolean;
   pending: boolean;
   onSubmit: (body: {
@@ -426,6 +466,10 @@ interface CreateGroupFormProps {
 
 function CreateGroupForm({
   roles,
+  rolesLoading,
+  rolesError,
+  rolesFetching,
+  onRetryRoles,
   canManageRoles,
   pending,
   onSubmit,
@@ -550,44 +594,60 @@ function CreateGroupForm({
         </FormField>
       </div>
 
-      {canManageRoles && roles.length > 0 && (
-        <CheckboxGroup
-          legend="Initial RBAC roles (optional)"
-          legendClassName="text-xs font-medium text-slate-700"
-          className="space-y-2"
+      {canManageRoles && (
+        <AsyncSection
+          isLoading={rolesLoading}
+          error={rolesError}
+          onRetry={onRetryRoles}
+          isRetrying={rolesFetching}
+          loadingLabel="Loading RBAC roles…"
+          loadingVariant="compact"
+          loadingCount={2}
+          errorTitle="Unable to load RBAC roles."
+          errorFallback="Could not load RBAC roles. Retry to assign initial roles."
+          errorCompact
+          errorTestId="create-group-roles-error-banner"
         >
-          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-            {roles.map((role) => {
-              const checked = selectedRoles.includes(role.name);
-              const checkboxId = `new-group-role-${role.id}`;
-              return (
-                <label
-                  key={role.id}
-                  htmlFor={checkboxId}
-                  className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-2.5 hover:bg-slate-50"
-                >
-                  <Checkbox
-                    id={checkboxId}
-                    checked={checked}
-                    onChange={(e) => {
-                      setSelectedRoles((prev) =>
-                        e.target.checked
-                          ? [...prev, role.name]
-                          : prev.filter((r) => r !== role.name),
-                      );
-                    }}
-                  />
-                  <span className="min-w-0 text-xs font-semibold text-slate-900">
-                    {role.display_name}
-                    <span className="block font-normal text-[11px] text-slate-500">
-                      {role.description}
-                    </span>
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </CheckboxGroup>
+          {roles.length > 0 && (
+            <CheckboxGroup
+              legend="Initial RBAC roles (optional)"
+              legendClassName="text-xs font-medium text-slate-700"
+              className="space-y-2"
+            >
+              <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                {roles.map((role) => {
+                  const checked = selectedRoles.includes(role.name);
+                  const checkboxId = `new-group-role-${role.id}`;
+                  return (
+                    <label
+                      key={role.id}
+                      htmlFor={checkboxId}
+                      className="flex cursor-pointer items-start gap-2.5 rounded-lg border border-slate-200 p-2.5 hover:bg-slate-50"
+                    >
+                      <Checkbox
+                        id={checkboxId}
+                        checked={checked}
+                        onChange={(e) => {
+                          setSelectedRoles((prev) =>
+                            e.target.checked
+                              ? [...prev, role.name]
+                              : prev.filter((r) => r !== role.name),
+                          );
+                        }}
+                      />
+                      <span className="min-w-0 text-xs font-semibold text-slate-900">
+                        {role.display_name}
+                        <span className="block font-normal text-[11px] text-slate-500">
+                          {role.description}
+                        </span>
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            </CheckboxGroup>
+          )}
+        </AsyncSection>
       )}
 
       <div className="flex items-center justify-end gap-2">
@@ -608,7 +668,15 @@ function CreateGroupForm({
 interface GroupDetailEditorProps {
   group: UserGroupRecord;
   roles: readonly RoleRecord[];
+  rolesLoading: boolean;
+  rolesError: unknown;
+  rolesFetching: boolean;
+  onRetryRoles: () => void;
   users: readonly UserProfile[];
+  usersLoading: boolean;
+  usersError: unknown;
+  usersFetching: boolean;
+  onRetryUsers: () => void;
   currentUserId: string;
   canManageUsers: boolean;
   canManageRoles: boolean;
@@ -619,14 +687,7 @@ interface GroupDetailEditorProps {
   groupsHeadingRef: RefObject<HTMLHeadingElement | null>;
   onDirtyChange: (dirty: boolean) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
-  onSave: (
-    metaPatch: {
-      display_name?: string;
-      description?: string;
-      external_claim?: string | null;
-    } | null,
-    nextRoles: string[] | null,
-  ) => Promise<void>;
+  onSave: (patch: UpdateGroupRequest) => Promise<UserGroupRecord>;
   onAddMember: (userId: string) => Promise<void>;
   onRemoveMember: (userId: string, displayName: string) => Promise<void>;
   onDelete: () => Promise<void>;
@@ -635,7 +696,15 @@ interface GroupDetailEditorProps {
 function GroupDetailEditor({
   group,
   roles,
+  rolesLoading,
+  rolesError,
+  rolesFetching,
+  onRetryRoles,
   users,
+  usersLoading,
+  usersError,
+  usersFetching,
+  onRetryUsers,
   currentUserId,
   canManageUsers,
   canManageRoles,
@@ -651,14 +720,17 @@ function GroupDetailEditor({
   onRemoveMember,
   onDelete,
 }: GroupDetailEditorProps) {
+  const [baseline, setBaseline] = useState<GroupBaseline>(() => snapshotGroup(group));
   const [displayName, setDisplayName] = useState(group.display_name);
   const [description, setDescription] = useState(group.description);
   const [externalClaim, setExternalClaim] = useState(group.external_claim ?? '');
   const [draftRoles, setDraftRoles] = useState<string[]>(() => [...group.roles]);
+  const [displayNameError, setDisplayNameError] = useState<string | undefined>(undefined);
   const [editingMeta, setEditingMeta] = useState(false);
   const [showAddMember, setShowAddMember] = useState(false);
   const [selectedUserId, setSelectedUserId] = useState('');
   const addMemberTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFocusDisplayNameRef = useRef(false);
   const {
     armRemovalFocus: armMemberRemovalFocus,
     cancelRemovalFocus: cancelMemberRemovalFocus,
@@ -676,29 +748,93 @@ function GroupDetailEditor({
   }, []);
 
   const metaDirty =
-    displayName.trim() !== group.display_name ||
-    description.trim() !== group.description ||
-    (externalClaim.trim() || null) !== (group.external_claim ?? null);
-  const rolesDirty = !sameStringSet(draftRoles, group.roles);
+    displayName.trim() !== baseline.display_name ||
+    description.trim() !== baseline.description ||
+    (externalClaim.trim() || null) !== baseline.external_claim;
+  const rolesDirty = !sameStringSet(draftRoles, baseline.roles);
   const isDirty = (canManageUsers && metaDirty) || (canManageRoles && rolesDirty);
+
+  const serverDiffersFromBaseline =
+    group.display_name !== baseline.display_name ||
+    group.description !== baseline.description ||
+    (group.external_claim ?? null) !== baseline.external_claim ||
+    !sameStringSet(group.roles, baseline.roles);
+
+  if (!isDirty && serverDiffersFromBaseline) {
+    setBaseline(snapshotGroup(group));
+    setDisplayName(group.display_name);
+    setDescription(group.description);
+    setExternalClaim(group.external_claim ?? '');
+    setDraftRoles([...group.roles]);
+    setDisplayNameError(undefined);
+  }
+
+  const hasConflict = isDirty && serverDiffersFromBaseline;
+  const hasBlankDisplayName = canManageUsers && displayName.trim().length === 0;
+  const canSaveForGuard = !hasBlankDisplayName;
+  const saveDisabledReason = hasBlankDisplayName
+    ? 'Display name is required before saving.'
+    : undefined;
 
   useEffect(() => {
     onDirtyChange(isDirty);
   }, [isDirty, onDirtyChange]);
 
+  useEffect(() => () => onDirtyChange(false), [onDirtyChange]);
+
+  useEffect(() => {
+    if (editingMeta && pendingFocusDisplayNameRef.current) {
+      pendingFocusDisplayNameRef.current = false;
+      focusFieldById('edit-group-display-name');
+    }
+  }, [editingMeta]);
+
+  const reloadLatest = useCallback(() => {
+    setBaseline(snapshotGroup(group));
+    setDisplayName(group.display_name);
+    setDescription(group.description);
+    setExternalClaim(group.external_claim ?? '');
+    setDraftRoles([...group.roles]);
+    setDisplayNameError(undefined);
+  }, [group]);
+
+  const keepMyEdits = useCallback(() => {
+    setBaseline(snapshotGroup(group));
+  }, [group]);
+
   const handleSave = useCallback(async () => {
+    const trimmedDisplayName = displayName.trim();
+    if (canManageUsers && !trimmedDisplayName) {
+      const msg = 'Display name is required.';
+      setDisplayNameError(msg);
+      if (editingMeta) {
+        focusFieldById('edit-group-display-name');
+      } else {
+        pendingFocusDisplayNameRef.current = true;
+        setEditingMeta(true);
+      }
+      throw new Error(msg);
+    }
+    setDisplayNameError(undefined);
     const normalizedClaim = externalClaim.trim() || null;
     const claimChanged = normalizedClaim !== (group.external_claim ?? null);
-    const metaPatch =
-      canManageUsers && metaDirty
-        ? {
-            display_name: displayName.trim(),
-            description: description.trim(),
-            ...(claimChanged ? { external_claim: normalizedClaim ?? '' } : {}),
-          }
-        : null;
-    const nextRoles = canManageRoles && rolesDirty ? draftRoles : null;
-    await onSave(metaPatch, nextRoles);
+    const patch: UpdateGroupRequest = {};
+    if (canManageUsers && metaDirty) {
+      patch.display_name = trimmedDisplayName;
+      patch.description = description.trim();
+      if (claimChanged) {
+        patch.external_claim = normalizedClaim ?? '';
+      }
+    }
+    if (canManageRoles && rolesDirty) {
+      patch.roles = draftRoles;
+    }
+    const saved = await onSave(patch);
+    setBaseline(snapshotGroup(saved));
+    setDisplayName(saved.display_name);
+    setDescription(saved.description);
+    setExternalClaim(saved.external_claim ?? '');
+    setDraftRoles([...saved.roles]);
     setEditingMeta(false);
   }, [
     canManageRoles,
@@ -706,6 +842,7 @@ function GroupDetailEditor({
     description,
     displayName,
     draftRoles,
+    editingMeta,
     externalClaim,
     group.external_claim,
     metaDirty,
@@ -722,11 +859,10 @@ function GroupDetailEditor({
     onRegisterDirtyGuard({
       title: 'Unsaved group changes',
       description: `You have unsaved changes to group "${group.display_name}". Save or discard them before leaving.`,
+      canSave: canSaveForGuard,
+      saveDisabledReason,
       discard: () => {
-        setDisplayName(group.display_name);
-        setDescription(group.description);
-        setExternalClaim(group.external_claim ?? '');
-        setDraftRoles([...group.roles]);
+        reloadLatest();
         setEditingMeta(false);
       },
       save: handleSave,
@@ -735,13 +871,13 @@ function GroupDetailEditor({
       onRegisterDirtyGuard(null);
     };
   }, [
-    group.description,
+    canSaveForGuard,
     group.display_name,
-    group.external_claim,
-    group.roles,
     handleSave,
     isDirty,
     onRegisterDirtyGuard,
+    reloadLatest,
+    saveDisabledReason,
   ]);
 
   const callerIsMember = useMemo(
@@ -749,13 +885,15 @@ function GroupDetailEditor({
     [group.members, currentUserId],
   );
 
+  const rolesUnavailable = rolesLoading || Boolean(rolesError);
   const groupGrantsSod = useMemo(() => {
+    if (rolesUnavailable) return true;
     const roleMap = new Map(roles.map((r) => [r.name, r]));
     return group.roles.some((slug) => {
       const role = roleMap.get(slug);
-      return role ? roleGrantsSodPrivilege(role) : slug === 'approver';
+      return role ? roleGrantsSodPrivilege(role) : true;
     });
-  }, [group.roles, roles]);
+  }, [group.roles, roles, rolesUnavailable]);
 
   const resolvedPermissions = useMemo<Permission[]>(() => {
     const roleMap = new Map(roles.map((r) => [r.name, r]));
@@ -831,12 +969,22 @@ function GroupDetailEditor({
                 {...panelProps}
                 className="grid grid-cols-1 gap-3 rounded-lg border border-slate-200 bg-slate-50/70 p-4 sm:grid-cols-2"
               >
-                <FormField label="Display name" id="edit-group-display-name">
+                <FormField
+                  label="Display name"
+                  id="edit-group-display-name"
+                  error={displayNameError}
+                >
                   {(controlProps) => (
                     <TextInput
                       {...controlProps}
+                      required
                       value={displayName}
-                      onChange={(e) => setDisplayName(e.target.value)}
+                      onChange={(e) => {
+                        setDisplayName(e.target.value);
+                        if (displayNameError) {
+                          setDisplayNameError(undefined);
+                        }
+                      }}
                     />
                   )}
                 </FormField>
@@ -871,6 +1019,16 @@ function GroupDetailEditor({
         )}
       </InlineDisclosure>
 
+      {hasConflict && (
+        <ConcurrentUpdateBanner
+          testId="group-conflict-banner"
+          message={`Another administrator updated "${group.display_name}" while you were editing.`}
+          onReloadLatest={reloadLatest}
+          onKeepEdits={keepMyEdits}
+          disabled={saving}
+        />
+      )}
+
       {/* Assigned RBAC Roles */}
       <section className="space-y-2.5" aria-label="Assigned RBAC Roles">
         <div className="flex items-center justify-between gap-2">
@@ -881,75 +1039,91 @@ function GroupDetailEditor({
             </span>
           )}
         </div>
-        <CheckboxGroup legend="Assigned RBAC Roles" srOnlyLegend>
-          <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
-            {roles.map((role) => {
-              const checked = draftRoles.includes(role.name);
-              const sodBlocked =
-                callerIsMember && !group.roles.includes(role.name) && roleGrantsSodPrivilege(role);
-              const disabled = !canManageRoles || sodBlocked;
-              const checkboxId = `group-${group.id}-role-${role.id}`;
-              return (
-                <label
-                  key={role.id}
-                  htmlFor={checkboxId}
-                  className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors ${
-                    disabled
-                      ? 'cursor-not-allowed border-slate-200 bg-slate-50/80 opacity-70'
-                      : checked
-                        ? 'cursor-pointer border-primary/50 bg-primary-container/15'
-                        : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300'
-                  }`}
-                >
-                  <Checkbox
-                    id={checkboxId}
-                    checked={checked}
-                    disabled={disabled}
-                    onChange={(e) => {
-                      setDraftRoles((prev) =>
-                        e.target.checked
-                          ? [...prev, role.name]
-                          : prev.filter((slug) => slug !== role.name),
-                      );
-                    }}
-                  />
-                  <span className="min-w-0 text-sm font-medium text-slate-900">
-                    {role.display_name}
-                    <span className="mt-0.5 block text-xs font-normal text-slate-500">
-                      {sodBlocked
-                        ? 'Disabled: separation-of-duties policy prevents self-granting approval or unmask roles'
-                        : role.description}
+        <AsyncSection
+          isLoading={rolesLoading}
+          error={rolesError}
+          onRetry={onRetryRoles}
+          isRetrying={rolesFetching}
+          loadingLabel="Loading RBAC roles…"
+          loadingVariant="compact"
+          loadingCount={2}
+          errorTitle="Unable to load RBAC roles."
+          errorFallback="Could not load RBAC roles or inherited permissions."
+          errorCompact
+          errorTestId="group-roles-error-banner"
+        >
+          <CheckboxGroup legend="Assigned RBAC Roles" srOnlyLegend>
+            <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+              {roles.map((role) => {
+                const checked = draftRoles.includes(role.name);
+                const sodBlocked =
+                  callerIsMember &&
+                  !group.roles.includes(role.name) &&
+                  roleGrantsSodPrivilege(role);
+                const disabled = !canManageRoles || sodBlocked;
+                const checkboxId = `group-${group.id}-role-${role.id}`;
+                return (
+                  <label
+                    key={role.id}
+                    htmlFor={checkboxId}
+                    className={`flex items-start gap-2.5 rounded-lg border p-3 transition-colors ${
+                      disabled
+                        ? 'cursor-not-allowed border-slate-200 bg-slate-50/80 opacity-70'
+                        : checked
+                          ? 'cursor-pointer border-primary/50 bg-primary-container/15'
+                          : 'cursor-pointer border-slate-200 bg-white hover:border-slate-300'
+                    }`}
+                  >
+                    <Checkbox
+                      id={checkboxId}
+                      checked={checked}
+                      disabled={disabled}
+                      onChange={(e) => {
+                        setDraftRoles((prev) =>
+                          e.target.checked
+                            ? [...prev, role.name]
+                            : prev.filter((slug) => slug !== role.name),
+                        );
+                      }}
+                    />
+                    <span className="min-w-0 text-sm font-medium text-slate-900">
+                      {role.display_name}
+                      <span className="mt-0.5 block text-xs font-normal text-slate-500">
+                        {sodBlocked
+                          ? 'Disabled: separation-of-duties policy prevents self-granting approval or unmask roles'
+                          : role.description}
+                      </span>
                     </span>
-                  </span>
-                </label>
-              );
-            })}
-          </div>
-        </CheckboxGroup>
-
-        {/* Resolved effective permissions summary */}
-        <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3.5 py-2.5">
-          <p className="text-[11px] font-medium text-slate-600">
-            Inherited permissions ({resolvedPermissions.length}) — per-user explicit denies still
-            take precedence
-          </p>
-          {resolvedPermissions.length === 0 ? (
-            <p className="mt-1 text-xs text-slate-500">
-              No permissions inherited yet. Assign one or more roles above.
-            </p>
-          ) : (
-            <div className="mt-1.5 flex flex-wrap gap-1.5">
-              {resolvedPermissions.map((perm) => (
-                <code
-                  key={perm}
-                  className="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 ring-1 ring-slate-200"
-                >
-                  {perm}
-                </code>
-              ))}
+                  </label>
+                );
+              })}
             </div>
-          )}
-        </div>
+          </CheckboxGroup>
+
+          {/* Resolved effective permissions summary */}
+          <div className="rounded-lg border border-slate-200 bg-slate-50/60 px-3.5 py-2.5">
+            <p className="text-[11px] font-medium text-slate-600">
+              Inherited permissions ({resolvedPermissions.length}) — per-user explicit denies still
+              take precedence
+            </p>
+            {resolvedPermissions.length === 0 ? (
+              <p className="mt-1 text-xs text-slate-500">
+                No permissions inherited yet. Assign one or more roles above.
+              </p>
+            ) : (
+              <div className="mt-1.5 flex flex-wrap gap-1.5">
+                {resolvedPermissions.map((perm) => (
+                  <code
+                    key={perm}
+                    className="rounded bg-white px-2 py-0.5 font-mono text-[11px] text-slate-700 ring-1 ring-slate-200"
+                  >
+                    {perm}
+                  </code>
+                ))}
+              </div>
+            )}
+          </div>
+        </AsyncSection>
       </section>
 
       {/* Members */}
@@ -984,51 +1158,91 @@ function GroupDetailEditor({
               {open && canManageUsers && (
                 <div
                   {...panelProps}
-                  className="flex flex-wrap items-end gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3"
+                  className="space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3"
                 >
-                  <div className="min-w-48 grow">
-                    <FormField label="Select active user" id="add-group-member-select">
-                      {(controlProps) => (
-                        <Select
-                          {...controlProps}
-                          value={selectedUserId}
-                          onChange={(e) => setSelectedUserId(e.target.value)}
-                        >
-                          <option value="">Choose a user…</option>
-                          {addableUsers.map((u) => {
-                            const selfSodBlocked = u.id === currentUserId && groupGrantsSod;
-                            return (
-                              <option key={u.id} value={u.id} disabled={selfSodBlocked}>
-                                {u.display_name} (@{u.username})
-                                {selfSodBlocked ? ' — SoD restricted' : ''}
-                              </option>
-                            );
-                          })}
-                        </Select>
-                      )}
-                    </FormField>
-                  </div>
-                  <ActionButton
-                    tone="primary"
-                    size="sm"
-                    disabled={!selectedUserId}
-                    pending={addingMember}
-                    pendingAriaLabel="Adding member…"
-                    onClick={() => {
-                      if (!selectedUserId) return;
-                      void onAddMember(selectedUserId)
-                        .then(() => {
-                          setSelectedUserId('');
-                          close();
-                        })
-                        .catch(() => {});
-                    }}
+                  <AsyncSection
+                    isLoading={usersLoading}
+                    error={usersError}
+                    onRetry={onRetryUsers}
+                    isRetrying={usersFetching}
+                    loadingLabel="Loading users…"
+                    loadingVariant="compact"
+                    loadingCount={2}
+                    errorTitle="Unable to load users."
+                    errorFallback="Could not load active users for group membership."
+                    errorCompact
+                    errorTestId="group-users-error-banner"
                   >
-                    Add
-                  </ActionButton>
-                  <OutlinedButton size="sm" onClick={close}>
-                    Cancel
-                  </OutlinedButton>
+                    <div className="flex flex-wrap items-end gap-2">
+                      <div className="min-w-48 grow">
+                        <FormField label="Select active user" id="add-group-member-select">
+                          {(controlProps) => (
+                            <Select
+                              {...controlProps}
+                              value={selectedUserId}
+                              onChange={(e) => setSelectedUserId(e.target.value)}
+                            >
+                              <option value="">Choose a user…</option>
+                              {addableUsers.map((u) => {
+                                const isSelf = u.id === currentUserId;
+                                const selfBlockedByRoles = isSelf && rolesUnavailable;
+                                const selfSodBlocked =
+                                  isSelf && !rolesUnavailable && groupGrantsSod;
+                                const optionDisabled = selfBlockedByRoles || selfSodBlocked;
+                                return (
+                                  <option key={u.id} value={u.id} disabled={optionDisabled}>
+                                    {u.display_name} (@{u.username})
+                                    {selfBlockedByRoles
+                                      ? ' — Unavailable until RBAC roles load'
+                                      : selfSodBlocked
+                                        ? ' — SoD restricted'
+                                        : ''}
+                                  </option>
+                                );
+                              })}
+                            </Select>
+                          )}
+                        </FormField>
+                      </div>
+                      <ActionButton
+                        tone="primary"
+                        size="sm"
+                        disabled={
+                          !selectedUserId ||
+                          (selectedUserId === currentUserId && (rolesUnavailable || groupGrantsSod))
+                        }
+                        pending={addingMember}
+                        pendingAriaLabel="Adding member…"
+                        onClick={() => {
+                          if (!selectedUserId) return;
+                          void onAddMember(selectedUserId)
+                            .then(() => {
+                              setSelectedUserId('');
+                              close();
+                            })
+                            .catch(() => {});
+                        }}
+                      >
+                        Add
+                      </ActionButton>
+                      <OutlinedButton size="sm" onClick={close}>
+                        Cancel
+                      </OutlinedButton>
+                    </div>
+                    {rolesUnavailable && addableUsers.some((u) => u.id === currentUserId) && (
+                      <p className="text-xs text-amber-800">
+                        Self-addition is disabled while RBAC roles are unavailable so
+                        separation-of-duties rules can be verified.
+                      </p>
+                    )}
+                  </AsyncSection>
+                  {(usersLoading || Boolean(usersError)) && (
+                    <div className="flex justify-end">
+                      <OutlinedButton size="sm" onClick={close}>
+                        Cancel
+                      </OutlinedButton>
+                    </div>
+                  )}
                 </div>
               )}
             </>
@@ -1113,7 +1327,7 @@ function GroupDetailEditor({
             disabled={!isDirty}
             pending={saving}
             pendingAriaLabel="Saving group changes…"
-            onClick={() => void handleSave()}
+            onClick={() => void handleSave().catch(() => {})}
           >
             Save changes
           </ActionButton>

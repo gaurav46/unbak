@@ -21,7 +21,8 @@ use unbak_core::channel::{
 };
 use unbak_core::{
     BudgetPermit, ByteBudget, CheckpointTracker, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY,
-    Partition, PartitionCheckpoint, SendableBatchStream, Sink, Source, StageHandle, Transform,
+    Partition, PartitionCheckpoint, ProgressSnapshot, SendableBatchStream, Sink, Source,
+    StageHandle, Transform,
 };
 use unbak_keys::{ExternalSecretStoreRegistry, KekProvider};
 use unbak_server::models::{
@@ -83,6 +84,10 @@ pub struct WorkerConfig {
     /// must be non-zero and no greater than `max(lease_ttl_secs / 2, 1)` seconds so operators
     /// can tighten abort latency without risking premature lease expiry.
     pub heartbeat_interval: Option<Duration>,
+    /// Optional default data-plane progress stall timeout applied when a leased partition does not
+    /// specify its own `stall_timeout_secs`. When `None`, stall detection is disabled unless
+    /// configured on the pipeline.
+    pub stall_timeout: Option<Duration>,
     /// Maximum duration to wait for an active partition executor to unwind after cancellation
     /// (lease loss, shutdown, or fatal auth error) before dropping the execution future.
     pub cancel_grace_period: Duration,
@@ -121,6 +126,7 @@ impl fmt::Debug for WorkerConfig {
             .field("channel_capacity", &self.channel_capacity)
             .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("heartbeat_interval", &self.heartbeat_interval)
+            .field("stall_timeout", &self.stall_timeout)
             .field("cancel_grace_period", &self.cancel_grace_period)
             .field("poll_interval", &self.poll_interval)
             .field("allowed_backup_dir", &self.allowed_backup_dir)
@@ -151,6 +157,7 @@ impl WorkerConfig {
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             lease_ttl_secs: 60,
             heartbeat_interval: None,
+            stall_timeout: None,
             cancel_grace_period: DEFAULT_CANCEL_GRACE_PERIOD,
             poll_interval: Duration::from_millis(250),
             allowed_backup_dir: None,
@@ -573,6 +580,7 @@ async fn pump_budgeted_source_to_worker(
     raw_tx: mpsc::Sender<BudgetedBatch>,
     budget: &ByteBudget,
     worker_cancel: &CancellationToken,
+    tracker: Option<&CheckpointTracker>,
 ) -> Option<WorkerError> {
     let mut reader_err: Option<WorkerError> = None;
     loop {
@@ -620,6 +628,11 @@ async fn pump_budgeted_source_to_worker(
         };
 
         let raw_bytes = batch.get_array_memory_size().max(1);
+        if let Some(tracker) = tracker {
+            let batch_rows = u64::try_from(batch.num_rows()).unwrap_or(0);
+            tracker
+                .record_source_batch_read(batch_rows, u64::try_from(raw_bytes).unwrap_or(u64::MAX));
+        }
         tokio::select! {
             biased;
             () = worker_cancel.cancelled() => {
@@ -695,8 +708,14 @@ fn spawn_transformed_producer(
             )
         });
 
-        if let Some(err) =
-            pump_budgeted_source_to_worker(source_stream, raw_tx, &budget, &worker_cancel).await
+        if let Some(err) = pump_budgeted_source_to_worker(
+            source_stream,
+            raw_tx,
+            &budget,
+            &worker_cancel,
+            Some(&tracker),
+        )
+        .await
         {
             let _ = worker_handle.await;
             match &err {
@@ -814,7 +833,8 @@ fn spawn_scan_only_producer(
         });
 
         if let Some(err) =
-            pump_budgeted_source_to_worker(source_stream, raw_tx, &budget, &worker_cancel).await
+            pump_budgeted_source_to_worker(source_stream, raw_tx, &budget, &worker_cancel, None)
+                .await
         {
             let _ = worker_handle.await;
             return Err(err);
@@ -912,6 +932,13 @@ impl WorkerRunner {
         if config.discovery_table_concurrency == Some(0) {
             return Err(WorkerError::InvalidConfig(
                 "discovery_table_concurrency must be positive".to_owned(),
+            ));
+        }
+        if let Some(stall_timeout) = config.stall_timeout
+            && stall_timeout.is_zero()
+        {
+            return Err(WorkerError::InvalidConfig(
+                "stall_timeout must be positive".to_owned(),
             ));
         }
         if let Some(interval) = config.heartbeat_interval {
@@ -1144,6 +1171,10 @@ impl WorkerRunner {
                         .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
 
                     let batch_bytes = batch.get_array_memory_size().max(1);
+                    producer_tracker.record_source_batch_read(
+                        u64::try_from(batch.num_rows()).unwrap_or(0),
+                        u64::try_from(batch_bytes).unwrap_or(u64::MAX),
+                    );
                     stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
                     let permit = match budget.acquire_cancellable(batch_bytes, &cancel).await {
                         Ok(p) => p,
@@ -1401,6 +1432,34 @@ enum PartitionStopReason {
     LeaseLost(WorkerError),
     FatalAuth(WorkerError),
     Shutdown,
+    Stalled {
+        origin: FailureOrigin,
+        idle: Duration,
+        limit: Duration,
+        snapshot: ProgressSnapshot,
+    },
+}
+
+fn build_stall_timeout_error(
+    partition_id: &str,
+    origin: FailureOrigin,
+    idle: Duration,
+    limit: Duration,
+    snapshot: ProgressSnapshot,
+) -> WorkerError {
+    let stage_label = match origin {
+        FailureOrigin::Sink => "sink write",
+        _ => "source read",
+    };
+    let detail = format!(
+        "partition {partition_id} stalled during {stage_label}: no data-plane progress for {}s (stall timeout {}s; rows_read={}, rows_flushed={}, pending_sink_batches={})",
+        idle.as_secs(),
+        limit.as_secs(),
+        snapshot.rows_read,
+        snapshot.rows_flushed,
+        snapshot.pending_sink_batches,
+    );
+    WorkerError::stage(origin, Error::transient("progress_stall_timeout", detail))
 }
 
 fn next_backoff(current: Duration) -> Duration {
@@ -1727,6 +1786,25 @@ impl WorkerRunner {
         Ok((budget, effective_bytes, budget_source))
     }
 
+    fn resolve_partition_stall_timeout(
+        &self,
+        partition_id: &str,
+        override_secs: Option<u32>,
+    ) -> Option<Duration> {
+        match override_secs {
+            Some(0) => {
+                tracing::warn!(
+                    worker_id = %self.config.worker_id,
+                    partition_id = %partition_id,
+                    "ignoring zero partition stall_timeout_secs override; falling back to worker default"
+                );
+                self.config.stall_timeout
+            }
+            Some(secs) => Some(Duration::from_secs(u64::from(secs))),
+            None => self.config.stall_timeout,
+        }
+    }
+
     #[cfg(test)]
     async fn execute_leased_partition<C, F, Fut>(
         &self,
@@ -1807,6 +1885,8 @@ impl WorkerRunner {
         let partition_cancel = cancel.child_token();
         let heartbeat_interval = self.effective_heartbeat_interval();
         let grace_period = self.config.cancel_grace_period;
+        let stall_timeout =
+            self.resolve_partition_stall_timeout(&partition_id, part.stall_timeout_secs);
 
         // Scope `exec_fut` so that if the executor does not exit within `grace_period`, its
         // future (and any child tasks/permits it owns) is dropped immediately upon timeout.
@@ -1823,6 +1903,10 @@ impl WorkerRunner {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             // Consume the immediate first tick so the first renewal fires after `heartbeat_interval`.
             ticker.tick().await;
+
+            let mut last_progress_at = tokio::time::Instant::now();
+            let mut last_progress_snapshot = checkpoint_tracker.progress_snapshot();
+            let mut last_checkpoint_snapshot = checkpoint_tracker.latest_checkpoint();
 
             let mut pending_hb: Option<
                 Pin<
@@ -1890,8 +1974,44 @@ impl WorkerRunner {
                     }
                     _ = ticker.tick(), if pending_hb.is_none() => {
                         self.metrics.update_byte_budget(partition_budget.stats());
-                        let checkpoint_json = checkpoint_tracker
-                            .latest_checkpoint()
+                        let current_progress = checkpoint_tracker.progress_snapshot();
+                        let current_checkpoint = checkpoint_tracker.latest_checkpoint();
+                        if current_progress.has_advanced_since(last_progress_snapshot)
+                            || current_checkpoint != last_checkpoint_snapshot
+                        {
+                            last_progress_at = tokio::time::Instant::now();
+                            last_progress_snapshot = current_progress;
+                            last_checkpoint_snapshot.clone_from(&current_checkpoint);
+                        } else if let Some(limit) = stall_timeout {
+                            let idle = last_progress_at.elapsed();
+                            if idle >= limit {
+                                let origin = if current_progress.pending_sink_batches > 0 {
+                                    FailureOrigin::Sink
+                                } else {
+                                    FailureOrigin::Source
+                                };
+                                tracing::warn!(
+                                    worker_id = %self.config.worker_id,
+                                    partition_row_id = %row_id,
+                                    partition_id = %partition_id,
+                                    stall_origin = origin.as_str(),
+                                    idle_secs = idle.as_secs(),
+                                    stall_timeout_secs = limit.as_secs(),
+                                    rows_read = current_progress.rows_read,
+                                    rows_flushed = current_progress.rows_flushed,
+                                    pending_sink_batches = current_progress.pending_sink_batches,
+                                    "partition data-plane progress stalled; cancelling active partition"
+                                );
+                                partition_cancel.cancel();
+                                break PartitionStopReason::Stalled {
+                                    origin,
+                                    idle,
+                                    limit,
+                                    snapshot: current_progress,
+                                };
+                            }
+                        }
+                        let checkpoint_json = current_checkpoint
                             .and_then(|cp| serde_json::to_value(cp).ok());
                         pending_hb = Some(Box::pin(client.heartbeat(
                             row_id,
@@ -1908,7 +2028,8 @@ impl WorkerRunner {
                 PartitionStopReason::Completed(_) => true,
                 PartitionStopReason::LeaseLost(_)
                 | PartitionStopReason::Shutdown
-                | PartitionStopReason::FatalAuth(_) => {
+                | PartitionStopReason::FatalAuth(_)
+                | PartitionStopReason::Stalled { .. } => {
                     await_partition_unwind(exec_fut.as_mut(), grace_period).await
                 }
             };
@@ -1990,6 +2111,28 @@ impl WorkerRunner {
                     );
                 }
                 return Ok(false);
+            }
+            PartitionStopReason::Stalled {
+                origin,
+                idle,
+                limit,
+                snapshot,
+            } => {
+                if !unwound_cleanly {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_row_id = %row_id,
+                        grace_period_ms = grace_period.as_millis(),
+                        "partition executor did not unwind within grace period after progress stall; dropped future"
+                    );
+                }
+                Err(build_stall_timeout_error(
+                    &partition_id,
+                    origin,
+                    idle,
+                    limit,
+                    snapshot,
+                ))
             }
         };
 
@@ -2145,43 +2288,6 @@ impl WorkerRunner {
                 Ok(false)
             }
         }
-    }
-
-    /// Poll a control-plane client for both asynchronous snapshot discovery jobs and run
-    /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
-    /// reached when set).
-    ///
-    /// Each leased partition receives a child [`tokio_util::sync::CancellationToken`] derived from
-    /// `cancel` that is triggered automatically on worker shutdown or terminal heartbeat lease
-    /// loss (HTTP 409/404).
-    ///
-    /// Transient control-plane HTTP and transport errors are logged with status/transport details
-    /// and retried with bounded backoff instead of terminating the worker process, while
-    /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
-    /// and return `Err` immediately. Partition execution failures are still reported via
-    /// [`PartitionLeaseClient::fail_with_logs`] (except graceful cancellation and lease loss, which skip
-    /// completion and failure reporting).
-    pub async fn run_lease_loop_with_discovery<C, F, Fut>(
-        &self,
-        client: &C,
-        run_id: Option<uuid::Uuid>,
-        cancel: &tokio_util::sync::CancellationToken,
-        max_idle_polls: Option<usize>,
-        mut executor: F,
-    ) -> Result<usize>
-    where
-        C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
-        F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
-        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
-    {
-        self.run_lease_loop_with_checkpoints(
-            client,
-            run_id,
-            cancel,
-            max_idle_polls,
-            move |part, part_cancel, _tracker, _budget| executor(part, part_cancel),
-        )
-        .await
     }
 
     fn discovery_options(&self) -> DiscoveryOptions<'_> {
@@ -2370,10 +2476,22 @@ impl WorkerRunner {
         Ok(PollStepOutcome::Worked(worked))
     }
 
-    /// Checkpoint- and budget-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies
-    /// each leased partition's [`CheckpointTracker`] and partition-scoped [`ByteBudget`] to
-    /// `executor` so sink flush boundaries are automatically published on every lease heartbeat and
-    /// per-pipeline memory overrides are enforced per partition.
+    /// Poll a control-plane client for probe jobs, asynchronous snapshot discovery jobs, and run
+    /// partitions in a single resilient loop until `cancel` is triggered (or `max_idle_polls` is
+    /// reached when set).
+    ///
+    /// Each leased partition receives a child [`tokio_util::sync::CancellationToken`] derived from
+    /// `cancel` that is triggered automatically on worker shutdown or terminal heartbeat lease
+    /// loss (HTTP 409/404), along with its [`CheckpointTracker`] and partition-scoped
+    /// [`ByteBudget`] so sink flush boundaries are automatically published on every lease
+    /// heartbeat and per-pipeline memory overrides are enforced per partition.
+    ///
+    /// Transient control-plane HTTP and transport errors are logged with status/transport details
+    /// and retried with bounded backoff instead of terminating the worker process, while
+    /// non-retryable fatal authentication/authorization errors (HTTP 401/403) log at `error` level
+    /// and return `Err` immediately. Partition execution failures are still reported via
+    /// [`PartitionLeaseClient::fail_with_logs`] (except graceful cancellation and lease loss, which
+    /// skip completion and failure reporting).
     pub async fn run_lease_loop_with_checkpoints<C, F, Fut>(
         &self,
         client: &C,
@@ -2677,12 +2795,14 @@ mod tests {
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let err = runner
-                .run_lease_loop_with_discovery(
+                .run_lease_loop_with_checkpoints(
                     &client,
                     None,
                     &cancel,
                     Some(10),
-                    |_part, _cancel| async { unreachable!("no partitions leased") },
+                    |_part, _cancel, _tracker, _budget| async {
+                        unreachable!("no partitions leased")
+                    },
                 )
                 .await
                 .expect_err("fatal auth must terminate loop immediately");
@@ -2748,12 +2868,12 @@ mod tests {
         .expect("startup login");
         let runner = fast_runner("w-cred-refresh");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &ok_client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("credential refresh should allow loop to continue");
@@ -2791,12 +2911,12 @@ mod tests {
             let _guard = tracing::subscriber::set_default(subscriber);
 
             let err = runner
-                .run_lease_loop_with_discovery(
+                .run_lease_loop_with_checkpoints(
                     &fail_client,
                     None,
                     &CancellationToken::new(),
                     Some(5),
-                    |_part, _cancel| async { unreachable!("no partitions") },
+                    |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
                 )
                 .await
                 .expect_err("failed re-login must exit immediately");
@@ -2849,12 +2969,12 @@ mod tests {
         let _guard = tracing::subscriber::set_default(subscriber);
 
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client_503,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("503 should remain retryable and stop at max_idle_polls");
@@ -2872,12 +2992,12 @@ mod tests {
         .expect("client");
 
         let completed_dead = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &dead_client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("transport error should remain retryable");
@@ -3022,6 +3142,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -3069,12 +3190,12 @@ mod tests {
         .expect("client");
         let runner = fast_runner("w-unified");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 None,
                 &CancellationToken::new(),
                 Some(1),
-                |part, _cancel| async move {
+                |part, _cancel, _tracker, _budget| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,
@@ -3152,12 +3273,12 @@ mod tests {
         .expect("client");
         let runner = fast_runner("w-idle");
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &idle_client,
                 None,
                 &CancellationToken::new(),
                 Some(3),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("idle loop");
@@ -3196,12 +3317,12 @@ mod tests {
         )
         .expect("client");
         let fb_completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &fb_client,
                 None,
                 &CancellationToken::new(),
                 Some(2),
-                |_part, _cancel| async { unreachable!("no partitions") },
+                |_part, _cancel, _tracker, _budget| async { unreachable!("no partitions") },
             )
             .await
             .expect("fallback loop");

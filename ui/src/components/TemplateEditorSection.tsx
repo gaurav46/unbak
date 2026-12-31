@@ -26,7 +26,7 @@ import {
 } from '../lib/templateParser';
 import { compactRowOverride, formatColumnActionLabel } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { OutlinedButton, Select } from './FormControls';
+import { OutlinedButton, Select, TextArea, TextInput } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 import { useColumnPreview } from './useColumnPreview';
@@ -551,7 +551,7 @@ export function TemplateEditorSection({
         </div>
 
         <div className="relative">
-          <textarea
+          <TextArea
             ref={textareaRef}
             id={inputId}
             role="combobox"
@@ -560,7 +560,8 @@ export function TemplateEditorSection({
             aria-expanded={hasColListbox}
             aria-controls={hasColListbox ? colListboxId : undefined}
             aria-activedescendant={activeOptionId}
-            aria-invalid={!validation.valid}
+            aria-invalid={validation.valid ? false : undefined}
+            invalid={!validation.valid}
             aria-describedby={
               validation.valid ? helperTextId : `${helperTextId} ${validationErrorId}`
             }
@@ -571,11 +572,7 @@ export function TemplateEditorSection({
             onKeyDown={handleTextareaKeyDown}
             placeholder="{{ first_name | downcase }}.{{ last_name | downcase }}@example.test"
             spellCheck={false}
-            className={`w-full rounded-lg border bg-surface-subtle/60 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:text-ink-muted/60 focus:bg-white focus:outline-hidden focus:ring-2 ${
-              validation.valid
-                ? 'border-outline focus:border-emerald-500 focus:ring-emerald-500/20'
-                : 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/20'
-            }`}
+            className="w-full rounded-lg px-3 py-2.5 font-mono text-[13px] leading-relaxed focus-ring-visible"
           />
 
           {/* Floating Sibling Column Autocomplete */}
@@ -643,23 +640,25 @@ export function TemplateEditorSection({
               className="absolute left-0 right-0 z-20 mt-1 max-h-72 overflow-y-auto rounded-lg border border-outline bg-white p-2.5 shadow-lg"
             >
               <div className="mb-2 flex items-center gap-2">
-                <input
+                <TextInput
                   ref={filterSearchInputRef}
                   type="text"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
                   placeholder="Filter 19 Liquid string filters..."
                   aria-label="Search Liquid filters"
-                  className="w-full rounded-md border border-outline px-2.5 py-1 text-xs text-ink focus:border-emerald-500 focus:outline-hidden"
+                  className="w-full rounded-md px-2.5 py-1 text-xs focus-ring-visible"
                 />
-                <button
+                <OutlinedButton
                   type="button"
+                  size="sm"
+                  iconOnly
                   onClick={closeFilterPicker}
-                  className="rounded p-1 text-ink-muted hover:bg-surface-subtle"
+                  className="shrink-0"
                   aria-label="Close filter picker"
                 >
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
+                </OutlinedButton>
               </div>
               {filteredLiquidFilters.length === 0 ? (
                 <div className="flex flex-col items-center gap-2 py-4 text-center">
@@ -819,7 +818,7 @@ export function TemplateEditorSection({
               disabled={!editable}
               value={onNullRef}
               onChange={(e) => onOnNullRefChange(e.target.value as NullReferenceBehavior)}
-              className="w-full rounded-md px-2.5 py-1.5 text-xs focus:border-emerald-500 focus:outline-hidden"
+              className="w-full rounded-md px-2.5 py-1.5 text-xs focus-ring-visible"
             >
               <option value="empty">Substitute empty string (&quot;&quot;)</option>
               <option value="propagate_null">Propagate NULL</option>
@@ -910,6 +909,7 @@ export function TemplateEditorSection({
             className="rounded-lg border border-outline"
           >
             <table
+              aria-label="Live row-aligned template preview"
               aria-busy={isPreviewUpdating ? true : undefined}
               className="w-full border-collapse text-left text-xs"
             >

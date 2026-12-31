@@ -31,6 +31,7 @@ import {
   PipelineZoneMismatchWarning,
   WorkerZoneSelector,
 } from '../../components/WorkerZoneSelector';
+import { validateWorkerZone } from '../../lib/workerZone';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import {
   draftsToPostJobScriptInputs,
@@ -51,23 +52,29 @@ import { formatRbacRequirement } from '../../lib/rbacGuidance';
 import type { AppRoute } from '../../lib/router';
 import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, formatDriftPolicy } from './shared';
 import {
+  createDeadLetterPolicyDraft,
   createExecutionLimitsDraft,
   DestinationNamingSection,
   DRIFT_POLICY_OPTIONS,
   EMPTY_PIPELINES,
   evaluateScheduleRows,
+  getFirstDeadLetterErrorFieldId,
   MAX_PIPELINE_SCHEDULES,
   MultiScheduleListEditor,
   pickNextScheduleDefaultCron,
+  PipelineDeadLetterPolicySection,
   PipelineExecutionLimitsSection,
   PostJobScriptsEditor,
   PreRunFreshnessFields,
   ReadOnlyTargetModeField,
+  serializeDeadLetterPolicy,
   serializeScheduleRows,
   sinkConfiguredClickHouseDatabase,
   usePipelineNamingPolicyTables,
+  validateDeadLetterPolicyDraft,
   validateExecutionLimitsDraft,
   validatePipelineFormSubmission,
+  type DeadLetterPolicyDraft,
   type ExecutionLimitsDraft,
   type ScheduleRowDraft,
 } from './pipelineFormShared';
@@ -148,12 +155,21 @@ export function CreatePipelineForm({
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
   const [workerZone, setWorkerZone] = useState<string | null>(null);
+  const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
     createExecutionLimitsDraft(null),
   );
   const executionLimitsValidation = useMemo(
     () => validateExecutionLimitsDraft(executionLimits, null),
     [executionLimits],
+  );
+  const [deadLetterPolicy, setDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
+    createDeadLetterPolicyDraft(null),
+  );
+  const deadLetterValidation = useMemo(
+    () => validateDeadLetterPolicyDraft(deadLetterPolicy),
+    [deadLetterPolicy],
   );
   const createFormErrorSummaryId = 'create-pipeline-error-summary';
   const [namingModeOverride, setNamingModeOverride] = useState<
@@ -305,6 +321,10 @@ export function CreatePipelineForm({
     ) {
       return;
     }
+    if (!workerZoneValidation.ok) {
+      focusFieldById('create-pipeline-worker-zone-custom');
+      return;
+    }
     if (executionLimitsValidation.error) {
       const targetId = executionLimitsValidation.maxConcurrentInvalid
         ? 'create-pipeline-max-concurrent'
@@ -314,6 +334,11 @@ export function CreatePipelineForm({
             ? 'create-pipeline-run-timeout-mins'
             : 'create-pipeline-partition-timeout-secs';
       focusFieldById(targetId);
+      return;
+    }
+    if (deadLetterValidation.error) {
+      const targetId = getFirstDeadLetterErrorFieldId('create-pipeline', deadLetterValidation);
+      if (targetId) focusFieldById(targetId);
       return;
     }
     if (
@@ -360,6 +385,14 @@ export function CreatePipelineForm({
           ...(executionLimitsValidation.parsedPartitionTimeoutSecs !== null
             ? { partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs }
             : {}),
+          ...(deadLetterPolicy.mode === 'quarantine_continue'
+            ? {
+                dead_letter_policy: serializeDeadLetterPolicy(
+                  deadLetterPolicy,
+                  deadLetterValidation,
+                ),
+              }
+            : {}),
           ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -367,7 +400,7 @@ export function CreatePipelineForm({
           include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
-          ...(workerZone ? { worker_zone: workerZone } : {}),
+          ...(workerZoneValidation.value ? { worker_zone: workerZoneValidation.value } : {}),
         },
         {
           onSuccess: onDone,
@@ -578,6 +611,7 @@ export function CreatePipelineForm({
             setWorkerZone(nextZone);
             setError(null);
           }}
+          error={workerZoneError}
           workers={workers}
           workersLoaded={workersQuery.isSuccess}
           knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
@@ -592,6 +626,39 @@ export function CreatePipelineForm({
           targetSinkZone={selectedSink?.worker_zone}
           testIdPrefix="create-pipeline-worker-zone"
         />
+        {workersQuery.error && (
+          <QueryErrorBanner
+            error={workersQuery.error}
+            title="Unable to load worker availability."
+            onRetry={() => void workersQuery.refetch()}
+            isRetrying={workersQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-workers-error"
+          />
+        )}
+        {connectionsQuery.error && (
+          <QueryErrorBanner
+            error={connectionsQuery.error}
+            title="Unable to load source connections."
+            onRetry={() => void connectionsQuery.refetch()}
+            isRetrying={connectionsQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-connections-error"
+          />
+        )}
+        {sinksQuery.error && (
+          <QueryErrorBanner
+            error={sinksQuery.error}
+            title="Unable to load target sinks."
+            onRetry={() => void sinksQuery.refetch()}
+            isRetrying={sinksQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-sinks-error"
+          />
+        )}
       </div>
       <div className="sm:col-span-2">
         <PipelineExecutionLimitsSection
@@ -606,6 +673,19 @@ export function CreatePipelineForm({
           disabled={create.isPending}
           onChange={(patch) => {
             setExecutionLimits((prev) => ({ ...prev, ...patch }));
+            setError(null);
+          }}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <PipelineDeadLetterPolicySection
+          idPrefix="create-pipeline"
+          testId="create-pipeline-dead-letter-policy"
+          draft={deadLetterPolicy}
+          validation={deadLetterValidation}
+          disabled={create.isPending}
+          onChange={(patch) => {
+            setDeadLetterPolicy((prev) => ({ ...prev, ...patch }));
             setError(null);
           }}
         />
@@ -788,7 +868,9 @@ export function CreatePipelineForm({
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
             isScheduleInvalid ||
+            !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
+            Boolean(deadLetterValidation.error) ||
             !namingValidation.isValid
           }
           pending={createLock.isPending || create.isPending}

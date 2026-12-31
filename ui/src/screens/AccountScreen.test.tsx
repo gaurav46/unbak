@@ -1123,7 +1123,8 @@ describe('AccountScreen', () => {
     });
   });
 
-  it('displays Scopes and Last used columns with hover UTC timestamp and Never used', async () => {
+  it('displays Scopes and Last used columns with accessible UTC timestamp and All permissions popovers', async () => {
+    const user = userEvent.setup();
     renderAppAs('riley.operator', 'account');
 
     const table = await screen.findByRole('table', { name: /personal api tokens/i });
@@ -1131,13 +1132,32 @@ describe('AccountScreen', () => {
     expect(within(table).getByRole('columnheader', { name: /^last used$/i })).toBeInTheDocument();
 
     const ciRow = within(table).getByText('nightly-iceberg-ci').closest('tr')!;
-    expect(within(ciRow).getByText('runs:execute')).toBeInTheDocument();
+    const singleScopeBadge = within(ciRow).getByText('runs:execute');
+    expect(singleScopeBadge).toBeInTheDocument();
+    expect(singleScopeBadge).not.toHaveAttribute('title');
     const lastUsedTime = ciRow.querySelector('time');
     expect(lastUsedTime).not.toBeNull();
-    expect(lastUsedTime).toHaveAttribute('title', '2026-12-23 11:00:00 UTC');
+    expect(lastUsedTime).not.toHaveAttribute('title');
+    const lastUsedTrigger = lastUsedTime!.closest('button')!;
+    lastUsedTrigger.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', {
+        name: 'Exact last used timestamp for nightly-iceberg-ci: 2026-12-23 11:00:00 UTC',
+      }),
+    ).toHaveTextContent('2026-12-23 11:00:00 UTC');
+    await user.keyboard('{Escape}');
+    expect(lastUsedTrigger).toHaveFocus();
 
     const legacyRow = within(table).getByText('dev-laptop-old').closest('tr')!;
-    expect(within(legacyRow).getByText('All permissions')).toBeInTheDocument();
+    const allPermsTrigger = within(legacyRow).getByRole('button', { name: 'All permissions' });
+    allPermsTrigger.focus();
+    await user.keyboard(' ');
+    expect(
+      screen.getByRole('dialog', { name: 'Permission scope details for dev-laptop-old' }),
+    ).toHaveTextContent('Inherits all live effective permissions');
+    await user.keyboard('{Escape}');
+    expect(allPermsTrigger).toHaveFocus();
     expect(within(legacyRow).getByText('Never used')).toBeInTheDocument();
   });
 

@@ -9,7 +9,16 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { type ReactNode, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  type ReactNode,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import { errorMessage } from '../api/client';
 import {
   useConnections,
@@ -20,8 +29,15 @@ import {
   type UsageQueryFilters,
 } from '../api/hooks';
 import type { PipelineUsageRollup, PlannedReadMode, TableUsageRollup } from '../api/types';
+import { DetailPopover } from '../components/DetailPopover';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, ClearableTextInput, Heading, Select } from '../components/FormControls';
+import {
+  ActionButton,
+  ClearableTextInput,
+  Heading,
+  Select,
+  TextInput,
+} from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -213,6 +229,7 @@ interface UsageBreakdownRowProps {
   nameCell: ReactNode;
   metrics: UsageMetricRollup;
   windowAnchorMs: number;
+  scrollContainerRef: RefObject<HTMLDivElement | null>;
 }
 
 function UsageBreakdownRow({
@@ -220,7 +237,9 @@ function UsageBreakdownRow({
   nameCell,
   metrics,
   windowAnchorMs,
+  scrollContainerRef,
 }: UsageBreakdownRowProps) {
+  const exactLastRunUtc = metrics.last_run_at ? formatTimestamp(metrics.last_run_at) : null;
   return (
     <tr
       aria-rowindex={rowIndex + 2}
@@ -243,13 +262,23 @@ function UsageBreakdownRow({
       <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
         {formatBytes(metrics.bytes_written)}
       </td>
-      <td
-        className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-        title={metrics.last_run_at ? formatTimestamp(metrics.last_run_at) : undefined}
-      >
-        {metrics.last_run_at
-          ? formatRelativeTime(metrics.last_run_at, { nowMs: windowAnchorMs })
-          : '—'}
+      <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right">
+        {metrics.last_run_at && exactLastRunUtc ? (
+          <DetailPopover
+            heading="Last run (UTC)"
+            content={exactLastRunUtc}
+            ariaLabel={`Exact last run timestamp: ${exactLastRunUtc}`}
+            contentMonospace
+            scrollContainerRef={scrollContainerRef}
+            triggerClassName="inline-flex items-center rounded px-1 py-0.5 text-xs font-mono tabular-nums text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+          >
+            <time dateTime={metrics.last_run_at}>
+              {formatRelativeTime(metrics.last_run_at, { nowMs: windowAnchorMs })}
+            </time>
+          </DetailPopover>
+        ) : (
+          '—'
+        )}
       </td>
     </tr>
   );
@@ -340,7 +369,11 @@ function UsageBreakdownTable({
       className="max-h-[480px]"
       data-testid="usage-table-scroll-region"
     >
-      <table aria-rowcount={rowCount + 1} className="w-full border-collapse text-left">
+      <table
+        aria-label="Data usage breakdown"
+        aria-rowcount={rowCount + 1}
+        className="w-full border-collapse text-left"
+      >
         <thead className="sticky top-0 z-10">
           <tr aria-rowindex={1} className="bg-slate-50 border-b border-slate-200">
             <th
@@ -460,6 +493,7 @@ function UsageBreakdownTable({
                     rowIndex={virtualRow.index}
                     metrics={row}
                     windowAnchorMs={windowAnchorMs}
+                    scrollContainerRef={scrollContainerRef}
                     nameCell={
                       <td className="px-4 py-3 text-sm">
                         <span
@@ -489,6 +523,7 @@ function UsageBreakdownTable({
                     rowIndex={virtualRow.index}
                     metrics={row}
                     windowAnchorMs={windowAnchorMs}
+                    scrollContainerRef={scrollContainerRef}
                     nameCell={
                       <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
                         {qualifiedName}
@@ -1055,15 +1090,27 @@ export function DataUsageScreen({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {lastLoadedAnchorMs !== null && (
-              <span
-                className="text-xs font-medium text-slate-600"
-                title={formatTimestamp(new Date(lastLoadedAnchorMs).toISOString())}
-                data-testid="usage-window-anchor-label"
-              >
-                Updated {formatAnchorTime(lastLoadedAnchorMs)}
-              </span>
-            )}
+            {lastLoadedAnchorMs !== null &&
+              (() => {
+                const anchorIso = new Date(lastLoadedAnchorMs).toISOString();
+                const anchorUtc = formatTimestamp(anchorIso);
+                return (
+                  <DetailPopover
+                    heading="Last updated (UTC)"
+                    content={anchorUtc}
+                    ariaLabel="Exact last updated timestamp"
+                    triggerTestId="usage-window-anchor-label"
+                    contentMonospace
+                    resetKey={anchorIso}
+                    triggerClassName="inline-flex items-center rounded px-1.5 py-0.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 cursor-pointer"
+                  >
+                    <span>
+                      Updated{' '}
+                      <time dateTime={anchorIso}>{formatAnchorTime(lastLoadedAnchorMs)}</time>
+                    </span>
+                  </DetailPopover>
+                );
+              })()}
             <ActionButton
               tone="outlined"
               pending={usageQuery.isFetching}
@@ -1395,7 +1442,7 @@ export function DataUsageScreen({
           <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-2.5 text-xs">
             <label className="flex items-center gap-2 text-slate-700">
               <span className="font-medium">From</span>
-              <input
+              <TextInput
                 type="date"
                 value={fromDate}
                 onChange={(e) => {
@@ -1404,13 +1451,13 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-from"
               />
             </label>
             <label className="flex items-center gap-2 text-slate-700">
               <span className="font-medium">To</span>
-              <input
+              <TextInput
                 type="date"
                 value={toDate}
                 onChange={(e) => {
@@ -1419,7 +1466,7 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-to"
               />
             </label>

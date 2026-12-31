@@ -1483,7 +1483,7 @@ export function CompactPillButton({
   );
 }
 
-type CopyButtonSurface = 'white' | 'subtle';
+type CopyButtonSurface = 'white' | 'subtle' | 'amber' | 'rose';
 type CopyButtonVariant = 'surface' | 'outlined' | 'primary';
 
 export interface CopyButtonProps extends Omit<
@@ -1506,7 +1506,7 @@ export interface CopyButtonProps extends Omit<
   variant?: CopyButtonVariant;
   /** Button size passed to `OutlinedButton` / `ActionButton` when `variant` is `'outlined'` or `'primary'`. Defaults to `'sm'`. */
   size?: ButtonSize;
-  /** Background surface preset for `variant="surface"` (`'white'` or `'subtle'`). Defaults to `'white'`. */
+  /** Background surface preset for `variant="surface"` (`'white'`, `'subtle'`, `'amber'`, or `'rose'`). Defaults to `'white'`. */
   surface?: CopyButtonSurface;
   /** Visible idle label. Defaults to `'Copy'`. */
   label?: string;
@@ -1537,6 +1537,8 @@ export interface CopyButtonProps extends Omit<
 const COPY_BUTTON_SURFACES: Record<CopyButtonSurface, string> = {
   white: 'border-outline bg-white text-slate-700 hover:bg-slate-50',
   subtle: 'border-outline bg-slate-50 text-slate-700 hover:bg-slate-100',
+  amber: 'border-amber-600 bg-white text-amber-900 hover:bg-amber-100',
+  rose: 'border-rose-600 bg-white text-rose-900 hover:bg-rose-100',
 };
 
 /**
@@ -1630,7 +1632,9 @@ export function CopyButton({
       <Copy
         className={cx(
           'h-3 w-3 shrink-0',
-          variant === 'primary' ? 'text-current' : 'text-slate-500',
+          variant === 'primary' || surface === 'amber' || surface === 'rose'
+            ? 'text-current'
+            : 'text-slate-500',
         )}
         aria-hidden="true"
       />

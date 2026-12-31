@@ -155,7 +155,9 @@ async fn notification_channels_rbac_crud_validation_and_pqc_audit() {
         Some(json!({
             "name": "pagerduty-hmac-secret",
             "purpose": "webhook_signing",
-            "kek_id": "default-kek"
+            "kek_id": "default-kek",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -514,16 +516,21 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         "connection_credential",
         "backup_cert",
     ] {
+        let mut payload = json!({
+            "name": format!("non-signing-{purpose}"),
+            "purpose": purpose,
+            "kek_id": "default-kek"
+        });
+        if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+            payload["ciphertext_hex"] = json!("deadbeef");
+            payload["wrapped_dek_hex"] = json!("cafebabe");
+        }
         let (st, secret_body) = send_json(
             &app,
             Method::POST,
             "/api/keys",
             Some(&admin_tok),
-            Some(json!({
-                "name": format!("non-signing-{purpose}"),
-                "purpose": purpose,
-                "kek_id": "default-kek"
-            })),
+            Some(payload),
         )
         .await;
         assert_eq!(
@@ -597,7 +604,9 @@ async fn notification_channels_reject_non_webhook_signing_secret_purposes() {
         Some(json!({
             "name": "siem-webhook-signing",
             "purpose": "webhook_signing",
-            "kek_id": "default-kek"
+            "kek_id": "default-kek",
+            "ciphertext_hex": "deadbeef",
+            "wrapped_dek_hex": "cafebabe"
         })),
     )
     .await;
@@ -812,16 +821,21 @@ async fn notification_channel_secret_purpose_and_keys_manage_rbac() {
         let app = app.clone();
         let admin_tok = admin_tok.clone();
         async move {
+            let mut payload = json!({
+                "name": name,
+                "purpose": purpose,
+                "kek_id": "default-kek"
+            });
+            if !unbak_server::store::is_server_generated_secret_purpose(purpose) {
+                payload["ciphertext_hex"] = json!("deadbeef");
+                payload["wrapped_dek_hex"] = json!("cafebabe");
+            }
             let (st, body) = send_json(
                 &app,
                 Method::POST,
                 "/api/keys",
                 Some(&admin_tok),
-                Some(json!({
-                    "name": name,
-                    "purpose": purpose,
-                    "kek_id": "default-kek"
-                })),
+                Some(payload),
             )
             .await;
             assert_eq!(st, StatusCode::CREATED);
@@ -1144,10 +1158,10 @@ async fn notification_channel_and_delivery_realtime_events_are_published_and_rba
     );
 
     // RBAC check: operator/admin with notifications:manage can receive; viewer cannot.
-    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok)
+    let op_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &op_tok, 0)
         .await
         .expect("auth op");
-    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok)
+    let viewer_user = unbak_server::auth::authenticate_bearer_token(store.as_ref(), &viewer_tok, 0)
         .await
         .expect("auth viewer");
     assert!(can_receive_event(&op_user, &created_ev.event));

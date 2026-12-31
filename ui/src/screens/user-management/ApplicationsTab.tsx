@@ -1,4 +1,12 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import {
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type SubmitEvent,
+} from 'react';
 import {
   CircleCheck,
   Info,
@@ -8,6 +16,7 @@ import {
   RefreshCw,
   Search,
   ShieldExclamationPoint,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { API_BASE, errorMessage } from '../../api/client';
@@ -41,7 +50,14 @@ import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegi
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
-import { formatRelativeTime, formatRowActionLabel, formatTimestamp } from '../../lib/format';
+import type { RegisterDirtyGuard } from '../../lib/dirtyGuard';
+import {
+  formatFutureExpiry,
+  formatRelativeTime,
+  formatRowActionLabel,
+  formatTimestamp,
+} from '../../lib/format';
+import { useCopyFeedback } from '../../lib/useCopyFeedback';
 import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
@@ -68,6 +84,8 @@ interface RevealedCredentials {
 export interface ApplicationsTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
+  permissionsLoading?: boolean;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
 }
 
 function areScopeSetsEqual(a: readonly Permission[], b: readonly Permission[]): boolean {
@@ -93,7 +111,12 @@ function buildCurlCommand(clientId: string, clientSecret: string): string {
   return `curl -X POST ${endpoint} -H "Content-Type: application/x-www-form-urlencoded" -d "grant_type=client_credentials&client_id=${clientId}&client_secret=${clientSecret}"`;
 }
 
-export function ApplicationsTab({ callerPermissions, permissions }: ApplicationsTabProps) {
+export function ApplicationsTab({
+  callerPermissions,
+  permissions,
+  permissionsLoading = false,
+  onRegisterDirtyGuard,
+}: ApplicationsTabProps) {
   const appsQuery = useOAuthApplications(true);
   const createApp = useCreateOAuthApplication();
   const updateApp = useUpdateOAuthApplication();
@@ -103,6 +126,8 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | 'active' | 'revoked'>('all');
   const [revealed, setRevealed] = useState<RevealedCredentials | null>(null);
+  const [hasCopiedSecret, setHasCopiedSecret] = useState(false);
+  const [confirmingDismiss, setConfirmingDismiss] = useState(false);
   const [copyError, setCopyError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<FeedbackMessage | null>(null);
 
@@ -130,6 +155,9 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
   const createButtonRef = useRef<HTMLButtonElement>(null);
+  const dismissBannerButtonRef = useRef<HTMLButtonElement>(null);
+  const cancelDismissButtonRef = useRef<HTMLButtonElement>(null);
+  const mountedRef = useRef(true);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const ttlInputRef = useRef<HTMLInputElement>(null);
@@ -150,9 +178,109 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     returnFocusRef: createButtonRef,
   });
 
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    if (confirmingDismiss) {
+      cancelDismissButtonRef.current?.focus();
+    }
+  }, [confirmingDismiss]);
+
+  const clearRevealed = () => {
+    setCopyError(null);
+    setHasCopiedSecret(false);
+    setConfirmingDismiss(false);
+    setRevealed(null);
+  };
+
+  const { copy: copyForGuard } = useCopyFeedback({ allowExecCommandFallback: true });
+
+  const copySecretForGuard = async (): Promise<void> => {
+    if (!revealed) return;
+    const ok = await copyForGuard(revealed.clientSecret);
+    if (!ok) {
+      throw new Error(
+        'Clipboard unavailable. Stay on this page to select and copy the client secret manually.',
+      );
+    }
+    if (!mountedRef.current) return;
+    setCopyError(null);
+    setHasCopiedSecret(true);
+    setConfirmingDismiss(false);
+  };
+
+  const clearRevealedRef = useRef(clearRevealed);
+  const copySecretForGuardRef = useRef(copySecretForGuard);
+  useEffect(() => {
+    clearRevealedRef.current = clearRevealed;
+    copySecretForGuardRef.current = copySecretForGuard;
+  });
+
+  const hasUncopiedSecret = revealed !== null && !hasCopiedSecret;
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!hasUncopiedSecret || !revealed) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Uncopied OAuth2 client secret',
+      description: (
+        <>
+          You have not copied the client secret for <strong>{revealed.name}</strong> yet. Once you
+          leave this view, the secret will not be shown again.
+        </>
+      ),
+      discardLabel: 'Leave without copying',
+      saveLabel: 'Copy secret & continue',
+      canSave: true,
+      discard: () => clearRevealedRef.current(),
+      save: () => copySecretForGuardRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [hasUncopiedSecret, onRegisterDirtyGuard, revealed]);
+
+  const handleDismissBanner = () => {
+    if (hasCopiedSecret) {
+      armBannerDismissFocus();
+      clearRevealed();
+      return;
+    }
+    setConfirmingDismiss(true);
+  };
+
+  const handleCancelDismiss = () => {
+    setConfirmingDismiss(false);
+    window.requestAnimationFrame(() => {
+      if (mountedRef.current) {
+        dismissBannerButtonRef.current?.focus();
+      }
+    });
+  };
+
+  const handleConfirmDismiss = () => {
+    armBannerDismissFocus();
+    clearRevealed();
+  };
+
+  const handleDismissGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      handleCancelDismiss();
+    }
+  };
+
   const isEditorPending = createApp.isPending || updateApp.isPending;
 
   const callerPermSet = useMemo(() => new Set<Permission>(callerPermissions), [callerPermissions]);
+  const hasPermissionCatalog = permissions.length > 0;
 
   const delegablePermissions = useMemo(
     () =>
@@ -172,12 +300,14 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     [delegablePermissions],
   );
 
-  const unheldEditingScopes = useMemo(() => {
-    if (editorMode !== 'edit' || !editingApp) return [];
-    return editingApp.scopes.filter((scope) => !delegablePermSet.has(scope));
-  }, [editorMode, editingApp, delegablePermSet]);
+  const nonDelegableFormScopes = useMemo(() => {
+    if (editorMode !== 'edit') return [];
+    return formScopes.filter((scope) => !delegablePermSet.has(scope));
+  }, [editorMode, formScopes, delegablePermSet]);
 
-  const hasUnheldEditingScopes = unheldEditingScopes.length > 0;
+  const hasNonDelegableFormScopes = nonDelegableFormScopes.length > 0;
+  const isScopeEditingLocked =
+    editorMode === 'edit' && (hasNonDelegableFormScopes || !hasPermissionCatalog);
   const isCreateBlocked = editorMode === 'create' && delegablePermissions.length === 0;
 
   const apps = useMemo(() => appsQuery.data ?? [], [appsQuery.data]);
@@ -249,14 +379,14 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
   };
 
   const toggleScope = (perm: Permission) => {
-    if (hasUnheldEditingScopes) return;
+    if (isScopeEditingLocked) return;
     setFieldErrors((prev) => (prev.scopes ? { ...prev, scopes: undefined } : prev));
     setFormScopes((prev) =>
       prev.includes(perm) ? prev.filter((item) => item !== perm) : [...prev, perm],
     );
   };
 
-  const handleSubmitEditor = async (event: FormEvent) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isEditorPending || isCreateBlocked) return;
     setFormError(null);
@@ -302,6 +432,8 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           token_ttl_minutes: parsedTtl,
         });
         setCopyError(null);
+        setHasCopiedSecret(false);
+        setConfirmingDismiss(false);
         setRevealed({
           mode: 'created',
           name: res.application.name,
@@ -339,7 +471,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     }
   };
 
-  const handleConfirmRotate = async (event: FormEvent) => {
+  const handleConfirmRotate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);
@@ -349,6 +481,8 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
         body: { overlap_minutes: overlapMinutes },
       });
       setCopyError(null);
+      setHasCopiedSecret(false);
+      setConfirmingDismiss(false);
       setRevealed({
         mode: 'rotated',
         name: res.application.name,
@@ -377,8 +511,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       const res = await revokeApp.mutateAsync(revokingApp.id);
       revokeRestoreFocusRef.current = false;
       if (revealed && revealed.clientId === res.client_id) {
-        setCopyError(null);
-        setRevealed(null);
+        clearRevealed();
       }
       setFeedback({
         kind: 'ok',
@@ -398,7 +531,8 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       <LiveStatusRegion
         message={feedback?.text ?? null}
         tone={feedback?.kind === 'err' ? 'error' : 'success'}
-        className="sr-only"
+        onDismiss={() => setFeedback(null)}
+        returnFocusRef={createButtonRef}
       />
 
       {/* Toolbar */}
@@ -470,18 +604,52 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               </h2>
             </div>
             <button
+              ref={dismissBannerButtonRef}
               type="button"
               aria-label="Dismiss credential banner"
-              onClick={() => {
-                armBannerDismissFocus();
-                setCopyError(null);
-                setRevealed(null);
-              }}
+              onClick={handleDismissBanner}
               className="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
+
+          {confirmingDismiss && (
+            // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
+            <div
+              role="group"
+              aria-label="Confirm dismissing uncopied secret"
+              onKeyDown={handleDismissGroupKeyDown}
+              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+            >
+              <div className="flex min-w-0 items-center gap-2">
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <p className="font-medium">
+                  You have not copied this secret yet. Once dismissed, it cannot be recovered.
+                </p>
+              </div>
+              <div className="flex shrink-0 items-center gap-2">
+                <OutlinedButton
+                  ref={cancelDismissButtonRef}
+                  type="button"
+                  size="sm"
+                  onClick={handleCancelDismiss}
+                >
+                  Cancel
+                </OutlinedButton>
+                <button
+                  type="button"
+                  onClick={handleConfirmDismiss}
+                  className="rounded-full bg-amber-800 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-900"
+                >
+                  Dismiss anyway
+                </button>
+              </div>
+            </div>
+          )}
 
           <LiveStatusRegion
             message={copyError}
@@ -502,36 +670,38 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           )}
 
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
-              <div className="min-w-0">
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
+              <div className="min-w-0 flex-1">
                 <div className="text-[11px] font-medium text-slate-500">Client ID</div>
-                <div className="truncate font-mono text-xs text-slate-900">{revealed.clientId}</div>
+                <code className="block font-mono text-xs break-all select-all text-slate-900">
+                  {revealed.clientId}
+                </code>
               </div>
               <CopyButton
                 value={revealed.clientId}
                 itemLabel="Client ID"
                 onCopySuccess={() => {
                   setCopyError(null);
-                  setFeedback(null);
                 }}
                 onCopyError={(message) => setCopyError(message)}
                 className="shrink-0"
               />
             </div>
 
-            <div className="flex items-center justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
-              <div className="min-w-0">
+            <div className="flex items-start justify-between gap-2 rounded-lg border border-emerald-200 bg-white px-3 py-2">
+              <div className="min-w-0 flex-1">
                 <div className="text-[11px] font-medium text-slate-500">Client Secret</div>
-                <div className="truncate font-mono text-xs text-slate-900">
+                <code className="block font-mono text-xs break-all select-all text-slate-900">
                   {revealed.clientSecret}
-                </div>
+                </code>
               </div>
               <CopyButton
                 value={revealed.clientSecret}
                 itemLabel="Client Secret"
                 onCopySuccess={() => {
                   setCopyError(null);
-                  setFeedback(null);
+                  setHasCopiedSecret(true);
+                  setConfirmingDismiss(false);
                 }}
                 onCopyError={(message) => setCopyError(message)}
                 className="shrink-0"
@@ -555,7 +725,8 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               itemLabel="curl command"
               onCopySuccess={() => {
                 setCopyError(null);
-                setFeedback(null);
+                setHasCopiedSecret(true);
+                setConfirmingDismiss(false);
               }}
               onCopyError={(message) => setCopyError(message)}
               className="mt-1 shrink-0"
@@ -579,7 +750,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
       )}
 
       {/* Inventory Table Card */}
-      {!appsQuery.isLoading && !appsQuery.error && (
+      {!appsQuery.isLoading && (appsQuery.data !== undefined || !appsQuery.error) && (
         <section className="overflow-hidden rounded-xl border border-slate-200 bg-white shadow-sm">
           <div className="border-b border-slate-200 px-5 py-4">
             <h2 className="text-sm font-semibold text-slate-900">Workspace OAuth2 Applications</h2>
@@ -611,7 +782,10 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               axis="x"
               ariaLabel="Workspace OAuth2 applications table"
             >
-              <table className="w-full border-collapse text-left">
+              <table
+                aria-label="Workspace OAuth2 applications"
+                className="w-full border-collapse text-left"
+              >
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
                     <th scope="col" className="py-3 pr-3 pl-5">
@@ -693,9 +867,16 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                                 Active
                               </span>
                               {app.previous_secret_expires_at && (
-                                <span className="text-[10px] text-amber-700">
-                                  Overlap until {formatRelativeTime(app.previous_secret_expires_at)}
-                                </span>
+                                <DetailPopover
+                                  heading="Previous secret expires"
+                                  content={formatTimestamp(app.previous_secret_expires_at)}
+                                  ariaLabel={`Exact previous secret expiry timestamp for ${app.name}`}
+                                  scrollContainerRef={tableScrollRef}
+                                  resetKey={tablePopoverResetKey}
+                                  triggerClassName="inline-flex items-center rounded-xs text-[10px] font-medium text-amber-800 hover:text-amber-950 underline decoration-dotted decoration-amber-600 underline-offset-2 cursor-pointer"
+                                >
+                                  {formatFutureExpiry(app.previous_secret_expires_at)}
+                                </DetailPopover>
                               )}
                             </div>
                           )}
@@ -798,7 +979,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               disabled={isCreateBlocked}
               disabledReason={
                 isCreateBlocked
-                  ? 'You hold no delegable permissions to grant to an OAuth2 application.'
+                  ? permissionsLoading
+                    ? 'Permission catalog is still loading.'
+                    : !hasPermissionCatalog
+                      ? 'Permission catalog is unavailable.'
+                      : 'You hold no delegable permissions to grant to an OAuth2 application.'
                   : undefined
               }
               pending={isEditorPending}
@@ -882,7 +1067,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
           legendClassName="px-1 text-xs font-semibold text-slate-800"
           error={fieldErrors.scopes}
           errorId={scopesErrorId}
-          aria-describedby={isCreateBlocked || hasUnheldEditingScopes ? scopesNoticeId : undefined}
+          aria-describedby={
+            isCreateBlocked || hasNonDelegableFormScopes || !hasPermissionCatalog
+              ? scopesNoticeId
+              : undefined
+          }
           className={`space-y-3 rounded-lg border p-3 ${
             fieldErrors.scopes ? 'border-rose-600' : 'border-slate-200'
           }`}
@@ -894,37 +1083,59 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
               className="flex items-start gap-2 rounded-md border border-amber-200 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
             >
               <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-              <div className="space-y-1">
-                <p className="font-semibold">No delegable permissions available</p>
-                <p>
-                  You hold no delegable permissions to grant to an OAuth2 application.{' '}
-                  <code className="font-mono">users:manage</code>,{' '}
-                  <code className="font-mono">roles:manage</code>, and{' '}
-                  <code className="font-mono">samples:unmask</code> cannot be delegated to OAuth2
-                  applications.
-                </p>
-              </div>
+              {permissionsLoading ? (
+                <div className="space-y-1">
+                  <p className="font-semibold">Loading permission catalog…</p>
+                  <p>
+                    Available permission scopes will appear once the permission catalog finishes
+                    loading.
+                  </p>
+                </div>
+              ) : !hasPermissionCatalog ? (
+                <div className="space-y-1">
+                  <p className="font-semibold">Permission catalog unavailable</p>
+                  <p>
+                    No permission catalog entries are loaded. Reload the permission catalog before
+                    creating an OAuth2 application.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-1">
+                  <p className="font-semibold">No delegable permissions available</p>
+                  <p>
+                    You hold no delegable permissions to grant to an OAuth2 application.{' '}
+                    <code className="font-mono">users:manage</code>,{' '}
+                    <code className="font-mono">roles:manage</code>, and{' '}
+                    <code className="font-mono">samples:unmask</code> cannot be delegated to OAuth2
+                    applications.
+                  </p>
+                </div>
+              )}
             </div>
           ) : (
             <>
-              {hasUnheldEditingScopes && (
+              {(hasNonDelegableFormScopes || !hasPermissionCatalog) && (
                 <div className="space-y-2">
-                  <div className="space-y-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
-                    <div className="text-[11px] font-semibold tracking-wider text-slate-600 uppercase">
-                      Scopes outside your permissions (read-only)
+                  {hasNonDelegableFormScopes && (
+                    <div className="space-y-1.5 rounded-md border border-slate-200 bg-slate-50 px-3 py-2">
+                      <div className="text-[11px] font-semibold tracking-wider text-slate-600 uppercase">
+                        {hasPermissionCatalog
+                          ? 'Scopes outside your permissions (read-only)'
+                          : 'Assigned scopes (read-only)'}
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {nonDelegableFormScopes.map((scope) => (
+                          <span
+                            key={scope}
+                            className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-950"
+                          >
+                            <Lock className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />
+                            <span>{scope}</span>
+                          </span>
+                        ))}
+                      </div>
                     </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {unheldEditingScopes.map((scope) => (
-                        <span
-                          key={scope}
-                          className="inline-flex items-center gap-1 rounded-md border border-amber-200 bg-amber-50 px-2 py-0.5 font-mono text-[11px] font-medium text-amber-950"
-                        >
-                          <Lock className="h-3 w-3 shrink-0 text-amber-700" aria-hidden="true" />
-                          <span>{scope}</span>
-                        </span>
-                      ))}
-                    </div>
-                  </div>
+                  )}
                   <div
                     id={scopesNoticeId}
                     role="note"
@@ -932,9 +1143,11 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                   >
                     <Info className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
                     <p>
-                      Scope edits are locked because this application includes permissions you do
-                      not hold. Updating scopes requires holding every scope on the application,
-                      while name, description, and access token TTL can still be updated.
+                      {permissionsLoading
+                        ? 'Loading permission catalog… Existing scopes are preserved while you edit name, description, and access token TTL.'
+                        : !hasPermissionCatalog
+                          ? 'The permission catalog is currently empty. Existing scopes are preserved while you edit name, description, and access token TTL.'
+                          : 'Scope edits are locked because this application includes permissions you do not hold. Updating scopes requires holding every scope on the application, while name, description, and access token TTL can still be updated.'}
                     </p>
                   </div>
                 </div>
@@ -957,7 +1170,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                             <div
                               key={info.permission}
                               className={`flex items-start gap-2 rounded-md border border-slate-200 px-2.5 py-1.5 text-xs ${
-                                hasUnheldEditingScopes
+                                isScopeEditingLocked
                                   ? 'bg-slate-50/70 opacity-75'
                                   : 'hover:bg-slate-50'
                               }`}
@@ -965,13 +1178,13 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
                               <Checkbox
                                 id={checkboxId}
                                 checked={formScopes.includes(info.permission)}
-                                disabled={hasUnheldEditingScopes}
+                                disabled={isScopeEditingLocked}
                                 onChange={() => toggleScope(info.permission)}
                               />
                               <label
                                 htmlFor={checkboxId}
                                 className={`min-w-0 flex-1 ${
-                                  hasUnheldEditingScopes ? 'cursor-not-allowed' : 'cursor-pointer'
+                                  isScopeEditingLocked ? 'cursor-not-allowed' : 'cursor-pointer'
                                 }`}
                               >
                                 <span className="block font-mono text-[11px] font-medium text-slate-900">

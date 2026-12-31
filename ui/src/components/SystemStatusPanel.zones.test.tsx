@@ -116,6 +116,9 @@ describe('SystemStatusPanel worker zones', () => {
     expect(liveAnnouncer.textContent).toBe(initialAnnouncement);
 
     // Zone column shows named zone badge and Default for unzoned worker.
+    expect(
+      screen.getByRole('table', { name: 'Tracked unbak-worker instances' }),
+    ).toBeInTheDocument();
     expect(screen.getByTestId('system-status-worker-zone-worker-prod-east-1')).toHaveTextContent(
       'us-east-vpc',
     );
@@ -124,7 +127,17 @@ describe('SystemStatusPanel worker zones', () => {
     );
 
     // Clicking the us-east-vpc chip filters to only us-east-vpc workers and hides eu-central remediation.
-    await user.click(within(strip).getByTestId('worker-zone-chip-us-east-vpc'));
+    const usEastChip = within(strip).getByTestId('worker-zone-chip-us-east-vpc');
+    expect(usEastChip).toHaveAttribute('aria-pressed', 'false');
+    expect(usEastChip.querySelector('svg')).toBeNull();
+
+    await user.click(usEastChip);
+    expect(usEastChip).toHaveAttribute('aria-pressed', 'true');
+    expect(usEastChip).toHaveClass('border-primary', 'ring-2', 'ring-primary', 'ring-offset-1');
+    expect(usEastChip).not.toHaveClass('ring-primary/40');
+    const checkIcon = usEastChip.querySelector('svg');
+    expect(checkIcon).not.toBeNull();
+    expect(checkIcon).toHaveAttribute('aria-hidden', 'true');
     expect(screen.getByText('worker-prod-east-1')).toBeInTheDocument();
     expect(screen.getByText('worker-prod-east-2')).toBeInTheDocument();
     expect(screen.queryByText('worker-eu-1')).not.toBeInTheDocument();

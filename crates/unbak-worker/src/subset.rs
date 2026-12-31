@@ -57,10 +57,10 @@ use crate::watermark::{
 pub const DEFAULT_KEPT_KEY_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 
 /// Fixed width in bytes of each per-run keyed HMAC-SHA256 key digest stored in RAM and on disk.
-const KEY_DIGEST_BYTES: usize = 32;
+pub(crate) const KEY_DIGEST_BYTES: usize = 32;
 
 /// Page size in bytes for sparse fence-key indexing and coalesced positional reads (4 KiB).
-const SPILL_PAGE_BYTES: usize = 4096;
+pub(crate) const SPILL_PAGE_BYTES: usize = 4096;
 
 /// Number of 32-byte key digests stored per 4 KiB page.
 const DIGESTS_PER_PAGE: usize = SPILL_PAGE_BYTES / KEY_DIGEST_BYTES;
@@ -183,12 +183,12 @@ fn build_fence_keys_from_sorted(digests: &[KeyDigest]) -> Vec<KeyDigest> {
     digests.iter().step_by(DIGESTS_PER_PAGE).copied().collect()
 }
 
-fn retain_fence_index_from_permit(
+pub(crate) fn retain_fence_index_from_permit(
     budget: &ByteBudget,
     fence_keys: Vec<KeyDigest>,
     held_permit: &mut Option<BudgetPermit>,
     min_headroom: usize,
-) -> (Option<FenceIndex>, Option<BudgetPermit>) {
+) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
     let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
         return (None, None);
     };
@@ -205,7 +205,7 @@ fn retain_fence_index_from_permit(
         return (None, None);
     }
     match permit.split(index_bytes) {
-        Ok(fence_permit) => (Some(Arc::new(fence_keys)), Some(fence_permit)),
+        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
         Err(_) => (None, None),
     }
 }
@@ -693,19 +693,20 @@ fn merge_sorted_streams(
     Ok((written_count, captured_fence))
 }
 
-fn try_acquire_fence_index_permit(
+pub(crate) fn try_acquire_fence_index_permit(
     budget: &ByteBudget,
     num_pages: usize,
+    min_headroom: usize,
 ) -> unbak_core::Result<Option<BudgetPermit>> {
     let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
         return Ok(None);
     };
-    // Keep at least one digest of headroom in the budget so downstream waves can insert keys
-    // without being starved by sealed fence indexes.
-    let max_index_bytes = budget.capacity().saturating_sub(KEY_DIGEST_BYTES);
+    // Keep at least `min_headroom` bytes of headroom in the budget so downstream buckets/waves
+    // can insert entries without being starved by sealed fence indexes.
+    let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
     if index_bytes == 0
         || index_bytes > max_index_bytes
-        || budget.available() < index_bytes.saturating_add(KEY_DIGEST_BYTES)
+        || budget.available() < index_bytes.saturating_add(min_headroom)
     {
         return Ok(None);
     }
@@ -725,7 +726,7 @@ fn build_fence_index(
     let Ok(num_pages) = usize::try_from(num_pages_u64) else {
         return Ok((None, None));
     };
-    let Some(permit) = try_acquire_fence_index_permit(budget, num_pages)? else {
+    let Some(permit) = try_acquire_fence_index_permit(budget, num_pages, KEY_DIGEST_BYTES)? else {
         return Ok((None, None));
     };
 
@@ -1171,13 +1172,13 @@ impl KeptKeyStore {
                         .capacity()
                         .saturating_sub(self.budget.capacity() / 4)
                         .max(KEY_DIGEST_BYTES);
-                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                    let (fence_keys, fence_permit) = retain_fence_index_from_permit(
                         &self.budget,
                         fence_keys,
                         &mut remaining_permit,
                         unsealed_headroom,
                     );
-                    chunk.fence_index = fence_index;
+                    chunk.fence_index = fence_keys.map(Arc::new);
                     chunk.fence_permit = fence_permit;
                     bucket.spilled.push(chunk);
                 }
@@ -1272,7 +1273,7 @@ impl KeptKeyStore {
                 }) = guard.buckets.get_mut(bucket_id)
                 {
                     old_permit = permit.take();
-                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
+                    let (fence_keys, fence_permit) = retain_fence_index_from_permit(
                         &self.budget,
                         fence_keys,
                         &mut old_permit,
@@ -1282,7 +1283,7 @@ impl KeptKeyStore {
                         path: chunk.path,
                         file: chunk.file,
                         count: chunk.count,
-                        fence_index,
+                        fence_index: fence_keys.map(Arc::new),
                         #[cfg(test)]
                         page_reads: AtomicU64::new(0),
                     }));
@@ -1569,9 +1570,11 @@ impl KeptKeyStore {
                 })?);
             let (fence_index, index_permit) = match captured_fence_keys {
                 Some(fence_keys) => {
-                    if let Some(permit) =
-                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
-                    {
+                    if let Some(permit) = try_acquire_fence_index_permit(
+                        &self.budget,
+                        fence_keys.len(),
+                        KEY_DIGEST_BYTES,
+                    )? {
                         (Some(Arc::new(fence_keys)), Some(permit))
                     } else {
                         drop(fence_keys);
@@ -3232,7 +3235,8 @@ async fn validate_wave_steps(
     key_store: &Arc<KeptKeyStore>,
     aggregate_store: &Arc<AggregateStore>,
     destination_naming: Option<&DestinationNamingConfig>,
-    destination_metadata: Option<(&str, i64)>,
+    include_destination_metadata_columns: bool,
+    run_metadata: (&str, i64),
     clear_only: bool,
     selected_tables: Option<&std::collections::HashSet<TableId>>,
     watermark_context: Option<(Uuid, &Arc<dyn WatermarkStore>)>,
@@ -3256,7 +3260,9 @@ async fn validate_wave_steps(
         let base_output_schema = table_plan
             .output_schema()
             .map_err(|err| WorkerError::Core(Error::data("output_schema", err.to_string())))?;
-        let output_schema = if destination_metadata.is_some() {
+        let attach_destination_metadata =
+            include_destination_metadata_columns || step.mode == TableMode::FullRefreshAppend;
+        let output_schema = if attach_destination_metadata {
             for reserved in DESTINATION_METADATA_COLUMNS {
                 if base_output_schema.index_of(reserved).is_ok() {
                     return Err(WorkerError::InvalidConfig(format!(
@@ -3297,7 +3303,8 @@ async fn validate_wave_steps(
 
         let mut selection = table_plan.selection.clone();
         let mut chain: Vec<Arc<dyn Transform>> = Vec::new();
-        let mut write_mode_override: Option<WriteMode> = None;
+        let mut write_mode_override: Option<WriteMode> =
+            (step.mode == TableMode::FullRefreshAppend).then_some(WriteMode::FullRefreshAppend);
         let mut incremental_ctx: Option<IncrementalStepContext> = None;
 
         if step.mode == TableMode::Incremental {
@@ -3433,7 +3440,8 @@ async fn validate_wave_steps(
             chain.extend(extra.iter().cloned());
         }
 
-        if let Some((run_id, extracted_at_micros)) = destination_metadata {
+        if attach_destination_metadata {
+            let (run_id, extracted_at_micros) = run_metadata;
             chain.push(Arc::new(DestinationMetadataTransform::new(
                 run_id,
                 extracted_at_micros,
@@ -4321,12 +4329,10 @@ impl WorkerRunner {
             validate_destination_naming_config(naming).map_err(WorkerError::Core)?;
         }
 
-        let destination_metadata = include_destination_metadata_columns.then(|| {
-            (
-                ctx.run_id().as_str(),
-                jiff::Timestamp::now().as_microsecond(),
-            )
-        });
+        let run_metadata = (
+            ctx.run_id().as_str(),
+            jiff::Timestamp::now().as_microsecond(),
+        );
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
         let aggregate_store = Arc::new(AggregateStore::in_temp_dir(kept_key_memory_budget_bytes)?);
@@ -4353,7 +4359,8 @@ impl WorkerRunner {
                 &key_store,
                 &aggregate_store,
                 destination_naming,
-                destination_metadata,
+                include_destination_metadata_columns,
+                run_metadata,
                 clear_only,
                 selected_tables,
                 watermark_context.as_ref().map(|(pid, store)| (*pid, store)),
@@ -4706,6 +4713,7 @@ mod tests {
             conditional_rules: vec![],
             entity_binding: None,
             required_key_refs: std::collections::BTreeSet::new(),
+            where_filter: None,
         };
         let output_schema = table_plan.output_schema().expect("output_schema");
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(1024).expect("store"));
@@ -8230,6 +8238,7 @@ mod tests {
             primary_key: vec![columns[0].0.to_owned()],
             incremental: None,
             watermark_column_type: None,
+            where_filter: None,
         };
         let mut tables = BTreeMap::new();
         tables.insert(table.clone(), table_plan);
@@ -8265,6 +8274,8 @@ mod tests {
         let agg_store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).expect("agg store"));
         let transforms = BTreeMap::new();
 
+        let extracted_at_us = 1_766_956_800_000_000;
+
         // 1. Default off: schema stays unchanged and no DestinationMetadataTransform is pushed.
         let steps_off = validate_wave_steps(
             &plan,
@@ -8273,7 +8284,8 @@ mod tests {
             &key_store,
             &agg_store,
             None,
-            None,
+            false,
+            ("run-meta-00", extracted_at_us),
             false,
             None,
             None,
@@ -8294,7 +8306,6 @@ mod tests {
         }
 
         // 2. Opt-in enabled: schema gains _unbak_run_id and _unbak_extracted_at, and transform chain emits them.
-        let extracted_at_us = 1_766_956_800_000_000;
         let steps_on = validate_wave_steps(
             &plan,
             &plan.waves[0],
@@ -8302,7 +8313,8 @@ mod tests {
             &key_store,
             &agg_store,
             None,
-            Some(("run-meta-01", extracted_at_us)),
+            true,
+            ("run-meta-01", extracted_at_us),
             false,
             None,
             None,
@@ -8342,7 +8354,8 @@ mod tests {
                 &key_store,
                 &agg_store,
                 None,
-                Some(("run-meta-02", extracted_at_us)),
+                true,
+                ("run-meta-02", extracted_at_us),
                 false,
                 None,
                 None,
@@ -8350,6 +8363,110 @@ mod tests {
             .await;
             let Err(err) = res else {
                 panic!("colliding column `{reserved}` must be rejected");
+            };
+            assert!(
+                matches!(err, WorkerError::InvalidConfig(ref msg) if msg.contains(reserved)),
+                "expected InvalidConfig mentioning `{reserved}`, got {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn validate_wave_steps_full_refresh_append_sets_write_mode_and_attaches_metadata() {
+        let table = TableId::new("public", "audit_snapshots");
+        let mut plan = make_simple_compiled_plan(
+            table.clone(),
+            vec![
+                ("snapshot_id", LogicalType::Int64),
+                ("region", LogicalType::Utf8),
+            ],
+        );
+        plan.tables.get_mut(&table).expect("table plan").mode = TableMode::FullRefreshAppend;
+        plan.waves[0].tables[0].mode = TableMode::FullRefreshAppend;
+
+        let key_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("key store"));
+        let agg_store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).expect("agg store"));
+        let transforms = BTreeMap::new();
+        let extracted_at_us = 1_766_956_800_000_000;
+
+        // Even when pipeline-level include_destination_metadata_columns is false,
+        // TableMode::FullRefreshAppend must attach _unbak_run_id and _unbak_extracted_at
+        // and set write_mode_override = Some(WriteMode::FullRefreshAppend).
+        let steps = validate_wave_steps(
+            &plan,
+            &plan.waves[0],
+            &transforms,
+            &key_store,
+            &agg_store,
+            None,
+            false,
+            ("run-fra-01", extracted_at_us),
+            false,
+            None,
+            None,
+        )
+        .await
+        .expect("validate full_refresh_append");
+        assert_eq!(steps.len(), 1);
+        match &steps[0] {
+            ValidatedWaveStep::DeIdentify {
+                mode,
+                selection,
+                target_schema,
+                write_mode_override,
+                transforms,
+                incremental,
+                ..
+            } => {
+                assert_eq!(*mode, TableMode::FullRefreshAppend);
+                assert_eq!(*write_mode_override, Some(WriteMode::FullRefreshAppend));
+                assert!(selection.row_predicate.is_none());
+                assert!(incremental.is_none());
+                assert_eq!(target_schema.arrow_schema.fields().len(), 4);
+                assert_eq!(target_schema.arrow_schema.field(2).name(), "_unbak_run_id");
+                assert_eq!(
+                    target_schema.arrow_schema.field(3).name(),
+                    "_unbak_extracted_at"
+                );
+                assert_eq!(transforms.len(), 1);
+                assert_eq!(transforms[0].name(), "destination_metadata");
+            }
+            _ => panic!("expected DeIdentify step for FullRefreshAppend"),
+        }
+
+        // Collision rejection: FullRefreshAppend must reject source schemas exporting reserved columns
+        // even when include_destination_metadata_columns is false.
+        for reserved in DESTINATION_METADATA_COLUMNS {
+            let mut colliding_plan = make_simple_compiled_plan(
+                table.clone(),
+                vec![
+                    ("snapshot_id", LogicalType::Int64),
+                    (reserved, LogicalType::Utf8),
+                ],
+            );
+            colliding_plan
+                .tables
+                .get_mut(&table)
+                .expect("table plan")
+                .mode = TableMode::FullRefreshAppend;
+            colliding_plan.waves[0].tables[0].mode = TableMode::FullRefreshAppend;
+
+            let res = validate_wave_steps(
+                &colliding_plan,
+                &colliding_plan.waves[0],
+                &transforms,
+                &key_store,
+                &agg_store,
+                None,
+                false,
+                ("run-fra-02", extracted_at_us),
+                false,
+                None,
+                None,
+            )
+            .await;
+            let Err(err) = res else {
+                panic!("colliding column `{reserved}` must be rejected in FullRefreshAppend");
             };
             assert!(
                 matches!(err, WorkerError::InvalidConfig(ref msg) if msg.contains(reserved)),

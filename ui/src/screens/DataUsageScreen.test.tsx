@@ -136,7 +136,7 @@ describe('DataUsageScreen', () => {
     expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
 
-    const table = screen.getByRole('table');
+    const table = screen.getByRole('table', { name: 'Data usage breakdown' });
     expect(within(table).getByText('prod-orders-nightly')).toBeVisible();
     expect(within(table).getByText('legacy-ehr-archive')).toBeVisible();
     expect(within(table).getByText('(deleted)')).toBeVisible();
@@ -774,10 +774,18 @@ describe('DataUsageScreen', () => {
 
     const initialTo = '2026-12-28T10:00:00.000Z';
     expect(summaryToParams[0]).toBe(initialTo);
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
+    const initialAnchorBtn = screen.getByTestId('usage-window-anchor-label');
+    expect(initialAnchorBtn.querySelector('time')).toHaveAttribute('dateTime', initialTo);
+    initialAnchorBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('dialog', { name: 'Exact last updated timestamp' })).toHaveTextContent(
       '2026-12-28 10:00:00 UTC',
     );
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'Exact last updated timestamp' }),
+    ).not.toBeInTheDocument();
+    expect(initialAnchorBtn).toHaveFocus();
 
     // Advance time by 15 minutes and click Refresh.
     currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
@@ -786,9 +794,9 @@ describe('DataUsageScreen', () => {
     const refreshedTo = '2026-12-28T10:15:00.000Z';
     await waitFor(() => {
       expect(summaryToParams.at(-1)).toBe(refreshedTo);
-      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-        'title',
-        '2026-12-28 10:15:00 UTC',
+      expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+        'dateTime',
+        refreshedTo,
       );
     });
 
@@ -819,9 +827,9 @@ describe('DataUsageScreen', () => {
       expect(summaryToParams.at(-1)).toBe('2026-12-28T10:42:00.000Z');
       expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:42:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:42:00.000Z',
     );
   });
 
@@ -846,9 +854,9 @@ describe('DataUsageScreen', () => {
     await waitFor(() => {
       expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Same-key refetch failure (cached summary stays in React Query) must still switch all four KPI cards to muted --.
@@ -868,9 +876,9 @@ describe('DataUsageScreen', () => {
       expect(metric).toHaveClass('text-slate-400');
       expect(metric).not.toHaveClass('text-slate-900');
     }
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Failed Refresh at a later clock time must not advance the Updated timestamp.
@@ -880,9 +888,9 @@ describe('DataUsageScreen', () => {
       expect(screen.getByTestId('usage-query-error')).toBeVisible();
       expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Failed Retry at a later clock time also keeps KPI placeholders at -- and preserves the last successful Updated timestamp.
@@ -893,9 +901,9 @@ describe('DataUsageScreen', () => {
       expect(screen.getByTestId('usage-refresh-btn')).not.toHaveAttribute('aria-busy', 'true');
     });
     expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Subsequent successful Retry restores KPI values and advances the Updated timestamp.
@@ -913,9 +921,9 @@ describe('DataUsageScreen', () => {
     expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
     expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
     expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:35:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:35:00.000Z',
     );
   });
 
@@ -944,9 +952,9 @@ describe('DataUsageScreen', () => {
     await waitFor(() => {
       expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Start a Refresh at 10:15:00; while in flight, cached KPIs stay visible and Updated remains at 10:00:00.
@@ -958,17 +966,17 @@ describe('DataUsageScreen', () => {
     });
     expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
     expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:00:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:00:00.000Z',
     );
 
     // Once the Refresh resolves, Updated advances to 10:15:00.
     resolveSecondRequest!();
     await waitFor(() => {
-      expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-        'title',
-        '2026-12-28 10:15:00 UTC',
+      expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+        'dateTime',
+        '2026-12-28T10:15:00.000Z',
       );
     });
   });
@@ -1004,9 +1012,9 @@ describe('DataUsageScreen', () => {
       expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
       expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     });
-    expect(screen.getByTestId('usage-window-anchor-label')).toHaveAttribute(
-      'title',
-      '2026-12-28 10:12:00 UTC',
+    expect(screen.getByTestId('usage-window-anchor-label').querySelector('time')).toHaveAttribute(
+      'dateTime',
+      '2026-12-28T10:12:00.000Z',
     );
   });
 

@@ -734,6 +734,38 @@ describe('policyJson and policyDiff with transform_params', () => {
     ]);
   });
 
+  it('supports character_substitution key visibility, sanitization, and summarization', () => {
+    expect(formatColumnActionLabel('character_substitution')).toBe('Character substitution');
+    expect(actionSupportsKeyName('character_substitution')).toBe(true);
+    expect(actionSupportsKeyName('character_substitution', { preserve_case: false })).toBe(true);
+
+    expect(
+      sanitizeTransformParamsForAction('character_substitution', {
+        preserve_case: false,
+        consistent: true,
+        max_days: 90,
+      }),
+    ).toEqual({ preserve_case: false });
+
+    expect(
+      summarizeColumnParams({
+        column: 'account_code',
+        action: 'character_substitution',
+        key_name: 'customer-id-key',
+        transform_params: { preserve_case: true },
+      }),
+    ).toBe('customer-id-key · Preserve case');
+
+    expect(
+      summarizeColumnParams({
+        column: 'account_code',
+        action: 'character_substitution',
+        key_name: 'customer-id-key',
+        transform_params: { preserve_case: false },
+      }),
+    ).toBe('customer-id-key · Ignore case');
+  });
+
   it('inspects linear-time regex patterns and sanitizes/summarizes regex_mask rules', () => {
     expect(inspectRegexPattern('^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$')).toEqual({
       valid: true,

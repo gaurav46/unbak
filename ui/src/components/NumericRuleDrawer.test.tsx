@@ -1196,7 +1196,7 @@ describe('NumericRuleDrawer', () => {
       expect(mockedPreviewPolicyColumns).toHaveBeenCalledTimes(1);
     });
 
-    const refreshingButton = screen.getByRole<HTMLButtonElement>('button', {
+    const refreshingButton = await screen.findByRole<HTMLButtonElement>('button', {
       name: 'Refreshing preview',
     });
     expect(refreshingButton.getAttribute('aria-disabled')).toBe('true');

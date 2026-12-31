@@ -1,4 +1,5 @@
 import {
+  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -32,8 +33,10 @@ import {
   compileJsonPathRuleMatcher,
   evaluateJsonMaskPreview,
   type HybridSchemaTreeNode,
+  type ResolvedJsonPathRuleMatch,
   type SingleDocumentTreeNode,
 } from '../lib/jsonDocumentPreview';
+import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import {
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
@@ -44,6 +47,7 @@ import {
   pickPriorityDiscoveredJsonPath,
   type PolicyColumnContext,
 } from '../lib/transformParams';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { patchLeafSubRule } from './CompositeSubRuleControls';
 import { ActionButton, FormField, OutlinedButton, Select, Switch, TextInput } from './FormControls';
 import { KeyReferenceField, LeafTransformParamsEditor } from './LeafTransformParamsEditor';
@@ -101,11 +105,54 @@ const EMPTY_TREE_FILTER_STATE: TreeFilterState = {
   matchingLeafCount: 0,
 };
 
+function deepEqualUnknown(a: unknown, b: unknown): boolean {
+  if (Object.is(a, b)) return true;
+  if (typeof a !== typeof b || a === null || b === null) return false;
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i += 1) {
+      if (!deepEqualUnknown(a[i], b[i])) return false;
+    }
+    return true;
+  }
+  if (typeof a === 'object' && typeof b === 'object') {
+    const aObj = a as Record<string, unknown>;
+    const bObj = b as Record<string, unknown>;
+    const aKeys = Object.keys(aObj).filter((k) => aObj[k] !== undefined);
+    const bKeys = Object.keys(bObj).filter((k) => bObj[k] !== undefined);
+    if (aKeys.length !== bKeys.length) return false;
+    for (const key of aKeys) {
+      if (!Object.hasOwn(bObj, key) || !deepEqualUnknown(aObj[key], bObj[key])) {
+        return false;
+      }
+    }
+    return true;
+  }
+  return false;
+}
+
+function arePathRulesEqual(a: readonly PathRuleParam[], b: readonly PathRuleParam[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i]!;
+    const right = b[i]!;
+    if (
+      left.path !== right.path ||
+      left.action !== right.action ||
+      (left.key_name ?? undefined) !== (right.key_name ?? undefined) ||
+      !deepEqualUnknown(left.transform_params ?? undefined, right.transform_params ?? undefined)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function computeHybridFilterState(
   roots: readonly HybridSchemaTreeNode[],
   query: string,
   filter: FieldFilter,
-  matchedRuleByPath: ReadonlyMap<string, PathRuleParam>,
+  matchedRuleByPath: ReadonlyMap<string, ResolvedJsonPathRuleMatch>,
 ): TreeFilterState {
   const visiblePaths = new Set<string>();
   let matchingLeafCount = 0;
@@ -154,7 +201,7 @@ function computeSingleFilterState(
   root: SingleDocumentTreeNode | null,
   query: string,
   filter: FieldFilter,
-  matchedRuleByPath: ReadonlyMap<string, PathRuleParam>,
+  matchedRuleByPath: ReadonlyMap<string, ResolvedJsonPathRuleMatch>,
   nodesByPath: ReadonlyMap<string, JsonSchemaNode>,
 ): TreeFilterState {
   if (!root) return EMPTY_TREE_FILTER_STATE;
@@ -272,7 +319,12 @@ function renderFormattedJsonValue(
         {value.map((item, idx) => (
           <span key={`${currentPath}[${idx}]`}>
             {childIndent}
-            {renderFormattedJsonValue(item, `${currentPath}[*]`, highlightedPaths, indentLevel + 1)}
+            {renderFormattedJsonValue(
+              item,
+              `${currentPath}[${idx}]`,
+              highlightedPaths,
+              indentLevel + 1,
+            )}
             {idx < value.length - 1 ? ',' : ''}
             {'\n'}
           </span>
@@ -332,11 +384,17 @@ export function JsonDocumentViewModal({
   const treeTabPanelId = useId();
   const treeNodeIdPrefix = useId();
   const searchInputId = useId();
+  const inspectorHeadingId = useId();
   const transformSelectId = useId();
   const manualPathInputId = useId();
   const blockedWarningId = useId();
   const hybridTabRef = useRef<HTMLButtonElement | null>(null);
   const singleTabRef = useRef<HTMLButtonElement | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const manualPathButtonRef = useRef<HTMLButtonElement | null>(null);
+  const transformSelectRef = useRef<HTMLSelectElement | null>(null);
+  const keepEditingBtnRef = useRef<HTMLButtonElement | null>(null);
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
   const searchAnnounceTimerRef = useRef<number | null>(null);
   const latestMatchingLeafCountRef = useRef<number>(0);
 
@@ -365,6 +423,19 @@ export function JsonDocumentViewModal({
   const [collapsedPaths, setCollapsedPaths] = useState<ReadonlySet<string>>(() => new Set());
   const [rowIndex, setRowIndex] = useState<number>(0);
   const [statusAnnouncement, setStatusAnnouncement] = useState<string | null>(null);
+  const [showDiscardConfirm, setShowDiscardConfirm] = useState<boolean>(false);
+
+  const hasUnsavedChanges = useMemo(
+    () => !arePathRulesEqual(draftRules, pathRules),
+    [draftRules, pathRules],
+  );
+  const isDiscardConfirmVisible = showDiscardConfirm && hasUnsavedChanges;
+
+  useEffect(() => {
+    if (isDiscardConfirmVisible) {
+      keepEditingBtnRef.current?.focus();
+    }
+  }, [isDiscardConfirmVisible]);
 
   useEffect(() => {
     return () => {
@@ -431,18 +502,15 @@ export function JsonDocumentViewModal({
   const hasDiscoveredSchema = Boolean(jsonSchema && jsonSchema.nodes.length > 0);
   const scannedRowsCount = jsonSchema?.sampled_rows ?? 0;
 
-  const findRuleIndexForPath = (targetPath: string): number =>
-    draftRules.findIndex((r) => r.path.trim() === targetPath);
-
   const compiledRuleMatcher = useMemo(() => compileJsonPathRuleMatcher(draftRules), [draftRules]);
 
   const matchedRuleByPath = useMemo(() => {
-    const map = new Map<string, PathRuleParam>();
+    const map = new Map<string, ResolvedJsonPathRuleMatch>();
     const visited = new Set<string>();
     const resolvePath = (path: string) => {
       if (visited.has(path)) return;
       visited.add(path);
-      const matched = compiledRuleMatcher.findMatchingRule(path);
+      const matched = compiledRuleMatcher.resolveRule(path);
       if (matched) {
         map.set(path, matched);
       }
@@ -481,7 +549,7 @@ export function JsonDocumentViewModal({
     () =>
       draftRules
         .map((rule, index) => ({ rule, index }))
-        .filter(({ rule }) => !nodesByPath.has(rule.path.trim())),
+        .filter(({ rule }) => !nodesByPath.get(rule.path.trim())?.is_leaf),
     [draftRules, nodesByPath],
   );
 
@@ -566,18 +634,29 @@ export function JsonDocumentViewModal({
     });
   };
 
-  // Resolve currently inspected rule & metadata
+  // Resolve currently inspected rule & metadata using shared matcher
+  const resolvedSelectedMatch =
+    selectedManualRuleIndex === null && selectedPath
+      ? (matchedRuleByPath.get(selectedPath) ??
+        compiledRuleMatcher.resolveRule(selectedPath) ??
+        null)
+      : null;
+
   const inspectedRuleIndex =
     selectedManualRuleIndex !== null && selectedManualRuleIndex < draftRules.length
       ? selectedManualRuleIndex
-      : selectedPath
-        ? findRuleIndexForPath(selectedPath)
+      : resolvedSelectedMatch?.matchKind === 'direct'
+        ? resolvedSelectedMatch.ruleIndex
         : -1;
   const inspectedRule = inspectedRuleIndex >= 0 ? draftRules[inspectedRuleIndex] : null;
+  const inheritedMatch =
+    selectedManualRuleIndex === null && resolvedSelectedMatch?.matchKind === 'inherited'
+      ? resolvedSelectedMatch
+      : null;
   const inspectedPath =
     selectedManualRuleIndex !== null && inspectedRule ? inspectedRule.path : (selectedPath ?? '');
   const inspectedNode = inspectedPath ? (nodesByPath.get(inspectedPath) ?? null) : null;
-  const isManualPathSelection = selectedManualRuleIndex !== null || !inspectedNode;
+  const isManualPathSelection = selectedManualRuleIndex !== null || !inspectedNode?.is_leaf;
 
   const isInspectedActionBlocked = inspectedRule
     ? isLowerEnvLeafActionBlocked(inspectedRule.action, columnContext)
@@ -586,20 +665,43 @@ export function JsonDocumentViewModal({
   const isAtMaxPathRules = draftRules.length >= MAX_PATH_RULES;
   const exceedsMaxPathRules = draftRules.length > MAX_PATH_RULES;
 
+  const duplicatePaths = useMemo(() => {
+    const seen = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const rule of draftRules) {
+      const trimmed = rule.path.trim();
+      if (!trimmed) continue;
+      if (seen.has(trimmed)) {
+        duplicates.add(trimmed);
+      } else {
+        seen.add(trimmed);
+      }
+    }
+    return duplicates;
+  }, [draftRules]);
+
+  const hasDuplicateDraftPath = duplicatePaths.size > 0;
+
   const hasInvalidDraftRule = useMemo(
     () =>
       draftRules.length === 0 ||
       draftRules.length > MAX_PATH_RULES ||
+      hasDuplicateDraftPath ||
       draftRules.some(
         (r) =>
           !r.path.trim().startsWith('$') || isLowerEnvLeafActionBlocked(r.action, columnContext),
       ),
-    [draftRules, columnContext],
+    [draftRules, hasDuplicateDraftPath, columnContext],
   );
 
+  const trimmedInspectedPath = inspectedPath.trim();
   const manualPathError =
-    isManualPathSelection && inspectedRuleIndex >= 0 && !inspectedPath.trim().startsWith('$')
-      ? 'JSONPath must start with $ (for example, $.patient.ssn)'
+    isManualPathSelection && inspectedRuleIndex >= 0
+      ? !trimmedInspectedPath.startsWith('$')
+        ? 'JSONPath must start with $ (for example, $.patient.ssn)'
+        : duplicatePaths.has(trimmedInspectedPath)
+          ? `Duplicate JSONPath "${trimmedInspectedPath}". Each rule must target a unique path.`
+          : null
       : null;
 
   const applyDisabledReason = useMemo(() => {
@@ -613,8 +715,44 @@ export function JsonDocumentViewModal({
     if (draftRules.some((r) => !r.path.trim().startsWith('$'))) {
       return 'Fix JSONPath rules so every path starts with $ before applying.';
     }
+    if (hasDuplicateDraftPath) {
+      return 'Remove or rename duplicate JSONPath rules before applying.';
+    }
     return 'Replace blocked leaf transform actions before applying.';
-  }, [editable, hasInvalidDraftRule, draftRules]);
+  }, [editable, hasInvalidDraftRule, draftRules, hasDuplicateDraftPath]);
+
+  const handleRequestClose = () => {
+    if (editable && hasUnsavedChanges) {
+      setShowDiscardConfirm(true);
+      announceStatus('Unsaved masking rule changes. Choose Discard changes or Keep editing.');
+      return;
+    }
+    setShowDiscardConfirm(false);
+    onClose();
+  };
+
+  const handleEditWildcardRule = () => {
+    if (!inheritedMatch) return;
+    setSelectedManualRuleIndex(inheritedMatch.ruleIndex);
+    setSelectedPath(inheritedMatch.rule.path);
+  };
+
+  const handleCreateFieldOverride = () => {
+    if (!editable || !inspectedPath || !inheritedMatch || draftRules.length >= MAX_PATH_RULES) {
+      return;
+    }
+    const overrideRule: PathRuleParam = {
+      path: inspectedPath,
+      action: inheritedMatch.rule.action,
+      key_name: inheritedMatch.rule.key_name,
+      transform_params: inheritedMatch.rule.transform_params
+        ? structuredClone(inheritedMatch.rule.transform_params)
+        : undefined,
+    };
+    setDraftRules((prev) => [...prev, overrideRule]);
+    setSelectedManualRuleIndex(null);
+    setSelectedPath(inspectedPath);
+  };
 
   const handleViewTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
     if (
@@ -683,8 +821,24 @@ export function JsonDocumentViewModal({
     );
   };
 
+  const focusSearchFallback = useCallback(() => {
+    const searchInput = searchInputRef.current;
+    if (!searchInput || !searchInput.isConnected || searchInput.disabled) return false;
+    searchInput.focus();
+    return document.activeElement === searchInput;
+  }, []);
+
+  const armRemoveRuleFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(editable && inspectedRule),
+    returnFocusRef: inspectedNode ? transformSelectRef : manualPathButtonRef,
+    fallbackRef: inspectedNode ? manualPathButtonRef : searchInputRef,
+    onFallbackFocus: focusSearchFallback,
+    fallbackToMainContent: false,
+  });
+
   const handleRemoveInspectedRule = () => {
     if (!editable || inspectedRuleIndex < 0) return;
+    armRemoveRuleFocusRestore();
     setDraftRules((prev) => prev.filter((_, idx) => idx !== inspectedRuleIndex));
     if (selectedManualRuleIndex !== null) {
       setSelectedManualRuleIndex(null);
@@ -695,12 +849,13 @@ export function JsonDocumentViewModal({
   const handleAddManualRule = () => {
     if (!editable || draftRules.length >= MAX_PATH_RULES) return;
     const existingSet = new Set(draftRules.map((r) => r.path.trim()));
-    const seededPath = pickPriorityDiscoveredJsonPath(jsonSchema, existingSet) ?? '$.patient.name';
+    const candidate = pickPriorityDiscoveredJsonPath(jsonSchema, existingSet);
+    const seededPath = candidate && !existingSet.has(candidate) ? candidate : '$';
     const nextRule = defaultPathRuleForAction('json_mask', seededPath, columnContext, jsonSchema);
     const nextIndex = draftRules.length;
     setDraftRules((prev) => [...prev, nextRule]);
     setSelectedPath(nextRule.path);
-    setSelectedManualRuleIndex(nodesByPath.has(nextRule.path) ? null : nextIndex);
+    setSelectedManualRuleIndex(nodesByPath.get(nextRule.path)?.is_leaf ? null : nextIndex);
   };
 
   const previewResult = useMemo(() => {
@@ -804,8 +959,8 @@ export function JsonDocumentViewModal({
                 {formatFrequencyPct(node.frequency)}
               </span>
               {matchingRule ? (
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
-                  {matchingRule.action}
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-900">
+                  {formatColumnAction(matchingRule.rule.action)}
                 </span>
               ) : (
                 <span className="text-[11px] text-slate-500">Unmasked</span>
@@ -880,8 +1035,8 @@ export function JsonDocumentViewModal({
             </span>
             <span className="shrink-0">
               {matchingRule ? (
-                <span className="rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
-                  {matchingRule.action}
+                <span className="rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-900">
+                  {formatColumnAction(matchingRule.rule.action)}
                 </span>
               ) : (
                 <span className="text-[11px] text-slate-500">Unmasked</span>
@@ -896,7 +1051,7 @@ export function JsonDocumentViewModal({
   return (
     <ModalDialog
       open={open}
-      onClose={onClose}
+      onClose={handleRequestClose}
       labelledBy={titleId}
       returnFocusRef={returnFocusRef}
       dialogTestId="json-document-view-modal"
@@ -921,8 +1076,8 @@ export function JsonDocumentViewModal({
             className="inline-flex shrink-0 items-center rounded-full border border-slate-200 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600"
           >
             {hasDiscoveredSchema
-              ? `json_mask · ${scannedRowsCount} ${scannedRowsCount === 1 ? 'row' : 'rows'} scanned`
-              : 'json_mask · No discovery data'}
+              ? `${formatColumnAction('json_mask')} · ${scannedRowsCount} ${scannedRowsCount === 1 ? 'row' : 'rows'} scanned`
+              : `${formatColumnAction('json_mask')} · No discovery data`}
           </span>
         </div>
 
@@ -985,7 +1140,12 @@ export function JsonDocumentViewModal({
             />
           </div>
           <div className="hidden h-5 w-px bg-slate-200 sm:block" aria-hidden="true" />
-          <OutlinedButton type="button" size="sm" onClick={onClose}>
+          <OutlinedButton
+            ref={cancelButtonRef}
+            type="button"
+            size="sm"
+            onClick={handleRequestClose}
+          >
             Cancel
           </OutlinedButton>
           <ActionButton
@@ -995,6 +1155,7 @@ export function JsonDocumentViewModal({
             disabled={!editable || hasInvalidDraftRule}
             disabledReason={applyDisabledReason}
             onClick={() => {
+              setShowDiscardConfirm(false);
               onApplyRules(draftRules);
               onClose();
             }}
@@ -1003,6 +1164,52 @@ export function JsonDocumentViewModal({
           </ActionButton>
         </div>
       </header>
+
+      {/* Inline Unsaved Changes Confirmation Bar */}
+      {isDiscardConfirmVisible && (
+        <div
+          role="region"
+          aria-label="Unsaved changes confirmation"
+          data-testid="doc-view-discard-confirm"
+          className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-amber-200 bg-amber-50 px-5 py-2.5 text-xs text-amber-950"
+        >
+          <div className="flex items-center gap-2">
+            <TriangleExclamationPoint
+              className="h-4 w-4 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+            <span className="font-medium">
+              You have unsaved masking rule changes. Discard them before closing?
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <OutlinedButton
+              ref={keepEditingBtnRef}
+              type="button"
+              size="sm"
+              data-testid="doc-view-keep-editing"
+              onClick={() => {
+                setShowDiscardConfirm(false);
+                cancelButtonRef.current?.focus();
+              }}
+            >
+              Keep editing
+            </OutlinedButton>
+            <OutlinedButton
+              type="button"
+              size="sm"
+              data-testid="doc-view-discard-changes"
+              tone="danger"
+              onClick={() => {
+                setShowDiscardConfirm(false);
+                onClose();
+              }}
+            >
+              Discard changes
+            </OutlinedButton>
+          </div>
+        </div>
+      )}
 
       {/* Main 3-Pane Body */}
       <div
@@ -1024,6 +1231,7 @@ export function JsonDocumentViewModal({
                 aria-hidden="true"
               />
               <TextInput
+                ref={searchInputRef}
                 id={searchInputId}
                 type="text"
                 value={searchQuery}
@@ -1084,6 +1292,7 @@ export function JsonDocumentViewModal({
 
               {editable && (
                 <OutlinedButton
+                  ref={manualPathButtonRef}
                   type="button"
                   size="sm"
                   data-testid="doc-view-add-manual-rule"
@@ -1175,7 +1384,7 @@ export function JsonDocumentViewModal({
                   className="m-2 space-y-2 rounded-lg border border-slate-200 bg-slate-50 p-3.5 text-xs text-slate-700"
                 >
                   <div className="flex items-start gap-2">
-                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" />
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                     <div className="space-y-1">
                       <p className="font-semibold text-slate-900">
                         No discovered JSON schema available
@@ -1238,8 +1447,8 @@ export function JsonDocumentViewModal({
                         <span className="truncate font-mono font-medium">
                           {rule.path || '(empty path)'}
                         </span>
-                        <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-900">
-                          {rule.action}
+                        <span className="shrink-0 rounded-full bg-emerald-100 px-2 py-0.5 text-[11px] font-medium text-emerald-900">
+                          {formatColumnAction(rule.action)}
                         </span>
                       </button>
                     );
@@ -1251,14 +1460,18 @@ export function JsonDocumentViewModal({
         </div>
 
         {/* 2. Middle Pane: Field Inspector */}
-        <div
+        <ScrollableRegion
+          axis="y"
+          ariaLabelledBy={inspectorHeadingId}
           data-testid="doc-view-inspector"
-          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 lg:overflow-y-auto ${
+          className={`flex min-h-0 w-full shrink-0 flex-col bg-white p-4 ${
             livePreview ? 'lg:w-[28%]' : 'lg:w-[46%]'
           }`}
         >
           <div className="mb-4 flex items-center justify-between border-b border-slate-200 pb-3">
-            <h3 className="text-sm font-semibold text-slate-950">Field Inspector</h3>
+            <h3 id={inspectorHeadingId} className="text-sm font-semibold text-slate-950">
+              Field Inspector
+            </h3>
             <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-500">
               Rule config
             </span>
@@ -1307,8 +1520,8 @@ export function JsonDocumentViewModal({
                   <p data-testid="inspector-occurrence" className="mt-1.5 text-xs text-slate-500">
                     {formatFrequencyPct(inspectedNode.frequency)} of sampled rows
                     {inspectedNode.sensitivity_hint ? (
-                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[10px] text-amber-900">
-                        {inspectedNode.sensitivity_hint}
+                      <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-medium text-amber-900">
+                        {formatClassificationLabel(inspectedNode.sensitivity_hint)}
                       </span>
                     ) : null}
                   </p>
@@ -1330,6 +1543,58 @@ export function JsonDocumentViewModal({
                   )}
               </div>
 
+              {/* Inherited wildcard / recursive-descent rule banner */}
+              {inheritedMatch && inspectedRule === null && (
+                <div
+                  data-testid="inspector-inherited-banner"
+                  className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50 p-3"
+                >
+                  <div className="flex items-start gap-2">
+                    <Info className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                    <div className="min-w-0 space-y-0.5 text-xs">
+                      <p className="font-medium text-slate-900">
+                        Inherited from wildcard rule{' '}
+                        <code className="font-mono text-[11px] font-semibold">
+                          {inheritedMatch.sourcePattern}
+                        </code>
+                      </p>
+                      <p className="text-slate-600">
+                        Active transform:{' '}
+                        <span className="font-semibold text-emerald-900">
+                          {formatColumnAction(inheritedMatch.rule.action)}
+                        </span>
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                    <OutlinedButton
+                      type="button"
+                      size="sm"
+                      data-testid="inspector-edit-wildcard-rule"
+                      onClick={handleEditWildcardRule}
+                    >
+                      Edit wildcard rule
+                    </OutlinedButton>
+                    {editable && (
+                      <OutlinedButton
+                        type="button"
+                        size="sm"
+                        data-testid="inspector-create-field-override"
+                        disabled={isAtMaxPathRules}
+                        disabledReason={
+                          isAtMaxPathRules
+                            ? `Maximum of ${MAX_PATH_RULES} JSONPath rules reached`
+                            : undefined
+                        }
+                        onClick={handleCreateFieldOverride}
+                      >
+                        Create field override
+                      </OutlinedButton>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Leaf transform selector */}
               <div>
                 <label
@@ -1339,21 +1604,30 @@ export function JsonDocumentViewModal({
                   Leaf transform
                 </label>
                 <Select
+                  ref={transformSelectRef}
                   id={transformSelectId}
                   data-testid="inspector-transform-select"
                   disabled={!editable || (inspectedRule === null && isAtMaxPathRules)}
                   aria-invalid={isInspectedActionBlocked || undefined}
                   aria-describedby={isInspectedActionBlocked ? blockedWarningId : undefined}
-                  value={inspectedRule ? inspectedRule.action : 'unmasked'}
+                  value={
+                    inspectedRule
+                      ? inspectedRule.action
+                      : inheritedMatch
+                        ? inheritedMatch.rule.action
+                        : 'unmasked'
+                  }
                   onChange={(e) => handleSelectLeafTransform(e.target.value)}
                   className="h-9 w-full rounded-lg bg-white px-3 text-xs"
                 >
-                  <option value="unmasked">Unmasked</option>
+                  <option value="unmasked" disabled={inheritedMatch !== null}>
+                    Unmasked
+                  </option>
                   {LEAF_COLUMN_ACTIONS.map((leaf) => {
                     const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
                     return (
                       <option key={leaf} value={leaf} disabled={disabledOption}>
-                        {leaf}
+                        {formatColumnAction(leaf)}
                         {disabledOption ? ' (blocked in lower-env)' : ''}
                       </option>
                     );
@@ -1374,10 +1648,11 @@ export function JsonDocumentViewModal({
                     aria-hidden="true"
                   />
                   <span>
-                    Leaf action <span className="font-mono">{inspectedRule.action}</span> is blocked
-                    in <span className="font-mono">lower-env</span> for{' '}
-                    <span className="font-mono">{classification}</span> columns. Choose an allowed
-                    action before applying.
+                    Leaf action{' '}
+                    <span className="font-medium">{formatColumnAction(inspectedRule.action)}</span>{' '}
+                    is blocked in <span className="font-mono">lower-env</span> for{' '}
+                    <span className="font-medium">{formatClassificationLabel(classification)}</span>{' '}
+                    columns. Choose an allowed action before applying.
                   </span>
                 </p>
               )}
@@ -1445,8 +1720,18 @@ export function JsonDocumentViewModal({
                   role="alert"
                   className="rounded-md border border-amber-200 bg-amber-50 px-2.5 py-2 text-[11px] text-amber-900"
                 >
-                  At least one JSONPath rule is required for{' '}
-                  <span className="font-mono">json_mask</span>.
+                  At least one JSONPath rule is required for {formatColumnAction('json_mask')}.
+                </p>
+              )}
+
+              {hasDuplicateDraftPath && !manualPathError && (
+                <p
+                  role="alert"
+                  data-testid="inspector-duplicate-path-warning"
+                  className="rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] text-rose-900"
+                >
+                  Duplicate JSONPath rules detected. Remove or rename duplicate paths before
+                  applying.
                 </p>
               )}
 
@@ -1468,7 +1753,7 @@ export function JsonDocumentViewModal({
               masking rule.
             </p>
           )}
-        </div>
+        </ScrollableRegion>
 
         {/* 3. Right Pane: Live Masked Preview (Side-by-Side Original vs Transformed) */}
         {livePreview && (
@@ -1509,7 +1794,11 @@ export function JsonDocumentViewModal({
             </div>
 
             {previewResult ? (
-              <div className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200 lg:overflow-y-auto">
+              <ScrollableRegion
+                axis="y"
+                ariaLabel="Live masked preview"
+                className="grid min-h-0 flex-1 grid-cols-1 divide-y divide-slate-200"
+              >
                 {/* Original masked sample */}
                 <div className="flex min-h-0 flex-col p-3.5">
                   <p className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-slate-500">
@@ -1540,7 +1829,7 @@ export function JsonDocumentViewModal({
                     </pre>
                   </ScrollableRegion>
                 </div>
-              </div>
+              </ScrollableRegion>
             ) : (
               <div className="flex flex-1 items-center justify-center p-6 text-center text-xs text-slate-500">
                 No masked JSON sample rows are available for this column yet. Run snapshot discovery

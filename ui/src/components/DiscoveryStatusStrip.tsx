@@ -44,7 +44,6 @@ interface DiscoveryStatusStripProps {
   testId?: string;
   showTriggerBadge?: boolean;
   showCompletedIcon?: boolean;
-  keepEmptyStatusRegion?: boolean;
   bannerSpacingClassName?: string;
   subSecondLabel?: string;
   stripRef?: RefObject<HTMLDivElement | null>;
@@ -64,7 +63,6 @@ export function DiscoveryStatusStrip({
   testId,
   showTriggerBadge = false,
   showCompletedIcon = false,
-  keepEmptyStatusRegion = false,
   bannerSpacingClassName = 'px-3.5 py-2',
   subSecondLabel = 'just now',
   stripRef,
@@ -304,27 +302,23 @@ export function DiscoveryStatusStrip({
       onFocus={handleStripFocus}
       onBlur={handleStripBlur}
     >
-      {(statusMessage || keepEmptyStatusRegion) && (
-        <div className={statusClassName}>
+      <div className={statusMessage ? statusClassName : 'sr-only'}>
+        <div
+          className={statusMessage ? 'inline-flex flex-wrap items-center gap-2 min-w-0' : undefined}
+        >
+          {statusIcon}
+          {statusMessage && triggerBadge}
           <div
-            className={
-              statusMessage ? 'inline-flex flex-wrap items-center gap-2 min-w-0' : undefined
-            }
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={statusMessage ? 'min-w-0' : undefined}
           >
-            {statusIcon}
-            {statusMessage && triggerBadge}
-            <div
-              role="status"
-              aria-live="polite"
-              aria-atomic="true"
-              className={statusMessage ? 'min-w-0' : undefined}
-            >
-              {statusMessage}
-            </div>
+            {statusMessage}
           </div>
-          {statusTrailing}
         </div>
-      )}
+        {statusTrailing}
+      </div>
       {isFailed && (
         <div
           className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 ${bannerSpacingClassName} text-xs text-rose-800`}

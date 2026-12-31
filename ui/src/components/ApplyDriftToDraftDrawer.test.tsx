@@ -948,4 +948,173 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       /configure latitude\/longitude pairs in the policy editor/i,
     );
   });
+
+  it('skips parent-locked columns in linked child policies and disables their controls', async () => {
+    const user = userEvent.setup();
+    const CHILD_POLICY_ID = '00000000-0000-4000-8000-000000000991';
+    const childPolicy: Policy = {
+      ...LOWER_POLICY,
+      id: CHILD_POLICY_ID,
+      name: 'clinical-child-qa',
+      parent_policy_id: POLICY_CLINICAL,
+      parent_policy_name: 'Lower-Env Clinical De-ID',
+      inherited_parent_version: 2,
+      parent_latest_approved_version: 2,
+      parent_update_available: false,
+    };
+
+    let submittedPayload: ApplySchemaChangesToDraftRequest | null = null;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        return HttpResponse.json(buildServerPreview(childPolicy, body.schema_change_ids));
+      }),
+      http.get(`${API_BASE}/policies/${CHILD_POLICY_ID}/inheritance`, () =>
+        HttpResponse.json({
+          policy_id: CHILD_POLICY_ID,
+          parent_policy_id: POLICY_CLINICAL,
+          parent_policy_name: 'Lower-Env Clinical De-ID',
+          inherited_parent_version: 2,
+          parent_latest_approved_version: 2,
+          parent_update_available: false,
+          pending_new_parent_rules: 0,
+          pending_updated_parent_rules: 0,
+          local_override_count: 0,
+          parent_definition: { tables: [] },
+          column_origins: [
+            {
+              schema_name: 'public',
+              table_name: 'patients',
+              column: 'ssn',
+              origin: 'locked_by_parent',
+              parent_rule: {
+                column: 'ssn',
+                action: 'redact',
+                classification: 'phi.direct',
+                locked_for_children: true,
+              },
+              introduced_in_parent_version: null,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        submittedPayload = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(submittedPayload), { status: 201 });
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({
+      changes: [SAMPLE_CHANGES[0]!, SAMPLE_CHANGES[1]!],
+      policies: [childPolicy],
+      defaultPolicyId: childPolicy.id,
+      onStaged,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    expect(await within(dialog).findByTestId('apply-drift-locked-badge-ssn')).toHaveTextContent(
+      /locked by parent/i,
+    );
+    expect(within(dialog).getByTestId('apply-drift-locked-summary')).toHaveTextContent(
+      /skipping 1 parent-locked column/i,
+    );
+
+    const ssnSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.ssn$/i,
+    );
+    expect(ssnSelect).toBeDisabled();
+
+    const notesSelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /^default transform for public\.patients\.clinical_notes$/i,
+    );
+    expect(notesSelect).not.toBeDisabled();
+    await user.selectOptions(notesSelect, 'redact');
+
+    await user.click(within(dialog).getByRole('button', { name: /stage draft v4/i }));
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(submittedPayload).toEqual({
+      policy_id: CHILD_POLICY_ID,
+      schema_change_ids: ['ch-notes'],
+      column_overrides: [
+        {
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'clinical_notes',
+          action: 'redact',
+          classification: 'free_text_possible_phi',
+        },
+      ],
+    });
+  });
+
+  it('fails closed in ApplyDriftToDraftDrawer when inheritance query fails and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    const CHILD_POLICY_ID = '00000000-0000-4000-8000-000000000992';
+    const childPolicy: Policy = {
+      ...LOWER_POLICY,
+      id: CHILD_POLICY_ID,
+      name: 'clinical-child-retry',
+      parent_policy_id: POLICY_CLINICAL,
+      parent_policy_name: 'Lower-Env Clinical De-ID',
+      inherited_parent_version: 2,
+      parent_latest_approved_version: 2,
+      parent_update_available: false,
+    };
+
+    let shouldFail = true;
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, async ({ request }) => {
+        const body = (await request.json()) as PreviewSchemaChangesForDraftRequest;
+        return HttpResponse.json(buildServerPreview(childPolicy, body.schema_change_ids));
+      }),
+      http.get(`${API_BASE}/policies/${CHILD_POLICY_ID}/inheritance`, () => {
+        if (shouldFail) {
+          return HttpResponse.json(
+            { error: { code: 'internal_error', message: 'Inheritance service unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          policy_id: CHILD_POLICY_ID,
+          parent_policy_id: POLICY_CLINICAL,
+          parent_policy_name: 'Lower-Env Clinical De-ID',
+          inherited_parent_version: 2,
+          parent_latest_approved_version: 2,
+          parent_update_available: false,
+          pending_new_parent_rules: 0,
+          pending_updated_parent_rules: 0,
+          local_override_count: 0,
+          parent_definition: { tables: [] },
+          column_origins: [],
+        });
+      }),
+    );
+
+    renderDrawer({
+      changes: [SAMPLE_CHANGES[1]!],
+      policies: [childPolicy],
+      defaultPolicyId: childPolicy.id,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const errBox = await within(dialog).findByTestId('apply-drift-inheritance-error');
+    expect(errBox).toHaveTextContent(/failed to load parent inheritance rules/i);
+    expect(within(dialog).getByRole('button', { name: /stage draft v4/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+
+    shouldFail = false;
+    await user.click(within(errBox).getByRole('button', { name: /^retry$/i }));
+    await waitFor(() => {
+      expect(within(dialog).queryByTestId('apply-drift-inheritance-error')).toBeNull();
+    });
+    expect(within(dialog).getByRole('button', { name: /stage draft v4/i })).not.toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+  });
 });

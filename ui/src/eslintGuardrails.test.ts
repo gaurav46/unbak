@@ -286,9 +286,8 @@ describe('ESLint button primitive guardrails', () => {
     expect(violations).toEqual([]);
   });
 
-  it('rejects raw <button> elements pairing disabled with title outside FormControls.tsx and exempt legacy files', async () => {
-    const violations = await lintSnippet(
-      `
+  it('rejects raw <button> elements pairing disabled with title outside FormControls.tsx', async () => {
+    const snippet = `
       export function BadRawDisabledTitleButton({ blocked }: { blocked: boolean }) {
         return (
           <button type="button" disabled={blocked} title={blocked ? 'Limit reached' : undefined}>
@@ -296,12 +295,19 @@ describe('ESLint button primitive guardrails', () => {
           </button>
         );
       }
-    `,
-      'src/components/JsonDocumentViewModal.tsx',
-    );
+    `;
 
-    expect(violations).toHaveLength(1);
-    expect(violations[0]?.message).toContain('disabledReason');
+    for (const filePath of [
+      'src/components/JsonDocumentViewModal.tsx',
+      'src/components/IncrementalTableModeConfig.tsx',
+      'src/components/RealtimeNotifications.tsx',
+      'src/components/SubsettingPanelBody.tsx',
+      'src/screens/PolicyColumnGrid.tsx',
+    ]) {
+      const violations = await lintSnippet(snippet, filePath);
+      expect(violations).toHaveLength(1);
+      expect(violations[0]?.message).toContain('disabledReason');
+    }
 
     const allowedInFormControls = await lintSnippet(
       `
@@ -729,7 +735,7 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-interactive span, div, code, and p elements', async () => {
+  it('rejects hover-only title attributes on non-interactive span, div, code, p, td, time, and role=group elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function BadTitleElements({ issuer, id, desc }: { issuer: string; id: string; desc: string }) {
         return (
@@ -746,19 +752,32 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <p title={desc} className="text-xs">
               Summary
             </p>
+            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+              Live
+            </span>
+            <time dateTime="2026-04-01" title="April 1, 2026">
+              Apr 1
+            </time>
+            <table aria-label="Sample">
+              <tbody>
+                <tr>
+                  <td title={desc}>Cell</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(4);
+    expect(violations).toHaveLength(7);
     for (const v of violations) {
       expect(v.message).toContain('DetailPopover');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });
 
-  it('allows non-interactive elements without title, role=img/group indicators, and interactive elements', async () => {
+  it('allows non-interactive elements without title, role=img indicators, and interactive elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function GoodElements({ label }: { label: string }) {
         return (
@@ -768,9 +787,6 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <code className="font-mono text-xs">{label}</code>
             <p className="text-xs">{label}</p>
             <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
-            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
-              Live
-            </span>
             <button type="button" title="Copy value">
               Copy
             </button>
@@ -828,5 +844,248 @@ describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
       'src/components/CopyButton.test.tsx',
     );
     expect(testViolations).toEqual([]);
+  });
+});
+
+describe('ESLint deprecated React FormEvent guardrails', () => {
+  async function lintFormEventGuardrails(
+    code: string,
+    relativePath = 'src/screens/user-management/ApplicationsTab.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter(
+        (msg) => msg.ruleId === 'no-restricted-imports' || msg.ruleId === 'no-restricted-syntax',
+      ),
+    );
+  }
+
+  it('rejects deprecated FormEvent imports from react', async () => {
+    const inlineTypeImportViolations = await lintFormEventGuardrails(`
+      import { useState, type FormEvent } from 'react';
+
+      export function InlineTypeForm() {
+        const [value] = useState('');
+        const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+          event.preventDefault();
+        };
+        return <form onSubmit={handleSubmit}>{value}</form>;
+      }
+    `);
+
+    expect(inlineTypeImportViolations).toHaveLength(1);
+    expect(inlineTypeImportViolations[0]?.ruleId).toBe('no-restricted-imports');
+    expect(inlineTypeImportViolations[0]?.message).toContain('SubmitEvent<HTMLFormElement>');
+
+    const typeOnlyImportViolations = await lintFormEventGuardrails(`
+      import type { FormEvent } from 'react';
+
+      export function handleSubmit(event: FormEvent) {
+        event.preventDefault();
+      }
+    `);
+
+    expect(typeOnlyImportViolations).toHaveLength(1);
+    expect(typeOnlyImportViolations[0]?.ruleId).toBe('no-restricted-imports');
+    expect(typeOnlyImportViolations[0]?.message).toContain('SubmitEvent<HTMLFormElement>');
+  });
+
+  it('rejects deprecated React.FormEvent type annotations with or without type arguments', async () => {
+    const violations = await lintFormEventGuardrails(
+      `
+      export function handleBare(e: React.FormEvent) {
+        e.preventDefault();
+      }
+
+      export function handleGeneric(e: React.FormEvent<HTMLFormElement>) {
+        e.preventDefault();
+      }
+    `,
+      'src/screens/user-management/ScimProvisioningTab.tsx',
+    );
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.ruleId).toBe('no-restricted-syntax');
+      expect(v.message).toContain('SubmitEvent<HTMLFormElement>');
+    }
+  });
+
+  it('allows SubmitEvent<HTMLFormElement> from react', async () => {
+    const violations = await lintFormEventGuardrails(`
+      import { type SubmitEvent } from 'react';
+
+      export function ModernForm() {
+        const handleSubmit = (event: SubmitEvent<HTMLFormElement>) => {
+          event.preventDefault();
+        };
+        return <form onSubmit={handleSubmit} />;
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});
+
+describe('ESLint accessible table name guardrails', () => {
+  async function lintTableGuardrails(
+    code: string,
+    relativePath = 'src/components/ModalDialog.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects unnamed <table> elements, including outer tables wrapping a captioned inner table', async () => {
+    const violations = await lintTableGuardrails(`
+      export function BadTables() {
+        return (
+          <div>
+            <table>
+              <tbody>
+                <tr>
+                  <td>Unnamed</td>
+                </tr>
+              </tbody>
+            </table>
+            <table className="w-full">
+              <tbody>
+                <tr>
+                  <td>
+                    <table>
+                      <caption className="sr-only">Inner summary</caption>
+                      <tbody>
+                        <tr>
+                          <td>Nested</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(2);
+    for (const v of violations) {
+      expect(v.message).toContain('WCAG 2.2 SC 1.3.1');
+      expect(v.message).toContain('aria-label');
+      expect(v.message).toContain('aria-labelledby');
+      expect(v.message).toContain('caption');
+    }
+  });
+
+  it('allows <table> elements named with aria-label, aria-labelledby, child <caption>, or spread props', async () => {
+    const violations = await lintTableGuardrails(`
+      import type { TableHTMLAttributes } from 'react';
+
+      export function GoodTables(props: TableHTMLAttributes<HTMLTableElement>) {
+        return (
+          <div>
+            <h2 id="heading-id">Summary</h2>
+            <table aria-label="Run history">
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table aria-labelledby="heading-id">
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table>
+              <caption className="sr-only">Formula preview</caption>
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+            <table {...props}>
+              <tbody>
+                <tr>
+                  <td>Row</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});
+
+describe('ESLint interactive control border-slate-300 guardrails', () => {
+  async function lintBorderContrastGuardrails(
+    code: string,
+    relativePath = 'src/components/ModalDialog.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects border-slate-300 on interactive input, select, textarea, and button elements', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      export function LowContrastControls({ active }: { active: boolean }) {
+        return (
+          <div>
+            <input type="text" aria-label="Search" className="rounded border border-slate-300" />
+            <select aria-label="Role" className="rounded border border-slate-300">
+              <option value="a">A</option>
+            </select>
+            <textarea aria-label="Notes" className={\`rounded border \${active ? 'border-primary' : 'border-slate-300'}\`} />
+            <button type="button" className={\`rounded-full border border-slate-300 \${active ? 'bg-slate-50' : 'bg-white'}\`}>
+              Filter
+            </button>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(4);
+    for (const v of violations) {
+      expect(v.message).toContain('FormControls');
+      expect(v.message).toContain('border-outline');
+    }
+  });
+
+  it('allows border-slate-300 on decorative containers and border-outline or FormControls on interactive controls', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      import { OutlinedButton, TextInput } from './FormControls';
+
+      export function AccessibleControls() {
+        return (
+          <div className="rounded-lg border border-dashed border-slate-300 p-4">
+            <span className="rounded-full border border-slate-300 px-2 py-0.5">Badge</span>
+            <TextInput type="date" aria-label="From" className="rounded-lg px-2 py-1" />
+            <OutlinedButton size="sm">Cancel</OutlinedButton>
+            <button type="button" className="rounded-full border border-outline bg-white px-2.5 py-0.5">
+              Chip
+            </button>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
   });
 });

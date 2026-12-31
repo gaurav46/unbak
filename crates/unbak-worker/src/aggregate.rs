@@ -33,8 +33,9 @@ use zeroize::Zeroizing;
 
 use crate::error::{Result, WorkerError};
 use crate::subset::{
-    BatchKeyEncoder, BoundPredicateList, KeyDigest, PositionalFile, create_private_spill_file,
-    evaluate_exclusions, filter_batch_by_vec, resolve_col_indices,
+    BatchKeyEncoder, BoundPredicateList, KEY_DIGEST_BYTES, KeyDigest, PositionalFile,
+    SPILL_PAGE_BYTES, create_private_spill_file, evaluate_exclusions, filter_batch_by_vec,
+    resolve_col_indices, retain_fence_index_from_permit, try_acquire_fence_index_permit,
 };
 
 /// Default in-memory byte budget for [`AggregateStore`] before spilling sorted `(KeyDigest, sum)`
@@ -45,9 +46,6 @@ pub const DEFAULT_AGGREGATE_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 /// `[32 bytes KeyDigest][1 byte kind][1 byte scale][6 bytes padding][16 bytes payload][8 bytes count]`.
 pub const AGGREGATE_ENTRY_BYTES: usize = 64;
 
-const KEY_DIGEST_BYTES: usize = 32;
-/// Page size in bytes for sparse fence-key indexing and coalesced positional reads (4 KiB).
-const SPILL_PAGE_BYTES: usize = 4096;
 /// Number of 64-byte aggregate records stored per 4 KiB page.
 const ENTRIES_PER_PAGE: usize = SPILL_PAGE_BYTES / AGGREGATE_ENTRY_BYTES;
 const MAX_MERGE_FAN_IN: usize = 256;
@@ -965,9 +963,11 @@ impl AggregateStore {
             })?;
             let (fence_index, fence_permit) = match captured_fence_keys {
                 Some(fence_keys) => {
-                    if let Some(permit) =
-                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
-                    {
+                    if let Some(permit) = try_acquire_fence_index_permit(
+                        &self.budget,
+                        fence_keys.len(),
+                        AGGREGATE_ENTRY_BYTES,
+                    )? {
                         (Some(fence_keys), Some(permit))
                     } else {
                         drop(fence_keys);
@@ -1201,52 +1201,6 @@ fn read_next_record(
         Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-fn retain_fence_index_from_permit(
-    budget: &ByteBudget,
-    fence_keys: Vec<KeyDigest>,
-    held_permit: &mut Option<BudgetPermit>,
-    min_headroom: usize,
-) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
-    let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
-        return (None, None);
-    };
-    let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
-    let Some(permit) = held_permit.as_mut() else {
-        return (None, None);
-    };
-    let post_available = budget.available().saturating_add(permit.bytes());
-    if index_bytes == 0
-        || index_bytes > max_index_bytes
-        || index_bytes > permit.bytes()
-        || post_available < index_bytes.saturating_add(min_headroom)
-    {
-        return (None, None);
-    }
-    match permit.split(index_bytes) {
-        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
-        Err(_) => (None, None),
-    }
-}
-
-fn try_acquire_fence_index_permit(
-    budget: &ByteBudget,
-    num_pages: usize,
-) -> unbak_core::Result<Option<BudgetPermit>> {
-    let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
-        return Ok(None);
-    };
-    // Preserve at least one aggregate entry of headroom so downstream buckets/waves are not
-    // starved by retained fence indexes.
-    let max_index_bytes = budget.capacity().saturating_sub(AGGREGATE_ENTRY_BYTES);
-    if index_bytes == 0
-        || index_bytes > max_index_bytes
-        || budget.available() < index_bytes.saturating_add(AGGREGATE_ENTRY_BYTES)
-    {
-        return Ok(None);
-    }
-    budget.try_acquire(index_bytes)
 }
 
 fn merge_sorted_spill_files(
@@ -1533,10 +1487,14 @@ fn accumulate_sorted_arrow_column(
 ) -> unbak_core::Result<Vec<(KeyDigest, AggregateAccum)>> {
     let mut out = Vec::new();
     macro_rules! acc_int_sorted {
-        ($arr_ty:ty) => {{
-            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
-                Error::data("aggregate_accumulate", "unexpected integer array downcast")
-            })?;
+        ($arr_ty:ty) => {
+            acc_int_sorted!($arr_ty, "unexpected integer array downcast", 0)
+        };
+        ($arr_ty:ty, $downcast_err:literal, $scale:expr) => {{
+            let arr = values
+                .as_any()
+                .downcast_ref::<$arr_ty>()
+                .ok_or_else(|| Error::data("aggregate_accumulate", $downcast_err))?;
             let mut i = 0usize;
             while i < sorted_rows.len() {
                 let digest = sorted_rows[i].0;
@@ -1560,7 +1518,7 @@ fn accumulate_sorted_arrow_column(
                         digest,
                         AggregateAccum::Exact {
                             sum,
-                            scale: 0,
+                            scale: $scale,
                             non_null_count,
                         },
                     ));
@@ -1634,7 +1592,7 @@ fn accumulate_sorted_arrow_column(
         DataType::Float32 => acc_float_sorted!(Float32Array, "Float32"),
         DataType::Float64 => acc_float_sorted!(Float64Array, "Float64"),
         DataType::Decimal128(_, scale) => {
-            accumulate_sorted_decimal128(sorted_rows, values, *scale, &mut out)?;
+            acc_int_sorted!(Decimal128Array, "Decimal128 downcast failed", *scale);
         }
         other => {
             return Err(Error::data(
@@ -1644,49 +1602,6 @@ fn accumulate_sorted_arrow_column(
         }
     }
     Ok(out)
-}
-
-fn accumulate_sorted_decimal128(
-    sorted_rows: &[(KeyDigest, usize)],
-    values: &dyn Array,
-    scale: i8,
-    out: &mut Vec<(KeyDigest, AggregateAccum)>,
-) -> unbak_core::Result<()> {
-    let arr = values
-        .as_any()
-        .downcast_ref::<Decimal128Array>()
-        .ok_or_else(|| Error::data("aggregate_accumulate", "Decimal128 downcast failed"))?;
-    let mut i = 0usize;
-    while i < sorted_rows.len() {
-        let digest = sorted_rows[i].0;
-        let mut end = i + 1;
-        while end < sorted_rows.len() && sorted_rows[end].0 == digest {
-            end += 1;
-        }
-        let mut sum = 0_i128;
-        let mut non_null_count = 0_u64;
-        for &(_, row) in &sorted_rows[i..end] {
-            if arr.is_null(row) {
-                continue;
-            }
-            sum = sum.checked_add(arr.value(row)).ok_or_else(|| {
-                Error::data("aggregate_accumulate", "cross-table sum integer overflow")
-            })?;
-            non_null_count = non_null_count.saturating_add(1);
-        }
-        if non_null_count > 0 {
-            out.push((
-                digest,
-                AggregateAccum::Exact {
-                    sum,
-                    scale,
-                    non_null_count,
-                },
-            ));
-        }
-        i = end;
-    }
-    Ok(())
 }
 
 struct ExportKeyGroup {

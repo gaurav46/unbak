@@ -2193,7 +2193,6 @@ const ConnectionDiscoveryStatusStrip = memo(function ConnectionDiscoveryStatusSt
       fallbackFocusRef={fallbackFocusRef}
       stripRef={stripRef}
       showTriggerBadge
-      keepEmptyStatusRegion
       bannerSpacingClassName="mb-3 px-3 py-2"
     />
   );

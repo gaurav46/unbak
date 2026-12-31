@@ -1112,7 +1112,7 @@ describe('Schema drift ledger UI', () => {
     expect(tableRegion.className).toContain('max-h-[560px]');
     expect(tableRegion.style.scrollPaddingTop).toBe('40px');
 
-    const table = within(tableRegion).getByRole('table');
+    const table = within(tableRegion).getByRole('table', { name: 'Schema changes' });
     expect(table).toHaveAttribute('aria-rowcount', '1001');
 
     const initialDataRows = tableRegion.querySelectorAll('tbody tr[data-index]');

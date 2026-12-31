@@ -428,6 +428,9 @@ describe('ColumnPreviewDrawer', () => {
     // Wait for warnings + info to populate inside their existing persistent status nodes.
     const warningsBanner = await within(dialog).findByTestId('column-preview-warnings');
     const infoBanner = within(dialog).getByTestId('column-preview-info');
+    expect(
+      within(dialog).getByRole('table', { name: 'Column preview for dbo.Patients.mrn' }),
+    ).toBeInTheDocument();
     expect(warningsRegion).toContainElement(warningsBanner);
     expect(infoRegion).toContainElement(infoBanner);
     expect(droppedRegion).toBeEmptyDOMElement();

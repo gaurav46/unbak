@@ -42,11 +42,7 @@ import {
   PipelineTagPill,
 } from '../components/PipelineTagControls';
 import { PipelineFiltersPopover } from '../components/PipelineFiltersPopover';
-import {
-  healthStatusDotClass,
-  healthStatusLabel,
-  PipelineRunSparkline,
-} from '../components/PipelineRunSparkline';
+import { PipelineHealthBadge, PipelineRunSparkline } from '../components/PipelineRunSparkline';
 import { DetailPopover } from '../components/DetailPopover';
 import { StatusIndicator } from '../components/StatusIndicator';
 import {
@@ -672,6 +668,12 @@ export function PipelinesRunsScreen({
     }
   }, [onUpdateWizardParams, onNavigate]);
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
+  const [focusEditSection, setFocusEditSection] = useState<{
+    pipelineId: string;
+    section: 'dead-letter';
+    nonce: number;
+  } | null>(null);
+  const focusEditSectionNonceRef = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [plan, setPlan] = useState<DryRunResponse | null>(null);
@@ -884,7 +886,40 @@ export function PipelinesRunsScreen({
 
   const handleCloseEdit = useCallback(() => {
     setEditingPipelineId(null);
+    setFocusEditSection(null);
   }, []);
+
+  const handleConfigureDeadLetterPolicy = useCallback(
+    (pipelineId: string) => {
+      if (!canCreate) return;
+      const openAndFocus = () => {
+        setActionError(null);
+        setEditingScheduleId(null);
+        if (!filteredPipelines.some((pipe) => pipe.id === pipelineId)) {
+          setPipelineSearch('');
+          setPipelineScheduleFilter('');
+          setHealthStatusFilter('');
+          setConnectionFilter('');
+          setSinkFilter('');
+          setSelectedTagIds([]);
+        }
+        setEditingPipelineId(pipelineId);
+        focusEditSectionNonceRef.current += 1;
+        setFocusEditSection({
+          pipelineId,
+          section: 'dead-letter',
+          nonce: focusEditSectionNonceRef.current,
+        });
+      };
+
+      if (editingPipelineId === pipelineId) {
+        openAndFocus();
+        return;
+      }
+      runWithNavigationGuard(openAndFocus);
+    },
+    [canCreate, editingPipelineId, filteredPipelines, runWithNavigationGuard],
+  );
 
   const handleCloseSchedule = useCallback(() => {
     setEditingScheduleId(null);
@@ -1865,6 +1900,7 @@ export function PipelinesRunsScreen({
                 pendingTagPipelineIds={pendingTagPipelineIds}
                 exportingPipelineIds={exportingPipelines.pendingIds}
                 editingPipelineId={editingPipelineId}
+                focusDeadLetterEdit={focusEditSection}
                 editingScheduleId={editingScheduleId}
                 expandedStatusPipelineIds={expandedStatusPipelineIds}
                 activeRunId={activeRunId}
@@ -1958,6 +1994,7 @@ export function PipelinesRunsScreen({
             onNavigate={onNavigate}
             onOpenRunOptions={handleOpenRunOptionsFromDetail}
             onOpenClearDestination={handleOpenClearDestinationFromDetail}
+            onConfigureDeadLetterPolicy={canCreate ? handleConfigureDeadLetterPolicy : undefined}
           />
 
           <DeleteResourceDialog
@@ -2343,6 +2380,7 @@ interface PipelineCardProps {
   isClearing: boolean;
   isEditing: boolean;
   isEditingSchedule: boolean;
+  focusDeadLetterNonce?: number | null;
   isTogglingSchedule: boolean;
   isStatusExpanded: boolean;
   isUpdatingTags: boolean;
@@ -2392,6 +2430,7 @@ const PipelineCard = memo(function PipelineCard({
   isClearing,
   isEditing,
   isEditingSchedule,
+  focusDeadLetterNonce = null,
   isTogglingSchedule,
   isStatusExpanded,
   isUpdatingTags,
@@ -2448,7 +2487,11 @@ const PipelineCard = memo(function PipelineCard({
   );
 
   return (
-    <InlineDisclosure open={isEditing} onOpenChange={handleEditDisclosureChange}>
+    <InlineDisclosure
+      open={isEditing}
+      onOpenChange={handleEditDisclosureChange}
+      focusFirstOnOpen={focusDeadLetterNonce === null}
+    >
       {({
         open: isEditOpen,
         triggerRef: editTriggerRef,
@@ -2490,18 +2533,15 @@ const PipelineCard = memo(function PipelineCard({
                   />
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      {healthItem && (
-                        <span
-                          role="img"
-                          data-testid={`pipeline-health-dot-${pipe.id}`}
-                          title={healthStatusLabel(healthItem.health_status)}
-                          aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}
-                          className={`h-2 w-2 rounded-full shrink-0 ${healthStatusDotClass(healthItem.health_status)}`}
-                        />
-                      )}
                       <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
                         {pipe.name}
                       </h3>
+                      {healthItem && (
+                        <PipelineHealthBadge
+                          status={healthItem.health_status}
+                          testId={`pipeline-health-badge-${pipe.id}`}
+                        />
+                      )}
                       {pipe.parent_policy_update_available && (
                         <span
                           data-testid={`pipeline-parent-policy-update-${pipe.id}`}
@@ -2925,6 +2965,7 @@ const PipelineCard = memo(function PipelineCard({
                       workerMemory={workerMemory}
                       onRetryWorkerMemory={onRetryWorkerMemory}
                       isRetryingWorkerMemory={isRetryingWorkerMemory}
+                      focusDeadLetterNonce={focusDeadLetterNonce}
                       onOpenManageTags={canCreate ? onOpenManageTags : undefined}
                       onRegisterDirtyGuard={onRegisterDirtyGuard}
                       onDone={onCloseEdit}
@@ -3007,6 +3048,7 @@ interface VirtualizedPipelinesGridProps {
   pendingTagPipelineIds: ReadonlySet<string>;
   exportingPipelineIds: ReadonlySet<string>;
   editingPipelineId: string | null;
+  focusDeadLetterEdit: { pipelineId: string; section: 'dead-letter'; nonce: number } | null;
   editingScheduleId: string | null;
   expandedStatusPipelineIds: ReadonlySet<string>;
   activeRunId: string | null;
@@ -3057,6 +3099,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   pendingTagPipelineIds,
   exportingPipelineIds,
   editingPipelineId,
+  focusDeadLetterEdit,
   editingScheduleId,
   expandedStatusPipelineIds,
   activeRunId,
@@ -3328,6 +3371,9 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
                 isStarting={pendingStartIds.has(pipe.id)}
                 isClearing={pendingClearIds.has(pipe.id)}
                 isEditing={editingPipelineId === pipe.id}
+                focusDeadLetterNonce={
+                  focusDeadLetterEdit?.pipelineId === pipe.id ? focusDeadLetterEdit.nonce : null
+                }
                 isEditingSchedule={editingScheduleId === pipe.id}
                 isTogglingSchedule={pendingScheduleIds.has(pipe.id)}
                 isStatusExpanded={isStatusExpanded}
@@ -3386,6 +3432,7 @@ interface RunsHistorySectionProps {
     pipeline: Pipeline,
     options?: { initialSelectedTables?: readonly string[] },
   ) => void;
+  onConfigureDeadLetterPolicy?: (pipelineId: string) => void;
 }
 
 const RunsHistorySection = memo(function RunsHistorySection({
@@ -3406,6 +3453,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
   onNavigate,
   onOpenRunOptions,
   onOpenClearDestination,
+  onConfigureDeadLetterPolicy,
 }: RunsHistorySectionProps) {
   const announce = useLiveAnnounce();
   const { copiedValue: copiedId, copy } = useCopyFeedback();
@@ -4077,6 +4125,7 @@ const RunsHistorySection = memo(function RunsHistorySection({
               onRunStarted={selectNewRun}
               onOpenRunOptions={onOpenRunOptions}
               onOpenClearDestination={onOpenClearDestination}
+              onConfigureDeadLetterPolicy={onConfigureDeadLetterPolicy}
               copiedId={copiedId}
               onCopyValue={(value) => {
                 void copy(value);

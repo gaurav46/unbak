@@ -44,6 +44,9 @@ pub const DOMAIN_CHAR_SCRAMBLE: &[u8] = b"unbak:char-scramble:v1";
 /// Domain-separation tag for cross-column keyed deterministic character scrambling (`consistent_with`).
 pub const DOMAIN_CHAR_SCRAMBLE_REF: &[u8] = b"unbak:char-scramble-ref:v1";
 
+/// Domain-separation tag for keyed monoalphabetic character substitution.
+pub const DOMAIN_CHAR_SUBSTITUTION: &[u8] = b"unbak:char-substitution:v1";
+
 /// Domain-separation tag for keyed deterministic numeric noise perturbation.
 pub const DOMAIN_NOISE: &[u8] = b"unbak:noise:v1";
 
