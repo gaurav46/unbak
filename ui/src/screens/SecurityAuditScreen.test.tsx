@@ -668,17 +668,18 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
         ]),
       );
 
-      const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
-      for (const expectedResource of [
-        'api_token',
-        'classification_rule_pack',
-        'doc',
-        'schema_change',
-      ]) {
-        expect(
-          within(resourceSelect).getByRole('option', { name: expectedResource }),
-        ).toBeInTheDocument();
-      }
+      const resourceInput = within(auditSection).getByLabelText(/^resource$/i);
+      expect(resourceInput.tagName).toBe('INPUT');
+      expect(resourceInput).toHaveAttribute('type', 'search');
+      expect(resourceInput).toHaveAttribute('list', 'audit-resource-options');
+      const resourceDatalist = document.getElementById('audit-resource-options');
+      expect(resourceDatalist).not.toBeNull();
+      const resourceValues = Array.from(resourceDatalist!.querySelectorAll('option')).map((opt) =>
+        opt.getAttribute('value'),
+      );
+      expect(resourceValues).toEqual(
+        expect.arrayContaining(['api_token', 'classification_rule_pack', 'doc', 'schema_change']),
+      );
 
       // Admin sees Actor <select> populated with usernames and UUIDs.
       const actorSelect = within(auditSection).getByLabelText(/^actor$/i);
@@ -2196,12 +2197,12 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     });
     const filterBar = within(auditSection).getByRole('search', { name: /filter audit log/i });
     const actionInput = within(filterBar).getByLabelText(/^action$/i);
-    const resourceSelect = within(filterBar).getByLabelText(/^resource$/i);
+    const resourceInput = within(filterBar).getByLabelText(/^resource$/i);
 
     expect(await within(auditSection).findByText('audit.focus.event')).toBeInTheDocument();
 
     // 1. Toolbar Reset filters moves focus to #audit-filter-action instead of dropping to document.body.
-    await user.selectOptions(resourceSelect, 'doc');
+    await user.type(resourceInput, 'doc');
     const toolbarResetBtn = within(filterBar).getByRole('button', { name: /^reset filters$/i });
     expect(toolbarResetBtn).toBeEnabled();
     toolbarResetBtn.focus();
@@ -2211,7 +2212,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(document.activeElement).not.toBe(document.body);
 
     // 2. Empty-state Reset filters moves focus to #audit-filter-action before unmounting.
-    await user.selectOptions(resourceSelect, 'glossary');
+    await user.type(resourceInput, 'glossary');
     expect(
       await within(auditSection).findByText(/no audit entries match the current filters/i),
     ).toBeInTheDocument();
@@ -2500,7 +2501,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     }
   });
 
-  it('supports selecting all newly added backend resource kinds and exposes completed action suggestions', async () => {
+  it('supports filtering all synced backend resource kinds via searchable datalist and exposes completed action suggestions', async () => {
     const user = userEvent.setup();
     const queriedResources: Array<string | null> = [];
 
@@ -2525,61 +2526,174 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       name: /post-quantum signed audit log/i,
     });
 
-    const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
-    const addedResources = [
+    const resourceInput = within(auditSection).getByLabelText(/^resource$/i);
+    expect(resourceInput.tagName).toBe('INPUT');
+    expect(resourceInput).toHaveAttribute('type', 'search');
+    expect(resourceInput).toHaveAttribute('list', 'audit-resource-options');
+
+    const syncedResources = [
+      'group',
       'notification_delivery',
+      'oauth_application',
+      'pipeline_table_watermark',
       'pipeline_tag',
       'probe_job',
+      'run_partition',
+      'runtime_setting',
       'sample_dataset',
+      'scim_group',
+      'scim_token',
       'session',
+      'signup_settings',
       'transform_preset',
+      'usage_report',
       'user_invitation',
+      'worker',
     ];
 
-    const resourceValues = Array.from(resourceSelect.querySelectorAll('option'))
-      .map((opt) => opt.getAttribute('value') ?? '')
-      .filter(Boolean);
-    expect(resourceValues).toEqual(expect.arrayContaining(addedResources));
+    const resourceDatalist = document.getElementById('audit-resource-options');
+    expect(resourceDatalist).not.toBeNull();
+    const resourceValues = Array.from(resourceDatalist!.querySelectorAll('option')).map(
+      (opt) => opt.getAttribute('value') ?? '',
+    );
+    expect(resourceValues.every((value) => value.trim().length > 0)).toBe(true);
+    expect(resourceValues).toEqual(expect.arrayContaining(syncedResources));
     expect(resourceValues).toEqual([...resourceValues].sort((a, b) => a.localeCompare(b)));
 
-    for (const resourceKind of addedResources) {
-      await user.selectOptions(resourceSelect, resourceKind);
-      expect(resourceSelect).toHaveValue(resourceKind);
+    for (const resourceKind of ['usage_report', 'oauth_application', 'worker']) {
+      await user.clear(resourceInput);
+      await user.type(resourceInput, resourceKind);
+      expect(resourceInput).toHaveValue(resourceKind);
+      await waitFor(() => {
+        expect(queriedResources).toContain(resourceKind);
+      });
     }
 
-    await waitFor(() => {
-      for (const resourceKind of addedResources) {
-        expect(queriedResources).toContain(resourceKind);
-      }
-    });
-
-    const datalist = document.getElementById('audit-action-options');
-    expect(datalist).not.toBeNull();
-    const actionValues = Array.from(datalist!.querySelectorAll('option')).map((opt) =>
-      opt.getAttribute('value'),
+    const actionDatalist = document.getElementById('audit-action-options');
+    expect(actionDatalist).not.toBeNull();
+    const actionValues = Array.from(actionDatalist!.querySelectorAll('option')).map(
+      (opt) => opt.getAttribute('value') ?? '',
     );
+    expect(actionValues).toEqual([...actionValues].sort((a, b) => a.localeCompare(b)));
     expect(actionValues).toEqual(
       expect.arrayContaining([
+        'auth.application.create',
+        'auth.application.revoke',
+        'auth.application.rotate_secret',
+        'auth.application.update',
+        'auth.oauth.token_failed',
+        'auth.oauth.token_issued',
+        'auth.oidc.login',
         'auth.password_reset.confirm',
         'auth.password_reset.request',
         'discovery.cancel',
+        'group.create',
+        'group.delete',
+        'group.member.add',
+        'group.member.remove',
+        'group.roles.update',
+        'group.update',
         'key.delete',
         'key.update',
         'onboarding.sample_dataset.delete',
         'onboarding.sample_dataset.seed',
+        'partition.timeout',
         'pipeline.clone',
+        'pipeline.watermark_reset',
+        'pipeline.watermark_updated',
         'pipeline_tag.create',
         'policy.archive',
+        'policy.detach',
+        'policy.sync_parent',
         'probe.complete',
+        'run.diagnostic_logs.download',
+        'run.diagnostic_logs.view',
+        'run.failed',
+        'run.reset_partition_checkpoint',
         'run.retry_failed',
+        'run.timeout',
         'schema_change.acknowledge',
+        'schema_change.detected',
         'schema_change.resolve',
+        'scim.group.created',
+        'scim.group.deleted',
+        'scim.group.mapping_updated',
+        'scim.group.member_added',
+        'scim.group.member_removed',
+        'scim.group.updated',
+        'scim.token.created',
+        'scim.token.revoked',
+        'scim.user.created',
+        'scim.user.deactivated',
+        'scim.user.deleted',
+        'scim.user.updated',
+        'settings.signup.update',
+        'system.settings.override',
+        'system.settings.reset',
         'transform_preset.create',
         'transform_preset.propagate',
+        'usage.export',
         'user.invitation.create',
         'user.invitation.redeem',
+        'user.signup',
       ]),
     );
+  });
+
+  it('allows typing unlisted resource kinds, ignores whitespace-only resource input, and flushes immediately when cleared', async () => {
+    const user = userEvent.setup();
+    const queriedResources: Array<string | null> = [];
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        queriedResources.push(url.searchParams.get('resource_kind'));
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [],
+          total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'security');
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    const filterBar = within(auditSection).getByRole('search', { name: /filter audit log/i });
+    const resourceInput = within(filterBar).getByLabelText(/^resource$/i);
+    const resetBtn = within(filterBar).getByRole('button', { name: /^reset filters$/i });
+
+    await waitFor(() => {
+      expect(queriedResources.length).toBeGreaterThanOrEqual(1);
+    });
+    const initialCount = queriedResources.length;
+
+    // Whitespace-only input must not activate filters or trigger a resource_kind query.
+    await user.type(resourceInput, '   ');
+    expect(resetBtn).toBeDisabled();
+    expect(queriedResources).toHaveLength(initialCount);
+
+    // Typing an unlisted future resource kind trims and queries GET /api/audit with resource_kind.
+    await user.clear(resourceInput);
+    await user.type(resourceInput, '  future_compliance_artifact  ');
+    expect(resetBtn).toBeEnabled();
+    await waitFor(() => {
+      expect(queriedResources).toContain('future_compliance_artifact');
+    });
+
+    // Clearing flushes immediately and queries without resource_kind.
+    const countBeforeClear = queriedResources.length;
+    await user.clear(resourceInput);
+    expect(resetBtn).toBeDisabled();
+    await waitFor(() => {
+      expect(queriedResources.length).toBeGreaterThan(countBeforeClear);
+      expect(queriedResources.at(-1)).toBeNull();
+    });
   });
 
   it('merges observed resource kinds and actions dynamically, retains unlisted resourceFilter on Filter by resource, and clears it on Reset filters', async () => {
@@ -2682,17 +2796,19 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       name: /retention_policy\.enforce/i,
     });
 
-    const resourceSelect = within(auditSection).getByLabelText(/^resource$/i);
-    expect(
-      within(resourceSelect).getByRole('option', { name: 'retention_policy' }),
-    ).toBeInTheDocument();
+    const resourceInput = within(auditSection).getByLabelText(/^resource$/i);
+    const getResourceDatalistValues = () => {
+      const resourceDatalist = document.getElementById('audit-resource-options');
+      expect(resourceDatalist).not.toBeNull();
+      return Array.from(resourceDatalist!.querySelectorAll('option')).map(
+        (opt) => opt.getAttribute('value') ?? '',
+      );
+    };
+    const initialResourceValues = getResourceDatalistValues();
+    expect(initialResourceValues).toContain('retention_policy');
 
-    // Whitespace-only resource_kind must not create a blank option beyond "All resources".
-    const emptyResourceOptions = Array.from(resourceSelect.querySelectorAll('option')).filter(
-      (opt) => (opt.getAttribute('value') ?? '').trim() === '',
-    );
-    expect(emptyResourceOptions).toHaveLength(1);
-    expect(emptyResourceOptions[0]).toHaveTextContent('All resources');
+    // Whitespace-only resource_kind must not create a blank datalist option.
+    expect(initialResourceValues.every((value) => value.trim().length > 0)).toBe(true);
 
     // Observed action is trimmed and merged into the datalist without adding blank entries.
     const datalist = document.getElementById('audit-action-options');
@@ -2703,7 +2819,7 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     expect(actionValues).toContain('retention_policy.enforce');
     expect(actionValues.every((value) => value.trim().length > 0)).toBe(true);
 
-    // Filter by resource on the unlisted kind: even with 0 returned entries, dropdown keeps the active value.
+    // Filter by resource on the unlisted kind: even with 0 returned entries, input and datalist keep the active value.
     await user.click(futureRow);
     const drawer = await within(auditSection).findByTestId('audit-event-detail-drawer');
     includeUnlistedEntry = false;
@@ -2712,22 +2828,18 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     await waitFor(() => {
       expect(queriedResources).toContain('retention_policy');
     });
-    expect(resourceSelect).toHaveValue('retention_policy');
-    expect(
-      within(resourceSelect).getByRole('option', { name: 'retention_policy' }),
-    ).toBeInTheDocument();
+    expect(resourceInput).toHaveValue('retention_policy');
+    expect(getResourceDatalistValues()).toContain('retention_policy');
     expect(within(auditSection).getByLabelText(/^resource id$/i)).toHaveValue('ret_pol_01');
-    expect(resourceSelect).toHaveFocus();
+    expect(resourceInput).toHaveFocus();
 
     // Reset filters removes the transient unlisted option when it is no longer in loaded entries.
     const filterToolbar = within(auditSection).getByRole('search', { name: /filter audit log/i });
     await user.click(within(filterToolbar).getByRole('button', { name: /reset filters/i }));
     await within(auditSection).findByRole('button', { name: /policy\.update/i });
 
-    expect(resourceSelect).toHaveValue('');
-    expect(
-      within(resourceSelect).queryByRole('option', { name: 'retention_policy' }),
-    ).not.toBeInTheDocument();
+    expect(resourceInput).toHaveValue('');
+    expect(getResourceDatalistValues()).not.toContain('retention_policy');
   });
 
   it('keeps keyboard focus on Server verify, Export CSV, and Export JSON while pending and suppresses duplicate activations', async () => {
