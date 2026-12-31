@@ -1152,19 +1152,113 @@ describe('ESLint interactive control border-slate-300 guardrails', () => {
     }
   });
 
-  it('allows border-slate-300 on decorative containers and border-outline or FormControls on interactive controls', async () => {
+  it('rejects all low-contrast border tokens and ! modifiers on shared interactive wrappers and DetailPopover', async () => {
     const violations = await lintBorderContrastGuardrails(`
-      import { OutlinedButton, TextInput } from './FormControls';
+      import {
+        ActionButton,
+        ClearableTextInput,
+        CompactPillButton,
+        OutlinedButton,
+        Select,
+        SoftDisabledButton,
+        TextArea,
+        TextInput,
+      } from './FormControls';
+      import { DetailPopover } from './DetailPopover';
+
+      export function LowContrastWrappers({ active }: { active: boolean }) {
+        return (
+          <div>
+            <TextInput aria-label="Name" className="rounded border-outline-variant" />
+            <ClearableTextInput
+              value=""
+              clearLabel="Clear"
+              onClear={() => {}}
+              aria-label="Filter"
+              className="rounded border-slate-200"
+            />
+            <Select aria-label="Pipeline" className="rounded !border-slate-200">
+              <option value="a">A</option>
+            </Select>
+            <TextArea aria-label="Notes" className="rounded border-indigo-200" />
+            <OutlinedButton size="sm" className="border-rose-200! text-rose-700!">
+              Delete
+            </OutlinedButton>
+            <SoftDisabledButton
+              type="button"
+              className={\`rounded-full border \${active ? 'border-emerald-200' : 'border-emerald-300'}\`}
+            >
+              Toggle
+            </SoftDisabledButton>
+            <ActionButton tone="outlined" className="border-amber-200">
+              Warn
+            </ActionButton>
+            <CompactPillButton
+              type="button"
+              className={active ? 'border-amber-300' : 'border-rose-300'}
+            >
+              Chip
+            </CompactPillButton>
+            <DetailPopover
+              heading="Info"
+              content="Details"
+              ariaLabel="Info details"
+              triggerClassName="rounded-full border border-emerald-200 bg-emerald-50"
+            >
+              Live
+            </DetailPopover>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(11);
+    for (const v of violations) {
+      expect(v.message).toContain('border-outline');
+      expect(v.message).toContain('WCAG 2.2 SC 1.4.11');
+    }
+  });
+
+  it('allows low-contrast borders on decorative containers and compliant borders on interactive controls', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      import { FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
+      import { DetailPopover } from './DetailPopover';
 
       export function AccessibleControls() {
         return (
           <div className="rounded-lg border border-dashed border-slate-300 p-4">
-            <span className="rounded-full border border-slate-300 px-2 py-0.5">Badge</span>
+            <section className="rounded-xl border border-slate-200 p-3">
+              <span className="rounded-full border border-outline-variant px-2 py-0.5">Badge</span>
+              <span className="rounded-full border border-emerald-200 px-2 py-0.5">Healthy</span>
+              <FormErrorSummary message="Check required fields" />
+            </section>
             <TextInput type="date" aria-label="From" className="rounded-lg px-2 py-1" />
-            <OutlinedButton size="sm">Cancel</OutlinedButton>
+            <OutlinedButton size="sm" tone="danger">
+              Delete
+            </OutlinedButton>
             <button type="button" className="rounded-full border border-outline bg-white px-2.5 py-0.5">
               Chip
             </button>
+            <button type="button" className="rounded-full border border-primary bg-indigo-50 px-2.5 py-0.5">
+              Active
+            </button>
+            <button type="button" className="rounded-full border border-emerald-600 bg-emerald-50 px-2.5 py-0.5">
+              Healthy
+            </button>
+            <button type="button" className="rounded-full border border-amber-600 bg-amber-50 px-2.5 py-0.5">
+              Warning
+            </button>
+            <button type="button" className="rounded-full border border-rose-600 bg-rose-50 px-2.5 py-0.5">
+              Danger
+            </button>
+            <DetailPopover
+              heading="Info"
+              content="Details"
+              ariaLabel="Info details"
+              triggerClassName="rounded-full border border-emerald-600 bg-emerald-50"
+            >
+              Live
+            </DetailPopover>
           </div>
         );
       }

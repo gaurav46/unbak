@@ -1360,7 +1360,7 @@ function CascadePreviewBody({
                         isActive
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
                           : isDisabled
-                            ? 'border-slate-200 bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
+                            ? 'border-outline bg-slate-50 text-slate-400 opacity-60 cursor-not-allowed'
                             : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                       }`}
                     >
@@ -2079,7 +2079,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
             type="button"
             disabled={!editable || !canAddTarget}
             onClick={handleAddTarget}
-            className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-md border border-primary bg-indigo-50 px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:cursor-not-allowed disabled:opacity-50"
           >
             <Plus className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Add target table</span>

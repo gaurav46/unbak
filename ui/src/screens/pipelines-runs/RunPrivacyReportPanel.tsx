@@ -4,9 +4,10 @@ import { Check, Copy, Download, Funnel, ShieldCheck } from 'lucide-react';
 import { useRunPrivacyReport } from '../../api/hooks';
 import type { PrivacyStatus, RunPrivacyReport, RunPrivacyReportColumn } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
-import { OutlinedButton } from '../../components/FormControls';
+import { ClearableTextInput, OutlinedButton } from '../../components/FormControls';
 import { DetailPopover } from '../../components/DetailPopover';
 import { EmptyState } from '../../components/EmptyState';
+import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import { ScrollableRegion } from '../../components/ScrollableRegion';
 import {
   formatRunPrivacyReportCsv,
@@ -14,6 +15,8 @@ import {
   triggerBlobDownload,
 } from '../../lib/export';
 import { useCopyFeedback } from '../../lib/useCopyFeedback';
+import { SEARCH_DEBOUNCE_MS, useDebouncedValue } from '../../lib/useDebouncedValue';
+import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../../lib/virtualizer';
 
 const PRIVACY_ROW_ESTIMATE_PX = 48;
@@ -268,6 +271,31 @@ function VirtualizedPrivacyTable({ columns }: VirtualizedPrivacyTableProps) {
   );
 }
 
+function filterPrivacyColumns(
+  columns: readonly RunPrivacyReportColumn[],
+  selectedRank: RankFilter,
+  selectedStatus: StatusFilter,
+  query: string,
+): RunPrivacyReportColumn[] {
+  const q = query.trim().toLowerCase();
+  return columns.filter((col) => {
+    if (selectedRank !== 'all' && col.privacy_rank !== selectedRank) {
+      return false;
+    }
+    if (selectedStatus !== 'all' && col.privacy_status !== selectedStatus) {
+      return false;
+    }
+    if (!q) return true;
+    return (
+      col.table.toLowerCase().includes(q) ||
+      col.column.toLowerCase().includes(q) ||
+      col.classification.toLowerCase().includes(q) ||
+      col.action.toLowerCase().includes(q) ||
+      col.rationale.toLowerCase().includes(q)
+    );
+  });
+}
+
 export interface RunPrivacyReportPanelProps {
   runId: string;
   enabled: boolean;
@@ -278,32 +306,46 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
   const [selectedRank, setSelectedRank] = useState<RankFilter>('all');
   const [selectedStatus, setSelectedStatus] = useState<StatusFilter>('all');
   const [searchQuery, setSearchQuery] = useState('');
+  const [hasFiltered, setHasFiltered] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
   const hashCopy = useCopyFeedback({ allowExecCommandFallback: true });
 
   const report = reportQuery.data;
   const legacyMissing = !report && isNotFoundError(reportQuery.error);
   const displayError = legacyMissing ? null : reportQuery.error;
 
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, {
+    delayMs: SEARCH_DEBOUNCE_MS,
+    flushImmediately: (value) => value.length === 0,
+  });
+
+  if (debouncedSearchQuery.trim().length > 0 && !hasFiltered) {
+    setHasFiltered(true);
+  }
+
   const filteredColumns = useMemo(() => {
     if (!report) return [];
-    const q = searchQuery.trim().toLowerCase();
-    return report.columns.filter((col) => {
-      if (selectedRank !== 'all' && col.privacy_rank !== selectedRank) {
-        return false;
-      }
-      if (selectedStatus !== 'all' && col.privacy_status !== selectedStatus) {
-        return false;
-      }
-      if (!q) return true;
-      return (
-        col.table.toLowerCase().includes(q) ||
-        col.column.toLowerCase().includes(q) ||
-        col.classification.toLowerCase().includes(q) ||
-        col.action.toLowerCase().includes(q) ||
-        col.rationale.toLowerCase().includes(q)
-      );
-    });
+    return filterPrivacyColumns(report.columns, selectedRank, selectedStatus, searchQuery);
   }, [report, selectedRank, selectedStatus, searchQuery]);
+
+  const announcedColumnsCount = useMemo(() => {
+    if (!report) return 0;
+    return filterPrivacyColumns(report.columns, selectedRank, selectedStatus, debouncedSearchQuery)
+      .length;
+  }, [report, selectedRank, selectedStatus, debouncedSearchQuery]);
+
+  const filterStatusMessage = useMemo(() => {
+    if (!report || !hasFiltered) return null;
+    const total = report.columns.length;
+    return `Showing ${announcedColumnsCount} of ${total} ${total === 1 ? 'column' : 'columns'}.`;
+  }, [report, hasFiltered, announcedColumnsCount]);
+
+  const canClearFilters = Boolean(report && report.columns.length > 0);
+  const isClearFiltersVisible = canClearFilters && filteredColumns.length === 0;
+  const armClearFiltersFocusRestore = useDismissFocusRestore({
+    isVisible: isClearFiltersVisible,
+    returnFocusRef: searchInputRef,
+  });
 
   const handleCopyHash = () => {
     if (!report) return;
@@ -348,26 +390,26 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                   ariaLabel={`Full SHA-256 report hash (${report.report_hash.slice(0, 8)})`}
                   contentMonospace
                   resetKey={runId}
-                  triggerClassName="inline-flex items-center rounded-xs font-mono text-xs text-slate-700 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                  triggerClassName="inline-flex min-h-6 items-center rounded-xs px-1 font-mono text-xs text-slate-700 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
                 >
                   <span>SHA-256: {report.report_hash.slice(0, 8)}</span>
                 </DetailPopover>
-                <button
-                  type="button"
+                <OutlinedButton
+                  size="sm"
+                  iconOnly
                   onClick={handleCopyHash}
                   aria-label={
                     hashCopy.status === 'copied'
                       ? 'SHA-256 report hash copied'
                       : 'Copy SHA-256 report hash'
                   }
-                  className="inline-flex items-center rounded-xs p-0.5 text-slate-500 hover:text-slate-900 cursor-pointer"
                 >
                   {hashCopy.status === 'copied' ? (
                     <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
                   ) : (
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
-                </button>
+                </OutlinedButton>
                 <span className="sr-only" role="status" aria-live="polite">
                   {hashCopy.status === 'copied' ? 'SHA-256 report hash copied to clipboard.' : ''}
                 </span>
@@ -431,7 +473,12 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                   key={item.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setSelectedStatus(item.id)}
+                  onClick={() => {
+                    if (selectedStatus !== item.id) {
+                      setHasFiltered(true);
+                    }
+                    setSelectedStatus(item.id);
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
                     active
                       ? 'border-indigo-700 bg-indigo-50 text-indigo-900'
@@ -475,7 +522,12 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                 <button
                   type="button"
                   aria-pressed={selectedRank === 'all'}
-                  onClick={() => setSelectedRank('all')}
+                  onClick={() => {
+                    if (selectedRank !== 'all') {
+                      setHasFiltered(true);
+                    }
+                    setSelectedRank('all');
+                  }}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
                     selectedRank === 'all'
                       ? 'border-indigo-700 bg-indigo-700 text-white'
@@ -493,7 +545,12 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                       key={rank}
                       type="button"
                       aria-pressed={active}
-                      onClick={() => setSelectedRank(rank)}
+                      onClick={() => {
+                        if (selectedRank !== rank) {
+                          setHasFiltered(true);
+                        }
+                        setSelectedRank(rank);
+                      }}
                       className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors cursor-pointer ${
                         active
                           ? 'border-indigo-700 bg-indigo-700 text-white'
@@ -512,21 +569,30 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                 })}
               </div>
 
-              <div className="relative w-full sm:w-64">
-                <Funnel
-                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                  aria-hidden="true"
-                />
-                <input
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  aria-label="Filter privacy report columns"
-                  placeholder="Filter table or column..."
-                  className="h-8 w-full rounded-lg border border-outline bg-white pl-8 pr-3 text-xs text-on-surface placeholder:text-placeholder placeholder:opacity-100 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-indigo-600"
-                />
-              </div>
+              <ClearableTextInput
+                ref={searchInputRef}
+                type="search"
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                onClear={() => {
+                  setHasFiltered(true);
+                  setSearchQuery('');
+                }}
+                clearLabel="Clear column search"
+                aria-label="Filter privacy report columns"
+                placeholder="Filter table or column..."
+                leadingIcon={<Funnel className="h-3.5 w-3.5" aria-hidden="true" />}
+                containerClassName="w-full sm:w-64"
+                className="h-8 rounded-lg pr-3 text-xs"
+              />
             </div>
+            <LiveStatusRegion
+              variant="inline"
+              tone="neutral"
+              message={filterStatusMessage}
+              className="sr-only"
+              testId="privacy-report-filter-status"
+            />
           </div>
 
           {/* 4. Virtualized 7-Column Audit Table */}
@@ -537,16 +603,20 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
               title="No matching columns"
               description="Adjust the rank, privacy status, or search filter to view columns in this privacy report."
               action={
-                <OutlinedButton
-                  size="sm"
-                  onClick={() => {
-                    setSelectedRank('all');
-                    setSelectedStatus('all');
-                    setSearchQuery('');
-                  }}
-                >
-                  Clear filters
-                </OutlinedButton>
+                canClearFilters ? (
+                  <OutlinedButton
+                    size="sm"
+                    onClick={() => {
+                      armClearFiltersFocusRestore();
+                      setHasFiltered(true);
+                      setSelectedRank('all');
+                      setSelectedStatus('all');
+                      setSearchQuery('');
+                    }}
+                  >
+                    Clear filters
+                  </OutlinedButton>
+                ) : undefined
               }
             />
           ) : (

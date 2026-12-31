@@ -91,9 +91,90 @@ describe('TableFilterPanel', () => {
     render(<Harness initialValue="status = 'active'" sourceConnection={PG_SOURCE} />);
 
     expect(screen.getByTestId('table-filter-pushdown-banner')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Clear' }));
+    fireEvent.click(screen.getByRole('button', { name: 'Clear table filter' }));
 
     expect(screen.getByLabelText(/SQL WHERE predicate for public\.patients/i)).toHaveValue('');
     expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
+  });
+
+  it('starts the filter input accessible name with the visible Table Filter label', () => {
+    render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByRole('textbox', {
+      name: /^Table Filter SQL WHERE predicate for public\.patients$/i,
+    });
+    expect(input).not.toHaveAttribute('aria-label');
+  });
+
+  it('restores focus to the filter input when Clear unmounts', () => {
+    render(<Harness initialValue="status = 'active'" sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    const clearButton = screen.getByRole('button', { name: 'Clear table filter' });
+    clearButton.focus();
+    expect(clearButton).toHaveFocus();
+
+    fireEvent.click(clearButton);
+
+    expect(screen.queryByRole('button', { name: 'Clear table filter' })).not.toBeInTheDocument();
+    expect(input).toHaveFocus();
+  });
+
+  it('keeps a persistent polite role="status" region mounted and announces valid banners', () => {
+    const { rerender } = render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const statusRegion = screen.getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toBeEmptyDOMElement();
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status = 'active'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    expect(statusRegion).toHaveTextContent(/SQL pushdown active on PostgreSQL/i);
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toContainElement(statusRegion);
+
+    rerender(<Harness sourceConnection={MSSQL_SOURCE} />);
+    expect(statusRegion).toHaveTextContent(/Evaluated in worker after extraction/i);
+    expect(screen.getByTestId('table-filter-worker-banner')).toContainElement(statusRegion);
+  });
+
+  it('wires aria-describedby and aria-invalid to the role="alert" error banner', () => {
+    render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "unknown_col = 'x'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent(/unknown column/i);
+    expect(alert.id).toBeTruthy();
+    expect(input).toHaveAttribute('aria-invalid', 'true');
+    expect(input).toHaveAttribute('aria-describedby', alert.id);
+    expect(screen.getByTestId('table-filter-error-banner')).toContainElement(alert);
+  });
+
+  it('does not suppress the global focus-visible outline with focus:outline-hidden or low-contrast rings', () => {
+    render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    expect(input.className).not.toContain('focus:outline-hidden');
+    expect(input.className).not.toContain('focus:ring-indigo-200');
+    expect(input.className).not.toContain('focus:ring-rose-200');
+  });
+
+  it('hides Clear when read-only or when the filter only contains whitespace', () => {
+    const { unmount } = render(
+      <Harness initialValue="status = 'active'" editable={false} sourceConnection={PG_SOURCE} />,
+    );
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    expect(input).toBeDisabled();
+    expect(screen.queryByRole('button', { name: 'Clear table filter' })).not.toBeInTheDocument();
+
+    unmount();
+    render(<Harness initialValue="   " editable={true} sourceConnection={PG_SOURCE} />);
+    expect(screen.queryByRole('button', { name: 'Clear table filter' })).not.toBeInTheDocument();
   });
 });

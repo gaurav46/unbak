@@ -2072,13 +2072,17 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({ min_int: 1000, max_int: 9999 });
 
       const resetBtn = screen.getByRole('button', { name: /reset bounds/i });
+      await user.tab();
+      expect(resetBtn).toHaveFocus();
       await user.click(resetBtn);
       expect(onChange).toHaveBeenLastCalledWith(null);
       expect(minInput).toHaveValue(null);
       expect(maxInput).toHaveValue(null);
+      expect(screen.queryByRole('button', { name: /reset bounds/i })).not.toBeInTheDocument();
+      expect(minInput).toHaveFocus();
     });
 
-    it('shows inline validation error when min_int > max_int and does not commit invalid bounds', async () => {
+    it('shows polite inline validation error when min_int > max_int and does not commit invalid bounds', async () => {
       const user = userEvent.setup();
       const onChange = vi.fn();
 
@@ -2107,14 +2111,28 @@ describe('LeafTransformParamsEditor', () => {
       render(<ControlledHarness />);
 
       const minInput = screen.getByLabelText(/minimum value/i);
+      const maxInput = screen.getByLabelText(/maximum value/i);
+      expect(minInput).not.toHaveAttribute('aria-describedby');
+      expect(maxInput).not.toHaveAttribute('aria-describedby');
+
       await user.clear(minInput);
       onChange.mockClear();
       await user.type(minInput, '900');
 
-      expect(screen.getByRole('alert')).toHaveTextContent(
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+      const errorText = screen.getByText(
         /minimum value must be less than or equal to maximum value/i,
       );
+      const liveRegion = errorText.closest('[aria-live="polite"]');
+      expect(liveRegion).not.toBeNull();
+      expect(liveRegion).toHaveAttribute('aria-atomic', 'true');
+      const errorId = liveRegion?.getAttribute('id');
+      expect(errorId).toBeTruthy();
+
       expect(minInput).toHaveAttribute('aria-invalid', 'true');
+      expect(maxInput).toHaveAttribute('aria-invalid', 'true');
+      expect(minInput).toHaveAttribute('aria-describedby', errorId);
+      expect(maxInput).toHaveAttribute('aria-describedby', errorId);
       expect(onChange).not.toHaveBeenCalledWith({ min_int: 900, max_int: 500 });
     });
   });

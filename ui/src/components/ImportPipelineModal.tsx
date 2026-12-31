@@ -517,7 +517,7 @@ function ImportPipelineModalBody({
             onClick={() => onModeChange('create')}
             className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors focus-ring-visible ${
               mode === 'create'
-                ? 'border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold'
+                ? 'border border-primary bg-indigo-50 text-indigo-800 font-semibold'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >
@@ -530,7 +530,7 @@ function ImportPipelineModalBody({
             onClick={() => onModeChange('update')}
             className={`rounded-md px-3.5 py-1.5 text-xs font-medium transition-colors focus-ring-visible disabled:opacity-50 ${
               mode === 'update'
-                ? 'border border-indigo-200 bg-indigo-50 text-indigo-800 font-semibold'
+                ? 'border border-primary bg-indigo-50 text-indigo-800 font-semibold'
                 : 'text-slate-700 hover:text-slate-900'
             }`}
           >

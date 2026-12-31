@@ -129,3 +129,22 @@ describe('deriveSystemStatusDisplay', () => {
     expect(display.pill.icon).toBe('error');
   });
 });
+
+describe('statusPillClasses', () => {
+  it('returns WCAG 2.2 SC 1.4.11 compliant border tokens for all four StatusTone values', () => {
+    const cases = [
+      { tone: 'healthy' as const, expectedBorder: 'border-emerald-600' },
+      { tone: 'warning' as const, expectedBorder: 'border-amber-600' },
+      { tone: 'error' as const, expectedBorder: 'border-rose-600' },
+      { tone: 'neutral' as const, expectedBorder: 'border-outline' },
+    ];
+    const forbiddenBorderPattern =
+      /(?:^|\s)border-(?:outline-variant|slate-[23]00|indigo-200|emerald-[23]00|amber-[23]00|rose-[23]00)(?=$|\s)/;
+
+    for (const { tone, expectedBorder } of cases) {
+      const classes = statusPillClasses(tone);
+      expect(classes.split(/\s+/)).toContain(expectedBorder);
+      expect(classes).not.toMatch(forbiddenBorderPattern);
+    }
+  });
+});

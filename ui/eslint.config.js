@@ -332,20 +332,21 @@ const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES = [
 ];
 
 const INTERACTIVE_CONTROL_CLASSNAME_SELECTOR =
-  'JSXOpeningElement[name.name=/^(input|select|textarea|button)$/] > JSXAttribute[name.name="className"]';
+  ':matches(JSXOpeningElement[name.name=/^(input|select|textarea|button|TextInput|ClearableTextInput|Select|TextArea|OutlinedButton|SoftDisabledButton|ActionButton|CompactPillButton)$/] > JSXAttribute[name.name="className"], JSXOpeningElement[name.name="DetailPopover"] > JSXAttribute[name.name="triggerClassName"])';
 
-const LOW_CONTRAST_BORDER_SLATE_300_REGEX = '(?:^|\\s)border-slate-300(?=$|\\s)';
+const LOW_CONTRAST_BORDER_REGEX =
+  '(?:^|\\s)!?border-(?:outline-variant|slate-[23]00|indigo-200|emerald-[23]00|amber-[23]00|rose-[23]00)!?(?=$|\\s)';
 
 const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE =
-  'Do not use low-contrast `border-slate-300` (--md-outline-variant, < 3:1) on interactive <input>, <select>, <textarea>, or <button> elements; use shared FormControls primitives (TextInput, Select, TextArea, OutlinedButton) or `border-outline` (--md-outline, >= 3:1) instead (WCAG 2.2 SC 1.4.11).';
+  'Do not use low-contrast border tokens (`border-slate-300`, `border-outline-variant`, `border-slate-200`, `border-indigo-200`, `border-emerald-200/300`, `border-amber-200/300`, `border-rose-200/300`, < 3:1) on interactive controls or shared wrappers; use shared FormControls primitives defaults, `border-outline` (--md-outline, >= 3:1), or compliant semantic borders (`border-primary`, `border-emerald-600`, `border-amber-600`, `border-rose-600`) instead (WCAG 2.2 SC 1.4.11).';
 
 const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES = [
   {
-    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} Literal[value=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} Literal[value=/${LOW_CONTRAST_BORDER_REGEX}/]`,
     message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
   },
   {
-    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_REGEX}/]`,
     message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
   },
 ];

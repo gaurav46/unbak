@@ -246,12 +246,12 @@ export function statusTextClass(tone: StatusTone): string {
 export function statusPillClasses(tone: StatusTone): string {
   switch (tone) {
     case 'healthy':
-      return 'bg-emerald-50 text-emerald-900 border-emerald-300 hover:bg-emerald-100';
+      return 'bg-emerald-50 text-emerald-900 border-emerald-600 hover:bg-emerald-100';
     case 'warning':
-      return 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100';
+      return 'bg-amber-50 text-amber-900 border-amber-600 hover:bg-amber-100';
     case 'error':
-      return 'bg-rose-50 text-rose-900 border-rose-300 hover:bg-rose-100';
+      return 'bg-rose-50 text-rose-900 border-rose-600 hover:bg-rose-100';
     case 'neutral':
-      return 'bg-surface-container-low text-on-surface-variant border-slate-300 hover:bg-surface-container';
+      return 'bg-surface-container-low text-on-surface-variant border-outline hover:bg-surface-container';
   }
 }

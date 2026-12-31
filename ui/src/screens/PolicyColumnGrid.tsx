@@ -498,7 +498,7 @@ function OutputNameCell({
         disabled
         value={sourceName}
         aria-label={`Output name for ${ariaLabelName}`}
-        className="w-full h-7 px-2 rounded-md border border-slate-200 bg-slate-100 font-mono text-[11px] text-slate-400 cursor-not-allowed"
+        className="w-full h-7 px-2 rounded-md border border-outline bg-slate-100 font-mono text-[11px] text-slate-400 cursor-not-allowed"
       />
     );
   }
@@ -540,7 +540,7 @@ function OutputNameCell({
           errorMessage
             ? 'bg-rose-50/70! text-rose-950 focus:ring-rose-600/20'
             : !editable
-              ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
+              ? 'bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
               : isRenamed
                 ? 'border-primary bg-indigo-50/40! text-slate-900 focus:border-primary focus:ring-indigo-500/25'
                 : 'focus:border-primary focus:ring-indigo-500/25'
@@ -1734,7 +1734,7 @@ export function PolicyColumnGrid({
                                   }
                                   onOverrideFkInheritance(tKey, name, fkInheritance);
                                 }}
-                                className="shrink-0 rounded-md border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-amber-300 hover:bg-amber-50 hover:text-amber-900 transition-colors"
+                                className="shrink-0 rounded-md border border-outline bg-white px-2 py-1 text-[11px] font-medium text-slate-700 hover:border-amber-600 hover:bg-amber-50 hover:text-amber-900 transition-colors"
                               >
                                 Override
                               </button>
@@ -1842,7 +1842,7 @@ export function PolicyColumnGrid({
                                   }
                                   onRevertFkInheritance(tKey, name);
                                 }}
-                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
+                                className="inline-flex shrink-0 items-center gap-1 rounded-md border border-emerald-600 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
                               >
                                 <RotateCcw className="h-3 w-3" aria-hidden="true" />
                                 Revert
@@ -1874,7 +1874,7 @@ export function PolicyColumnGrid({
                                         onOverrideFkInheritance(tKey, name, fkInheritance);
                                       }
                                     }}
-                                    className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
+                                    className="rounded-md border border-amber-600 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
                                   >
                                     Override
                                   </button>
@@ -1896,7 +1896,7 @@ export function PolicyColumnGrid({
                                       }
                                       onRevertFkInheritance(tKey, name);
                                     }}
-                                    className="rounded-md border border-emerald-200 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
+                                    className="rounded-md border border-emerald-600 bg-emerald-50 px-1.5 py-1 text-[11px] font-medium text-emerald-800 hover:bg-emerald-100 transition-colors"
                                   >
                                     Revert
                                   </button>

@@ -8186,7 +8186,7 @@ function TableRuleEditor({
                                         className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 font-sans text-[11px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-indigo-600 ${
                                           isColActive
                                             ? 'border-indigo-500 bg-indigo-100 text-indigo-900'
-                                            : 'border-slate-200 bg-white text-indigo-700 hover:bg-indigo-50'
+                                            : 'border-outline bg-white text-indigo-700 hover:bg-indigo-50'
                                         }`}
                                       >
                                         <SlidersHorizontal className="h-3 w-3" aria-hidden="true" />
