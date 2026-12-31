@@ -90,6 +90,7 @@ struct Fixture {
     app: Router,
     admin_token: String,
     alice_id: Uuid,
+    alice_pw: String,
     alice_token: String,
     bob_id: Uuid,
     bob_token: String,
@@ -97,15 +98,15 @@ struct Fixture {
 
 async fn setup_fixture() -> Fixture {
     let store = Arc::new(InMemoryStore::new());
-    let admin_pw = "AdminPass!1234";
-    let alice_pw = "AlicePass!1234";
-    let bob_pw = "BobPass!1234";
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let alice_pw = format!("Pw-{}!", Uuid::new_v4());
+    let bob_pw = format!("Pw-{}!", Uuid::new_v4());
 
     store
         .create_user(NewUser {
             username: "admin".to_owned(),
             display_name: "Platform Admin".to_owned(),
-            password_hash: hash_password(&secret_string(admin_pw)).expect("hash"),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
             roles: vec![Role::Admin],
         })
         .await
@@ -115,7 +116,7 @@ async fn setup_fixture() -> Fixture {
         .create_user(NewUser {
             username: "alice".to_owned(),
             display_name: "Alice Analyst".to_owned(),
-            password_hash: hash_password(&secret_string(alice_pw)).expect("hash"),
+            password_hash: hash_password(&secret_string(&alice_pw)).expect("hash"),
             roles: vec![Role::Viewer],
         })
         .await
@@ -125,7 +126,7 @@ async fn setup_fixture() -> Fixture {
         .create_user(NewUser {
             username: "bob".to_owned(),
             display_name: "Bob Operator".to_owned(),
-            password_hash: hash_password(&secret_string(bob_pw)).expect("hash"),
+            password_hash: hash_password(&secret_string(&bob_pw)).expect("hash"),
             roles: vec![Role::Operator],
         })
         .await
@@ -135,14 +136,15 @@ async fn setup_fixture() -> Fixture {
     let state = AppState::new(store_dyn).with_events(EventHub::new());
     let app = build_router(state);
 
-    let admin_token = login(&app, "admin", admin_pw).await;
-    let alice_token = login(&app, "alice", alice_pw).await;
-    let bob_token = login(&app, "bob", bob_pw).await;
+    let admin_token = login(&app, "admin", &admin_pw).await;
+    let alice_token = login(&app, "alice", &alice_pw).await;
+    let bob_token = login(&app, "bob", &bob_pw).await;
 
     Fixture {
         app,
         admin_token,
         alice_id: alice.id,
+        alice_pw,
         alice_token,
         bob_id: bob.id,
         bob_token,
@@ -413,7 +415,7 @@ async fn workspace_scoped_rbac_group_inheritance_and_deny_wins() {
     assert_eq!(status, StatusCode::OK);
 
     // Re-login as Alice (downgrade revokes prior session) and verify deny wins in Sandbox.
-    let alice_token_2 = login(&fx.app, "alice", "AlicePass!1234").await;
+    let alice_token_2 = login(&fx.app, "alice", &fx.alice_pw).await;
     let (status, _) = send_json(
         &fx.app,
         Method::POST,

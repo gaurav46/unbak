@@ -39,8 +39,10 @@ ALTER TABLE pipelines ADD CONSTRAINT pipelines_name_key UNIQUE (name);
 ALTER TABLE pipelines DROP COLUMN IF EXISTS workspace_id;
 
 DROP INDEX IF EXISTS idx_policies_workspace_id;
-ALTER TABLE policies DROP CONSTRAINT IF EXISTS ux_policies_workspace_name;
-ALTER TABLE policies ADD CONSTRAINT policies_name_key UNIQUE (name);
+DROP INDEX IF EXISTS uq_policies_workspace_active_name;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_policies_active_name
+    ON policies (name)
+    WHERE archived_at IS NULL;
 ALTER TABLE policies DROP COLUMN IF EXISTS workspace_id;
 
 DROP INDEX IF EXISTS idx_sinks_workspace_id;

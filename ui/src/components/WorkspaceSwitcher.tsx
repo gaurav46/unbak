@@ -87,7 +87,7 @@ export function WorkspaceSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        aria-label={`Switch workspace. Current workspace: ${displayName} (${primaryRoleLabel})`}
+        aria-label={`${displayName} ${isSwitchingWorkspace ? 'Switching…' : primaryRoleLabel}, switch workspace`}
         disabled={isSwitchingWorkspace}
         onClick={() => {
           setSwitchError(null);

@@ -130,13 +130,15 @@ ALTER TABLE sinks DROP CONSTRAINT IF EXISTS sinks_name_key;
 ALTER TABLE sinks ADD CONSTRAINT ux_sinks_workspace_name UNIQUE (workspace_id, name);
 CREATE INDEX IF NOT EXISTS idx_sinks_workspace_id ON sinks (workspace_id);
 
--- Policies
+-- Policies (preserve 0012_policy_archive soft-archive uniqueness per workspace)
 ALTER TABLE policies
     ADD COLUMN IF NOT EXISTS workspace_id UUID NOT NULL
         DEFAULT '00000000-0000-0000-0000-000000000001'
         REFERENCES workspaces (id) ON DELETE RESTRICT;
-ALTER TABLE policies DROP CONSTRAINT IF EXISTS policies_name_key;
-ALTER TABLE policies ADD CONSTRAINT ux_policies_workspace_name UNIQUE (workspace_id, name);
+DROP INDEX IF EXISTS uq_policies_active_name;
+CREATE UNIQUE INDEX uq_policies_workspace_active_name
+    ON policies (workspace_id, name)
+    WHERE archived_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_policies_workspace_id ON policies (workspace_id);
 
 -- Pipelines

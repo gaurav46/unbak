@@ -1,5 +1,5 @@
 import { Archive, Building2, Plus, RotateCcw, Trash, Users, UsersRound } from 'lucide-react';
-import { useMemo, useState, type FormEvent } from 'react';
+import { useMemo, useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateWorkspace,
@@ -90,7 +90,7 @@ export function WorkspacesTab() {
     setFormError(null);
   };
 
-  const handleCreateSubmit = async (event: FormEvent) => {
+  const handleCreateSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     setFormError(null);
     const trimmedName = newDisplayName.trim();
@@ -152,7 +152,7 @@ export function WorkspacesTab() {
     }
   };
 
-  const handleAddOrUpdateMember = async (event: FormEvent) => {
+  const handleAddOrUpdateMember = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!effectiveSelectedId || !addMemberUserId) return;
     setFormError(null);
@@ -180,7 +180,7 @@ export function WorkspacesTab() {
     }
   };
 
-  const handleAddOrUpdateGroup = async (event: FormEvent) => {
+  const handleAddOrUpdateGroup = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!effectiveSelectedId || !addGroupId) return;
     setFormError(null);
@@ -226,7 +226,7 @@ export function WorkspacesTab() {
               type="checkbox"
               checked={includeArchived}
               onChange={(e) => setIncludeArchived(e.target.checked)}
-              className="rounded border-slate-300 text-emerald-700 focus:ring-emerald-700"
+              className="rounded border-outline text-emerald-700 focus:ring-emerald-700"
             />
             Show archived
           </label>

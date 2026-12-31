@@ -4230,14 +4230,15 @@ async fn concurrent_probes_filter_unrelated_broadcast_wakeups() {
         }
     }
 
-    // Linear O(W) read locks during completion: W auth reads on complete/fail + W matching
-    // `get_probe_job` reads = 2 * W (16 for W = 8). Without unrelated-ID filtering, all
-    // remaining waiters re-read the store on every broadcast (W + W*(W+1)/2 = 44 for W = 8).
+    // Linear O(W) read locks during completion: W `authenticate_token` reads +
+    // W `resolve_workspace_context` reads on complete/fail + W matching `get_probe_job`
+    // reads = 3 * W (24 for W = 8). Without unrelated-ID filtering, all remaining waiters
+    // re-read the store on every broadcast (2*W + W*(W+1)/2 = 52 for W = 8).
     assert_eq!(
         completion_read_locks,
-        2 * CONCURRENCY,
+        3 * CONCURRENCY,
         "expected linear O(W) read locks ({}) during concurrent probe completions, got {}",
-        2 * CONCURRENCY,
+        3 * CONCURRENCY,
         completion_read_locks,
     );
 }
