@@ -10,7 +10,11 @@ import {
 } from 'react';
 import { useDismissiblePopover } from './useDismissiblePopover';
 
-const FOCUSABLE_MENU_ITEM_SELECTOR = '[role="menuitem"]:not([disabled])';
+const FOCUSABLE_MENU_ITEM_SELECTOR =
+  '[role="menuitem"]:not([disabled]), [role="menuitemradio"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])';
+
+const ARIA_DISABLED_MENU_ITEM_SELECTOR =
+  '[role="menuitem"][aria-disabled="true"], [role="menuitemradio"][aria-disabled="true"], [role="menuitemcheckbox"][aria-disabled="true"]';
 
 export interface UseMenuButtonOptions {
   /** Optional external ref callback forwarded whenever the trigger element mounts or unmounts. */
@@ -70,7 +74,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     const handleClickCapture = (event: MouseEvent) => {
       const target = event.target;
       if (!(target instanceof Element)) return;
-      const disabledItem = target.closest('[role="menuitem"][aria-disabled="true"]');
+      const disabledItem = target.closest(ARIA_DISABLED_MENU_ITEM_SELECTOR);
       if (disabledItem && menu.contains(disabledItem)) {
         event.preventDefault();
         event.stopPropagation();
