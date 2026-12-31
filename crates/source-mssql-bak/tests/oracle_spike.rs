@@ -872,7 +872,7 @@ async fn self_contained_synthetic_pipeline_and_cancellation_always_run_in_ci() {
 
     // Pad MTF to an exact multiple of 512 bytes using SPAD.
     let cur_after_spad_hdr = mtf.len() + 22;
-    let target_len = cur_after_spad_hdr.div_ceil(512) * 512;
+    let target_len = cur_after_spad_hdr.next_multiple_of(512);
     let spad_payload = target_len - cur_after_spad_hdr;
     let mut spad_hdr = [0u8; 22];
     spad_hdr[0..4].copy_from_slice(b"SPAD");

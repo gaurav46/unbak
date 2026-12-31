@@ -900,31 +900,6 @@ impl<'a> SiblingColumnView<'a> {
     }
 }
 
-fn reserve_budget_bytes(
-    budget: Option<&ByteBudget>,
-    held: &mut Option<BudgetPermit>,
-    bytes: usize,
-) -> Result<()> {
-    let Some(b) = budget else {
-        return Ok(());
-    };
-    if bytes == 0 {
-        return Ok(());
-    }
-    let permit = b
-        .try_acquire(bytes)?
-        .ok_or_else(|| unbak_core::Error::BudgetExceeded {
-            requested: bytes,
-            capacity: b.capacity(),
-        })?;
-    if let Some(existing) = held.as_mut() {
-        existing.merge(permit)?;
-    } else {
-        *held = Some(permit);
-    }
-    Ok(())
-}
-
 fn reserve_budget_bytes_amortized(
     budget: Option<&ByteBudget>,
     held: &mut Option<BudgetPermit>,
@@ -1113,11 +1088,13 @@ fn evaluate_template_utf8_array<O: OffsetSizeTrait>(
         .saturating_mul(offset_width)
         .saturating_add(n.div_ceil(8));
     let mut held_permit: Option<BudgetPermit> = None;
-    reserve_budget_bytes(
-        budget,
-        &mut held_permit,
-        metadata_bytes.saturating_add(initial_data_cap),
-    )?;
+    if let Some(budget) = budget {
+        crate::reserve_budget_bytes(
+            budget,
+            &mut held_permit,
+            metadata_bytes.saturating_add(initial_data_cap),
+        )?;
+    }
     let mut reserved_data_bytes = initial_data_cap;
     let mut written_data_bytes = 0_usize;
     let mut scratch = String::new();

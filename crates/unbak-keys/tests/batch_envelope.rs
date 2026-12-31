@@ -1,6 +1,5 @@
 //! Regression tests for batched envelope encryption/decryption in `EnvelopeCipher`
-//! (`wrap_secrets`, `unwrap_secrets`, `prepare_wrap_batch`, `prepare_unwrap_batch`,
-//! `WrapBatch`, and `UnwrapBatch`).
+//! (`prepare_wrap_batch`, `prepare_unwrap_batch`, `WrapBatch`, and `UnwrapBatch`).
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
@@ -102,7 +101,7 @@ fn build_file_keks(active: &str) -> FileKekProvider {
 }
 
 #[tokio::test]
-async fn wrap_secrets_resolves_active_kek_once_and_uses_unique_deks_and_nonces() {
+async fn prepare_wrap_batch_resolves_active_kek_once_and_uses_unique_deks_and_nonces() {
     let provider = Arc::new(CountingLatencyKekProvider::new(
         build_file_keks("kek-1"),
         Duration::ZERO,
@@ -122,10 +121,11 @@ async fn wrap_secrets_resolves_active_kek_once_and_uses_unique_deks_and_nonces()
         .map(|(id, pt)| (id.as_str(), "diagnostic_run_log", pt.as_slice()))
         .collect();
 
-    let wrapped = cipher
-        .wrap_secrets(&borrowed_inputs)
+    let wrap_batch = cipher
+        .prepare_wrap_batch()
         .await
-        .expect("wrap_secrets");
+        .expect("prepare_wrap_batch");
+    let wrapped = wrap_batch.wrap_all(borrowed_inputs).expect("wrap_all");
 
     assert_eq!(wrapped.len(), 200);
     assert_eq!(provider.active_calls(), 1);
@@ -145,12 +145,14 @@ async fn wrap_secrets_resolves_active_kek_once_and_uses_unique_deks_and_nonces()
         assert!(wrapped_deks.insert(env.wrapped_dek.clone()));
     }
 
-    // Verify single-item unwrap_secret compatibility and batch unwrap_secrets round-trip.
+    // Verify single-item unwrap_secret compatibility and batch unwrap round-trip.
     provider.reset();
-    let unwrapped_all = cipher
-        .unwrap_secrets(&wrapped)
+    let refs: Vec<&WrappedSecret> = wrapped.iter().collect();
+    let unwrap_batch = cipher
+        .prepare_unwrap_batch(&refs)
         .await
-        .expect("unwrap_secrets");
+        .expect("prepare_unwrap_batch");
+    let unwrapped_all = unwrap_batch.unwrap_all(wrapped.iter()).expect("unwrap_all");
     assert_eq!(provider.active_calls(), 0);
     assert_eq!(provider.get_calls(), 1);
     for (pt, (_, expected)) in unwrapped_all.iter().zip(&owned_inputs) {
@@ -165,7 +167,7 @@ async fn wrap_secrets_resolves_active_kek_once_and_uses_unique_deks_and_nonces()
 }
 
 #[tokio::test]
-async fn unwrap_secrets_fetches_each_unique_kek_once_concurrently() {
+async fn prepare_unwrap_batch_fetches_each_unique_kek_once_concurrently() {
     let c1 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-1")));
     let c2 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-2")));
     let c3 = EnvelopeCipher::new(Arc::new(build_file_keks("kek-3")));
@@ -195,10 +197,14 @@ async fn unwrap_secrets_fetches_each_unique_kek_once_concurrently() {
     ));
     let batch_cipher = EnvelopeCipher::new(Arc::clone(&provider) as Arc<dyn KekProvider>);
 
-    let plaintexts = batch_cipher
-        .unwrap_secrets(&envelopes)
+    let refs: Vec<&WrappedSecret> = envelopes.iter().collect();
+    let unwrap_batch = batch_cipher
+        .prepare_unwrap_batch(&refs)
         .await
-        .expect("unwrap_secrets");
+        .expect("prepare_unwrap_batch");
+    let plaintexts = unwrap_batch
+        .unwrap_all(envelopes.iter())
+        .expect("unwrap_all");
 
     assert_eq!(plaintexts.len(), 90);
     assert_eq!(provider.active_calls(), 0);
@@ -221,20 +227,6 @@ async fn prepared_batches_work_inside_spawn_blocking_and_empty_batches_make_zero
     ));
     let cipher = EnvelopeCipher::new(Arc::clone(&provider) as Arc<dyn KekProvider>);
 
-    assert!(
-        cipher
-            .wrap_secrets(&[])
-            .await
-            .expect("empty wrap")
-            .is_empty()
-    );
-    assert!(
-        cipher
-            .unwrap_secrets(&[])
-            .await
-            .expect("empty unwrap")
-            .is_empty()
-    );
     let empty_unwrap = cipher
         .prepare_unwrap_batch(&[])
         .await
@@ -289,24 +281,30 @@ async fn batch_wrap_and_unwrap_reject_invalid_metadata_tampering_and_missing_kek
     ));
     let cipher = EnvelopeCipher::new(Arc::clone(&provider) as Arc<dyn KekProvider>);
 
-    // Empty secret_id fails before KEK lookup.
-    let err = cipher
-        .wrap_secrets(&[("", "diagnostic_run_log", b"data")])
+    // Empty secret_id is rejected by WrapBatch::wrap_all after prepare_wrap_batch.
+    let wrap_batch = cipher
+        .prepare_wrap_batch()
         .await
+        .expect("prepare_wrap_batch");
+    let err = wrap_batch
+        .wrap_all([("", "diagnostic_run_log", b"data".as_slice())])
         .expect_err("empty secret_id must fail");
     assert!(matches!(err, KeyError::InvalidMetadata { .. }));
-    assert_eq!(provider.active_calls(), 0);
-    assert_eq!(provider.get_calls(), 0);
 
     // Tampered ciphertext fails authentication.
     let mut wrapped = cipher
-        .wrap_secrets(&[("s-1", "diagnostic_run_log", b"authentic")])
+        .prepare_wrap_batch()
         .await
-        .expect("wrap");
+        .expect("prepare_wrap_batch")
+        .wrap_all([("s-1", "diagnostic_run_log", b"authentic".as_slice())])
+        .expect("wrap_all");
     wrapped[0].ciphertext[0] ^= 0xFF;
+    let refs: Vec<&WrappedSecret> = wrapped.iter().collect();
     let err = cipher
-        .unwrap_secrets(&wrapped)
+        .prepare_unwrap_batch(&refs)
         .await
+        .expect("prepare_unwrap_batch")
+        .unwrap_all(wrapped.iter())
         .expect_err("tampered ciphertext must fail");
     assert!(matches!(
         err,
@@ -318,13 +316,18 @@ async fn batch_wrap_and_unwrap_reject_invalid_metadata_tampering_and_missing_kek
 
     // Tampered AAD purpose fails authentication.
     let mut wrong_purpose = cipher
-        .wrap_secrets(&[("s-2", "diagnostic_run_log", b"authentic")])
+        .prepare_wrap_batch()
         .await
-        .expect("wrap");
+        .expect("prepare_wrap_batch")
+        .wrap_all([("s-2", "diagnostic_run_log", b"authentic".as_slice())])
+        .expect("wrap_all");
     wrong_purpose[0].purpose = "other".to_owned();
+    let refs: Vec<&WrappedSecret> = wrong_purpose.iter().collect();
     let err = cipher
-        .unwrap_secrets(&wrong_purpose)
+        .prepare_unwrap_batch(&refs)
         .await
+        .expect("prepare_unwrap_batch")
+        .unwrap_all(wrong_purpose.iter())
         .expect_err("purpose mismatch must fail");
     assert!(matches!(
         err,
@@ -334,14 +337,17 @@ async fn batch_wrap_and_unwrap_reject_invalid_metadata_tampering_and_missing_kek
         }
     ));
 
-    // Missing KEK returns KekNotFound.
+    // Missing KEK returns KekNotFound during prepare_unwrap_batch.
     let mut missing_kek = cipher
-        .wrap_secrets(&[("s-3", "diagnostic_run_log", b"authentic")])
+        .prepare_wrap_batch()
         .await
-        .expect("wrap");
+        .expect("prepare_wrap_batch")
+        .wrap_all([("s-3", "diagnostic_run_log", b"authentic".as_slice())])
+        .expect("wrap_all");
     missing_kek[0].kek_id = "kek-unknown".to_owned();
+    let refs: Vec<&WrappedSecret> = missing_kek.iter().collect();
     let err = cipher
-        .unwrap_secrets(&missing_kek)
+        .prepare_unwrap_batch(&refs)
         .await
         .expect_err("missing KEK must fail");
     assert!(matches!(err, KeyError::KekNotFound { .. }));

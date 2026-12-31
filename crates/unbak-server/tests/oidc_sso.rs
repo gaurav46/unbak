@@ -2465,3 +2465,321 @@ async fn oidc_zero_match_login_and_external_claim_change_clear_memberships_and_r
         "clearing external_claim must remove source:Oidc group memberships"
     );
 }
+
+async fn login_local_admin(app: &Router, store: &InMemoryStore) -> String {
+    let hash = hash_password_async(secret_string("admin-pass-123"))
+        .await
+        .expect("hash");
+    store
+        .create_user(NewUser {
+            username: "local-admin".to_owned(),
+            display_name: "Local Admin".to_owned(),
+            password_hash: hash,
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create admin");
+    let login_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({
+                        "username": "local-admin",
+                        "password": "admin-pass-123"
+                    }))
+                    .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("admin login");
+    assert_eq!(login_resp.status(), StatusCode::OK);
+    let admin_bytes = axum::body::to_bytes(login_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("bytes");
+    let admin_login: LoginResponse = serde_json::from_slice(&admin_bytes).expect("parse login");
+    admin_login.access_token
+}
+
+async fn set_live_public_url(app: &Router, admin_token: &str, value: &str) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::put("/api/system/settings/public_url")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "value": value })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("put public_url");
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+async fn clear_live_public_url(app: &Router, admin_token: &str) {
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::delete("/api/system/settings/public_url")
+                .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("delete public_url");
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+fn redirect_location(resp: &axum::response::Response) -> String {
+    assert_eq!(resp.status(), StatusCode::FOUND);
+    resp.headers()
+        .get(header::LOCATION)
+        .expect("Location header")
+        .to_str()
+        .expect("utf8 Location")
+        .to_owned()
+}
+
+#[tokio::test]
+async fn oidc_redirects_honor_live_public_url_override_and_reset_to_startup_origin() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_public_url("https://startup.example.com")
+            .with_oidc(oidc),
+    );
+    let admin_token = login_local_admin(&app, &store).await;
+
+    // 1. Before any runtime override, OIDC callback errors and successes use startup public_url.
+    let initial_err = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=abc&state=bogus")
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}=bogus"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("initial err");
+    assert_eq!(
+        redirect_location(&initial_err),
+        "https://startup.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+
+    // 2. Updating public_url at runtime updates both error and success callback redirects.
+    set_live_public_url(&app, &admin_token, "https://live.example.com").await;
+
+    let live_err = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=abc&state=bogus")
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}=bogus"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("live err");
+    assert_eq!(
+        redirect_location(&live_err),
+        "https://live.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+
+    let (code, state, cookie) = run_authorize_and_idp(&app, Some("/pipelines")).await;
+    let live_ok = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("live ok");
+    let live_ok_loc = redirect_location(&live_ok);
+    assert!(
+        live_ok_loc.starts_with("https://live.example.com/auth/oidc/callback?code="),
+        "expected live public_url on success callback redirect, got {live_ok_loc}"
+    );
+    assert!(live_ok_loc.contains("return_to=%2Fpipelines"));
+
+    // 3. Clearing the override reverts both error and success callback redirects to startup public_url.
+    clear_live_public_url(&app, &admin_token).await;
+
+    let reverted_err = app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=abc&state=bogus")
+                .header(header::COOKIE, format!("{OIDC_TX_COOKIE_NAME}=bogus"))
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("reverted err");
+    assert_eq!(
+        redirect_location(&reverted_err),
+        "https://startup.example.com/auth/oidc/callback?error_code=session_expired"
+    );
+
+    let (code2, state2, cookie2) = run_authorize_and_idp(&app, Some("/policies")).await;
+    let reverted_ok = app
+        .clone()
+        .oneshot(
+            Request::get(format!(
+                "/api/auth/oidc/callback?code={code2}&state={state2}"
+            ))
+            .header(header::COOKIE, &cookie2)
+            .body(axum::body::Body::empty())
+            .expect("req"),
+        )
+        .await
+        .expect("reverted ok");
+    let reverted_ok_loc = redirect_location(&reverted_ok);
+    assert!(
+        reverted_ok_loc.starts_with("https://startup.example.com/auth/oidc/callback?code="),
+        "expected startup public_url after clearing override, got {reverted_ok_loc}"
+    );
+    assert!(reverted_ok_loc.contains("return_to=%2Fpolicies"));
+}
+
+#[tokio::test]
+async fn oidc_authorize_and_disabled_callback_honor_live_public_url_and_reset_to_relative() {
+    // 1. OIDC disabled with no startup public_url: starts relative, switches to live origin, resets to relative.
+    let disabled_store = Arc::new(InMemoryStore::new());
+    let disabled_app = build_router(AppState::new(disabled_store.clone()));
+    let disabled_admin = login_local_admin(&disabled_app, &disabled_store).await;
+
+    let auth_initial = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fpolicies")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth initial");
+    assert_eq!(
+        redirect_location(&auth_initial),
+        "/auth/oidc/callback?error_code=sso_disabled&return_to=%2Fpolicies"
+    );
+
+    let cb_initial = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("cb initial");
+    assert_eq!(
+        redirect_location(&cb_initial),
+        "/auth/oidc/callback?error_code=sso_disabled"
+    );
+
+    set_live_public_url(&disabled_app, &disabled_admin, "https://live.example.com").await;
+
+    let auth_live = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fpolicies")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth live");
+    assert_eq!(
+        redirect_location(&auth_live),
+        "https://live.example.com/auth/oidc/callback?error_code=sso_disabled&return_to=%2Fpolicies"
+    );
+
+    let cb_live = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("cb live");
+    assert_eq!(
+        redirect_location(&cb_live),
+        "https://live.example.com/auth/oidc/callback?error_code=sso_disabled"
+    );
+
+    clear_live_public_url(&disabled_app, &disabled_admin).await;
+
+    let auth_reverted = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fpolicies")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("auth reverted");
+    assert_eq!(
+        redirect_location(&auth_reverted),
+        "/auth/oidc/callback?error_code=sso_disabled&return_to=%2Fpolicies"
+    );
+
+    let cb_reverted = disabled_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/callback?code=x&state=y")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("cb reverted");
+    assert_eq!(
+        redirect_location(&cb_reverted),
+        "/auth/oidc/callback?error_code=sso_disabled"
+    );
+
+    // 2. OIDC authorize discovery failure also honors live public_url and resets to relative.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let dead_port = listener.local_addr().expect("addr").port();
+    drop(listener);
+    let broken_store = Arc::new(InMemoryStore::new());
+    let broken_oidc = build_oidc_runtime(&format!("http://127.0.0.1:{dead_port}"), false);
+    let broken_app = build_router(AppState::new(broken_store.clone()).with_oidc(broken_oidc));
+    let broken_admin = login_local_admin(&broken_app, &broken_store).await;
+
+    set_live_public_url(&broken_app, &broken_admin, "https://live.example.com").await;
+
+    let discovery_live = broken_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fusers")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("discovery live");
+    assert_eq!(
+        redirect_location(&discovery_live),
+        "https://live.example.com/auth/oidc/callback?error_code=provider_error&return_to=%2Fusers"
+    );
+
+    clear_live_public_url(&broken_app, &broken_admin).await;
+
+    let discovery_reverted = broken_app
+        .clone()
+        .oneshot(
+            Request::get("/api/auth/oidc/authorize?return_to=%2Fusers")
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("discovery reverted");
+    assert_eq!(
+        redirect_location(&discovery_reverted),
+        "/auth/oidc/callback?error_code=provider_error&return_to=%2Fusers"
+    );
+}

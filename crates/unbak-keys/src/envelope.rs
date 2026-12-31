@@ -310,26 +310,6 @@ impl EnvelopeCipher {
         Ok(WrapBatch { kek_id, kek })
     }
 
-    /// Envelope-encrypt a batch of `(secret_id, purpose, plaintext)` items, resolving the active
-    /// KEK once and expanding its `Aes256Gcm` key schedule once while generating a fresh random
-    /// DEK and fresh nonces for every item.
-    ///
-    /// Makes zero [`KekProvider`] calls when `items` is empty.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if any item's metadata is invalid, active KEK lookup fails, RNG
-    /// fails, or encryption fails.
-    pub async fn wrap_secrets(&self, items: &[(&str, &str, &[u8])]) -> Result<Vec<WrappedSecret>> {
-        if items.is_empty() {
-            return Ok(Vec::new());
-        }
-        for &(secret_id, purpose, _) in items {
-            validate_metadata(secret_id, purpose)?;
-        }
-        let batch = self.prepare_wrap_batch().await?;
-        batch.wrap_all(items.iter().copied())
-    }
-
     /// Validate envelope headers, collect unique `kek_id` values, and fetch all required KEKs
     /// once with bounded concurrency for a batch of envelope decryptions.
     ///
@@ -353,25 +333,6 @@ impl EnvelopeCipher {
             envelopes.iter().map(|env| env.kek_id.clone()).collect();
         let keks = self.fetch_keks_bounded(unique_kek_ids).await?;
         Ok(UnwrapBatch { keks })
-    }
-
-    /// Unwrap a batch of v1 classical [`WrappedSecret`] envelopes into redacted, automatically
-    /// zeroized [`SecretBytes`] buffers, fetching each distinct `kek_id` once with bounded
-    /// concurrency and expanding each `Aes256Gcm` key schedule once per unique KEK.
-    ///
-    /// Makes zero [`KekProvider`] calls when `envelopes` is empty.
-    ///
-    /// # Errors
-    /// Returns [`KeyError::UnsupportedFormat`], [`KeyError::InvalidMetadata`],
-    /// [`KeyError::KekNotFound`], or [`KeyError::DecryptionFailed`] on any invalid header,
-    /// missing KEK, tampering, or wrong KEK.
-    pub async fn unwrap_secrets(&self, envelopes: &[WrappedSecret]) -> Result<Vec<SecretBytes>> {
-        if envelopes.is_empty() {
-            return Ok(Vec::new());
-        }
-        let refs: Vec<&WrappedSecret> = envelopes.iter().collect();
-        let batch = self.prepare_unwrap_batch(&refs).await?;
-        batch.unwrap_all(envelopes.iter())
     }
 
     /// Re-wrap the DEK of `wrapped` under `new_kek_id` (or the active KEK when `None`) without
