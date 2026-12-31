@@ -9901,6 +9901,12 @@ async fn test_notification_channel(
             )
         })?;
     let channel = state.store.get_notification_channel(channel_id).await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: channel_id.to_string(),
+        });
+    }
     let delivery = send_test_notification(
         state.store.as_ref(),
         &channel,
@@ -9912,7 +9918,6 @@ async fn test_notification_channel(
     .await;
     publish_delivery_recorded_event(
         &state.events,
-        channel.workspace_id,
         &delivery,
         Some(user.id()),
         user.profile.username.clone(),
@@ -9929,7 +9934,7 @@ async fn list_notification_deliveries(
     user.require_permission(Permission::NotificationsManage)?;
     let deliveries = state
         .store
-        .list_notification_deliveries(query.channel_id, query.limit)
+        .list_notification_deliveries(user.workspace_id, query.channel_id, query.limit)
         .await?;
     Ok(Json(deliveries))
 }
@@ -9948,10 +9953,22 @@ async fn retry_notification_delivery(
             )
         })?;
     let original = state.store.get_notification_delivery(delivery_id).await?;
+    if original.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_delivery",
+            id: delivery_id.to_string(),
+        });
+    }
     let channel = state
         .store
         .get_notification_channel(original.channel_id)
         .await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: original.channel_id.to_string(),
+        });
+    }
     let replayed = replay_notification_delivery(
         state.store.as_ref(),
         &channel,
@@ -9961,7 +9978,6 @@ async fn retry_notification_delivery(
     .await?;
     publish_delivery_recorded_event(
         &state.events,
-        channel.workspace_id,
         &replayed,
         Some(user.id()),
         user.profile.username.clone(),

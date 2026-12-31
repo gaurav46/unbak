@@ -38908,7 +38908,11 @@ impl MetadataStore for InMemoryStore {
                 false,
             )?;
             for &pipeline_id in &pipeline_ids {
-                if !guard.pipelines.contains_key(&pipeline_id) {
+                if guard
+                    .pipelines
+                    .get(&pipeline_id)
+                    .is_none_or(|p| p.workspace_id != actor.workspace_id)
+                {
                     return Err(ServerError::NotFound {
                         resource: "pipeline",
                         id: pipeline_id.to_string(),
@@ -38954,6 +38958,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: channel.workspace_id,
                 action: "notification.channel.create".to_owned(),
                 resource_kind: "notification_channel".to_owned(),
                 resource_id: channel.id.to_string(),
@@ -39090,7 +39095,10 @@ impl MetadataStore for InMemoryStore {
             if let Some(ref pipeline_ids) = next_pipeline_ids {
                 for &pipeline_id in pipeline_ids {
                     if !existing_pipeline_ids.contains(&pipeline_id)
-                        && !guard.pipelines.contains_key(&pipeline_id)
+                        && guard
+                            .pipelines
+                            .get(&pipeline_id)
+                            .is_none_or(|p| p.workspace_id != actor.workspace_id)
                     {
                         return Err(ServerError::NotFound {
                             resource: "pipeline",
@@ -39156,6 +39164,7 @@ impl MetadataStore for InMemoryStore {
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
+                workspace_id: updated.workspace_id,
                 action: "notification.channel.update".to_owned(),
                 resource_kind: "notification_channel".to_owned(),
                 resource_id: updated.id.to_string(),
@@ -39269,6 +39278,7 @@ impl MetadataStore for InMemoryStore {
 
     async fn list_notification_deliveries(
         &self,
+        workspace_id: Uuid,
         channel_id: Option<Uuid>,
         limit: Option<usize>,
     ) -> Result<Vec<NotificationDelivery>> {
@@ -39282,6 +39292,7 @@ impl MetadataStore for InMemoryStore {
         let items = queue
             .iter()
             .rev()
+            .filter(|d| d.workspace_id == workspace_id)
             .filter(|d| channel_id.is_none_or(|cid| d.channel_id == cid))
             .take(cap)
             .cloned()

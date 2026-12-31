@@ -2198,6 +2198,7 @@ async fn deliver_to_channel_inner(
 
     let delivery = NotificationDelivery {
         id: delivery_id,
+        workspace_id: channel.workspace_id,
         channel_id: channel.id,
         channel_name: channel.name.clone(),
         channel_kind: channel.kind,
@@ -2816,7 +2817,6 @@ pub async fn test_notification_channel_draft(
 /// Security invariant: never includes webhook URLs, signing secrets, response bodies, or PHI.
 pub fn publish_delivery_recorded_event(
     events: &EventHub,
-    workspace_id: Uuid,
     delivery: &NotificationDelivery,
     actor_id: Option<Uuid>,
     actor_username: String,
@@ -2834,7 +2834,7 @@ pub fn publish_delivery_recorded_event(
         }
     };
     events.publish_in_workspace(
-        Some(workspace_id),
+        Some(delivery.workspace_id),
         RealtimeEventDraft {
             kind: RealtimeEventKind::NotificationDeliveryRecorded,
             actor_id,
@@ -2906,7 +2906,6 @@ fn spawn_delivery_task(
         .await;
         publish_delivery_recorded_event(
             &events,
-            item.channel.workspace_id,
             &delivery,
             item.event.actor_id,
             item.event.actor_username.clone(),
@@ -3182,7 +3181,17 @@ fn spawn_notification_dispatcher_inner(
                     let snapshot = routing.current_snapshot();
                     prune_workers_for_snapshot(&mut workers, &mut retired_workers, &snapshot);
 
-                    let candidates = snapshot.channels_for(event.kind);
+                    let Some(event_workspace_id) = event.workspace_id else {
+                        #[cfg(test)]
+                        update_gauge(workers.len());
+                        continue;
+                    };
+
+                    let candidates: Vec<_> = snapshot
+                        .channels_for(event.kind)
+                        .iter()
+                        .filter(|channel| channel.workspace_id == event_workspace_id)
+                        .collect();
                     if candidates.is_empty() {
                         #[cfg(test)]
                         update_gauge(workers.len());
@@ -4078,7 +4087,7 @@ mod tests {
         let mut deliveries = Vec::new();
         for _ in 0..50 {
             deliveries = store
-                .list_notification_deliveries(None, Some(10))
+                .list_notification_deliveries(crate::models::DEFAULT_WORKSPACE_ID, None, Some(10))
                 .await
                 .expect("list deliveries");
             if deliveries.len() >= 2 {
@@ -6479,7 +6488,11 @@ mod tests {
         let mut deliveries = Vec::new();
         for _ in 0..100 {
             deliveries = store
-                .list_notification_deliveries(Some(channel.id), Some(10))
+                .list_notification_deliveries(
+                    crate::models::DEFAULT_WORKSPACE_ID,
+                    Some(channel.id),
+                    Some(10),
+                )
                 .await
                 .expect("list deliveries");
             if !deliveries.is_empty() {
@@ -6822,7 +6835,7 @@ mod tests {
         assert!(!store.get_smtp_settings().await.expect("smtp").configured);
         assert!(
             store
-                .list_notification_deliveries(None, None)
+                .list_notification_deliveries(crate::models::DEFAULT_WORKSPACE_ID, None, None)
                 .await
                 .expect("deliveries")
                 .is_empty()
@@ -7081,7 +7094,7 @@ mod tests {
         );
         assert!(
             store
-                .list_notification_deliveries(None, None)
+                .list_notification_deliveries(crate::models::DEFAULT_WORKSPACE_ID, None, None)
                 .await
                 .expect("deliveries")
                 .is_empty()
@@ -7225,7 +7238,7 @@ mod tests {
         assert_eq!(smtp_captured.lock().await.len(), 1);
         assert!(
             store
-                .list_notification_deliveries(None, None)
+                .list_notification_deliveries(crate::models::DEFAULT_WORKSPACE_ID, None, None)
                 .await
                 .expect("deliveries")
                 .is_empty()
@@ -8231,7 +8244,11 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
             let deliveries = store
-                .list_notification_deliveries(Some(failing_ch.id), Some(10))
+                .list_notification_deliveries(
+                    crate::models::DEFAULT_WORKSPACE_ID,
+                    Some(failing_ch.id),
+                    Some(10),
+                )
                 .await
                 .expect("list deliveries");
             if let Some(d) = deliveries
@@ -9254,5 +9271,202 @@ mod tests {
         assert!(non_breaking_ids.contains(&legacy_only.id));
         assert!(non_breaking_ids.contains(&combined_legacy_and_breaking.id));
         assert!(!non_breaking_ids.contains(&breaking_only.id));
+    }
+
+    #[tokio::test]
+    async fn dispatcher_enforces_workspace_isolation_and_skips_unscoped_events() {
+        let store = Arc::new(InMemoryStore::new());
+        let ws_alpha = Uuid::new_v4();
+        let ws_beta = Uuid::new_v4();
+
+        let (alpha_addr, alpha_captured, alpha_handle) = spawn_simple_http_webhook_server().await;
+        let (beta_addr, beta_captured, beta_handle) = spawn_simple_http_webhook_server().await;
+        let alpha_url = format!("http://{alpha_addr}/alpha");
+        let beta_url = format!("http://{beta_addr}/beta");
+
+        let mut alpha_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            alpha_url,
+            vec![
+                RealtimeEventKind::ConnectionCreated,
+                RealtimeEventKind::RunFailed,
+            ],
+            None,
+        );
+        alpha_ch.workspace_id = ws_alpha;
+        alpha_ch.name = "ws-alpha-wildcard".to_owned();
+        store.insert_test_notification_channel(alpha_ch.clone());
+
+        let mut beta_ch = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            beta_url,
+            vec![
+                RealtimeEventKind::ConnectionCreated,
+                RealtimeEventKind::RunFailed,
+            ],
+            None,
+        );
+        beta_ch.workspace_id = ws_beta;
+        beta_ch.name = "ws-beta-wildcard".to_owned();
+        store.insert_test_notification_channel(beta_ch.clone());
+
+        let hub = EventHub::new();
+        let mut sub = hub.subscribe();
+        let rx = hub.take_notification_receiver().expect("rx");
+        let shutdown = CancellationToken::new();
+        let mut cfg =
+            NotificationDispatcherConfig::production(ProbePolicy::allow_loopback_for_tests());
+        cfg.allow_http_for_tests = true;
+        cfg.max_retries = 0;
+
+        let dispatcher = spawn_notification_dispatcher(
+            Arc::clone(&store) as Arc<dyn MetadataStore>,
+            hub.clone(),
+            rx,
+            shutdown.clone(),
+            cfg,
+        );
+
+        // 1. Event in ws-alpha should only dispatch to alpha_ch.
+        let alpha_conn_id = Uuid::new_v4().to_string();
+        hub.publish_in_workspace(
+            Some(ws_alpha),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::ConnectionCreated,
+                actor_id: None,
+                actor_username: "alpha.op".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "connection".to_owned(),
+                resource_id: alpha_conn_id.clone(),
+                parent_id: None,
+                route_context: None,
+                summary: "Alpha created connection".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Success,
+            },
+        );
+
+        // 2. Unscoped event (workspace_id = None) must never dispatch to any workspace channel.
+        hub.publish_in_workspace(
+            None,
+            RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "system".to_owned(),
+            actor_role: "system".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: "unscoped-run".to_owned(),
+            parent_id: None,
+            route_context: None,
+            summary: "Unscoped run failed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+            },
+        );
+
+        // 3. Event in ws-beta should only dispatch to beta_ch.
+        let beta_run_id = Uuid::new_v4().to_string();
+        hub.publish_in_workspace(
+            Some(ws_beta),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "beta.op".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: beta_run_id.clone(),
+                parent_id: None,
+                route_context: None,
+                summary: "Beta run failed".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
+
+        // Wait until both workspace deliveries have been recorded.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let alpha_deliveries = store
+                .list_notification_deliveries(ws_alpha, None, Some(10))
+                .await
+                .expect("alpha deliveries");
+            let beta_deliveries = store
+                .list_notification_deliveries(ws_beta, None, Some(10))
+                .await
+                .expect("beta deliveries");
+            if !alpha_deliveries.is_empty() && !beta_deliveries.is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        // Give a brief grace window to ensure no stray cross-workspace delivery arrives.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        shutdown.cancel();
+        let _ = dispatcher.await;
+        alpha_handle.abort();
+        beta_handle.abort();
+
+        let alpha_reqs = alpha_captured.lock().await;
+        let beta_reqs = beta_captured.lock().await;
+        assert_eq!(
+            alpha_reqs.len(),
+            1,
+            "ws-alpha should receive exactly 1 event"
+        );
+        assert_eq!(beta_reqs.len(), 1, "ws-beta should receive exactly 1 event");
+        assert!(
+            alpha_reqs[0].1.contains(&alpha_conn_id),
+            "ws-alpha channel must receive ws-alpha event"
+        );
+        assert!(
+            !beta_reqs[0].1.contains(&alpha_conn_id),
+            "ws-beta channel must never receive ws-alpha event"
+        );
+        assert!(
+            beta_reqs[0].1.contains(&beta_run_id),
+            "ws-beta channel must receive ws-beta event"
+        );
+
+        // Verify persisted workspace_id and cross-workspace channel_id query isolation.
+        let alpha_deliveries = store
+            .list_notification_deliveries(ws_alpha, None, Some(10))
+            .await
+            .expect("alpha deliveries");
+        let beta_deliveries = store
+            .list_notification_deliveries(ws_beta, None, Some(10))
+            .await
+            .expect("beta deliveries");
+        assert_eq!(alpha_deliveries.len(), 1);
+        assert_eq!(alpha_deliveries[0].workspace_id, ws_alpha);
+        assert_eq!(alpha_deliveries[0].channel_id, alpha_ch.id);
+        assert_eq!(beta_deliveries.len(), 1);
+        assert_eq!(beta_deliveries[0].workspace_id, ws_beta);
+        assert_eq!(beta_deliveries[0].channel_id, beta_ch.id);
+
+        assert!(
+            store
+                .list_notification_deliveries(ws_beta, Some(alpha_ch.id), Some(10))
+                .await
+                .expect("cross-ws filter")
+                .is_empty(),
+            "filtering by foreign channel_id must return empty"
+        );
+
+        // Verify NotificationDeliveryRecorded events carry the owning workspace_id.
+        let mut recorded_workspaces = Vec::new();
+        while let Ok(msg) = sub.try_recv() {
+            if msg.event.kind == RealtimeEventKind::NotificationDeliveryRecorded {
+                recorded_workspaces.push((msg.event.parent_id.clone(), msg.event.workspace_id));
+            }
+        }
+        assert!(
+            recorded_workspaces.contains(&(Some(alpha_ch.id.to_string()), Some(ws_alpha))),
+            "expected NotificationDeliveryRecorded for ws-alpha with workspace_id={ws_alpha}, got {recorded_workspaces:?}"
+        );
+        assert!(
+            recorded_workspaces.contains(&(Some(beta_ch.id.to_string()), Some(ws_beta))),
+            "expected NotificationDeliveryRecorded for ws-beta with workspace_id={ws_beta}, got {recorded_workspaces:?}"
+        );
     }
 }
