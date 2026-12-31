@@ -1826,7 +1826,7 @@ describe('PolicyEditorScreen', () => {
     });
     expect(legacyBtn).not.toHaveClass('opacity-75');
     expect(legacyBtn).not.toHaveClass('hover:opacity-100');
-    expect(legacyBtn).toHaveClass('ring-1', 'ring-inset', 'ring-slate-200');
+    expect(legacyBtn).toHaveClass('ring-1', 'ring-inset', 'ring-outline');
     expect(within(legacyBtn).getByText('Archived')).toBeInTheDocument();
     await user.click(legacyBtn);
 
@@ -1905,7 +1905,7 @@ describe('PolicyEditorScreen', () => {
         'text-slate-600',
         'ring-1',
         'ring-inset',
-        'ring-slate-200',
+        'ring-outline',
         'hover:bg-slate-100/70',
       );
       expect(within(btn).getByText('Archived')).toBeInTheDocument();
@@ -1921,7 +1921,7 @@ describe('PolicyEditorScreen', () => {
       'bg-indigo-50',
       'text-indigo-950',
       'ring-1',
-      'ring-indigo-200',
+      'ring-primary',
     );
     expect(within(childArchivedBtn).getByText('Archived')).toBeInTheDocument();
 

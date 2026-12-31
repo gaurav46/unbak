@@ -536,7 +536,7 @@ function PolicyVersionHistoryDrawerContent({
                   className={`w-full rounded-xl border transition-colors ${
                     isSelected
                       ? 'border-primary bg-primary/5 shadow-xs'
-                      : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/50'
+                      : 'border-outline bg-white hover:bg-slate-50/50'
                   }`}
                 >
                   <button

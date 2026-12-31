@@ -2358,7 +2358,7 @@ export function GuidedPipelineSetupWizard({
               <div
                 role="group"
                 aria-label="Policy mode"
-                className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs"
+                className="inline-flex rounded-lg border border-outline bg-slate-50 p-0.5 text-xs"
               >
                 <button
                   type="button"

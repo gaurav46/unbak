@@ -556,7 +556,7 @@ function WriteStrategyControl({
         role="group"
         aria-label="Write strategy"
         aria-describedby={hasError ? errorId : helperId}
-        className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+        className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-outline bg-slate-50"
       >
         <button
           type="button"
@@ -1142,7 +1142,7 @@ export function IncrementalTableModeConfig({
           role="group"
           aria-label="Sync method"
           aria-describedby={walSyncMethodHelperId}
-          className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+          className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg border border-outline bg-slate-50"
         >
           <button
             ref={watermarkMethodButtonRef}
@@ -1416,7 +1416,7 @@ export function IncrementalTableModeConfig({
                       ? missingPkHardDeleteErrorId
                       : deleteModeHelperId
                   }
-                  className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+                  className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-outline bg-slate-50"
                 >
                   <button
                     ref={tombstoneButtonRef}
