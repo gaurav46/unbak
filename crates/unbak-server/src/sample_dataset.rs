@@ -15,7 +15,8 @@ use uuid::Uuid;
 
 use crate::models::{
     CatalogColumnDto, CatalogFkDto, CatalogTableDto, ClassificationLabel, ClassificationSuggestion,
-    Connection, DiscoveryJob, DiscoveryJobStatus, SinkRecord, SourceSnapshot, SuggestionStatus,
+    Connection, DEFAULT_WORKSPACE_ID, DiscoveryJob, DiscoveryJobStatus, SinkRecord, SourceSnapshot,
+    SuggestionStatus,
 };
 use crate::preview::synthesize_preview_samples;
 
@@ -58,12 +59,66 @@ const fn sample_uuid(kind: u16, index: u32) -> Uuid {
     Uuid::from_u128(base | ((kind as u128) << 32) | (index as u128))
 }
 
-/// Build the synthetic sample source connection record.
+fn workspace_sample_uuid(workspace_id: Uuid, kind: u16, index: u32) -> Uuid {
+    if workspace_id == DEFAULT_WORKSPACE_ID {
+        return sample_uuid(kind, index);
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(b"unbak-sample-dataset-v1:");
+    hasher.update(workspace_id.as_bytes());
+    hasher.update(kind.to_be_bytes());
+    hasher.update(index.to_be_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Set UUID version 5 (name-based) and RFC 4122 variant bits.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Deterministic sample source connection ID for `workspace_id`.
+///
+/// Preserves [`SAMPLE_CONNECTION_ID`] for [`DEFAULT_WORKSPACE_ID`].
 #[must_use]
-pub fn build_sample_connection(now: Timestamp, actor_id: Option<Uuid>) -> Connection {
+pub fn sample_connection_id(workspace_id: Uuid) -> Uuid {
+    workspace_sample_uuid(workspace_id, 0x0000, 1)
+}
+
+/// Deterministic sample target sink ID for `workspace_id`.
+///
+/// Preserves [`SAMPLE_SINK_ID`] for [`DEFAULT_WORKSPACE_ID`].
+#[must_use]
+pub fn sample_sink_id(workspace_id: Uuid) -> Uuid {
+    workspace_sample_uuid(workspace_id, 0x0000, 2)
+}
+
+/// Deterministic sample source snapshot ID for `workspace_id`.
+///
+/// Preserves [`SAMPLE_SNAPSHOT_ID`] for [`DEFAULT_WORKSPACE_ID`].
+#[must_use]
+pub fn sample_snapshot_id(workspace_id: Uuid) -> Uuid {
+    workspace_sample_uuid(workspace_id, 0x0000, 3)
+}
+
+/// Deterministic sample completed discovery job ID for `workspace_id`.
+///
+/// Preserves [`SAMPLE_DISCOVERY_JOB_ID`] for [`DEFAULT_WORKSPACE_ID`].
+#[must_use]
+pub fn sample_discovery_job_id(workspace_id: Uuid) -> Uuid {
+    workspace_sample_uuid(workspace_id, 0x0000, 4)
+}
+
+/// Build the synthetic sample source connection record for `workspace_id`.
+#[must_use]
+pub fn build_sample_connection(
+    workspace_id: Uuid,
+    now: Timestamp,
+    actor_id: Option<Uuid>,
+) -> Connection {
     Connection {
-        id: SAMPLE_CONNECTION_ID,
-        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+        id: sample_connection_id(workspace_id),
+        workspace_id,
         name: SAMPLE_CONNECTION_NAME.to_owned(),
         kind: "mssql-bak".to_owned(),
         config: json!({
@@ -74,18 +129,18 @@ pub fn build_sample_connection(now: Timestamp, actor_id: Option<Uuid>) -> Connec
         ssh_tunnel_secret_id: None,
         created_by: actor_id,
         created_at: now,
-        latest_snapshot_id: Some(SAMPLE_SNAPSHOT_ID),
+        latest_snapshot_id: Some(sample_snapshot_id(workspace_id)),
         is_sample: true,
         worker_zone: None,
     }
 }
 
-/// Build the synthetic sample target sink record.
+/// Build the synthetic sample target sink record for `workspace_id`.
 #[must_use]
-pub fn build_sample_sink(now: Timestamp, actor_id: Option<Uuid>) -> SinkRecord {
+pub fn build_sample_sink(workspace_id: Uuid, now: Timestamp, actor_id: Option<Uuid>) -> SinkRecord {
     SinkRecord {
-        id: SAMPLE_SINK_ID,
-        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+        id: sample_sink_id(workspace_id),
+        workspace_id,
         name: SAMPLE_SINK_NAME.to_owned(),
         kind: "clickhouse".to_owned(),
         object_store_url: None,
@@ -102,17 +157,18 @@ pub fn build_sample_sink(now: Timestamp, actor_id: Option<Uuid>) -> SinkRecord {
     }
 }
 
-/// Build the synthetic sample source snapshot record.
+/// Build the synthetic sample source snapshot record for `workspace_id`.
 #[must_use]
-pub fn build_sample_snapshot(now: Timestamp) -> SourceSnapshot {
+pub fn build_sample_snapshot(workspace_id: Uuid, now: Timestamp) -> SourceSnapshot {
+    let connection_id = sample_connection_id(workspace_id);
     let mut hasher = Sha256::new();
-    hasher.update(SAMPLE_CONNECTION_ID.as_bytes());
+    hasher.update(connection_id.as_bytes());
     hasher.update(SAMPLE_SNAPSHOT_KEY.as_bytes());
     let content_hash = hex::encode(hasher.finalize());
 
     SourceSnapshot {
-        id: SAMPLE_SNAPSHOT_ID,
-        connection_id: SAMPLE_CONNECTION_ID,
+        id: sample_snapshot_id(workspace_id),
+        connection_id,
         snapshot_key: SAMPLE_SNAPSHOT_KEY.to_owned(),
         database_name: Some(SAMPLE_DATABASE_NAME.to_owned()),
         backup_lsn: Some(SAMPLE_BACKUP_LSN.to_owned()),
@@ -122,17 +178,22 @@ pub fn build_sample_snapshot(now: Timestamp) -> SourceSnapshot {
     }
 }
 
-/// Build the completed synthetic discovery job associated with the sample snapshot.
+/// Build the completed synthetic discovery job associated with the sample snapshot for
+/// `workspace_id`.
 #[must_use]
-pub fn build_sample_discovery_job(now: Timestamp, actor_id: Option<Uuid>) -> DiscoveryJob {
+pub fn build_sample_discovery_job(
+    workspace_id: Uuid,
+    now: Timestamp,
+    actor_id: Option<Uuid>,
+) -> DiscoveryJob {
     DiscoveryJob {
-        id: SAMPLE_DISCOVERY_JOB_ID,
-        connection_id: SAMPLE_CONNECTION_ID,
+        id: sample_discovery_job_id(workspace_id),
+        connection_id: sample_connection_id(workspace_id),
         status: DiscoveryJobStatus::Completed,
         requested_by: actor_id,
         lease_owner: Some("sample-seeder".to_owned()),
         lease_expires_at: None,
-        snapshot_id: Some(SAMPLE_SNAPSHOT_ID),
+        snapshot_id: Some(sample_snapshot_id(workspace_id)),
         tables_discovered: SAMPLE_TABLES_COUNT,
         suggestions_registered: SAMPLE_SUGGESTIONS_COUNT,
         error_detail: None,
@@ -146,6 +207,7 @@ pub fn build_sample_discovery_job(now: Timestamp, actor_id: Option<Uuid>) -> Dis
 
 #[expect(clippy::too_many_arguments)]
 fn col(
+    workspace_id: Uuid,
     index: u32,
     ordinal: u32,
     name: &str,
@@ -156,7 +218,7 @@ fn col(
     description: &str,
 ) -> CatalogColumnDto {
     CatalogColumnDto {
-        id: sample_uuid(0x0002, index),
+        id: workspace_sample_uuid(workspace_id, 0x0002, index),
         ordinal,
         name: name.to_owned(),
         native_type: native_type.to_owned(),
@@ -170,11 +232,11 @@ fn col(
 }
 
 /// Build the four synthetic clinical catalog tables (`dbo.patients`, `dbo.encounters`,
-/// `dbo.lab_results`, and `dbo.claims`).
+/// `dbo.lab_results`, and `dbo.claims`) for `workspace_id`.
 #[must_use]
-pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
+pub fn build_sample_catalog_tables(workspace_id: Uuid) -> Vec<CatalogTableDto> {
     let patients = CatalogTableDto {
-        id: sample_uuid(0x0001, 1),
+        id: workspace_sample_uuid(workspace_id, 0x0001, 1),
         schema_name: "dbo".to_owned(),
         table_name: "patients".to_owned(),
         primary_key: vec!["patient_id".to_owned()],
@@ -183,6 +245,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
         description: Some("Synthetic clinical patient master registry".to_owned()),
         columns: vec![
             col(
+                workspace_id,
                 1,
                 0,
                 "patient_id",
@@ -193,6 +256,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Surrogate patient primary key",
             ),
             col(
+                workspace_id,
                 2,
                 1,
                 "mrn",
@@ -203,6 +267,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic medical record number",
             ),
             col(
+                workspace_id,
                 3,
                 2,
                 "full_name",
@@ -213,6 +278,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic patient full name",
             ),
             col(
+                workspace_id,
                 4,
                 3,
                 "ssn",
@@ -223,6 +289,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic Social Security Number",
             ),
             col(
+                workspace_id,
                 5,
                 4,
                 "date_of_birth",
@@ -233,6 +300,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic patient date of birth",
             ),
             col(
+                workspace_id,
                 6,
                 5,
                 "email",
@@ -243,6 +311,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic patient contact email",
             ),
             col(
+                workspace_id,
                 7,
                 6,
                 "zip_code",
@@ -253,6 +322,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic patient postal ZIP code",
             ),
             col(
+                workspace_id,
                 8,
                 7,
                 "created_at",
@@ -267,7 +337,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
     };
 
     let encounters = CatalogTableDto {
-        id: sample_uuid(0x0001, 2),
+        id: workspace_sample_uuid(workspace_id, 0x0001, 2),
         schema_name: "dbo".to_owned(),
         table_name: "encounters".to_owned(),
         primary_key: vec!["encounter_id".to_owned()],
@@ -276,6 +346,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
         description: Some("Synthetic inpatient and outpatient clinical encounters".to_owned()),
         columns: vec![
             col(
+                workspace_id,
                 9,
                 0,
                 "encounter_id",
@@ -286,6 +357,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Surrogate encounter primary key",
             ),
             col(
+                workspace_id,
                 10,
                 1,
                 "patient_id",
@@ -296,6 +368,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Foreign key referencing dbo.patients.patient_id",
             ),
             col(
+                workspace_id,
                 11,
                 2,
                 "admit_date",
@@ -306,6 +379,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Encounter admission date",
             ),
             col(
+                workspace_id,
                 12,
                 3,
                 "discharge_date",
@@ -316,6 +390,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Encounter discharge date",
             ),
             col(
+                workspace_id,
                 13,
                 4,
                 "department",
@@ -326,6 +401,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Clinical service department",
             ),
             col(
+                workspace_id,
                 14,
                 5,
                 "clinical_notes",
@@ -346,7 +422,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
     };
 
     let lab_results = CatalogTableDto {
-        id: sample_uuid(0x0001, 3),
+        id: workspace_sample_uuid(workspace_id, 0x0001, 3),
         schema_name: "dbo".to_owned(),
         table_name: "lab_results".to_owned(),
         primary_key: vec!["lab_result_id".to_owned()],
@@ -355,6 +431,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
         description: Some("Synthetic diagnostic laboratory panel results".to_owned()),
         columns: vec![
             col(
+                workspace_id,
                 15,
                 0,
                 "lab_result_id",
@@ -365,6 +442,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Surrogate lab result primary key",
             ),
             col(
+                workspace_id,
                 16,
                 1,
                 "encounter_id",
@@ -375,6 +453,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Foreign key referencing dbo.encounters.encounter_id",
             ),
             col(
+                workspace_id,
                 17,
                 2,
                 "patient_id",
@@ -385,6 +464,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Foreign key referencing dbo.patients.patient_id",
             ),
             col(
+                workspace_id,
                 18,
                 3,
                 "test_code",
@@ -395,6 +475,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "LOINC-style synthetic diagnostic test code",
             ),
             col(
+                workspace_id,
                 19,
                 4,
                 "result_value",
@@ -405,6 +486,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Numeric laboratory measurement",
             ),
             col(
+                workspace_id,
                 20,
                 5,
                 "units",
@@ -415,6 +497,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Measurement unit string",
             ),
             col(
+                workspace_id,
                 21,
                 6,
                 "collected_at",
@@ -444,7 +527,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
     };
 
     let claims = CatalogTableDto {
-        id: sample_uuid(0x0001, 4),
+        id: workspace_sample_uuid(workspace_id, 0x0001, 4),
         schema_name: "dbo".to_owned(),
         table_name: "claims".to_owned(),
         primary_key: vec!["claim_id".to_owned()],
@@ -453,6 +536,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
         description: Some("Synthetic healthcare billing claims ledger".to_owned()),
         columns: vec![
             col(
+                workspace_id,
                 22,
                 0,
                 "claim_id",
@@ -463,6 +547,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Surrogate claim primary key",
             ),
             col(
+                workspace_id,
                 23,
                 1,
                 "encounter_id",
@@ -473,6 +558,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Foreign key referencing dbo.encounters.encounter_id",
             ),
             col(
+                workspace_id,
                 24,
                 2,
                 "patient_id",
@@ -483,6 +569,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Foreign key referencing dbo.patients.patient_id",
             ),
             col(
+                workspace_id,
                 25,
                 3,
                 "payer_code",
@@ -493,6 +580,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Synthetic payer plan identifier",
             ),
             col(
+                workspace_id,
                 26,
                 4,
                 "billed_amount_cents",
@@ -503,6 +591,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Total billed amount in minor currency units",
             ),
             col(
+                workspace_id,
                 27,
                 5,
                 "claim_status",
@@ -513,6 +602,7 @@ pub fn build_sample_catalog_tables() -> Vec<CatalogTableDto> {
                 "Claim adjudication status",
             ),
             col(
+                workspace_id,
                 28,
                 6,
                 "submitted_at",
@@ -556,12 +646,14 @@ struct SampleSuggestionSpec<'a> {
 }
 
 /// Build the five synthetic classification suggestions paired with their synthetic unmasked
-/// samples. All preview strings are generated deterministically via
+/// samples for `workspace_id`. All preview strings are generated deterministically via
 /// [`synthesize_preview_samples`] and masked with [`SampleMasker`].
 #[must_use]
 pub fn build_sample_suggestions(
+    workspace_id: Uuid,
     tables: &[CatalogTableDto],
 ) -> Vec<(ClassificationSuggestion, Sensitive<Zeroizing<Vec<String>>>)> {
+    let snapshot_id = sample_snapshot_id(workspace_id);
     let specs = [
         SampleSuggestionSpec {
             index: 1,
@@ -640,15 +732,15 @@ pub fn build_sample_suggestions(
             .collect();
 
         let mut hasher = Sha256::new();
-        hasher.update(SAMPLE_SNAPSHOT_ID.as_bytes());
+        hasher.update(snapshot_id.as_bytes());
         hasher.update(spec.table_ref.as_bytes());
         hasher.update(spec.column_name.as_bytes());
         hasher.update(spec.detector.as_bytes());
         let evidence_hash = hex::encode(hasher.finalize());
 
         let suggestion = ClassificationSuggestion {
-            id: sample_uuid(0x0003, spec.index),
-            snapshot_id: SAMPLE_SNAPSHOT_ID,
+            id: workspace_sample_uuid(workspace_id, 0x0003, spec.index),
+            snapshot_id,
             column_id,
             table_ref: spec.table_ref.to_owned(),
             column_name: spec.column_name.to_owned(),
@@ -821,4 +913,67 @@ pub fn build_sample_table_rows(tables: &[CatalogTableDto]) -> Vec<SampleTableRow
     }
 
     entries
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_workspace_preserves_legacy_singleton_sample_ids() {
+        assert_eq!(
+            sample_connection_id(DEFAULT_WORKSPACE_ID),
+            SAMPLE_CONNECTION_ID
+        );
+        assert_eq!(sample_sink_id(DEFAULT_WORKSPACE_ID), SAMPLE_SINK_ID);
+        assert_eq!(sample_snapshot_id(DEFAULT_WORKSPACE_ID), SAMPLE_SNAPSHOT_ID);
+        assert_eq!(
+            sample_discovery_job_id(DEFAULT_WORKSPACE_ID),
+            SAMPLE_DISCOVERY_JOB_ID
+        );
+
+        let now = Timestamp::now();
+        let conn = build_sample_connection(DEFAULT_WORKSPACE_ID, now, None);
+        assert_eq!(conn.id, SAMPLE_CONNECTION_ID);
+        assert_eq!(conn.workspace_id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(conn.latest_snapshot_id, Some(SAMPLE_SNAPSHOT_ID));
+
+        let sink = build_sample_sink(DEFAULT_WORKSPACE_ID, now, None);
+        assert_eq!(sink.id, SAMPLE_SINK_ID);
+        assert_eq!(sink.workspace_id, DEFAULT_WORKSPACE_ID);
+    }
+
+    #[test]
+    fn non_default_workspaces_derive_distinct_deterministic_sample_ids() {
+        let ws_b = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_000b);
+        let ws_c = Uuid::from_u128(0x0000_0000_0000_4000_8000_0000_0000_000c);
+
+        // Deterministic across calls.
+        assert_eq!(sample_connection_id(ws_b), sample_connection_id(ws_b));
+        assert_eq!(sample_sink_id(ws_b), sample_sink_id(ws_b));
+        assert_eq!(sample_snapshot_id(ws_b), sample_snapshot_id(ws_b));
+        assert_eq!(sample_discovery_job_id(ws_b), sample_discovery_job_id(ws_b));
+
+        // Distinct from Default Workspace and from another non-default workspace.
+        assert_ne!(sample_connection_id(ws_b), SAMPLE_CONNECTION_ID);
+        assert_ne!(sample_sink_id(ws_b), SAMPLE_SINK_ID);
+        assert_ne!(sample_snapshot_id(ws_b), SAMPLE_SNAPSHOT_ID);
+        assert_ne!(sample_discovery_job_id(ws_b), SAMPLE_DISCOVERY_JOB_ID);
+        assert_ne!(sample_connection_id(ws_b), sample_connection_id(ws_c));
+
+        // Table, column, and suggestion IDs are also distinct per workspace.
+        let default_tables = build_sample_catalog_tables(DEFAULT_WORKSPACE_ID);
+        let ws_b_tables = build_sample_catalog_tables(ws_b);
+        assert_ne!(default_tables[0].id, ws_b_tables[0].id);
+        assert_ne!(
+            default_tables[0].columns[0].id,
+            ws_b_tables[0].columns[0].id
+        );
+
+        let default_sugs = build_sample_suggestions(DEFAULT_WORKSPACE_ID, &default_tables);
+        let ws_b_sugs = build_sample_suggestions(ws_b, &ws_b_tables);
+        assert_ne!(default_sugs[0].0.id, ws_b_sugs[0].0.id);
+        assert_ne!(default_sugs[0].0.snapshot_id, ws_b_sugs[0].0.snapshot_id);
+        assert_eq!(ws_b_sugs[0].0.snapshot_id, sample_snapshot_id(ws_b));
+    }
 }

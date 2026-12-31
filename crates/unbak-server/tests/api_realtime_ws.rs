@@ -364,14 +364,23 @@ async fn websocket_streams_rbac_filtered_events_live_profile_updates_and_instant
         }
         other => panic!("expected ProfileUpdated for viewer, got {other:?}"),
     }
-    // Because Viewer now holds `audit:read`, Viewer also receives the UserUpdated event right after!
-    match read_ws_frame(&mut viewer_ws).await {
+    // Non-platform-admin Viewer must NOT receive the instance-wide `UserUpdated` event even after
+    // receiving `audit:read`, though `ProfileUpdated` was still delivered via `affects_auth_state()`.
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("serialize ping");
+    viewer_ws
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("send ping");
+    assert!(
+        matches!(read_ws_frame(&mut viewer_ws).await, WsServerFrame::Pong),
+        "non-platform-admin viewer must not receive UserUpdated even with audit:read"
+    );
+    match read_ws_frame(&mut admin_ws).await {
         WsServerFrame::Event { event } => {
             assert_eq!(event.kind, RealtimeEventKind::UserUpdated);
         }
-        other => panic!("expected UserUpdated after live audit:read grant, got {other:?}"),
+        other => panic!("expected UserUpdated for platform admin, got {other:?}"),
     }
-    let _ = read_ws_frame(&mut admin_ws).await;
 
     // 5. Admin revokes Viewer's sessions -> Viewer immediately gets `SessionRevoked` + Close(4401)!
     let (status, _) = http_json(
@@ -1302,15 +1311,12 @@ async fn websocket_role_events_target_only_assigned_users_and_skip_metadata_or_d
     assert_eq!(expand_ev.event.kind, RealtimeEventKind::RoleUpdated);
     assert_eq!(expand_ev.event.affected_user_ids, Some(vec![analyst_id]));
 
-    // Analyst receives ProfileUpdated with the newly granted permission, followed by the RoleUpdated event.
+    // Analyst receives ProfileUpdated with the newly granted permission, and does NOT receive
+    // the instance-wide RoleUpdated event frame because analyst is not a platform admin.
     assert!(matches!(
         read_ws_frame(&mut analyst_ws).await,
         WsServerFrame::ProfileUpdated { ref user }
             if user.id == analyst_id && user.permissions.contains(&Permission::AuditRead)
-    ));
-    assert!(matches!(
-        read_ws_frame(&mut analyst_ws).await,
-        WsServerFrame::Event { ref event } if event.kind == RealtimeEventKind::RoleUpdated
     ));
     assert!(matches!(
         read_ws_frame(&mut admin_ws).await,
@@ -1319,6 +1325,15 @@ async fn websocket_role_events_target_only_assigned_users_and_skip_metadata_or_d
     // 1 HTTP PATCH auth + 1 analyst WS revalidation = 2 token_auths (NOT 4); 1 PQC verify (HTTP only, 0 WS).
     assert_eq!(srv.store.token_auth_count() - auth_before, 2);
     assert_eq!(srv.store.pqc_verify_count() - pqc_before, 1);
+
+    analyst_ws
+        .send(Message::Text(ping_json.clone().into()))
+        .await
+        .expect("send analyst ping");
+    assert!(
+        matches!(read_ws_frame(&mut analyst_ws).await, WsServerFrame::Pong),
+        "non-platform-admin analyst must not receive RoleUpdated even with audit:read"
+    );
 
     // 3. Permission-shrinking role update revokes ONLY analyst_ws; viewer_ws stays open and healthy.
     let (status, _) = http_json(
@@ -1991,6 +2006,162 @@ async fn websocket_isolates_workspace_scoped_events_across_workspaces() {
         }
         other => panic!("expected global WorkerFleetUpdated event, got {other:?}"),
     }
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}
+
+#[tokio::test]
+async fn websocket_blocks_identity_events_for_non_platform_workspace_admin() {
+    let srv = spawn_test_server().await;
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    srv.store
+        .create_user(NewUser {
+            username: "ws.id.platform.admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create platform admin");
+    let platform_admin_token = login(&srv.app, "ws.id.platform.admin", &admin_pw).await;
+
+    // 1. Create workspace tenant-a and user ws_admin_a (base role: viewer), then assign workspace admin role.
+    let (st_ws, ws_a) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&platform_admin_token),
+        Some(json!({
+            "slug": "tenant-a",
+            "display_name": "Tenant A",
+            "description": "Synthetic tenant A"
+        })),
+    )
+    .await;
+    assert_eq!(st_ws, StatusCode::CREATED, "create tenant-a failed: {ws_a}");
+    let ws_a_id: Uuid = serde_json::from_value(ws_a["id"].clone()).expect("ws_a id");
+
+    let ws_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let ws_admin_user = srv
+        .store
+        .create_user(NewUser {
+            username: "ws.admin.a".to_owned(),
+            display_name: "Workspace Admin A".to_owned(),
+            password_hash: hash_password(&secret_string(&ws_admin_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create ws_admin_a");
+
+    let (bind_st, bind_body) = http_json(
+        &srv.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_a_id}/members/{}", ws_admin_user.id),
+        Some(&platform_admin_token),
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(
+        bind_st,
+        StatusCode::OK,
+        "bind ws_admin_a failed: {bind_body}"
+    );
+    let ws_admin_token = login(&srv.app, "ws.admin.a", &ws_admin_pw).await;
+
+    // 2. Confirm GET /api/users with X-Unbak-Workspace: ws_a_id returns 403 for ws_admin_a.
+    let list_users_req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/users")
+        .header(header::AUTHORIZATION, format!("Bearer {ws_admin_token}"))
+        .header("X-Unbak-Workspace", ws_a_id.to_string())
+        .body(Body::empty())
+        .expect("build list users request");
+    let list_users_resp = srv
+        .app
+        .clone()
+        .oneshot(list_users_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(list_users_resp.status(), StatusCode::FORBIDDEN);
+
+    // 3. Connect ws_admin_a and platform_admin to /api/events/ws scoped to ws_a_id.
+    let (mut ws_admin_client, _) = connect_async(&srv.ws_url)
+        .await
+        .expect("connect ws_admin_a");
+    let ws_admin_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&ws_admin_token),
+        workspace_id: Some(ws_a_id.to_string()),
+    })
+    .expect("serialize ws_admin_a auth");
+    ws_admin_client
+        .send(Message::Text(ws_admin_auth.into()))
+        .await
+        .expect("send ws_admin_a auth");
+    assert!(matches!(
+        read_ws_frame(&mut ws_admin_client).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == ws_admin_user.id
+    ));
+
+    let (mut platform_ws, _) = connect_async(&srv.ws_url)
+        .await
+        .expect("connect platform_admin");
+    let platform_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&platform_admin_token),
+        workspace_id: Some(ws_a_id.to_string()),
+    })
+    .expect("serialize platform_admin auth");
+    platform_ws
+        .send(Message::Text(platform_auth.into()))
+        .await
+        .expect("send platform_admin auth");
+    assert!(matches!(
+        read_ws_frame(&mut platform_ws).await,
+        WsServerFrame::Authenticated { .. }
+    ));
+
+    // 4. As platform_admin, POST /api/users to create other_tenant_user.
+    let other_pw = format!("Pw-{}!", Uuid::new_v4());
+    let (create_st, create_body) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/users",
+        Some(&platform_admin_token),
+        Some(json!({
+            "username": "other.tenant.user",
+            "display_name": "Other Tenant User",
+            "password": other_pw,
+            "roles": ["viewer"]
+        })),
+    )
+    .await;
+    assert_eq!(
+        create_st,
+        StatusCode::CREATED,
+        "create other_tenant_user failed: {create_body}"
+    );
+
+    // 5. Platform admin receives user_created; ws_admin_a receives pong without any user_created frame.
+    match read_ws_frame(&mut platform_ws).await {
+        WsServerFrame::Event { event } => {
+            assert_eq!(event.kind, RealtimeEventKind::UserCreated);
+            assert_eq!(event.workspace_id, None);
+        }
+        other => panic!("expected UserCreated for platform_admin, got {other:?}"),
+    }
+
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("serialize ping");
+    ws_admin_client
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("send ping");
+    assert!(
+        matches!(
+            read_ws_frame(&mut ws_admin_client).await,
+            WsServerFrame::Pong
+        ),
+        "workspace-only admin must not receive instance-wide user_created event"
+    );
 
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;

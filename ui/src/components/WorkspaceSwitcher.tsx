@@ -1,9 +1,11 @@
-import { Check, ChevronsUpDown, Plus } from 'lucide-react';
+import { Check, ChevronsUpDown, CircleExclamationPoint, Plus } from 'lucide-react';
 import { useId, useState } from 'react';
 import { errorMessage } from '../api/client';
 import { useWorkspaces } from '../api/shellHooks';
 import type { WorkspaceSummary } from '../api/types';
+import { OutlinedButton } from './FormControls';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RequestWorkspaceSwitch } from '../lib/dirtyGuard';
 import { useMenuButton } from '../lib/useMenuButton';
 
 export interface WorkspaceSwitcherProps {
@@ -11,6 +13,8 @@ export interface WorkspaceSwitcherProps {
   onManageWorkspaces: (options?: { openCreate?: boolean }) => void;
   /** Optional callback after a workspace switch completes (e.g. close mobile nav drawer). */
   onWorkspaceSwitched?: () => void;
+  /** Guarded workspace switch callback routed through the shell dirty guard. */
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
 }
 
 function formatResourceCounts(ws: WorkspaceSummary): string {
@@ -22,6 +26,7 @@ function formatResourceCounts(ws: WorkspaceSummary): string {
 export function WorkspaceSwitcher({
   onManageWorkspaces,
   onWorkspaceSwitched,
+  onRequestWorkspaceSwitch,
 }: WorkspaceSwitcherProps) {
   const user = useCurrentUser();
   const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, hasAnyRole } = useSession();
@@ -41,14 +46,34 @@ export function WorkspaceSwitcher({
   const menuId = useId();
 
   const workspaces = workspacesQuery.data ?? [];
-  const effectiveActiveId =
-    activeWorkspaceId ?? user.active_workspace_id ?? workspaces[0]?.id ?? null;
-  const activeWorkspace =
-    workspaces.find((ws) => ws.id === effectiveActiveId) ?? workspaces[0] ?? null;
-  const displayName = activeWorkspace?.display_name ?? 'Default Workspace';
+  const explicitActiveId = activeWorkspaceId ?? user.active_workspace_id ?? null;
+  const activeWorkspace = explicitActiveId
+    ? (workspaces.find((ws) => ws.id === explicitActiveId) ?? null)
+    : (workspaces.find((ws) => ws.slug === 'default') ?? null);
+  const effectiveActiveId = explicitActiveId ?? activeWorkspace?.id ?? null;
+  const isWorkspacesError = workspacesQuery.isError;
+  const isWorkspacesLoading = workspacesQuery.isLoading;
+  const isWorkspaceUnavailable =
+    isWorkspacesError || (!isWorkspacesLoading && !isSwitchingWorkspace && !activeWorkspace);
+  const displayName = isWorkspaceUnavailable
+    ? 'Workspace unavailable'
+    : activeWorkspace
+      ? activeWorkspace.display_name
+      : isSwitchingWorkspace
+        ? 'Switching workspace…'
+        : 'Loading workspaces…';
   const primaryRoleLabel = formatRoleLabel(
     activeWorkspace?.primary_role ?? user.roles[0] ?? 'viewer',
   );
+  const subtitleText = isSwitchingWorkspace
+    ? 'Switching…'
+    : isWorkspacesError
+      ? 'Unable to load workspaces'
+      : isWorkspaceUnavailable
+        ? 'Select an active workspace'
+        : isWorkspacesLoading
+          ? 'Loading…'
+          : primaryRoleLabel;
   const isPlatformAdmin = Boolean(user.is_platform_admin || hasAnyRole('admin'));
 
   const handleSelectWorkspace = async (workspace: WorkspaceSummary) => {
@@ -60,7 +85,13 @@ export function WorkspaceSwitcher({
       return;
     }
     try {
-      await switchWorkspace(workspace.id);
+      const switched = onRequestWorkspaceSwitch
+        ? await onRequestWorkspaceSwitch(workspace.id)
+        : (await switchWorkspace(workspace.id), true);
+      if (!switched) {
+        close();
+        return;
+      }
       const active = document.activeElement;
       const shouldRestoreFocus =
         !active || active === document.body || (containerRef.current?.contains(active) ?? false);
@@ -93,11 +124,23 @@ export function WorkspaceSwitcher({
         className="flex w-full items-center justify-between gap-2 rounded-lg border border-outline bg-white px-3 py-2 text-left transition-colors hover:border-slate-500 hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 aria-disabled:opacity-60"
       >
         <div className="min-w-0 flex-1">
-          <p className="truncate text-[13px] font-semibold leading-tight text-slate-900">
-            {displayName}
-          </p>{' '}
+          <div className="flex items-center gap-1.5 min-w-0">
+            {isWorkspaceUnavailable && (
+              <CircleExclamationPoint
+                className="h-3.5 w-3.5 shrink-0 text-rose-600"
+                aria-hidden="true"
+              />
+            )}
+            <p
+              className={`truncate text-[13px] font-semibold leading-tight ${
+                isWorkspaceUnavailable ? 'text-rose-800' : 'text-slate-900'
+              }`}
+            >
+              {displayName}
+            </p>
+          </div>{' '}
           <p className="mt-0.5 truncate text-[11px] font-medium leading-tight text-slate-500">
-            {isSwitchingWorkspace ? 'Switching…' : primaryRoleLabel}
+            {subtitleText}
           </p>
           <span className="sr-only">, switch workspace</span>
         </div>
@@ -126,9 +169,26 @@ export function WorkspaceSwitcher({
           )}
 
           <div className="max-h-64 space-y-0.5 overflow-y-auto">
-            {workspaces.length === 0 ? (
+            {isWorkspacesError ? (
+              <div className="mx-1.5 mb-1.5 rounded-lg border border-rose-200 bg-rose-50 p-2.5 text-xs text-rose-800">
+                <p role="alert" className="leading-snug">
+                  Unable to load workspaces. Check your connection and try again.
+                </p>
+                <OutlinedButton
+                  role="menuitem"
+                  tone="danger"
+                  size="sm"
+                  className="mt-2"
+                  pending={workspacesQuery.isFetching}
+                  pendingAriaLabel="Retrying workspace load…"
+                  onClick={() => void workspacesQuery.refetch()}
+                >
+                  {workspacesQuery.isFetching ? 'Retrying…' : 'Retry'}
+                </OutlinedButton>
+              </div>
+            ) : workspaces.length === 0 ? (
               <p className="px-2.5 py-2 text-xs text-slate-500">
-                {workspacesQuery.isLoading ? 'Loading workspaces…' : 'No workspaces available'}
+                {isWorkspacesLoading ? 'Loading workspaces…' : 'No workspaces available'}
               </p>
             ) : (
               workspaces.map((ws) => {

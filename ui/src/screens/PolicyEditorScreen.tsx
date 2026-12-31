@@ -544,6 +544,22 @@ function enrichPrivacySummaryComments(
   };
 }
 
+function policySidebarButtonToneClass({
+  selected,
+  archived,
+}: {
+  selected: boolean;
+  archived: boolean;
+}): string {
+  if (selected) {
+    return 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200';
+  }
+  if (archived) {
+    return 'bg-slate-50/60 text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100/70';
+  }
+  return 'hover:bg-slate-50 text-slate-800';
+}
+
 export function PolicyEditorScreen({
   selectedPolicyId: routePolicyId = null,
   selectedTable = null,
@@ -820,13 +836,9 @@ export function PolicyEditorScreen({
                         type="button"
                         aria-pressed={selected}
                         onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
-                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
-                          selected
-                            ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                            : archived
-                              ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
-                              : 'hover:bg-slate-50 text-slate-800'
-                        }`}
+                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${policySidebarButtonToneClass(
+                          { selected, archived },
+                        )}`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate font-medium">{p.name}</span>
@@ -860,13 +872,9 @@ export function PolicyEditorScreen({
                                 onClick={() =>
                                   handleSelectPolicy(child.id, { clearScreenMessage: true })
                                 }
-                                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
-                                  childSelected
-                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                                    : childArchived
-                                      ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
-                                      : 'hover:bg-slate-50 text-slate-800'
-                                }`}
+                                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${policySidebarButtonToneClass(
+                                  { selected: childSelected, archived: childArchived },
+                                )}`}
                               >
                                 <div className="flex items-center justify-between gap-1.5">
                                   <span className="truncate font-medium">{child.name}</span>
@@ -1940,7 +1948,8 @@ function PolicyVersionEditor({
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
   const announce = useLiveAnnounce();
-  const { hasPermission } = useSession();
+  const { activeWorkspaceId, hasPermission } = useSession();
+  const workspaceId = activeWorkspaceId ?? user.active_workspace_id ?? null;
   const canAuthor = hasPermission('policies:author');
   const canManageUsers = hasPermission('users:manage');
   const isArchived = Boolean(policy.archived_at);
@@ -2204,7 +2213,7 @@ function PolicyVersionEditor({
   }, [unresolvedDriftByTable]);
 
   const [editState, setEditState] = useState<PolicyDraftState | null>(() =>
-    policy.archived_at ? null : loadPolicyDraft(user.id, policy.id),
+    policy.archived_at ? null : loadPolicyDraft(user.id, workspaceId, policy.id),
   );
   const [prevArchived, setPrevArchived] = useState(isArchived);
   if (prevArchived !== isArchived) {
@@ -2214,7 +2223,11 @@ function PolicyVersionEditor({
     }
   }
   const lastPersistedDraftRef = useRef<PolicyDraftState | null>(editState);
-  const pendingDraftSaveRef = useRef<{ userId: string; state: PolicyDraftState } | null>(null);
+  const pendingDraftSaveRef = useRef<{
+    userId: string;
+    workspaceId: string | null;
+    state: PolicyDraftState;
+  } | null>(null);
   const draftSaveTimerRef = useRef<number | null>(null);
 
   const cancelPendingDraftSave = useCallback(() => {
@@ -2234,7 +2247,7 @@ function PolicyVersionEditor({
     if (pending) {
       pendingDraftSaveRef.current = null;
       lastPersistedDraftRef.current = pending.state;
-      savePolicyDraft(pending.userId, pending.state);
+      savePolicyDraft(pending.userId, pending.workspaceId, pending.state);
     }
   }, []);
   const [pendingUndo, setPendingUndo] = useState<PendingUndoState | null>(null);
@@ -2370,10 +2383,10 @@ function PolicyVersionEditor({
     if (!isArchived) return;
     cancelPendingDraftSave();
     lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
-  }, [isArchived, user.id, policy.id, cancelPendingDraftSave]);
+    clearPolicyDraft(user.id, workspaceId, policy.id);
+  }, [isArchived, user.id, workspaceId, policy.id, cancelPendingDraftSave]);
 
-  // Persist active unsaved draft in sessionStorage scoped to (user.id, policy.id),
+  // Persist active unsaved draft in sessionStorage scoped to (user.id, workspaceId, policy.id),
   // debounced so rapid edits batch instead of serializing synchronously on every keystroke.
   useEffect(() => {
     if (!dirty || !editState || isArchived) {
@@ -2387,17 +2400,17 @@ function PolicyVersionEditor({
     if (draftSaveTimerRef.current !== null) {
       window.clearTimeout(draftSaveTimerRef.current);
     }
-    pendingDraftSaveRef.current = { userId: user.id, state: editState };
+    pendingDraftSaveRef.current = { userId: user.id, workspaceId, state: editState };
     draftSaveTimerRef.current = window.setTimeout(() => {
       draftSaveTimerRef.current = null;
       const pending = pendingDraftSaveRef.current;
       if (pending) {
         pendingDraftSaveRef.current = null;
         lastPersistedDraftRef.current = pending.state;
-        savePolicyDraft(pending.userId, pending.state);
+        savePolicyDraft(pending.userId, pending.workspaceId, pending.state);
       }
     }, POLICY_DRAFT_SAVE_DEBOUNCE_MS);
-  }, [dirty, editState, isArchived, user.id, cancelPendingDraftSave]);
+  }, [dirty, editState, isArchived, user.id, workspaceId, cancelPendingDraftSave]);
 
   // Flush any pending debounced draft write synchronously before tab unload, pagehide, or unmount.
   useEffect(() => {
@@ -3557,7 +3570,7 @@ function PolicyVersionEditor({
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     cancelPendingDraftSave();
     lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
+    clearPolicyDraft(user.id, workspaceId, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
     if (snapshot) {
@@ -3571,7 +3584,7 @@ function PolicyVersionEditor({
       setPendingUndo(null);
       setMessage({ tone: 'ok', text: 'Unsaved draft discarded.' });
     }
-  }, [dirty, editState, user.id, policy.id, setMessage, cancelPendingDraftSave]);
+  }, [dirty, editState, user.id, workspaceId, policy.id, setMessage, cancelPendingDraftSave]);
 
   const handleUndo = useCallback(() => {
     if (!pendingUndo) return;
@@ -3581,11 +3594,11 @@ function PolicyVersionEditor({
     if (snapshot) {
       const restored = structuredClone(snapshot);
       lastPersistedDraftRef.current = restored;
-      savePolicyDraft(user.id, restored);
+      savePolicyDraft(user.id, workspaceId, restored);
       setEditState(restored);
     } else {
       lastPersistedDraftRef.current = null;
-      clearPolicyDraft(user.id, policy.id);
+      clearPolicyDraft(user.id, workspaceId, policy.id);
       setEditState(null);
     }
     const statusText =
@@ -3602,14 +3615,14 @@ function PolicyVersionEditor({
       tone: 'ok',
       text: statusText,
     });
-  }, [pendingUndo, user.id, policy.id, setMessage, cancelPendingDraftSave]);
+  }, [pendingUndo, user.id, workspaceId, policy.id, setMessage, cancelPendingDraftSave]);
 
   const reloadLatestVersion = useCallback(() => {
     const snapshot = dirty && editState ? structuredClone(editState) : null;
     const versionNumber = latest?.version ?? policy.latest_version;
     cancelPendingDraftSave();
     lastPersistedDraftRef.current = null;
-    clearPolicyDraft(user.id, policy.id);
+    clearPolicyDraft(user.id, workspaceId, policy.id);
     setEditState(null);
     setShowConflictDiff(false);
     if (snapshot) {
@@ -3630,6 +3643,7 @@ function PolicyVersionEditor({
     dirty,
     editState,
     user.id,
+    workspaceId,
     policy.id,
     latest?.version,
     policy.latest_version,
@@ -3661,7 +3675,7 @@ function PolicyVersionEditor({
         }
         cancelPendingDraftSave();
         lastPersistedDraftRef.current = null;
-        clearPolicyDraft(user.id, policy.id);
+        clearPolicyDraft(user.id, workspaceId, policy.id);
         setEditState(null);
         setPendingUndo(null);
         setShowConflictDiff(false);
@@ -3676,6 +3690,7 @@ function PolicyVersionEditor({
       draft,
       armSaveFocusRestore,
       user.id,
+      workspaceId,
       policy.id,
       setMessage,
       cancelPendingDraftSave,
@@ -4150,7 +4165,7 @@ function PolicyVersionEditor({
           });
           cancelPendingDraftSave();
           lastPersistedDraftRef.current = null;
-          transferPolicyDraft(user.id, policy.id, cloned.id, cloned.name, draft);
+          transferPolicyDraft(user.id, workspaceId, policy.id, cloned.id, cloned.name, draft);
           setEditState(null);
           setPendingUndo(null);
           setShowConflictDiff(false);
@@ -4271,7 +4286,7 @@ function PolicyVersionEditor({
         } else {
           cancelPendingDraftSave();
           lastPersistedDraftRef.current = null;
-          clearPolicyDraft(user.id, policy.id);
+          clearPolicyDraft(user.id, workspaceId, policy.id);
           setEditState(null);
           setPendingUndo(null);
           setShowConflictDiff(false);
@@ -4290,7 +4305,7 @@ function PolicyVersionEditor({
       } catch (err) {
         if (draftSnapshot) {
           lastPersistedDraftRef.current = draftSnapshot;
-          savePolicyDraft(user.id, draftSnapshot);
+          savePolicyDraft(user.id, workspaceId, draftSnapshot);
           setEditState(draftSnapshot);
         }
         setArchiveError(errorMessage(err));

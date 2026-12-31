@@ -1,10 +1,14 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
-import { API_BASE } from '../../api/client';
+import { describe, expect, it, vi } from 'vitest';
+import { API_BASE, getActiveWorkspaceId } from '../../api/client';
+import { SessionProvider } from '../../context/SessionContext';
+import { issueMockSession } from '../../mocks/handlers';
 import { server } from '../../mocks/server';
 import { renderAppAs } from '../../test/renderApp';
+import { WorkspacesTab } from './WorkspacesTab';
 
 async function openWorkspacesTab(user: ReturnType<typeof userEvent.setup>) {
   renderAppAs('casey.admin', 'users');
@@ -401,19 +405,30 @@ describe('WorkspacesTab accessibility', () => {
       ),
     );
 
-    const archiveBtn = await screen.findByRole('button', { name: /Archive/i });
+    const archiveBtn = await screen.findByRole('button', { name: /^Archive$/i });
     await user.click(archiveBtn);
-    await waitFor(() => {
-      expect(archiveBtn).toHaveAttribute('aria-disabled', 'true');
-      expect(archiveBtn).toHaveAttribute('aria-busy', 'true');
+    const archiveDialog = await screen.findByRole('dialog', {
+      name: /Archive Finance Analytics\?/i,
     });
-    expect(archiveBtn).not.toBeDisabled();
-    expect(archiveBtn).toHaveFocus();
+    const confirmArchiveBtn = within(archiveDialog).getByRole('button', {
+      name: /Archive workspace/i,
+    });
+    await user.click(confirmArchiveBtn);
+    await waitFor(() => {
+      expect(confirmArchiveBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(confirmArchiveBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(confirmArchiveBtn).not.toBeDisabled();
+    expect(confirmArchiveBtn).toHaveFocus();
 
     resolveArchive?.();
     await waitFor(() => {
-      expect(archiveBtn).not.toHaveAttribute('aria-busy', 'true');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
+    if (screen.queryByRole('button', { name: /Finance Analytics/i }) === null) {
+      await user.click(screen.getByLabelText(/Show archived/i));
+    }
+    await user.click(await screen.findByRole('button', { name: /Finance Analytics/i }));
 
     // 3. Inline metadata Save pending state
     let resolveSave: (() => void) | undefined;
@@ -530,5 +545,139 @@ describe('WorkspacesTab accessibility', () => {
     await waitFor(() => {
       expect(bindBtn).not.toHaveAttribute('aria-busy', 'true');
     });
+  });
+
+  it('disables Switch to workspace while switching and renders an error alert when switching fails', async () => {
+    const user = userEvent.setup();
+    await openWorkspacesTab(user);
+
+    await user.click(screen.getByRole('button', { name: /Finance Analytics/i }));
+    const switchBtn = await screen.findByRole('button', { name: /Switch to workspace/i });
+
+    let resolveAuthMe: (() => void) | undefined;
+    server.use(
+      http.get(
+        `${API_BASE}/auth/me`,
+        async () => {
+          await new Promise<void>((resolve) => {
+            resolveAuthMe = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'forbidden', message: 'Workspace switch denied.' } },
+            { status: 403 },
+          );
+        },
+        { once: true },
+      ),
+    );
+
+    await user.click(switchBtn);
+    const pendingBtn = await screen.findByRole('button', { name: /Switching workspace/i });
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveTextContent('Switching…');
+
+    resolveAuthMe?.();
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent(/Workspace switch denied\./i);
+    const restoredBtn = await screen.findByRole('button', { name: /Switch to workspace/i });
+    expect(restoredBtn).not.toHaveAttribute('aria-busy', 'true');
+    expect(restoredBtn).toHaveTextContent('Switch to workspace');
+  });
+
+  it('routes Switch to workspace through onRequestWorkspaceSwitch and aborts when cancelled', async () => {
+    const user = userEvent.setup();
+    const onRequestWorkspaceSwitch = vi.fn().mockResolvedValue(false);
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <WorkspacesTab onRequestWorkspaceSwitch={onRequestWorkspaceSwitch} />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const financeBtn = await screen.findByRole('button', { name: /Finance Analytics/i });
+    await user.click(financeBtn);
+    const switchBtn = await screen.findByRole('button', { name: /Switch to workspace/i });
+    await user.click(switchBtn);
+
+    expect(onRequestWorkspaceSwitch).toHaveBeenCalledTimes(1);
+    expect(onRequestWorkspaceSwitch).toHaveBeenCalledWith('00000000-0000-0000-0000-000000000002');
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('requires modal confirmation before archiving a non-active workspace and cancels cleanly', async () => {
+    const user = userEvent.setup();
+    const tabpanel = await openWorkspacesTab(user);
+
+    await user.click(within(tabpanel).getByRole('button', { name: /Finance Analytics/i }));
+    await user.click(await screen.findByRole('button', { name: /^Archive$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Archive Finance Analytics\?/i });
+    expect(dialog).toHaveTextContent(/removes it from active workspace selectors/i);
+    expect(dialog).toHaveTextContent(/Show archived/i);
+
+    await user.click(within(dialog).getByRole('button', { name: /^Cancel$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    // Finance Analytics is still listed as active.
+    expect(
+      within(tabpanel).getByRole('button', { name: /Finance Analytics/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('confirms active workspace archival, switches X-Unbak-Workspace, WorkspaceSwitcher, and header pill to Default Workspace, and displays an auto-switch banner', async () => {
+    const user = userEvent.setup();
+    await openWorkspacesTab(user);
+
+    // Switch active session to Finance Analytics first.
+    const switcherTrigger = screen.getByRole('button', { name: /switch workspace/i });
+    await user.click(switcherTrigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(menu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Finance Analytics',
+      );
+    });
+    expect(getActiveWorkspaceId()).toBe('00000000-0000-0000-0000-000000000002');
+
+    // Stayed on Workspaces tab; click Archive on the active Finance Analytics workspace.
+    const tabpanel = await screen.findByRole('tabpanel');
+    await within(tabpanel).findByRole('button', { name: /Finance Analytics/i });
+    const archiveBtn = await screen.findByRole('button', { name: /^Archive$/i });
+    await user.click(archiveBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /Archive Finance Analytics\?/i });
+    expect(dialog).toHaveTextContent(/This is your active workspace/i);
+    expect(dialog).toHaveTextContent(/Default Workspace/i);
+
+    const confirmBtn = within(dialog).getByRole('button', { name: /Archive and switch/i });
+    await user.click(confirmBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+    });
+    expect(getActiveWorkspaceId()).toBe('00000000-0000-0000-0000-000000000001');
+    expect(screen.getByRole('button', { name: /switch workspace/i })).toHaveTextContent(
+      'Default Workspace',
+    );
+    expect(
+      await screen.findByText(
+        /Archived Finance Analytics\. Switched active workspace to Default Workspace\./i,
+      ),
+    ).toBeInTheDocument();
   });
 });

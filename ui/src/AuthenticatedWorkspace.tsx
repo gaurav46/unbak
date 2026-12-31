@@ -29,7 +29,11 @@ import {
   type SystemTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
-import type { RequestNavigation, WorkspaceDirtyGuard } from './lib/dirtyGuard';
+import type {
+  RequestNavigation,
+  RequestWorkspaceSwitch,
+  WorkspaceDirtyGuard,
+} from './lib/dirtyGuard';
 import {
   ensureIndexedHistoryState,
   pushIndexedHistoryState,
@@ -196,7 +200,7 @@ function AuthenticatedWorkspaceContent({
   onStaySignedIn,
   onSignOutAndContinue,
 }: AuthenticatedWorkspaceProps) {
-  const { logout, workspaceVersion } = useSession();
+  const { logout, workspaceVersion, switchWorkspace } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
     resetToDefaultOnMount
       ? { screen: initialScreen, params: {} }
@@ -209,6 +213,10 @@ function AuthenticatedWorkspaceContent({
   const [pendingNav, setPendingNav] = useState<PendingNavigation | null>(null);
   const [guardSaving, setGuardSaving] = useState(false);
   const [guardError, setGuardError] = useState<string | null>(null);
+  const [workspaceTabNotice, setWorkspaceTabNotice] = useState<{
+    tone: 'success' | 'error';
+    message: string;
+  } | null>(null);
 
   const [trackedUserId, setTrackedUserId] = useState<string>(user.id);
   if (trackedUserId !== user.id) {
@@ -219,13 +227,19 @@ function AuthenticatedWorkspaceContent({
     setPendingNav(null);
     setGuardSaving(false);
     setGuardError(null);
+    setWorkspaceTabNotice(null);
   }
 
   const [trackedWorkspaceVersion, setTrackedWorkspaceVersion] = useState<number>(workspaceVersion);
   if (trackedWorkspaceVersion !== workspaceVersion) {
     setTrackedWorkspaceVersion(workspaceVersion);
     // Immediately close any open detail drawer or stale snapshot selection from the previous workspace.
-    setRoute((prev) => ({ screen: prev.screen, params: {} }));
+    // Preserve the platform-admin Workspaces management tab when switching or archiving from it.
+    setRoute((prev) => ({
+      screen: prev.screen,
+      params:
+        prev.screen === 'users' && prev.params.tab === 'workspaces' ? { tab: 'workspaces' } : {},
+    }));
     setSavedSnapshot({ connectionId: null, snapshotId: null });
     setPendingNav(null);
     setGuardSaving(false);
@@ -277,6 +291,31 @@ function AuthenticatedWorkspaceContent({
     }
     prevUserIdRef.current = user.id;
   }, [user.id, initialScreen, registerDirtyGuard]);
+
+  // Keep routeRef, browser history, and dirty guard aligned on workspace switches.
+  const prevWorkspaceVersionRef = useRef<number>(workspaceVersion);
+  useEffect(() => {
+    if (prevWorkspaceVersionRef.current !== workspaceVersion) {
+      pendingCancelRef.current = null;
+      registerDirtyGuard(null);
+      const nextRoute: AppRoute = {
+        screen: routeRef.current.screen,
+        params:
+          routeRef.current.screen === 'users' && routeRef.current.params.tab === 'workspaces'
+            ? { tab: 'workspaces' }
+            : {},
+      };
+      routeRef.current = nextRoute;
+      if (parsePublicAuthRoute(window.location.pathname, window.location.search) === null) {
+        const nextUrl = serializeRoute(nextRoute);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextUrl !== currentUrl) {
+          historyIndexRef.current = replaceIndexedHistoryState(nextUrl);
+        }
+      }
+    }
+    prevWorkspaceVersionRef.current = workspaceVersion;
+  }, [workspaceVersion, registerDirtyGuard]);
 
   const activeScreen = route.screen;
 
@@ -352,6 +391,9 @@ function AuthenticatedWorkspaceContent({
   const commitRoute = useCallback((nextRoute: AppRoute, options?: { replace?: boolean }) => {
     routeRef.current = nextRoute;
     setRoute(nextRoute);
+    if (nextRoute.screen !== 'users' || nextRoute.params.tab !== 'workspaces') {
+      setWorkspaceTabNotice(null);
+    }
     if (nextRoute.params.connectionId || nextRoute.params.snapshotId) {
       setSavedSnapshot((prev) => ({
         connectionId: nextRoute.params.connectionId ?? prev.connectionId,
@@ -388,6 +430,24 @@ function AuthenticatedWorkspaceContent({
     });
     return false;
   }, []);
+
+  const requestWorkspaceSwitch: RequestWorkspaceSwitch = useCallback(
+    (workspaceId: string) =>
+      new Promise<boolean>((resolve, reject) => {
+        requestNavigation(
+          () => {
+            void switchWorkspace(workspaceId).then(
+              () => resolve(true),
+              (err: unknown) => reject(err instanceof Error ? err : new Error(errorMessage(err))),
+            );
+          },
+          {
+            onCancel: () => resolve(false),
+          },
+        );
+      }),
+    [requestNavigation, switchWorkspace],
+  );
 
   const handleSignOutAndContinue = useCallback(() => {
     requestNavigation(onSignOutAndContinue, {
@@ -788,12 +848,16 @@ function AuthenticatedWorkspaceContent({
     (tab: AccessTab) => {
       updateScreenParams(
         'users',
-        { tab, userId: null, groupId: null, roleId: null },
+        { tab, userId: null, groupId: null, roleId: null, openCreate: null },
         { transition: 'tab' },
       );
     },
     [updateScreenParams],
   );
+
+  const handleConsumeOpenCreateWorkspace = useCallback(() => {
+    updateScreenParams('users', { openCreate: null }, { transition: 'clear', onlyIfActive: true });
+  }, [updateScreenParams]);
 
   const handleSelectUser = useCallback(
     (userId: string | null) => {
@@ -806,6 +870,7 @@ function AuthenticatedWorkspaceContent({
           userId,
           groupId: null,
           roleId: null,
+          openCreate: null,
         },
         { transition: userId ? 'filter' : 'clear', onlyIfActive: true },
       );
@@ -817,7 +882,7 @@ function AuthenticatedWorkspaceContent({
     (groupId: string | null) => {
       updateScreenParams(
         'users',
-        { tab: 'groups', groupId, userId: null, roleId: null },
+        { tab: 'groups', groupId, userId: null, roleId: null, openCreate: null },
         { transition: groupId ? 'filter' : 'clear' },
       );
     },
@@ -828,7 +893,7 @@ function AuthenticatedWorkspaceContent({
     (roleId: string | null) => {
       updateScreenParams(
         'users',
-        { tab: 'roles', roleId, userId: null, groupId: null },
+        { tab: 'roles', roleId, userId: null, groupId: null, openCreate: null },
         { transition: roleId ? 'filter' : 'clear' },
       );
     },
@@ -917,9 +982,10 @@ function AuthenticatedWorkspaceContent({
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}
       onSignOut={handleSignOut}
+      onRequestWorkspaceSwitch={requestWorkspaceSwitch}
     >
       <ErrorBoundary
-        key={activeScreen}
+        key={`${activeScreen}:${workspaceVersion}`}
         title={`Unable to display ${activeNav.label}.`}
         description="Your session is still active. Click Try again or choose another screen from the navigation rail."
         onReset={() => {
@@ -1067,12 +1133,17 @@ function AuthenticatedWorkspaceContent({
               selectedUserId={route.params.userId ?? null}
               selectedGroupId={route.params.groupId ?? null}
               selectedRoleId={route.params.roleId ?? null}
+              openCreateWorkspace={route.params.openCreate === 'true'}
+              onConsumeOpenCreateWorkspace={handleConsumeOpenCreateWorkspace}
+              workspaceActionNotice={workspaceTabNotice}
+              onWorkspaceActionNoticeChange={setWorkspaceTabNotice}
               onSelectTab={handleSelectAccessTab}
               onSelectUser={handleSelectUser}
               onSelectGroup={handleSelectGroup}
               onSelectRole={handleSelectRole}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
+              onRequestWorkspaceSwitch={requestWorkspaceSwitch}
             />
           )}
           {activeScreen === 'alerts' && (

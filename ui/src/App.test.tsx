@@ -116,7 +116,7 @@ describe('sign-in', () => {
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/policies');
-    expect(JSON.stringify(loadPolicyDraft(alex.id, policyId))).toContain('EXPIRE401');
+    expect(JSON.stringify(loadPolicyDraft(alex.id, null, policyId))).toContain('EXPIRE401');
 
     const expiredBanner = within(screen.getByRole('main'))
       .getAllByRole('status')
@@ -142,7 +142,7 @@ describe('sign-in', () => {
     setBearerToken('expired-token-2');
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
-    expect(loadPolicyDraft(alex.id, policyId)).not.toBeNull();
+    expect(loadPolicyDraft(alex.id, null, policyId)).not.toBeNull();
 
     const usernameInput = screen.getByLabelText(/username/i);
     await user.clear(usernameInput);
@@ -154,7 +154,7 @@ describe('sign-in', () => {
       await screen.findByRole('heading', { name: 'Catalog Explorer', level: 1 }),
     ).toBeInTheDocument();
     expect(window.location.pathname).toBe('/catalog');
-    expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
+    expect(loadPolicyDraft(alex.id, null, policyId)).toBeNull();
   });
 
   it('resets activeScreen and snapshotSelection when signing out from Users & Access and signing in as a non-admin', async () => {

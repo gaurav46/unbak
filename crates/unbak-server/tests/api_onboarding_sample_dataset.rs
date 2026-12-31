@@ -927,3 +927,289 @@ async fn cascade_delete_blocks_when_sample_pipeline_has_active_run_and_clears_hi
         Some("clinical-active-pipeline")
     );
 }
+
+async fn send_json_in_workspace(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    token: &str,
+    workspace_id: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    if let Some(ws) = workspace_id {
+        builder = builder.header("X-Unbak-Workspace", ws);
+    }
+    let payload = match body {
+        Some(v) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(v.to_string())
+        }
+        None => Body::empty(),
+    };
+    let req = builder.body(payload).expect("build request");
+    let resp = app.clone().oneshot(req).await.expect("oneshot");
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+        .await
+        .expect("read body");
+    let val: Value = serde_json::from_slice(&bytes).expect("parse json body");
+    (status, val)
+}
+
+#[tokio::test]
+async fn workspace_b_admin_cannot_seed_inspect_or_delete_default_workspace_sample_dataset() {
+    let harness = setup().await;
+    let default_ws_id = unbak_server::models::DEFAULT_WORKSPACE_ID.to_string();
+
+    // 1. Platform admin seeds sample dataset in Default Workspace and binds a policy + pipeline.
+    let (seed_st, seed_body) = send_json_in_workspace(
+        &harness.app,
+        Method::POST,
+        "/api/onboarding/sample-dataset",
+        &harness.admin_token,
+        Some(&default_ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(seed_st, StatusCode::OK, "default seed: {seed_body}");
+    let default_seeded: SeedSampleDatasetResponse =
+        serde_json::from_value(seed_body).expect("parse default seed response");
+    assert_eq!(
+        default_seeded.connection.workspace_id,
+        unbak_server::models::DEFAULT_WORKSPACE_ID
+    );
+
+    let (default_policy_id, default_pipeline_id) = create_approved_policy_and_pipeline(
+        &harness,
+        default_seeded.connection.id,
+        default_seeded.sink.id,
+        "default-ws-policy",
+        "default-ws-pipeline",
+    )
+    .await;
+
+    // 2. Create Workspace B and a non-platform-admin user who is Admin ONLY in Workspace B.
+    let (ws_st, ws_body) = send_json_in_workspace(
+        &harness.app,
+        Method::POST,
+        "/api/workspaces",
+        &harness.admin_token,
+        None,
+        Some(json!({ "slug": "ws-b-sample-iso", "display_name": "Workspace B" })),
+    )
+    .await;
+    assert_eq!(ws_st, StatusCode::CREATED, "create ws-b: {ws_body}");
+    let ws_b_id = ws_body["id"].as_str().expect("ws_b_id").to_owned();
+    let ws_b_uuid = uuid::Uuid::parse_str(&ws_b_id).expect("parse ws_b_id");
+
+    let wsb_pw = format!("pw-{}", uuid::Uuid::new_v4());
+    let wsb_hash = hash_password_async(secret_string(&wsb_pw))
+        .await
+        .expect("hash wsb password");
+    let wsb_user = harness
+        .state
+        .store
+        .create_user(NewUser {
+            username: "wsb-only-admin".to_owned(),
+            display_name: "Workspace B Admin".to_owned(),
+            password_hash: wsb_hash,
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("create wsb-only-admin");
+
+    // Grant Admin in Workspace B and remove from Default Workspace.
+    let (grant_st, grant_body) = send_json_in_workspace(
+        &harness.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", wsb_user.id),
+        &harness.admin_token,
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(grant_st, StatusCode::OK, "grant ws-b admin: {grant_body}");
+
+    let (rm_st, rm_body) = send_json_in_workspace(
+        &harness.app,
+        Method::DELETE,
+        &format!("/api/workspaces/{default_ws_id}/members/{}", wsb_user.id),
+        &harness.admin_token,
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        rm_st,
+        StatusCode::OK,
+        "remove default membership: {rm_body}"
+    );
+
+    let wsb_token = login(&harness.app, "wsb-only-admin", &wsb_pw).await;
+
+    // Control check: wsb_admin is denied Default Workspace access (HTTP 403).
+    let (ctrl_st, _) = send_json_in_workspace(
+        &harness.app,
+        Method::GET,
+        "/api/connections",
+        &wsb_token,
+        Some(&default_ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(ctrl_st, StatusCode::FORBIDDEN);
+
+    // Bug 2 check (before Workspace B seeds): DELETE without cascade must NOT return 409
+    // disclosing Default Workspace dependent policy/pipeline counts.
+    let (pre_del_st, pre_del_body) = send_json_in_workspace(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset",
+        &wsb_token,
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        pre_del_st,
+        StatusCode::OK,
+        "workspace B delete before seed must not 409 on default workspace dependents: {pre_del_body}"
+    );
+    let pre_deleted: DeleteSampleDatasetResponse =
+        serde_json::from_value(pre_del_body).expect("parse pre_del");
+    assert!(!pre_deleted.deleted);
+
+    // Bug 1 check: Workspace B admin seeds into Workspace B (NOT Default Workspace).
+    let mut rx = harness.state.events.subscribe();
+    let (wsb_seed_st, wsb_seed_body) = send_json_in_workspace(
+        &harness.app,
+        Method::POST,
+        "/api/onboarding/sample-dataset",
+        &wsb_token,
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(wsb_seed_st, StatusCode::OK, "ws-b seed: {wsb_seed_body}");
+    let wsb_seeded: SeedSampleDatasetResponse =
+        serde_json::from_value(wsb_seed_body).expect("parse ws-b seed");
+    assert!(wsb_seeded.created);
+    assert_eq!(wsb_seeded.connection.workspace_id, ws_b_uuid);
+    assert_eq!(wsb_seeded.sink.workspace_id, ws_b_uuid);
+    assert_ne!(wsb_seeded.connection.id, default_seeded.connection.id);
+    assert_ne!(wsb_seeded.sink.id, default_seeded.sink.id);
+    assert_ne!(wsb_seeded.snapshot.id, default_seeded.snapshot.id);
+
+    // Realtime seed events must be scoped to Workspace B and carry Workspace B's IDs.
+    let mut seed_events = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        seed_events.push(evt);
+    }
+    assert!(seed_events.iter().any(|e| {
+        e.event.workspace_id == Some(ws_b_uuid)
+            && e.event.kind == RealtimeEventKind::ConnectionCreated
+            && e.event.resource_id == wsb_seeded.connection.id.to_string()
+    }));
+
+    // Bug 3 check: Workspace B admin deletes with cascade=true; only Workspace B's sample dataset
+    // is removed, and Default Workspace's sample dataset, policy, and pipeline remain intact.
+    let (wsb_del_st, wsb_del_body) = send_json_in_workspace(
+        &harness.app,
+        Method::DELETE,
+        "/api/onboarding/sample-dataset?cascade=true",
+        &wsb_token,
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        wsb_del_st,
+        StatusCode::OK,
+        "ws-b cascade delete: {wsb_del_body}"
+    );
+    let wsb_deleted: DeleteSampleDatasetResponse =
+        serde_json::from_value(wsb_del_body).expect("parse ws-b delete");
+    assert!(wsb_deleted.deleted);
+    assert_eq!(wsb_deleted.connections_deleted, 1);
+    assert_eq!(wsb_deleted.sinks_deleted, 1);
+    assert_eq!(wsb_deleted.policies_deleted, 0);
+    assert_eq!(wsb_deleted.pipelines_deleted, 0);
+
+    // Realtime delete events must carry Workspace B's workspace_id and sample resource IDs.
+    let mut del_events = Vec::new();
+    while let Ok(evt) = rx.try_recv() {
+        del_events.push(evt);
+    }
+    assert!(del_events.iter().any(|e| {
+        e.event.workspace_id == Some(ws_b_uuid)
+            && e.event.kind == RealtimeEventKind::ConnectionDeleted
+            && e.event.resource_id == wsb_seeded.connection.id.to_string()
+    }));
+    assert!(del_events.iter().any(|e| {
+        e.event.workspace_id == Some(ws_b_uuid)
+            && e.event.kind == RealtimeEventKind::SinkDeleted
+            && e.event.resource_id == wsb_seeded.sink.id.to_string()
+    }));
+
+    // Default Workspace sample connection, policy, and pipeline must still return 200 OK.
+    let (def_conn_st, _) = send_json_in_workspace(
+        &harness.app,
+        Method::GET,
+        &format!("/api/connections/{}", default_seeded.connection.id),
+        &harness.admin_token,
+        Some(&default_ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(def_conn_st, StatusCode::OK);
+
+    let (def_pol_st, _) = send_json_in_workspace(
+        &harness.app,
+        Method::GET,
+        &format!("/api/policies/{default_policy_id}"),
+        &harness.admin_token,
+        Some(&default_ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(def_pol_st, StatusCode::OK);
+
+    let (def_pipe_st, _) = send_json_in_workspace(
+        &harness.app,
+        Method::GET,
+        &format!("/api/pipelines/{default_pipeline_id}"),
+        &harness.admin_token,
+        Some(&default_ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(def_pipe_st, StatusCode::OK);
+
+    // Workspace B audit entries carry ws_b_uuid.
+    let (audit_st, audit_body) = send_json_in_workspace(
+        &harness.app,
+        Method::GET,
+        "/api/audit?limit=50",
+        &wsb_token,
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(audit_st, StatusCode::OK);
+    let entries: Vec<AuditEntry> =
+        serde_json::from_value(audit_body["entries"].clone()).expect("parse ws-b audit");
+    assert!(entries.iter().any(|e| {
+        e.action == "onboarding.sample_dataset.seed"
+            && e.workspace_id == ws_b_uuid
+            && e.resource_id == wsb_seeded.connection.id.to_string()
+    }));
+    assert!(entries.iter().any(|e| {
+        e.action == "onboarding.sample_dataset.delete"
+            && e.workspace_id == ws_b_uuid
+            && e.resource_id == wsb_seeded.connection.id.to_string()
+    }));
+}

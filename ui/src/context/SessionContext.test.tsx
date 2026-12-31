@@ -169,8 +169,8 @@ describe('SessionContext', () => {
     await user.click(screen.getByRole('button', { name: /^log in$/i }));
     await screen.findByText('morgan.approver');
 
-    savePolicyDraft(morgan.id, sampleDraft);
-    expect(loadPolicyDraft(morgan.id, policyId)).toEqual(sampleDraft);
+    savePolicyDraft(morgan.id, null, sampleDraft);
+    expect(loadPolicyDraft(morgan.id, null, policyId)).toEqual(sampleDraft);
 
     // Involuntary revocation keeps morgan's draft and tracks last signed-in user.
     await user.click(screen.getByRole('button', { name: /^revoke$/i }));
@@ -178,23 +178,23 @@ describe('SessionContext', () => {
     expect(screen.getByTestId('end-kind')).toHaveTextContent('involuntary');
     expect(screen.getByTestId('last-user-id')).toHaveTextContent(morgan.id);
     expect(screen.getByTestId('last-username')).toHaveTextContent('last:morgan.approver');
-    expect(loadPolicyDraft(morgan.id, policyId)).toEqual(sampleDraft);
+    expect(loadPolicyDraft(morgan.id, null, policyId)).toEqual(sampleDraft);
 
     // Signing in as a different user clears morgan's draft via clearOtherUserPolicyDrafts.
     await user.click(screen.getByRole('button', { name: /switch to steward/i }));
     await screen.findByText('alex.steward');
-    expect(loadPolicyDraft(morgan.id, policyId)).toBeNull();
+    expect(loadPolicyDraft(morgan.id, null, policyId)).toBeNull();
     expect(screen.getByTestId('end-kind')).toHaveTextContent('');
 
     // Voluntary logout clears all policy drafts and sets sessionEndKind to voluntary.
     const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
-    savePolicyDraft(alex.id, sampleDraft);
-    expect(loadPolicyDraft(alex.id, policyId)).toEqual(sampleDraft);
+    savePolicyDraft(alex.id, null, sampleDraft);
+    expect(loadPolicyDraft(alex.id, null, policyId)).toEqual(sampleDraft);
 
     await user.click(screen.getByRole('button', { name: /log out/i }));
     expect(screen.getByTestId('end-kind')).toHaveTextContent('voluntary');
     expect(screen.getByTestId('last-user-id')).toHaveTextContent('');
-    expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
+    expect(loadPolicyDraft(alex.id, null, policyId)).toBeNull();
   });
 
   it('invalidates auth tokens, auth sessions, users, and audit caches after rotating the bearer token on password change', async () => {

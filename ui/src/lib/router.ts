@@ -8,6 +8,7 @@ export type KeysTab = 'secrets' | 'pqc';
 export type SystemTab = 'status' | 'settings';
 export type PolicyPanel = 'recommendations';
 export type KeysUnusedParam = 'true';
+export type WorkspaceOpenCreateParam = 'true';
 export type PipelineWizardParam = 'setup';
 export type PipelineWizardStepParam = '1' | '2' | '3' | '4' | '5';
 
@@ -31,6 +32,7 @@ interface RouteParams {
   userId?: string;
   groupId?: string;
   roleId?: string;
+  openCreate?: WorkspaceOpenCreateParam;
   tab?: AccessTab | ClassificationTab | KeysTab | SystemTab;
   view?: CatalogView;
   panel?: PolicyPanel;
@@ -175,7 +177,7 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   ],
   usage: ['pipelineId', 'connectionId', 'sinkId'],
   keys: ['tab', 'secretId', 'purpose', 'unused'],
-  users: ['tab', 'userId', 'groupId', 'roleId'],
+  users: ['tab', 'userId', 'groupId', 'roleId', 'openCreate'],
   alerts: [],
   security: [],
   system: ['tab'],
@@ -213,6 +215,7 @@ const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
+const VALID_WORKSPACE_OPEN_CREATE = new Set<WorkspaceOpenCreateParam>(['true']);
 const VALID_PIPELINE_WIZARDS = new Set<PipelineWizardParam>(['setup']);
 const VALID_PIPELINE_WIZARD_STEPS = new Set<PipelineWizardStepParam>(['1', '2', '3', '4', '5']);
 
@@ -275,6 +278,10 @@ function setValidatedParam(
   } else if (key === 'unused') {
     if (VALID_KEYS_UNUSED.has(raw as KeysUnusedParam)) {
       params.unused = raw as KeysUnusedParam;
+    }
+  } else if (key === 'openCreate') {
+    if (screen === 'users' && VALID_WORKSPACE_OPEN_CREATE.has(raw as WorkspaceOpenCreateParam)) {
+      params.openCreate = raw as WorkspaceOpenCreateParam;
     }
   } else if (key === 'wizard') {
     if (VALID_PIPELINE_WIZARDS.has(raw as PipelineWizardParam)) {

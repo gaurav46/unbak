@@ -1,5 +1,5 @@
 import { Archive, Building2, Plus, RotateCcw, Trash, Users, UsersRound } from 'lucide-react';
-import { useLayoutEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateWorkspace,
@@ -29,9 +29,23 @@ import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegi
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../../context/SessionContext';
+import type { RequestWorkspaceSwitch } from '../../lib/dirtyGuard';
 import { useDismissFocusRestore, useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 
 const DEFAULT_WORKSPACE_SLUG = 'default';
+
+export interface WorkspaceActionNotice {
+  tone: 'success' | 'error';
+  message: string;
+}
+
+export interface WorkspacesTabProps {
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
+  openCreateWorkspace?: boolean;
+  onConsumeOpenCreateWorkspace?: () => void;
+  workspaceActionNotice?: WorkspaceActionNotice | null;
+  onWorkspaceActionNoticeChange?: (notice: WorkspaceActionNotice | null) => void;
+}
 
 function slugifyWorkspaceName(value: string): string {
   return value
@@ -41,12 +55,19 @@ function slugifyWorkspaceName(value: string): string {
     .slice(0, 64);
 }
 
-export function WorkspacesTab() {
+export function WorkspacesTab({
+  onRequestWorkspaceSwitch,
+  openCreateWorkspace = false,
+  onConsumeOpenCreateWorkspace,
+  workspaceActionNotice = null,
+  onWorkspaceActionNoticeChange,
+}: WorkspacesTabProps = {}) {
   const user = useCurrentUser();
-  const { activeWorkspaceId, switchWorkspace } = useSession();
+  const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace } = useSession();
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
+  const [prevOpenCreateWorkspace, setPrevOpenCreateWorkspace] = useState(false);
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newSlug, setNewSlug] = useState('');
   const [slugTouched, setSlugTouched] = useState(false);
@@ -56,8 +77,27 @@ export function WorkspacesTab() {
     displayName?: string;
     slug?: string;
   }>({});
+  const [archiveTarget, setArchiveTarget] = useState<WorkspaceSummary | null>(null);
+  const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [isArchiving, setIsArchiving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [switchingWorkspaceId, setSwitchingWorkspaceId] = useState<string | null>(null);
+
+  if (openCreateWorkspace && !prevOpenCreateWorkspace) {
+    setPrevOpenCreateWorkspace(true);
+    setCreateError(null);
+    setCreateFieldErrors({});
+    setCreateOpen(true);
+  } else if (!openCreateWorkspace && prevOpenCreateWorkspace) {
+    setPrevOpenCreateWorkspace(false);
+  }
+
+  useEffect(() => {
+    if (openCreateWorkspace) {
+      onConsumeOpenCreateWorkspace?.();
+    }
+  }, [openCreateWorkspace, onConsumeOpenCreateWorkspace]);
 
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editDescription, setEditDescription] = useState('');
@@ -215,21 +255,127 @@ export function WorkspacesTab() {
     }
   };
 
-  const handleToggleArchive = async (ws: WorkspaceSummary) => {
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    if (isSwitchingWorkspace) return;
     setFormError(null);
-    const nextStatus = ws.status === 'archived' ? 'active' : 'archived';
+    setSwitchingWorkspaceId(workspaceId);
+    try {
+      if (onRequestWorkspaceSwitch) {
+        await onRequestWorkspaceSwitch(workspaceId);
+      } else {
+        await switchWorkspace(workspaceId);
+      }
+    } catch (err) {
+      setFormError(errorMessage(err, 'Failed to switch workspace.'));
+    } finally {
+      setSwitchingWorkspaceId(null);
+    }
+  };
+
+  const effectiveActionNotice =
+    actionNotice ??
+    (workspaceActionNotice?.tone === 'success' ? workspaceActionNotice.message : null);
+  const effectiveFormError =
+    formError ?? (workspaceActionNotice?.tone === 'error' ? workspaceActionNotice.message : null);
+
+  const publishSuccessNotice = (message: string) => {
+    setActionNotice(message);
+    onWorkspaceActionNoticeChange?.({ tone: 'success', message });
+  };
+
+  const clearActionNotice = () => {
+    setActionNotice(null);
+    if (workspaceActionNotice?.tone === 'success') {
+      onWorkspaceActionNoticeChange?.(null);
+    }
+  };
+
+  const fallbackActiveWorkspace = useMemo(
+    () =>
+      workspaces.find((ws) => ws.slug === DEFAULT_WORKSPACE_SLUG && ws.status === 'active') ??
+      workspaces.find((ws) => ws.id !== archiveTarget?.id && ws.status === 'active') ??
+      null,
+    [workspaces, archiveTarget],
+  );
+  const isArchivingActiveWorkspace = Boolean(
+    archiveTarget && archiveTarget.id === currentWorkspaceId,
+  );
+  const archiveSwitchTargetName = fallbackActiveWorkspace?.display_name ?? 'Default Workspace';
+
+  const openArchiveDialog = (ws: WorkspaceSummary) => {
+    setArchiveError(null);
+    setArchiveTarget(ws);
+  };
+
+  const closeArchiveDialog = () => {
+    if (isArchiving) return;
+    setArchiveTarget(null);
+    setArchiveError(null);
+  };
+
+  const handleRestoreWorkspace = async (ws: WorkspaceSummary) => {
+    setFormError(null);
+    onWorkspaceActionNoticeChange?.(null);
     try {
       await updateWorkspace.mutateAsync({
         id: ws.id,
-        body: { status: nextStatus },
+        body: { status: 'active' },
       });
-      setActionNotice(
-        nextStatus === 'archived'
-          ? `Archived workspace "${ws.display_name}".`
-          : `Restored workspace "${ws.display_name}".`,
-      );
+      publishSuccessNotice(`Restored workspace "${ws.display_name}".`);
     } catch (err) {
       setFormError(errorMessage(err, 'Failed to update workspace status.'));
+    }
+  };
+
+  const handleConfirmArchive = async () => {
+    if (!archiveTarget || isArchiving) return;
+    const target = archiveTarget;
+    const shouldSwitch = target.id === currentWorkspaceId;
+    const switchTarget = fallbackActiveWorkspace;
+    setArchiveError(null);
+    setFormError(null);
+    onWorkspaceActionNoticeChange?.(null);
+    setIsArchiving(true);
+    try {
+      if (shouldSwitch && !switchTarget) {
+        setArchiveError(
+          'Unable to switch to an active workspace before archiving. Reload and try again.',
+        );
+        return;
+      }
+      await updateWorkspace.mutateAsync({
+        id: target.id,
+        body: { status: 'archived' },
+      });
+      setArchiveTarget(null);
+      setArchiveError(null);
+      if (!includeArchived) {
+        setSelectedWorkspaceId(switchTarget?.id ?? null);
+      }
+      if (shouldSwitch && switchTarget) {
+        const switched = onRequestWorkspaceSwitch
+          ? await onRequestWorkspaceSwitch(switchTarget.id)
+          : (await switchWorkspace(switchTarget.id), true);
+        if (switched) {
+          publishSuccessNotice(
+            `Archived ${target.display_name}. Switched active workspace to ${switchTarget.display_name}.`,
+          );
+        } else {
+          publishSuccessNotice(
+            `Archived ${target.display_name}. Switch to ${switchTarget.display_name} to continue working.`,
+          );
+        }
+      } else {
+        publishSuccessNotice(`Archived workspace "${target.display_name}".`);
+      }
+    } catch (err) {
+      const msg = errorMessage(err, 'Failed to archive workspace.');
+      setArchiveError(msg);
+      if (shouldSwitch) {
+        onWorkspaceActionNoticeChange?.({ tone: 'error', message: msg });
+      }
+    } finally {
+      setIsArchiving(false);
     }
   };
 
@@ -322,14 +468,18 @@ export function WorkspacesTab() {
         </div>
       </div>
 
-      <LiveStatusRegion message={actionNotice} tone="success" />
+      <LiveStatusRegion
+        message={effectiveActionNotice}
+        tone="success"
+        onDismiss={clearActionNotice}
+      />
 
-      {formError && (
+      {effectiveFormError && (
         <div
           role="alert"
           className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs font-medium text-rose-800"
         >
-          {formError}
+          {effectiveFormError}
         </div>
       )}
 
@@ -474,11 +624,17 @@ export function WorkspacesTab() {
 
                 {!isEditingSelectedMeta && (
                   <div className="flex flex-wrap items-center gap-2">
-                    {selectedWs.id !== currentWorkspaceId && selectedWs.status === 'active' && (
-                      <OutlinedButton onClick={() => void switchWorkspace(selectedWs.id)}>
-                        Switch to workspace
-                      </OutlinedButton>
-                    )}
+                    {selectedWs.status === 'active' &&
+                      (selectedWs.id !== currentWorkspaceId ||
+                        switchingWorkspaceId === selectedWs.id) && (
+                        <OutlinedButton
+                          pending={isSwitchingWorkspace}
+                          pendingAriaLabel="Switching workspace…"
+                          onClick={() => void handleSwitchWorkspace(selectedWs.id)}
+                        >
+                          {isSwitchingWorkspace ? 'Switching…' : 'Switch to workspace'}
+                        </OutlinedButton>
+                      )}
                     <OutlinedButton
                       ref={editMetaButtonRef}
                       onClick={() => beginEditMeta(selectedWs)}
@@ -488,8 +644,17 @@ export function WorkspacesTab() {
                     {selectedWs.slug !== DEFAULT_WORKSPACE_SLUG && (
                       <OutlinedButton
                         className="inline-flex items-center gap-1.5"
-                        pending={updateWorkspace.isPending}
-                        onClick={() => void handleToggleArchive(selectedWs)}
+                        tone={selectedWs.status === 'archived' ? 'neutral' : 'danger'}
+                        pending={
+                          selectedWs.status === 'archived' ? updateWorkspace.isPending : false
+                        }
+                        onClick={() => {
+                          if (selectedWs.status === 'archived') {
+                            void handleRestoreWorkspace(selectedWs);
+                          } else {
+                            openArchiveDialog(selectedWs);
+                          }
+                        }}
                       >
                         {selectedWs.status === 'archived' ? (
                           <>
@@ -819,6 +984,44 @@ export function WorkspacesTab() {
             </ActionButton>
           </div>
         </form>
+      </ModalDialog>
+
+      <ModalDialog
+        open={archiveTarget !== null}
+        onClose={closeArchiveDialog}
+        preventClose={isArchiving}
+        dialogId="archive-workspace-dialog"
+        labelledBy="archive-workspace-title"
+        describedBy="archive-workspace-description"
+        className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
+      >
+        {archiveTarget && (
+          <div className="space-y-4">
+            <Heading as="h3" id="archive-workspace-title" level="section">
+              Archive {archiveTarget.display_name}?
+            </Heading>
+            <p id="archive-workspace-description" className="text-sm text-on-surface-variant">
+              {isArchivingActiveWorkspace
+                ? `This is your active workspace. Archiving it removes it from active workspace selectors and automatically switches your session to ${archiveSwitchTargetName}. You can restore it later using Show archived.`
+                : `Archiving ${archiveTarget.display_name} removes it from active workspace selectors and prevents new activity in this workspace. You can restore it later using Show archived.`}
+            </p>
+            <FormErrorSummary error={archiveError} />
+            <div className="flex justify-end gap-2 pt-2">
+              <OutlinedButton type="button" disabled={isArchiving} onClick={closeArchiveDialog}>
+                Cancel
+              </OutlinedButton>
+              <ActionButton
+                type="button"
+                tone="danger"
+                pending={isArchiving}
+                pendingLabel="Archiving…"
+                onClick={() => void handleConfirmArchive()}
+              >
+                {isArchivingActiveWorkspace ? 'Archive and switch' : 'Archive workspace'}
+              </ActionButton>
+            </div>
+          </div>
+        )}
       </ModalDialog>
     </div>
   );

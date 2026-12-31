@@ -981,4 +981,14 @@ describe('JsonDocumentViewModal', () => {
       'character_scramble',
     );
   });
+
+  it('preserves the solid global focus-visible outline on the field search input', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+    const searchInput = within(dialog).getByTestId('doc-view-field-search');
+
+    expect(searchInput.className).not.toContain('focus:outline-hidden');
+    expect(searchInput.className).not.toContain('focus:ring-2');
+    expect(searchInput.className).not.toContain('focus:ring-emerald-600/20');
+  });
 });
