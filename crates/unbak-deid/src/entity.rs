@@ -29,6 +29,9 @@ pub const DOMAIN_TOKENIZE: &[u8] = b"unbak:tokenize:v1";
 /// Domain-separation tag for format-preserving Feistel encryption (FPE).
 pub const DOMAIN_FPE: &[u8] = b"unbak:fpe:v1";
 
+/// Domain-separation tag for bijective cycle-walking Feistel integer key FPE.
+pub const DOMAIN_INTEGER_KEY: &[u8] = b"unbak:integer-key:v1";
+
 /// Domain-separation tag for deterministic entity-consistent fake generation.
 pub const DOMAIN_FAKE: &[u8] = b"unbak:fake:v1";
 

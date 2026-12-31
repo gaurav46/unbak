@@ -70,6 +70,8 @@ pub enum SemiStructuredLeafAction {
     CharacterSubstitution,
     /// Deterministic tokenization.
     Tokenize,
+    /// Bijective Feistel FPE integer key generator.
+    IntegerKey,
     /// Deterministic synthetic fake value generation.
     Fake,
     /// Entity-consistent date/timestamp shift.
@@ -134,6 +136,7 @@ impl SemiStructuredLeafAction {
             Self::CharacterScramble => "character_scramble",
             Self::CharacterSubstitution => "character_substitution",
             Self::Tokenize => "tokenize",
+            Self::IntegerKey => "integer_key",
             Self::Fake => "fake",
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
@@ -188,6 +191,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CharacterScramble { .. } => Self::CharacterScramble,
             ColumnRule::CharacterSubstitution { .. } => Self::CharacterSubstitution,
             ColumnRule::Tokenize { .. } => Self::Tokenize,
+            ColumnRule::IntegerKey { .. } => Self::IntegerKey,
             ColumnRule::Fake { .. } => Self::Fake,
             ColumnRule::DateShift { .. } => Self::DateShift,
             ColumnRule::Generalize { .. } => Self::Generalize,
