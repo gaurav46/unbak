@@ -59,6 +59,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {
   de_identify: 'De-identify',
+  full_refresh_append: 'Full refresh append',
   truncate: 'Truncate (0 rows)',
   preserve_destination: 'Preserve destination',
   incremental: 'Incremental',

@@ -227,12 +227,8 @@ impl IcebergTypeMapper {
             let is_pk = validated.primary_key_names.contains(field.name().as_str());
             let nullable = match mode {
                 WriteMode::Raw => field.is_nullable(),
-                WriteMode::Lake | WriteMode::Incremental => {
-                    if is_pk {
-                        field.is_nullable()
-                    } else {
-                        true
-                    }
+                WriteMode::Lake | WriteMode::Incremental | WriteMode::FullRefreshAppend => {
+                    if is_pk { field.is_nullable() } else { true }
                 }
             };
             let required = !nullable;
@@ -743,7 +739,11 @@ mod tests {
             Some("4")
         );
 
-        for mode in [WriteMode::Lake, WriteMode::Incremental] {
+        for mode in [
+            WriteMode::Lake,
+            WriteMode::Incremental,
+            WriteMode::FullRefreshAppend,
+        ] {
             let iceberg = mapper
                 .build_iceberg_schema(&schema, mode)
                 .expect("lake/incremental iceberg schema");

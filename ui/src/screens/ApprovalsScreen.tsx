@@ -111,6 +111,8 @@ function tableModeBadgeClass(mode: TableMode): string {
       return 'border-sky-200 bg-sky-100 text-sky-900';
     case 'incremental':
       return 'border-emerald-200 bg-emerald-100 text-emerald-900';
+    case 'full_refresh_append':
+      return 'border-violet-200 bg-violet-100 text-violet-900';
     case 'de_identify':
       return 'border-slate-200 bg-slate-100 text-slate-700';
   }

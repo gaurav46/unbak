@@ -158,6 +158,7 @@ const fn map_environment(env: PolicyEnvironment) -> EnvironmentTag {
 const fn map_table_mode(mode: ServerTableMode) -> PolicyTableMode {
     match mode {
         ServerTableMode::DeIdentify => PolicyTableMode::DeIdentify,
+        ServerTableMode::FullRefreshAppend => PolicyTableMode::FullRefreshAppend,
         ServerTableMode::Truncate => PolicyTableMode::Truncate,
         ServerTableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
         ServerTableMode::Incremental => PolicyTableMode::Incremental,
@@ -168,6 +169,7 @@ const fn map_table_mode(mode: ServerTableMode) -> PolicyTableMode {
 const fn unmap_table_mode(mode: PolicyTableMode) -> ServerTableMode {
     match mode {
         PolicyTableMode::DeIdentify => ServerTableMode::DeIdentify,
+        PolicyTableMode::FullRefreshAppend => ServerTableMode::FullRefreshAppend,
         PolicyTableMode::Truncate => ServerTableMode::Truncate,
         PolicyTableMode::PreserveDestination => ServerTableMode::PreserveDestination,
         PolicyTableMode::Incremental => ServerTableMode::Incremental,

@@ -23,6 +23,7 @@ import {
   Download,
   GitCompare,
   Info,
+  Layers,
   LinkHorizontal,
   Lock,
   Pencil,
@@ -336,6 +337,7 @@ type PendingUndoKind =
 type TableModeFilter =
   | 'all'
   | 'de_identify'
+  | 'full_refresh_append'
   | 'incremental'
   | 'truncate'
   | 'preserve_destination'
@@ -345,6 +347,7 @@ type TableModeFilter =
 const TABLE_MODE_FILTER_OPTIONS: readonly { value: TableModeFilter; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'de_identify', label: 'De-identify' },
+  { value: 'full_refresh_append', label: 'Full refresh append' },
   { value: 'incremental', label: 'Incremental' },
   { value: 'truncate', label: 'Truncate' },
   { value: 'preserve_destination', label: 'Preserved' },
@@ -358,6 +361,8 @@ function formatTableModeLabel(mode: TableMode): string {
   switch (mode) {
     case 'de_identify':
       return 'De-identify';
+    case 'full_refresh_append':
+      return 'Full refresh append';
     case 'incremental':
       return 'Incremental';
     case 'truncate':
@@ -1291,6 +1296,7 @@ function BulkTableActionBar({
           className="min-w-0 max-w-full rounded-md px-2 py-1 text-xs"
         >
           <option value="de_identify">De-identify (full)</option>
+          <option value="full_refresh_append">Full refresh append (snapshot history)</option>
           <option value="truncate">Truncate (schema only, 0 rows)</option>
           <option value="preserve_destination">Preserve destination (skip read &amp; write)</option>
         </Select>
@@ -1480,6 +1486,10 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
           ) : tableMode === 'incremental' ? (
             <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
               Incremental
+            </span>
+          ) : tableMode === 'full_refresh_append' ? (
+            <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-900">
+              Append
             </span>
           ) : (
             <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
@@ -7204,6 +7214,14 @@ function TableRuleEditor({
                       </span>
                     </span>
                   )}
+                  {rule.mode === 'full_refresh_append' && (
+                    <span
+                      data-testid="table-mode-full-refresh-append-badge"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-violet-200 bg-violet-50 px-2.5 py-0.5 text-[11px] font-semibold text-violet-800"
+                    >
+                      Appends snapshot each run
+                    </span>
+                  )}
                   {(rule.mode === 'truncate' || isPreserved) && (
                     <span
                       data-testid="table-mode-protected-badge"
@@ -7240,6 +7258,9 @@ function TableRuleEditor({
                   className="rounded-md px-2.5 py-1 text-xs"
                 >
                   <option value="de_identify">De-identify (full)</option>
+                  <option value="full_refresh_append">
+                    Full refresh append (snapshot history)
+                  </option>
                   <option value="incremental">Incremental (new &amp; updated rows)</option>
                   <option value="truncate">Truncate (schema only, 0 rows)</option>
                   <option value="preserve_destination">
@@ -7260,6 +7281,26 @@ function TableRuleEditor({
                     onChange({ ...rule, incremental: nextIncremental })
                   }
                 />
+              )}
+              {rule.mode === 'full_refresh_append' && (
+                <div
+                  data-testid="full-refresh-append-notice"
+                  className="flex items-start gap-2.5 rounded-lg border border-violet-200 bg-violet-50 px-3 py-2.5 text-xs text-violet-950"
+                >
+                  <Layers className="mt-0.5 h-4 w-4 shrink-0 text-violet-700" aria-hidden="true" />
+                  <p className="leading-relaxed">
+                    Full refresh append reads the full source table on every run and appends rows
+                    without overwriting prior snapshots. Each run adds{' '}
+                    <code className="rounded bg-violet-100 px-1 py-0.5 font-mono text-[11px] text-violet-900">
+                      _unbak_run_id
+                    </code>{' '}
+                    and{' '}
+                    <code className="rounded bg-violet-100 px-1 py-0.5 font-mono text-[11px] text-violet-900">
+                      _unbak_extracted_at
+                    </code>{' '}
+                    metadata columns for historical queries.
+                  </p>
+                </div>
               )}
               {rule.mode === 'truncate' && (
                 <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">

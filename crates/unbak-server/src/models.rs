@@ -4725,6 +4725,9 @@ pub enum TableMode {
     /// Read, filter, and de-identify rows according to column and row rules (default).
     #[default]
     DeIdentify,
+    /// Read the full source table on every run and append de-identified snapshot rows
+    /// with run metadata columns without overwriting prior snapshots.
+    FullRefreshAppend,
     /// Skip source row scanning and emit an empty table matching the allow-listed output schema.
     Truncate,
     /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
@@ -4735,11 +4738,11 @@ pub enum TableMode {
 
 impl TableMode {
     /// Returns `true` when this table mode reads and emits source rows
-    /// ([`Self::DeIdentify`] or [`Self::Incremental`]).
+    /// ([`Self::DeIdentify`], [`Self::FullRefreshAppend`], or [`Self::Incremental`]).
     #[must_use]
     pub const fn emits_source_rows(self) -> bool {
         match self {
-            Self::DeIdentify | Self::Incremental => true,
+            Self::DeIdentify | Self::FullRefreshAppend | Self::Incremental => true,
             Self::Truncate | Self::PreserveDestination => false,
         }
     }

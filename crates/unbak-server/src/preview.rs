@@ -4687,6 +4687,9 @@ impl PreparedTableCompilerInput {
         };
         let table_mode = match table_rule.mode {
             crate::models::TableMode::DeIdentify => unbak_policy::TableMode::DeIdentify,
+            crate::models::TableMode::FullRefreshAppend => {
+                unbak_policy::TableMode::FullRefreshAppend
+            }
             crate::models::TableMode::Truncate => unbak_policy::TableMode::Truncate,
             crate::models::TableMode::PreserveDestination => {
                 unbak_policy::TableMode::PreserveDestination

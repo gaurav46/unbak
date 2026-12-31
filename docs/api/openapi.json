@@ -12134,6 +12134,7 @@
       "TableMode": {
         "enum": [
           "de_identify",
+          "full_refresh_append",
           "truncate",
           "preserve_destination",
           "incremental"

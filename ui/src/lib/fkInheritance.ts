@@ -162,7 +162,9 @@ export function buildCatalogKeyRoleMap(
 
 function emitsSourceRows(mode: TableMode | undefined): boolean {
   const resolved = mode ?? 'de_identify';
-  return resolved === 'de_identify' || resolved === 'incremental';
+  return (
+    resolved === 'de_identify' || resolved === 'full_refresh_append' || resolved === 'incremental'
+  );
 }
 
 function normalizeOptionalString(value: string | null | undefined): string | null {

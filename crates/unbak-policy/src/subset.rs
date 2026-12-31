@@ -281,7 +281,7 @@ pub(crate) fn compile_policy_inner(
                 &helpers,
             )?;
             let role = match table_policy.mode {
-                TableMode::DeIdentify => SubsetTableRole::Full,
+                TableMode::DeIdentify | TableMode::FullRefreshAppend => SubsetTableRole::Full,
                 TableMode::Incremental => SubsetTableRole::Incremental,
                 TableMode::Truncate => SubsetTableRole::Truncate,
                 TableMode::PreserveDestination => SubsetTableRole::PreserveDestination,
@@ -672,6 +672,7 @@ fn validate_subsetting_config<'c>(
                 TableMode::PreserveDestination => "preserve_destination",
                 TableMode::Incremental => "incremental",
                 TableMode::DeIdentify => "de_identify",
+                TableMode::FullRefreshAppend => "full_refresh_append",
             };
             return Err(PolicyError::InvalidSubsetting {
                 reason: format!(

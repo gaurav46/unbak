@@ -786,6 +786,7 @@ fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
 const fn to_policy_table_mode(mode: TableMode) -> PolicyTableMode {
     match mode {
         TableMode::DeIdentify => PolicyTableMode::DeIdentify,
+        TableMode::FullRefreshAppend => PolicyTableMode::FullRefreshAppend,
         TableMode::Truncate => PolicyTableMode::Truncate,
         TableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
         TableMode::Incremental => PolicyTableMode::Incremental,

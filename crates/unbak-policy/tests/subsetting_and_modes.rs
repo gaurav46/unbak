@@ -1801,3 +1801,33 @@ fn virtual_fk_invalid_columns_rejected_for_active_and_inactive_tables() {
         );
     }
 }
+
+#[test]
+fn full_refresh_append_mode_serializes_compiles_without_incremental_and_maps_to_full_role() {
+    let serialized = serde_json::to_string(&TableMode::FullRefreshAppend).expect("serialize");
+    assert_eq!(serialized, "\"full_refresh_append\"");
+    let round_trip: TableMode = serde_json::from_str(&serialized).expect("deserialize");
+    assert_eq!(round_trip, TableMode::FullRefreshAppend);
+    assert_eq!(
+        TableMode::FullRefreshAppend.to_string(),
+        "full_refresh_append"
+    );
+    assert!(TableMode::FullRefreshAppend.emits_source_rows());
+
+    let catalog = ecommerce_catalog();
+    let cls = ecommerce_classifications();
+    let mut policy = ecommerce_policy(LookupTableMode::Full);
+    policy.subsetting = None;
+    policy.tables[0].mode = TableMode::FullRefreshAppend;
+    policy.tables[0].incremental = None;
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls)
+        .expect("full_refresh_append must compile without incremental config");
+    let step = plan.waves[0]
+        .tables
+        .iter()
+        .find(|s| s.table == policy.tables[0].table)
+        .expect("table step present");
+    assert_eq!(step.mode, TableMode::FullRefreshAppend);
+    assert_eq!(step.role, SubsetTableRole::Full);
+}

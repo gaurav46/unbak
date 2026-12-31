@@ -6094,7 +6094,7 @@ fn build_schemas() -> Value {
     );
     add(
         "TableMode",
-        json!({ "type": "string", "enum": ["de_identify", "truncate", "preserve_destination", "incremental"] }),
+        json!({ "type": "string", "enum": ["de_identify", "full_refresh_append", "truncate", "preserve_destination", "incremental"] }),
     );
     add(
         "IncrementalWriteStrategy",
