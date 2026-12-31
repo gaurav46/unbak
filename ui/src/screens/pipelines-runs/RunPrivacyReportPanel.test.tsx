@@ -121,10 +121,26 @@ describe('RunPrivacyReportPanel', () => {
     expect(within(table).getByText('ssn')).toBeInTheDocument();
     expect(within(table).getByText('postal_code')).toBeInTheDocument();
 
-    // Filter to Rank 6 -> only postal_code remains
+    // Unfiltered exports show total column count and download full report
+    await user.click(screen.getByRole('button', { name: 'Export CSV (6)' }));
+    expect(downloadSpy).toHaveBeenCalledWith(
+      expect.stringContaining('table,column,classification,privacy_status,action,privacy_rank'),
+      'privacy-report-8f4c12a9.csv',
+      'text/csv; charset=utf-8',
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Export JSON (6)' }));
+    expect(downloadSpy).toHaveBeenCalledWith(
+      expect.stringContaining('"report_hash": "9c41e8b2'),
+      'privacy-report-8f4c12a9.json',
+      'application/json; charset=utf-8',
+    );
+
+    // Filter to Rank 6 -> only postal_code remains and filtered count bar appears
     await user.click(screen.getByRole('button', { name: /Rank 6 \(1\)/ }));
     expect(within(table).getByText('postal_code')).toBeInTheDocument();
     expect(within(table).queryByText('ssn')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 6 columns')).toBeInTheDocument();
 
     // Reset to All and filter by search query
     await user.click(screen.getByRole('button', { name: /All \(6\)/ }));
@@ -134,21 +150,7 @@ describe('RunPrivacyReportPanel', () => {
     );
     expect(within(table).getByText('notes_json')).toBeInTheDocument();
     expect(within(table).queryByText('ssn')).not.toBeInTheDocument();
-
-    // Trigger CSV and JSON exports
-    await user.click(screen.getByRole('button', { name: 'Export CSV' }));
-    expect(downloadSpy).toHaveBeenCalledWith(
-      expect.stringContaining('table,column,classification,privacy_status,action,privacy_rank'),
-      'privacy-report-8f4c12a9.csv',
-      'text/csv; charset=utf-8',
-    );
-
-    await user.click(screen.getByRole('button', { name: 'Export JSON' }));
-    expect(downloadSpy).toHaveBeenCalledWith(
-      expect.stringContaining('"report_hash": "9c41e8b2'),
-      'privacy-report-8f4c12a9.json',
-      'application/json; charset=utf-8',
-    );
+    expect(screen.getByText('Showing 1 of 6 columns')).toBeInTheDocument();
 
     downloadSpy.mockRestore();
   });
@@ -310,5 +312,209 @@ describe('RunPrivacyReportPanel', () => {
 
     const copyHashButton = screen.getByRole('button', { name: 'Copy SHA-256 report hash' });
     expect(copyHashButton).toHaveClass('h-7', 'w-7');
+  });
+
+  it('displays visible copy failure feedback, announces it in the status live region, and recovers on retry', async () => {
+    const user = userEvent.setup();
+    const writeText = vi
+      .fn()
+      .mockRejectedValueOnce(new Error('Clipboard blocked'))
+      .mockResolvedValueOnce(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: 'Copy SHA-256 report hash' }));
+
+    expect(
+      await screen.findByText('Copy failed — click hash to copy manually'),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('button', { name: 'Failed to copy SHA-256 report hash' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        'Failed to copy SHA-256 report hash. Open the hash popover to copy it manually.',
+      ),
+    ).toBeInTheDocument();
+
+    // Retrying recovers cleanly to the copied state and clears the failure message.
+    await user.click(screen.getByRole('button', { name: 'Failed to copy SHA-256 report hash' }));
+    expect(await screen.findByText('SHA-256 report hash copied to clipboard.')).toBeInTheDocument();
+    expect(screen.queryByText('Copy failed — click hash to copy manually')).not.toBeInTheDocument();
+  });
+
+  it('renders human-readable classification and generator labels with raw tooltips and matches both in search', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    const table = screen.getByRole('table', { name: 'Privacy report column rankings' });
+    expect(within(table).getAllByText('Direct PHI')).toHaveLength(2);
+    expect(within(table).getByText('Possible PHI (Free Text)')).toBeInTheDocument();
+    expect(within(table).getByText('Date Shift')).toBeInTheDocument();
+    expect(within(table).getByText('JSON Mask')).toBeInTheDocument();
+    expect(within(table).getByText('Tokenize')).toBeInTheDocument();
+    expect(within(table).queryByText('phi.direct')).not.toBeInTheDocument();
+    expect(within(table).queryByText('date_shift')).not.toBeInTheDocument();
+
+    // Canonical backend tokens remain inspectable via accessible popovers
+    await user.click(within(table).getByRole('button', { name: 'Possible PHI (Free Text)' }));
+    expect(await screen.findByText('free_text_possible_phi')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    await user.click(within(table).getByRole('button', { name: 'Date Shift' }));
+    expect(await screen.findByText('date_shift')).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+
+    const searchInput = screen.getByRole('searchbox', { name: 'Filter privacy report columns' });
+
+    // Search by formatted classification label
+    await user.type(searchInput, 'Direct PHI');
+    expect(within(table).getByText('ssn')).toBeInTheDocument();
+    expect(within(table).getByText('member_id')).toBeInTheDocument();
+    expect(within(table).queryByText('postal_code')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 2 of 6 columns')).toBeInTheDocument();
+
+    // Search by formatted action label
+    await user.clear(searchInput);
+    await user.type(searchInput, 'Date Shift');
+    expect(within(table).getByText('date_of_birth')).toBeInTheDocument();
+    expect(within(table).queryByText('ssn')).not.toBeInTheDocument();
+    expect(screen.getByText('Showing 1 of 6 columns')).toBeInTheDocument();
+
+    // Search still matches raw backend tokens
+    await user.clear(searchInput);
+    await user.type(searchInput, 'json_mask');
+    expect(within(table).getByText('notes_json')).toBeInTheDocument();
+    expect(within(table).queryByText('date_of_birth')).not.toBeInTheDocument();
+
+    // Clear filters bar resets all filters
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(screen.queryByText(/Showing \d+ of 6 columns$/)).not.toBeInTheDocument();
+    expect(within(table).getByText('ssn')).toBeInTheDocument();
+    expect(within(table).getByText('postal_code')).toBeInTheDocument();
+  });
+
+  it('offers scoped Export filtered (X) and Export all (Y) menus for CSV and JSON when filters are active', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    // Initially unfiltered: Export CSV (6) and Export JSON (6) are shown; filtered count bar is hidden.
+    expect(screen.getByRole('button', { name: 'Export CSV (6)' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Export JSON (6)' })).toBeInTheDocument();
+    expect(screen.queryByText('Showing 6 of 6 columns')).not.toBeInTheDocument();
+
+    // Apply At-Risk filter (1 matching column: postal_code)
+    await user.click(screen.getByRole('button', { name: /At-Risk\s*\(1\)/ }));
+
+    expect(screen.getByText('Showing 1 of 6 columns')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Export CSV (6)' })).not.toBeInTheDocument();
+
+    // Export filtered CSV
+    await user.click(screen.getByRole('button', { name: 'Export filtered (1)' }));
+    const filteredMenu = screen.getByRole('menu', {
+      name: 'Export filtered privacy report columns',
+    });
+    await user.click(within(filteredMenu).getByRole('menuitem', { name: /Export CSV/ }));
+
+    expect(downloadSpy).toHaveBeenLastCalledWith(
+      expect.stringContaining('postal_code'),
+      'privacy-report-8f4c12a9-filtered.csv',
+      'text/csv; charset=utf-8',
+    );
+    const filteredCsv = downloadSpy.mock.calls.at(-1)?.[0] as string;
+    expect(filteredCsv).not.toContain('member_id');
+    expect(filteredCsv).toContain(samplePrivacyReport.report_hash);
+
+    // Export filtered JSON
+    await user.click(screen.getByRole('button', { name: 'Export filtered (1)' }));
+    const filteredJsonMenu = screen.getByRole('menu', {
+      name: 'Export filtered privacy report columns',
+    });
+    await user.click(within(filteredJsonMenu).getByRole('menuitem', { name: /Export JSON/ }));
+
+    expect(downloadSpy).toHaveBeenLastCalledWith(
+      expect.any(String),
+      'privacy-report-8f4c12a9-filtered.json',
+      'application/json; charset=utf-8',
+    );
+    const filteredJson = JSON.parse(downloadSpy.mock.calls.at(-1)?.[0] as string) as {
+      filtered: boolean;
+      exported_columns: number;
+      total_columns: number;
+      report_hash: string;
+      filters: { status?: string };
+      columns: Array<{ column: string }>;
+    };
+    expect(filteredJson.filtered).toBe(true);
+    expect(filteredJson.exported_columns).toBe(1);
+    expect(filteredJson.total_columns).toBe(6);
+    expect(filteredJson.report_hash).toBe(samplePrivacyReport.report_hash);
+    expect(filteredJson.filters).toEqual({ status: 'at_risk' });
+    expect(filteredJson.columns.map((c) => c.column)).toEqual(['postal_code']);
+
+    // Export all CSV
+    await user.click(screen.getByRole('button', { name: 'Export all (6)' }));
+    const allCsvMenu = screen.getByRole('menu', {
+      name: 'Export all privacy report columns',
+    });
+    await user.click(within(allCsvMenu).getByRole('menuitem', { name: /Export CSV/ }));
+
+    expect(downloadSpy).toHaveBeenLastCalledWith(
+      expect.stringContaining('member_id'),
+      'privacy-report-8f4c12a9.csv',
+      'text/csv; charset=utf-8',
+    );
+
+    // Export all JSON
+    await user.click(screen.getByRole('button', { name: 'Export all (6)' }));
+    const allJsonMenu = screen.getByRole('menu', {
+      name: 'Export all privacy report columns',
+    });
+    await user.click(within(allJsonMenu).getByRole('menuitem', { name: /Export JSON/ }));
+
+    expect(downloadSpy).toHaveBeenLastCalledWith(
+      expect.any(String),
+      'privacy-report-8f4c12a9.json',
+      'application/json; charset=utf-8',
+    );
+    const fullJson = JSON.parse(downloadSpy.mock.calls.at(-1)?.[0] as string) as Record<
+      string,
+      unknown
+    >;
+    expect(fullJson).not.toHaveProperty('filtered');
+    expect((fullJson.columns as unknown[]).length).toBe(6);
+
+    downloadSpy.mockRestore();
   });
 });

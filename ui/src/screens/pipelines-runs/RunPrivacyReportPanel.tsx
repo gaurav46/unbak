@@ -1,6 +1,14 @@
-import { useMemo, useRef, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { Check, Copy, Download, Funnel, ShieldCheck } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  CircleExclamationPoint,
+  Copy,
+  Download,
+  Funnel,
+  ShieldCheck,
+} from 'lucide-react';
 import { useRunPrivacyReport } from '../../api/hooks';
 import type { PrivacyStatus, RunPrivacyReport, RunPrivacyReportColumn } from '../../api/types';
 import { AsyncSection } from '../../components/AsyncSection';
@@ -13,10 +21,13 @@ import {
   formatRunPrivacyReportCsv,
   formatRunPrivacyReportJson,
   triggerBlobDownload,
+  type RunPrivacyReportExportFilters,
 } from '../../lib/export';
+import { formatClassificationLabel, formatColumnAction } from '../../lib/presentation';
 import { useCopyFeedback } from '../../lib/useCopyFeedback';
 import { SEARCH_DEBOUNCE_MS, useDebouncedValue } from '../../lib/useDebouncedValue';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { useMenuButton } from '../../lib/useMenuButton';
 import { observeElementRectWithFallback } from '../../lib/virtualizer';
 
 const PRIVACY_ROW_ESTIMATE_PX = 48;
@@ -123,6 +134,93 @@ function PrivacyStatusBadge({ status }: { status: PrivacyStatus }) {
   );
 }
 
+interface ExportScopeMenuProps {
+  label: string;
+  menuLabel: string;
+  tone: 'primary' | 'neutral';
+  disabled?: boolean;
+  onExportCsv: () => void;
+  onExportJson: () => void;
+}
+
+function ExportScopeMenu({
+  label,
+  menuLabel,
+  tone,
+  disabled = false,
+  onExportCsv,
+  onExportJson,
+}: ExportScopeMenuProps) {
+  const menuId = useId();
+  const {
+    open,
+    close,
+    containerRef,
+    triggerRef,
+    setTriggerRef,
+    menuRef,
+    handleTriggerClick,
+    handleTriggerKeyDown,
+    handleMenuKeyDown,
+  } = useMenuButton();
+
+  const handleSelect = (action: () => void) => {
+    close();
+    action();
+    triggerRef.current?.focus();
+  };
+
+  return (
+    <div ref={containerRef} className="relative inline-flex">
+      <OutlinedButton
+        ref={setTriggerRef}
+        size="sm"
+        tone={tone}
+        disabled={disabled}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        aria-controls={open ? menuId : undefined}
+        onClick={handleTriggerClick}
+        onKeyDown={handleTriggerKeyDown}
+      >
+        <Download className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        <span className="tabular-nums">{label}</span>
+        <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+      </OutlinedButton>
+      {open && (
+        <div
+          ref={menuRef}
+          id={menuId}
+          role="menu"
+          tabIndex={-1}
+          aria-label={menuLabel}
+          onKeyDown={handleMenuKeyDown}
+          className="absolute right-0 top-full z-30 mt-1.5 w-44 rounded-xl border border-slate-200 bg-white py-1 shadow-lg"
+        >
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => handleSelect(onExportCsv)}
+            className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-slate-800 hover:bg-slate-50 cursor-pointer"
+          >
+            <span>Export CSV</span>
+            <span className="font-mono text-[11px] text-slate-500">.csv</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => handleSelect(onExportJson)}
+            className="flex w-full items-center justify-between px-3 py-2 text-left text-xs text-slate-800 hover:bg-slate-50 cursor-pointer"
+          >
+            <span>Export JSON</span>
+            <span className="font-mono text-[11px] text-slate-500">.json</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 interface VirtualizedPrivacyTableProps {
   columns: readonly RunPrivacyReportColumn[];
 }
@@ -201,6 +299,10 @@ function VirtualizedPrivacyTable({ columns }: VirtualizedPrivacyTableProps) {
             if (!col) return null;
             const rankKey = Math.min(6, Math.max(1, col.privacy_rank)) as 1 | 2 | 3 | 4 | 5 | 6;
             const meta = RANK_META[rankKey];
+            const classificationLabel = formatClassificationLabel(col.classification);
+            const actionLabel = formatColumnAction(col.action);
+            const isFreeTextPhi = col.classification === 'free_text_possible_phi';
+            const isKeepAction = col.action === 'keep';
             return (
               <div
                 key={virtualRow.key}
@@ -231,22 +333,40 @@ function VirtualizedPrivacyTable({ columns }: VirtualizedPrivacyTableProps) {
                 >
                   {col.column}
                 </div>
-                <div
-                  role="cell"
-                  aria-colindex={3}
-                  className="px-4 py-3 font-mono text-slate-600 wrap-break-word"
-                >
-                  {col.classification}
+                <div role="cell" aria-colindex={3} className="px-4 py-3">
+                  <DetailPopover
+                    heading="Canonical classification token"
+                    content={col.classification}
+                    ariaLabel={`Canonical classification token for ${col.table}.${col.column}`}
+                    contentMonospace
+                    scrollContainerRef={scrollContainerRef}
+                    triggerClassName={`inline-flex min-h-6 items-center rounded-full px-2.5 py-0.5 text-[11px] font-medium cursor-pointer ${
+                      isFreeTextPhi
+                        ? 'border border-amber-600 bg-amber-50 text-amber-900 hover:bg-amber-100/70'
+                        : 'bg-slate-100 text-slate-800 hover:bg-slate-200/70'
+                    }`}
+                  >
+                    <span>{classificationLabel}</span>
+                  </DetailPopover>
                 </div>
                 <div role="cell" aria-colindex={4} className="px-4 py-3">
                   <PrivacyStatusBadge status={col.privacy_status} />
                 </div>
-                <div
-                  role="cell"
-                  aria-colindex={5}
-                  className="px-4 py-3 font-mono text-slate-900 wrap-break-word"
-                >
-                  {col.action}
+                <div role="cell" aria-colindex={5} className="px-4 py-3">
+                  <DetailPopover
+                    heading="Canonical generator token"
+                    content={col.action}
+                    ariaLabel={`Canonical generator token for ${col.table}.${col.column}`}
+                    contentMonospace
+                    scrollContainerRef={scrollContainerRef}
+                    triggerClassName={`inline-flex min-h-6 items-center rounded-md px-2 py-0.5 text-[11px] font-medium cursor-pointer ${
+                      isKeepAction
+                        ? 'border border-outline bg-slate-50 text-slate-700 hover:bg-slate-100'
+                        : 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100/80'
+                    }`}
+                  >
+                    <span>{actionLabel}</span>
+                  </DetailPopover>
                 </div>
                 <div
                   role="cell"
@@ -286,11 +406,15 @@ function filterPrivacyColumns(
       return false;
     }
     if (!q) return true;
+    const formattedClassification = formatClassificationLabel(col.classification).toLowerCase();
+    const formattedAction = formatColumnAction(col.action).toLowerCase();
     return (
       col.table.toLowerCase().includes(q) ||
       col.column.toLowerCase().includes(q) ||
       col.classification.toLowerCase().includes(q) ||
+      formattedClassification.includes(q) ||
       col.action.toLowerCase().includes(q) ||
+      formattedAction.includes(q) ||
       col.rationale.toLowerCase().includes(q)
     );
   });
@@ -308,7 +432,10 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
   const [searchQuery, setSearchQuery] = useState('');
   const [hasFiltered, setHasFiltered] = useState(false);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
-  const hashCopy = useCopyFeedback({ allowExecCommandFallback: true });
+  const hashCopy = useCopyFeedback({
+    allowExecCommandFallback: true,
+    resetStatusOnTimeout: true,
+  });
 
   const report = reportQuery.data;
   const legacyMissing = !report && isNotFoundError(reportQuery.error);
@@ -340,12 +467,39 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
     return `Showing ${announcedColumnsCount} of ${total} ${total === 1 ? 'column' : 'columns'}.`;
   }, [report, hasFiltered, announcedColumnsCount]);
 
+  const trimmedSearchQuery = searchQuery.trim();
+  const hasActiveFilter =
+    selectedRank !== 'all' || selectedStatus !== 'all' || trimmedSearchQuery.length > 0;
+
+  const activeExportFilters = useMemo<RunPrivacyReportExportFilters>(() => {
+    const filters: RunPrivacyReportExportFilters = {};
+    if (selectedStatus !== 'all') {
+      filters.status = selectedStatus;
+    }
+    if (selectedRank !== 'all') {
+      filters.rank = selectedRank;
+    }
+    if (trimmedSearchQuery.length > 0) {
+      filters.search = trimmedSearchQuery;
+    }
+    return filters;
+  }, [selectedStatus, selectedRank, trimmedSearchQuery]);
+
   const canClearFilters = Boolean(report && report.columns.length > 0);
-  const isClearFiltersVisible = canClearFilters && filteredColumns.length === 0;
+  const isClearFiltersVisible =
+    canClearFilters && (hasActiveFilter || filteredColumns.length === 0);
   const armClearFiltersFocusRestore = useDismissFocusRestore({
     isVisible: isClearFiltersVisible,
     returnFocusRef: searchInputRef,
   });
+
+  const handleClearFilters = () => {
+    armClearFiltersFocusRestore();
+    setHasFiltered(true);
+    setSelectedRank('all');
+    setSelectedStatus('all');
+    setSearchQuery('');
+  };
 
   const handleCopyHash = () => {
     if (!report) return;
@@ -397,21 +551,39 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                 <OutlinedButton
                   size="sm"
                   iconOnly
+                  tone={hashCopy.status === 'failed' ? 'danger' : 'neutral'}
                   onClick={handleCopyHash}
                   aria-label={
                     hashCopy.status === 'copied'
                       ? 'SHA-256 report hash copied'
-                      : 'Copy SHA-256 report hash'
+                      : hashCopy.status === 'failed'
+                        ? 'Failed to copy SHA-256 report hash'
+                        : 'Copy SHA-256 report hash'
                   }
                 >
                   {hashCopy.status === 'copied' ? (
                     <Check className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+                  ) : hashCopy.status === 'failed' ? (
+                    <CircleExclamationPoint
+                      className="h-3.5 w-3.5 text-rose-700"
+                      aria-hidden="true"
+                    />
                   ) : (
                     <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                   )}
                 </OutlinedButton>
+                {hashCopy.status === 'failed' && (
+                  <span className="inline-flex items-center gap-1 rounded-md border border-rose-200 bg-rose-50 px-2 py-0.5 font-sans text-xs font-medium text-rose-700">
+                    <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                    <span>Copy failed — click hash to copy manually</span>
+                  </span>
+                )}
                 <span className="sr-only" role="status" aria-live="polite">
-                  {hashCopy.status === 'copied' ? 'SHA-256 report hash copied to clipboard.' : ''}
+                  {hashCopy.status === 'copied'
+                    ? 'SHA-256 report hash copied to clipboard.'
+                    : hashCopy.status === 'failed'
+                      ? 'Failed to copy SHA-256 report hash. Open the hash popover to copy it manually.'
+                      : ''}
                 </span>
                 <span aria-hidden="true">·</span>
                 <span>Policy v{report.policy_version}</span>
@@ -420,32 +592,86 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
               </div>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton
-                size="sm"
-                onClick={() =>
-                  triggerBlobDownload(
-                    formatRunPrivacyReportCsv(report),
-                    `privacy-report-${report.run_id.slice(0, 8)}.csv`,
-                    'text/csv; charset=utf-8',
-                  )
-                }
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                Export CSV
-              </OutlinedButton>
-              <OutlinedButton
-                size="sm"
-                onClick={() =>
-                  triggerBlobDownload(
-                    formatRunPrivacyReportJson(report),
-                    `privacy-report-${report.run_id.slice(0, 8)}.json`,
-                    'application/json; charset=utf-8',
-                  )
-                }
-              >
-                <Download className="h-3.5 w-3.5" aria-hidden="true" />
-                Export JSON
-              </OutlinedButton>
+              {hasActiveFilter ? (
+                <>
+                  <ExportScopeMenu
+                    label={`Export filtered (${filteredColumns.length})`}
+                    menuLabel="Export filtered privacy report columns"
+                    tone="primary"
+                    disabled={filteredColumns.length === 0}
+                    onExportCsv={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportCsv(report, {
+                          columns: filteredColumns,
+                          filtered: true,
+                          filters: activeExportFilters,
+                        }),
+                        `privacy-report-${report.run_id.slice(0, 8)}-filtered.csv`,
+                        'text/csv; charset=utf-8',
+                      )
+                    }
+                    onExportJson={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportJson(report, {
+                          columns: filteredColumns,
+                          filtered: true,
+                          filters: activeExportFilters,
+                        }),
+                        `privacy-report-${report.run_id.slice(0, 8)}-filtered.json`,
+                        'application/json; charset=utf-8',
+                      )
+                    }
+                  />
+                  <ExportScopeMenu
+                    label={`Export all (${report.columns.length})`}
+                    menuLabel="Export all privacy report columns"
+                    tone="neutral"
+                    onExportCsv={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportCsv(report),
+                        `privacy-report-${report.run_id.slice(0, 8)}.csv`,
+                        'text/csv; charset=utf-8',
+                      )
+                    }
+                    onExportJson={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportJson(report),
+                        `privacy-report-${report.run_id.slice(0, 8)}.json`,
+                        'application/json; charset=utf-8',
+                      )
+                    }
+                  />
+                </>
+              ) : (
+                <>
+                  <OutlinedButton
+                    size="sm"
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportCsv(report),
+                        `privacy-report-${report.run_id.slice(0, 8)}.csv`,
+                        'text/csv; charset=utf-8',
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="tabular-nums">Export CSV ({report.columns.length})</span>
+                  </OutlinedButton>
+                  <OutlinedButton
+                    size="sm"
+                    onClick={() =>
+                      triggerBlobDownload(
+                        formatRunPrivacyReportJson(report),
+                        `privacy-report-${report.run_id.slice(0, 8)}.json`,
+                        'application/json; charset=utf-8',
+                      )
+                    }
+                  >
+                    <Download className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span className="tabular-nums">Export JSON ({report.columns.length})</span>
+                  </OutlinedButton>
+                </>
+              )}
             </div>
           </div>
 
@@ -595,7 +821,25 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
             />
           </div>
 
-          {/* 4. Virtualized 7-Column Audit Table */}
+          {/* 4. Filtered Count Summary & Virtualized 7-Column Audit Table */}
+          {hasActiveFilter && (
+            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+              <p className="text-xs text-slate-600 tabular-nums">
+                Showing {filteredColumns.length} of {report.columns.length}{' '}
+                {report.columns.length === 1 ? 'column' : 'columns'}
+              </p>
+              {canClearFilters && (
+                <button
+                  type="button"
+                  onClick={handleClearFilters}
+                  className="inline-flex min-h-6 items-center rounded-xs px-1 text-xs font-medium text-indigo-700 hover:underline cursor-pointer"
+                >
+                  Clear filters
+                </button>
+              )}
+            </div>
+          )}
+
           {filteredColumns.length === 0 ? (
             <EmptyState
               compact
@@ -603,17 +847,8 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
               title="No matching columns"
               description="Adjust the rank, privacy status, or search filter to view columns in this privacy report."
               action={
-                canClearFilters ? (
-                  <OutlinedButton
-                    size="sm"
-                    onClick={() => {
-                      armClearFiltersFocusRestore();
-                      setHasFiltered(true);
-                      setSelectedRank('all');
-                      setSelectedStatus('all');
-                      setSearchQuery('');
-                    }}
-                  >
+                canClearFilters && !hasActiveFilter ? (
+                  <OutlinedButton size="sm" onClick={handleClearFilters}>
                     Clear filters
                   </OutlinedButton>
                 ) : undefined

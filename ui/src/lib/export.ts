@@ -2,7 +2,9 @@ import type {
   ComplianceReport,
   LineageEdge,
   PolicyPrivacySummaryResponse,
+  PrivacyStatus,
   RunPrivacyReport,
+  RunPrivacyReportColumn,
 } from '../api/types';
 
 export type CsvCellValue = string | number | boolean | null | undefined;
@@ -120,11 +122,32 @@ export function formatComplianceReportJson(report: ComplianceReport): string {
   return `${JSON.stringify(report, null, 2)}\n`;
 }
 
+export interface RunPrivacyReportExportFilters {
+  status?: PrivacyStatus;
+  rank?: 1 | 2 | 3 | 4 | 5 | 6;
+  search?: string;
+}
+
+export interface RunPrivacyReportExportOptions {
+  /** Optional subset of columns to export (e.g. currently filtered rows). Defaults to `report.columns`. */
+  columns?: readonly RunPrivacyReportColumn[];
+  /** Marks the export as filtered when true. */
+  filtered?: boolean;
+  /** Optional active filter metadata included in filtered JSON exports. */
+  filters?: RunPrivacyReportExportFilters;
+}
+
 /**
  * Format an immutable per-run `RunPrivacyReport` as RFC 4180 CSV matching the backend
  * `GET /api/runs/{id}/privacy-report?format=csv` columns.
+ *
+ * When `options.columns` is provided, only those rows are serialized while preserving the
+ * exact column order and full snapshot `report_hash`.
  */
-export function formatRunPrivacyReportCsv(report: RunPrivacyReport): string {
+export function formatRunPrivacyReportCsv(
+  report: RunPrivacyReport,
+  options?: RunPrivacyReportExportOptions,
+): string {
   const headers = [
     'table',
     'column',
@@ -137,7 +160,8 @@ export function formatRunPrivacyReportCsv(report: RunPrivacyReport): string {
     'policy_version',
     'run_id',
   ];
-  const rows = report.columns.map((col) => [
+  const columns = options?.columns ?? report.columns;
+  const rows = columns.map((col) => [
     col.table,
     col.column,
     col.classification,
@@ -154,9 +178,30 @@ export function formatRunPrivacyReportCsv(report: RunPrivacyReport): string {
 
 /**
  * Format an immutable per-run `RunPrivacyReport` as pretty-printed JSON.
+ *
+ * Full exports preserve the exact `RunPrivacyReport` payload. Filtered exports preserve
+ * the immutable snapshot `report_hash` and `total_columns` while adding `filtered: true`,
+ * `exported_columns`, and any supplied active `filters`.
  */
-export function formatRunPrivacyReportJson(report: RunPrivacyReport): string {
-  return `${JSON.stringify(report, null, 2)}\n`;
+export function formatRunPrivacyReportJson(
+  report: RunPrivacyReport,
+  options?: RunPrivacyReportExportOptions,
+): string {
+  const isFiltered = options?.filtered ?? options?.columns !== undefined;
+  if (!isFiltered) {
+    return `${JSON.stringify(report, null, 2)}\n`;
+  }
+
+  const columns = options?.columns ?? report.columns;
+  const hasFilters = Boolean(options?.filters && Object.keys(options.filters).length > 0);
+  const payload = {
+    ...report,
+    columns: [...columns],
+    filtered: true as const,
+    exported_columns: columns.length,
+    ...(hasFilters ? { filters: options?.filters } : {}),
+  };
+  return `${JSON.stringify(payload, null, 2)}\n`;
 }
 
 export function formatLineageCsv(edges: readonly LineageEdge[]): string {
