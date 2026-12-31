@@ -39,6 +39,10 @@ use crate::categorical::{
 use crate::character_scramble::{
     CompiledCharacterScramblePrefixes, ScrambleScratch, character_scramble_array_with_ref,
 };
+use crate::character_substitution::{
+    CompiledCharacterSubstitution, character_substitution_array,
+    character_substitution_array_with_compiled,
+};
 use crate::composite_string::CompositeStringExecCtx;
 use crate::constant::{constant_array, constant_array_parsed, parse_constant_for_column};
 use crate::continuous::{
@@ -118,6 +122,7 @@ enum CompiledColumnRuleHmac {
     Categorical(CompiledCategoricalPrefixes),
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
+    CharacterSubstitution(CompiledCharacterSubstitution),
     RandomNumber(CompiledRandomPrefixes),
     RandomBoolean(CompiledRandomBooleanPrefixes),
     RandomTimestamp(CompiledRandomPrefixes),
@@ -1634,6 +1639,34 @@ impl DeidTransform {
                     precompiled,
                     &mut ctx.scramble_scratch,
                 )
+            }
+            ColumnRule::CharacterSubstitution {
+                key_ref,
+                preserve_case,
+            } => {
+                if let Some(CompiledColumnRuleHmac::CharacterSubstitution(compiled)) =
+                    compiled_column_hmac
+                {
+                    character_substitution_array_with_compiled(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        compiled,
+                    )
+                } else {
+                    #[cfg(test)]
+                    {
+                        ctx.stats.column_hmac_runtime_rebuilds += 1;
+                    }
+                    let key = self.lookup_key(key_ref)?;
+                    let et = entity_type.unwrap_or(&EntityType::Patient);
+                    character_substitution_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        *preserve_case,
+                        et,
+                        key,
+                    )
+                }
             }
             ColumnRule::Tokenize {
                 key_ref,
@@ -3743,6 +3776,15 @@ fn compile_column_rule_hmac(
             let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
             Some(CompiledColumnRuleHmac::CharacterScramble(
                 CompiledCharacterScramblePrefixes::compile(column, entity_type, key, cross_column),
+            ))
+        }
+        ColumnRule::CharacterSubstitution {
+            key_ref,
+            preserve_case,
+        } => {
+            let key = keys.get(key_ref.as_str())?;
+            Some(CompiledColumnRuleHmac::CharacterSubstitution(
+                CompiledCharacterSubstitution::compile(entity_type, key, *preserve_case),
             ))
         }
         ColumnRule::RandomNumber {

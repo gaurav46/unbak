@@ -36,7 +36,7 @@ import {
   validateRandomTimestampBounds,
   validateSequenceGroupName,
 } from '../lib/transformParams';
-import { TriangleExclamationPoint } from 'lucide-react';
+import { Info, TriangleExclamationPoint } from 'lucide-react';
 import {
   DEFAULT_CATEGORICAL_DP_EPSILON,
   DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
@@ -2134,6 +2134,43 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
+      </div>
+    );
+  }
+
+  if (action === 'character_substitution') {
+    const preserveCase = params?.preserve_case !== false;
+    return (
+      <div className={compact ? 'flex flex-wrap items-center gap-x-4 gap-y-1.5' : 'space-y-2.5'}>
+        <label
+          className={
+            compact
+              ? 'flex items-center gap-1.5 text-xs text-slate-700 cursor-pointer'
+              : 'flex items-start gap-2 pt-0.5 cursor-pointer'
+          }
+        >
+          <Checkbox
+            disabled={!editable}
+            checked={preserveCase}
+            onChange={(e) =>
+              onChange({
+                ...params,
+                preserve_case: e.target.checked,
+              })
+            }
+            className={compact ? undefined : 'mt-0.5'}
+          />
+          <span className="text-xs text-slate-700 leading-snug">Preserve case</span>
+        </label>
+        {!compact && (
+          <div className="flex items-start gap-2 rounded-lg border border-outline-variant bg-surface-container-low p-2.5 text-xs text-on-surface-variant">
+            <Info className="mt-0.5 h-4 w-4 shrink-0 text-primary" aria-hidden="true" />
+            <p className="leading-snug">
+              Maps each character consistently within its Unicode block while preserving punctuation
+              and spaces. Safe for primary keys and unique columns.
+            </p>
+          </div>
+        )}
       </div>
     );
   }

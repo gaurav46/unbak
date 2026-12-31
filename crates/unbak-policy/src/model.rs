@@ -1092,6 +1092,17 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
+    /// Keyed monoalphabetic character substitution within each character class and Unicode block
+    /// (ASCII uppercase, ASCII lowercase, ASCII digits, and Unicode letter/digit blocks) while
+    /// preserving punctuation, whitespace, symbols, and uniqueness on primary keys and unique
+    /// text columns.
+    CharacterSubstitution {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Preserve uppercase/lowercase letter casing when `true` (default: `true`).
+        #[serde(default = "default_true")]
+        preserve_case: bool,
+    },
     /// Deterministic HMAC-SHA256 tokenization (optionally format-preserving).
     Tokenize {
         /// Logical key identifier resolved via [`unbak_core::KeyProvider`].

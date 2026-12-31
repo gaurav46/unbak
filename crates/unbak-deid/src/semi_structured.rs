@@ -291,6 +291,7 @@ pub(crate) enum CompiledLeafRule {
         preserve_case: bool,
         consistent_prefix: Option<FramedHmacPrefix>,
     },
+    CharacterSubstitution(crate::character_substitution::CompiledCharacterSubstitution),
     Tokenize {
         tok_prefix: FramedHmacPrefix,
         fpe_prefix: Option<FramedHmacPrefix>,
@@ -393,6 +394,19 @@ impl CompiledLeafRule {
                     preserve_case: *preserve_case,
                     consistent_prefix,
                 })
+            }
+            ColumnRule::CharacterSubstitution {
+                key_ref,
+                preserve_case,
+            } => {
+                let key = lookup_key(keys, key_ref)?;
+                Ok(Self::CharacterSubstitution(
+                    crate::character_substitution::CompiledCharacterSubstitution::compile(
+                        column_entity_type,
+                        key,
+                        *preserve_case,
+                    ),
+                ))
             }
             ColumnRule::Tokenize {
                 key_ref,
@@ -1044,6 +1058,10 @@ pub(crate) fn apply_leaf_rule<'a>(
                 &mut ctx.scratch.scramble,
             )?;
             Ok(LeafActionResult::ReplaceScrambleBuf)
+        }
+        CompiledLeafRule::CharacterSubstitution(compiled) => {
+            compiled.substitute_str_into(raw_value, &mut ctx.scratch.out_buf);
+            Ok(LeafActionResult::ReplaceOutBuf)
         }
         CompiledLeafRule::Tokenize {
             tok_prefix,

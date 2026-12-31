@@ -56,6 +56,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'html_mask',
   'csv_mask',
   'character_scramble',
+  'character_substitution',
   'regex_mask',
   'find_and_replace',
   'noise',

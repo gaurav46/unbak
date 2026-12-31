@@ -779,6 +779,19 @@ fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
                 },
                 FkColumnRuleState::Propagatable,
             ),
+        ColumnAction::CharacterSubstitution => PropagatableGenerator::character_substitution(
+            rule.transform_params
+                .as_ref()
+                .and_then(|p| p.preserve_case)
+                .unwrap_or(true),
+            rule.key_name.as_deref(),
+        )
+        .map_or_else(
+            || FkColumnRuleState::Other {
+                label: rule.action.as_str().to_owned(),
+            },
+            FkColumnRuleState::Propagatable,
+        ),
         other => FkColumnRuleState::Other {
             label: other.as_str().to_owned(),
         },
@@ -894,6 +907,9 @@ fn resolve_policy_fk_inheritance(
             let inherited_action = match &outcome.generator {
                 PropagatableGenerator::Tokenize { .. } => ColumnAction::Tokenize,
                 PropagatableGenerator::CharacterScramble { .. } => ColumnAction::CharacterScramble,
+                PropagatableGenerator::CharacterSubstitution { .. } => {
+                    ColumnAction::CharacterSubstitution
+                }
             };
             let inherited_key_name = outcome.generator.key_ref().map(str::to_owned);
             let inherited_transform_params = source_params

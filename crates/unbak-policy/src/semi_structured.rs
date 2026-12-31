@@ -66,6 +66,8 @@ pub enum SemiStructuredLeafAction {
     },
     /// In-place character-class scrambling.
     CharacterScramble,
+    /// Keyed monoalphabetic character substitution.
+    CharacterSubstitution,
     /// Deterministic tokenization.
     Tokenize,
     /// Deterministic synthetic fake value generation.
@@ -130,6 +132,7 @@ impl SemiStructuredLeafAction {
             Self::Null => "null",
             Self::Redact { .. } => "redact",
             Self::CharacterScramble => "character_scramble",
+            Self::CharacterSubstitution => "character_substitution",
             Self::Tokenize => "tokenize",
             Self::Fake => "fake",
             Self::DateShift => "date_shift",
@@ -183,6 +186,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
                 keep_last: *keep_last,
             },
             ColumnRule::CharacterScramble { .. } => Self::CharacterScramble,
+            ColumnRule::CharacterSubstitution { .. } => Self::CharacterSubstitution,
             ColumnRule::Tokenize { .. } => Self::Tokenize,
             ColumnRule::Fake { .. } => Self::Fake,
             ColumnRule::DateShift { .. } => Self::DateShift,

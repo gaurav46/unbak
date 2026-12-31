@@ -2318,6 +2318,29 @@ fn validate_column_rule(
                 Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
             }
         }
+        ColumnRule::CharacterSubstitution { key_ref, .. } => {
+            require_utf8(table_name, col_meta, "character_substitution")?;
+            require_key_ref(
+                table_name,
+                &col_meta.name,
+                "character_substitution",
+                key_ref,
+                required_key_refs,
+            )?;
+            let effective_entity = entity_override
+                .cloned()
+                .or(default_entity)
+                .unwrap_or(EntityType::Patient);
+            Ok(ValidatedColumnRule {
+                output_type: col_meta.logical_type.clone(),
+                nullable: col_meta.nullable,
+                entity_type: Some(effective_entity),
+                entity_key_column: None,
+                link_group: None,
+                consistency_key_column: None,
+                partition_by_columns: Vec::new(),
+            })
+        }
         ColumnRule::Tokenize {
             key_ref,
             format_preserving,
@@ -3830,6 +3853,23 @@ fn validate_composite_leaf_rule(
                 required_key_refs,
                 resolved_entity,
             )?;
+        }
+        ColumnRule::CharacterSubstitution { key_ref, .. } => {
+            require_key_ref(
+                table_name,
+                col_name,
+                "character_substitution",
+                key_ref,
+                required_key_refs,
+            )?;
+            if resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
         }
         ColumnRule::Tokenize { key_ref, .. } => {
             require_key_ref(table_name, col_name, "tokenize", key_ref, required_key_refs)?;

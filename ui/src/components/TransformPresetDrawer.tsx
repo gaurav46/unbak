@@ -2713,7 +2713,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         quickFixButtonClassName="px-2.5 py-1.5 text-xs"
       />
 
-      {/* Key name (tokenize, fake, date_shift, consistent character_scramble) */}
+      {/* Key name (tokenize, fake, date_shift, character_substitution, consistent character_scramble) */}
       {actionSupportsKeyName(effectiveRule.action, params) && (
         <KeyReferenceField
           id={keyInputId}

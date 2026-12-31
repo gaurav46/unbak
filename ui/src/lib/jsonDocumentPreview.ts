@@ -495,6 +495,7 @@ function applyLeafActionPreview(
       return `${maskChar.repeat(prefixLen)}${suffix}`;
     }
     case 'character_scramble':
+    case 'character_substitution':
       return scrambleString(text, params?.preserve_case ?? true);
     case 'tokenize':
       return `tok_${stableHashHex(`${path}:${text}`)}`;
