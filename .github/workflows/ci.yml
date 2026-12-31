@@ -781,16 +781,22 @@ jobs:
             local job="$1"
             local enabled="$2"
             local result="$3"
-            if [ "$enabled" = "true" ]; then
-              if [ "$result" != "success" ]; then
-                failures+=("${job}: ${result:-unknown} (scope enabled)")
-              fi
-            else
-              case "$result" in
-                skipped|success) ;;
-                *) failures+=("${job}: ${result:-unknown} (scope disabled)") ;;
-              esac
-            fi
+            case "$enabled" in
+              true)
+                if [ "$result" != "success" ]; then
+                  failures+=("${job}: ${result:-unknown} (scope enabled)")
+                fi
+                ;;
+              false)
+                case "$result" in
+                  skipped|success) ;;
+                  *) failures+=("${job}: ${result:-unknown} (scope disabled)") ;;
+                esac
+                ;;
+              *)
+                failures+=("${job}: unexpected scope flag '${enabled:-empty}' (result: ${result:-unknown})")
+                ;;
+            esac
           }
 
           check_always_required "detect" "${DETECT_RESULT:-}"

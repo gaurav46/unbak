@@ -688,6 +688,16 @@ class WorkflowWiringContractTest(unittest.TestCase):
                 {"CONTAINERS_ENABLED": "false", "CONTAINERS_RESULT": "failure"},
                 "containers: failure",
             ),
+            (
+                "empty scope flag",
+                {"HELM_ENABLED": ""},
+                "helm: unexpected scope flag 'empty'",
+            ),
+            (
+                "unexpected scope flag value",
+                {"WORKFLOWS_ENABLED": "maybe"},
+                "workflows: unexpected scope flag 'maybe'",
+            ),
         )
         for label, overrides, expected_text in failure_cases:
             with self.subTest(case=label):
