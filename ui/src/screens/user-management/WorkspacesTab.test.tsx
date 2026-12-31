@@ -680,4 +680,69 @@ describe('WorkspacesTab accessibility', () => {
       ),
     ).toBeInTheDocument();
   });
+
+  it('does not switch away from the active workspace when archiving PATCH fails', async () => {
+    const user = userEvent.setup();
+    await openWorkspacesTab(user);
+
+    // Switch active session to Finance Analytics first.
+    const switcherTrigger = screen.getByRole('button', { name: /switch workspace/i });
+    await user.click(switcherTrigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(menu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Finance Analytics',
+      );
+    });
+    expect(getActiveWorkspaceId()).toBe('00000000-0000-0000-0000-000000000002');
+
+    server.use(
+      http.patch(
+        `${API_BASE}/workspaces/:id`,
+        () =>
+          HttpResponse.json(
+            { error: { code: 'internal', message: 'Archive failed on server.' } },
+            { status: 500 },
+          ),
+        { once: true },
+      ),
+    );
+
+    const archiveBtn = await screen.findByRole('button', { name: /^Archive$/i });
+    await user.click(archiveBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /Archive Finance Analytics\?/i });
+    await user.click(within(dialog).getByRole('button', { name: /Archive and switch/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(/Archive failed on server\./i);
+    });
+
+    // Active workspace must remain Finance Analytics since PATCH failed before switching.
+    expect(getActiveWorkspaceId()).toBe('00000000-0000-0000-0000-000000000002');
+    expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+      'Workspace: Finance Analytics',
+    );
+    expect(screen.getByRole('button', { name: /switch workspace/i })).toHaveTextContent(
+      'Finance Analytics',
+    );
+  });
+
+  it('restores focus to New workspace button when archiving a non-active workspace unmounts the Archive trigger', async () => {
+    const user = userEvent.setup();
+    const tabpanel = await openWorkspacesTab(user);
+
+    await user.click(within(tabpanel).getByRole('button', { name: /Finance Analytics/i }));
+    await user.click(await screen.findByRole('button', { name: /^Archive$/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /Archive Finance Analytics\?/i });
+    await user.click(within(dialog).getByRole('button', { name: /Archive workspace/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('button', { name: /^New workspace$/i })).toHaveFocus();
+  });
 });

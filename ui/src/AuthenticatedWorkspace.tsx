@@ -978,6 +978,7 @@ function AuthenticatedWorkspaceContent({
     <AppShell
       key={user.id}
       activeScreen={activeScreen}
+      activeRoute={route}
       onSelectScreen={handleSelectScreen}
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}

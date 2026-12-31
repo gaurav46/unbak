@@ -141,6 +141,7 @@ export interface NavigateOptions {
 
 interface AppShellProps {
   activeScreen: ScreenId;
+  activeRoute?: AppRoute;
   onSelectScreen: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
@@ -151,6 +152,7 @@ interface AppShellProps {
 
 export function AppShell({
   activeScreen,
+  activeRoute,
   onSelectScreen,
   onNavigate,
   hrefForScreen,
@@ -261,6 +263,12 @@ export function AppShell({
     setCommandPaletteOrigin(null);
   };
 
+  const isOnWorkspacesTab =
+    activeScreen === 'users' &&
+    (activeRoute
+      ? activeRoute.screen === 'users' && activeRoute.params.tab === 'workspaces'
+      : new URLSearchParams(window.location.search).get('tab') === 'workspaces');
+
   const handleManageWorkspaces = (options?: { openCreate?: boolean }) => {
     setNavDrawerOpen(false);
     handleRouteNavigate(
@@ -271,7 +279,7 @@ export function AppShell({
           ...(options?.openCreate ? { openCreate: 'true' as const } : {}),
         },
       },
-      activeScreen === 'users' ? { replace: true } : undefined,
+      isOnWorkspacesTab ? { replace: true } : undefined,
     );
   };
 

@@ -259,11 +259,12 @@ describe('WorkspaceSwitcher & workspace switching', () => {
       expect(window.location.search).toBe('?tab=workspaces');
     });
 
-    // Close modal while staying on WorkspacesTab
+    // Close modal while staying on WorkspacesTab — falls back to New workspace button
     await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
     await waitFor(() => {
       expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
     });
+    expect(screen.getByRole('button', { name: /^New workspace$/i })).toHaveFocus();
 
     // 2. Already on WorkspacesTab -> clicking + New workspace opens the modal again
     await user.click(screen.getByRole('button', { name: /switch workspace/i }));
@@ -280,7 +281,7 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     const user = userEvent.setup();
     let failWorkspaces = true;
     server.use(
-      http.get(`${API_BASE}/workspaces`, ({ request }) => {
+      http.get(`${API_BASE}/workspaces`, () => {
         if (failWorkspaces) {
           return HttpResponse.json(
             { error: { code: 'internal', message: 'Workspace service unavailable.' } },
@@ -301,7 +302,6 @@ describe('WorkspaceSwitcher & workspace switching', () => {
             connection_count: 2,
             member_count: 6,
             primary_role: 'admin',
-            request_url: request.url,
           },
         ]);
       }),
@@ -323,7 +323,8 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     expect(alert).toHaveTextContent(/Unable to load workspaces/i);
     expect(within(menu).queryByText(/No workspaces available/i)).not.toBeInTheDocument();
 
-    const retryBtn = within(menu).getByRole('button', { name: /^Retry$/i });
+    const retryBtn = within(menu).getByRole('menuitem', { name: /^Retry$/i });
+    expect(retryBtn).toHaveFocus();
     failWorkspaces = false;
     await user.click(retryBtn);
 
@@ -382,5 +383,29 @@ describe('WorkspaceSwitcher & workspace switching', () => {
       expect(trigger).toHaveTextContent('Workspace unavailable');
     });
     expect(trigger).not.toHaveTextContent('Default Workspace');
+  });
+
+  it('pushes history instead of replacing when navigating to Workspaces from a non-workspaces Users & Access tab', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'users');
+
+    // Wait for Users & Access screen to load on the default Users tab
+    await screen.findByRole('tab', { name: /^Users$/i });
+    const pushStateSpy = vi.spyOn(window.history, 'pushState');
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /manage workspaces/i }));
+
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=workspaces');
+    });
+    expect(pushStateSpy).toHaveBeenCalledWith(
+      expect.anything(),
+      '',
+      expect.stringContaining('/users?tab=workspaces'),
+    );
+    pushStateSpy.mockRestore();
   });
 });

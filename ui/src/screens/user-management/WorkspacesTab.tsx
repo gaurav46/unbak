@@ -103,6 +103,7 @@ export function WorkspacesTab({
   const [editDescription, setEditDescription] = useState('');
   const [editingMetaForId, setEditingMetaForId] = useState<string | null>(null);
 
+  const createButtonRef = useRef<HTMLButtonElement | null>(null);
   const editNameInputRef = useRef<HTMLInputElement | null>(null);
   const editMetaButtonRef = useRef<HTMLButtonElement | null>(null);
   const editingMetaForIdRef = useRef<string | null>(null);
@@ -336,42 +337,55 @@ export function WorkspacesTab({
     setFormError(null);
     onWorkspaceActionNoticeChange?.(null);
     setIsArchiving(true);
+    let archived = false;
     try {
-      if (shouldSwitch) {
-        if (!switchTarget) {
-          setArchiveError(
-            'Unable to switch to an active workspace before archiving. Reload and try again.',
-          );
-          return;
-        }
-        const switched = onRequestWorkspaceSwitch
-          ? await onRequestWorkspaceSwitch(switchTarget.id)
-          : (await switchWorkspace(switchTarget.id), true);
-        if (!switched) {
-          return;
-        }
+      if (shouldSwitch && !switchTarget) {
+        setArchiveError(
+          'Unable to switch to an active workspace before archiving. Reload and try again.',
+        );
+        return;
       }
       await updateWorkspace.mutateAsync({
         id: target.id,
         body: { status: 'archived' },
       });
+      archived = true;
+      if (shouldSwitch && switchTarget) {
+        const switched = onRequestWorkspaceSwitch
+          ? await onRequestWorkspaceSwitch(switchTarget.id)
+          : (await switchWorkspace(switchTarget.id), true);
+        setArchiveTarget(null);
+        setArchiveError(null);
+        if (!includeArchived) {
+          setSelectedWorkspaceId(switchTarget.id);
+        }
+        if (switched) {
+          publishSuccessNotice(
+            `Archived ${target.display_name}. Switched active workspace to ${switchTarget.display_name}.`,
+          );
+        } else {
+          publishSuccessNotice(`Archived workspace "${target.display_name}".`);
+        }
+        return;
+      }
       setArchiveTarget(null);
       setArchiveError(null);
       if (!includeArchived) {
         setSelectedWorkspaceId(switchTarget?.id ?? null);
       }
-      if (shouldSwitch && switchTarget) {
-        publishSuccessNotice(
-          `Archived ${target.display_name}. Switched active workspace to ${switchTarget.display_name}.`,
-        );
-      } else {
-        publishSuccessNotice(`Archived workspace "${target.display_name}".`);
-      }
+      publishSuccessNotice(`Archived workspace "${target.display_name}".`);
     } catch (err) {
-      const msg = errorMessage(err, 'Failed to archive workspace.');
-      setArchiveError(msg);
-      if (shouldSwitch) {
+      if (archived) {
+        const msg = errorMessage(
+          err,
+          `Archived ${target.display_name}, but failed to switch active workspace.`,
+        );
+        setArchiveTarget(null);
+        setArchiveError(null);
+        setFormError(msg);
         onWorkspaceActionNoticeChange?.({ tone: 'error', message: msg });
+      } else {
+        setArchiveError(errorMessage(err, 'Failed to archive workspace.'));
       }
     } finally {
       setIsArchiving(false);
@@ -460,7 +474,11 @@ export function WorkspacesTab({
             />
             Show archived
           </label>
-          <ActionButton className="inline-flex items-center gap-1.5" onClick={openCreateDialog}>
+          <ActionButton
+            ref={createButtonRef}
+            className="inline-flex items-center gap-1.5"
+            onClick={openCreateDialog}
+          >
             <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>New workspace</span>
           </ActionButton>
@@ -888,6 +906,7 @@ export function WorkspacesTab({
       <ModalDialog
         open={createOpen}
         onClose={closeCreateDialog}
+        returnFocusRef={createButtonRef}
         dialogId="create-workspace-dialog"
         labelledBy="create-workspace-title"
         className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
@@ -989,6 +1008,7 @@ export function WorkspacesTab({
         open={archiveTarget !== null}
         onClose={closeArchiveDialog}
         preventClose={isArchiving}
+        returnFocusRef={createButtonRef}
         dialogId="archive-workspace-dialog"
         labelledBy="archive-workspace-title"
         describedBy="archive-workspace-description"
