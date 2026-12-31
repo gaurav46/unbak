@@ -21,15 +21,17 @@ import { EditPipelineForm } from './EditPipelineForm';
 import { computeIncrementalBackfillPreview } from './pipelineFormShared';
 
 const WORKER_MEMORY: OnlineWorkerMemorySummary = {
+  telemetryStatus: 'ready',
   onlineWorkerCount: 1,
-  minMemoryBytes: 8 * 1024 * 1024 * 1024,
-  maxMemoryBytes: 8 * 1024 * 1024 * 1024,
-  availableBytes: 4 * 1024 * 1024 * 1024,
-  status: 'ready',
+  reportingWorkerCount: 1,
+  lowestCeilingBytes: 8 * 1024 * 1024 * 1024,
+  lowestCeilingMib: 8192,
+  defaultMinMib: 1,
+  defaultMaxMib: 8192,
+  telemetryLabel: '1/1 online worker reporting',
 };
 
 const POLICY_V1_DEF: PolicyDefinition = {
-  version: 1,
   tables: [
     {
       schema_name: 'public',
@@ -65,7 +67,6 @@ const POLICY_V1_DEF: PolicyDefinition = {
 };
 
 const POLICY_V2_DEF: PolicyDefinition = {
-  version: 1,
   tables: [
     {
       schema_name: 'public',
@@ -171,7 +172,7 @@ describe('Backfill new columns controls', () => {
             sink_id: sinkId,
             target_mode: 'lake',
             environment: 'analytics',
-            created_by: '00000000-0000-4000-8001-000000000001',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           },
         ]),
@@ -183,8 +184,8 @@ describe('Backfill new columns controls', () => {
             policy_id: policyId,
             version: 1,
             state: 'approved',
-            definition_sha256: 'sha-v1',
-            created_by: '00000000-0000-4000-8001-000000000001',
+            definition_hash: 'sha-v1',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           } satisfies PolicyVersionSummary,
         ]),
@@ -198,7 +199,7 @@ describe('Backfill new columns controls', () => {
             sink_id: sinkId,
             target_mode: 'lake',
             environment: 'analytics',
-            created_by: '00000000-0000-4000-8001-000000000001',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           },
           version: {
@@ -206,9 +207,9 @@ describe('Backfill new columns controls', () => {
             policy_id: policyId,
             version: 1,
             state: 'approved',
-            definition_sha256: 'sha-v1',
+            definition_hash: 'sha-v1',
             definition: POLICY_V1_DEF,
-            created_by: '00000000-0000-4000-8001-000000000001',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           },
           approvals: [],
@@ -286,7 +287,7 @@ describe('Backfill new columns controls', () => {
     await user.click(submitBtn);
 
     await waitFor(() => expect(capturedBody).not.toBeNull());
-    expect(capturedBody?.backfill_new_columns).toBe(true);
+    expect((capturedBody as CreatePipelineRequest | null)?.backfill_new_columns).toBe(true);
     expect(onDone).toHaveBeenCalled();
   });
 
@@ -336,8 +337,8 @@ describe('Backfill new columns controls', () => {
         policy_id: policyId,
         version: 2,
         state: 'approved',
-        definition_sha256: 'sha-v2',
-        created_by: '00000000-0000-4000-8001-000000000001',
+        definition_hash: 'sha-v2',
+        author_id: '00000000-0000-4000-8001-000000000001',
         created_at: '2026-12-21T10:00:00Z',
       },
       {
@@ -345,8 +346,8 @@ describe('Backfill new columns controls', () => {
         policy_id: policyId,
         version: 1,
         state: 'approved',
-        definition_sha256: 'sha-v1',
-        created_by: '00000000-0000-4000-8001-000000000001',
+        definition_hash: 'sha-v1',
+        author_id: '00000000-0000-4000-8001-000000000001',
         created_at: '2026-12-20T10:00:00Z',
       },
     ];
@@ -375,7 +376,7 @@ describe('Backfill new columns controls', () => {
             sink_id: pipeline.sink_id,
             target_mode: 'lake',
             environment: 'analytics',
-            created_by: '00000000-0000-4000-8001-000000000001',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           },
           version: selected,
@@ -434,8 +435,8 @@ describe('Backfill new columns controls', () => {
 
     await user.click(screen.getByRole('button', { name: /Save changes/i }));
     await waitFor(() => expect(capturedPatch).not.toBeNull());
-    expect(capturedPatch?.policy_version).toBe(2);
-    expect(capturedPatch?.backfill_new_columns).toBe(true);
+    expect((capturedPatch as UpdatePipelineRequest | null)?.policy_version).toBe(2);
+    expect((capturedPatch as UpdatePipelineRequest | null)?.backfill_new_columns).toBe(true);
     expect(onDone).toHaveBeenCalled();
   });
 });
