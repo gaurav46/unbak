@@ -34,6 +34,7 @@ export interface WorkerHubOptions {
 interface SessionChannel {
   readonly sessionKey: string;
   readonly wsUrl: string;
+  readonly workspaceId?: string;
   token: string;
   activeTokenPort: PortLike | null;
   ports: Set<PortLike>;
@@ -168,7 +169,13 @@ export class SharedWorkerHub {
         this.markPortAlive(port);
         break;
       case 'connect':
-        this.connectPort(port, message.sessionKey, message.wsUrl, message.token);
+        this.connectPort(
+          port,
+          message.sessionKey,
+          message.wsUrl,
+          message.token,
+          message.workspaceId ?? undefined,
+        );
         break;
       case 'retry':
         this.retryPort(port);
@@ -187,7 +194,13 @@ export class SharedWorkerHub {
     }
   }
 
-  private connectPort(port: PortLike, sessionKey: string, wsUrl: string, token: string): void {
+  private connectPort(
+    port: PortLike,
+    sessionKey: string,
+    wsUrl: string,
+    token: string,
+    workspaceId?: string,
+  ): void {
     const previousKey = this.portSession.get(port);
     if (previousKey && previousKey !== sessionKey) {
       this.detachPort(port);
@@ -198,6 +211,7 @@ export class SharedWorkerHub {
       channel = {
         sessionKey,
         wsUrl,
+        workspaceId,
         token,
         activeTokenPort: port,
         ports: new Set(),
@@ -223,7 +237,11 @@ export class SharedWorkerHub {
         channel.token = token;
         channel.activeTokenPort = port;
         if (tokenChanged && channel.socket && channel.socket.readyState === WS_READY_STATE_OPEN) {
-          const authFrame: WsClientFrame = { type: 'auth', token };
+          const authFrame: WsClientFrame = {
+            type: 'auth',
+            token,
+            ...(channel.workspaceId ? { workspace_id: channel.workspaceId } : {}),
+          };
           channel.socket.send(JSON.stringify(authFrame));
         }
       }
@@ -300,7 +318,11 @@ export class SharedWorkerHub {
         channel.activeTokenPort = nextPort;
         channel.token = nextToken;
         if (tokenChanged && channel.socket && channel.socket.readyState === WS_READY_STATE_OPEN) {
-          const authFrame: WsClientFrame = { type: 'auth', token: nextToken };
+          const authFrame: WsClientFrame = {
+            type: 'auth',
+            token: nextToken,
+            ...(channel.workspaceId ? { workspace_id: channel.workspaceId } : {}),
+          };
           channel.socket.send(JSON.stringify(authFrame));
         }
       } else {
@@ -329,7 +351,11 @@ export class SharedWorkerHub {
       opened = true;
       channel.consecutivePreOpenFailures = 0;
       // In-band ML-DSA-65 bearer authentication (zero bearer tokens in URL query parameters).
-      const authFrame: WsClientFrame = { type: 'auth', token: channel.token };
+      const authFrame: WsClientFrame = {
+        type: 'auth',
+        token: channel.token,
+        ...(channel.workspaceId ? { workspace_id: channel.workspaceId } : {}),
+      };
       ws.send(JSON.stringify(authFrame));
     };
 

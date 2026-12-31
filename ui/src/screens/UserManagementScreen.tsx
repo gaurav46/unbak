@@ -38,6 +38,14 @@ const ScimProvisioningTab = lazyWithRetry(
   { id: 'user-management-scim-tab' },
 );
 
+const WorkspacesTab = lazyWithRetry(
+  () =>
+    import('./user-management/WorkspacesTab').then((m) => ({
+      default: m.WorkspacesTab,
+    })),
+  { id: 'user-management-workspaces-tab' },
+);
+
 export interface UserManagementScreenProps {
   selectedTab?: AccessTab | null;
   selectedUserId?: string | null;
@@ -64,10 +72,11 @@ export function UserManagementScreen({
   onRequestNavigation,
 }: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
-  const { hasPermission } = useSession();
+  const { hasPermission, hasAnyRole } = useSession();
 
   const canManageUsers = hasPermission('users:manage');
   const canManageRoles = hasPermission('roles:manage');
+  const isPlatformAdmin = Boolean(currentUser.is_platform_admin || hasAnyRole('admin'));
 
   const permissionsQuery = usePermissions();
 
@@ -76,10 +85,11 @@ export function UserManagementScreen({
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageUsers || canManageRoles) tabs.push({ id: 'groups', label: 'Groups' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
+    if (isPlatformAdmin) tabs.push({ id: 'workspaces', label: 'Workspaces' });
     if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
     if (canManageUsers) tabs.push({ id: 'scim', label: 'SCIM Provisioning' });
     return tabs;
-  }, [canManageUsers, canManageRoles]);
+  }, [canManageUsers, canManageRoles, isPlatformAdmin]);
 
   const [localTab, setLocalTab] = useState<AccessTab | null>(null);
   const inferredTab: AccessTab | null = selectedRoleId
@@ -211,6 +221,17 @@ export function UserManagementScreen({
                         callerPermissions={currentUser.permissions}
                         permissions={permissions}
                       />
+                    </LazyInlineSection>
+                  );
+                }
+                if (tabId === 'workspaces' && isPlatformAdmin) {
+                  return (
+                    <LazyInlineSection
+                      loader={WorkspacesTab}
+                      title="Unable to load Workspaces tab."
+                      loadingLabel="Loading workspaces…"
+                    >
+                      <WorkspacesTab />
                     </LazyInlineSection>
                   );
                 }

@@ -91,6 +91,7 @@ async fn run_benchmark() {
         };
         store
             .seed_historical_run_for_bench(Run {
+                workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
                 id: hist_run_id,
                 pipeline_id: Some(pipe_id),
                 pipeline_name: Some(pipeline.name.clone()),
@@ -272,6 +273,7 @@ async fn run_high_history_benchmark() {
         };
         store
             .seed_historical_run_for_bench(Run {
+                workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
                 id: hist_run_id,
                 pipeline_id: Some(pipeline.id),
                 pipeline_name: Some(pipeline.name.clone()),

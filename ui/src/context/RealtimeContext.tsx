@@ -119,12 +119,15 @@ function initialTransportKind(options?: RealtimeClientOptions): RealtimeTranspor
 
 export function RealtimeProvider({ children, clientOptions }: RealtimeProviderProps) {
   const queryClient = useQueryClient();
-  const { user, tokenVersion, applyLiveProfileUpdate, revokeSession } = useSession();
+  const { user, tokenVersion, workspaceVersion, applyLiveProfileUpdate, revokeSession } =
+    useSession();
   const userId = user?.id ?? null;
+  const feedOwnerKey = userId ? `${userId}:${workspaceVersion}` : null;
 
   const clientRef = useRef<RealtimeClient | null>(null);
   const coalescerRef = useRef<InvalidationCoalescer | null>(null);
   const userRef = useRef(user);
+  const workspaceVersionRef = useRef(workspaceVersion);
   const previousUserIdRef = useRef<string | null>(null);
   const transportStateRef = useRef<RealtimeConnectionState>('disconnected');
   const syncGenerationRef = useRef(0);
@@ -319,11 +322,12 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
         affected_user_ids: [updated.id],
         severity: 'info',
       };
-      pushToast(updated.id, profileNotice);
+      const ownerKey = `${updated.id}:${workspaceVersionRef.current}`;
+      pushToast(ownerKey, profileNotice);
       setSessionFeed((prev) => {
-        const baseFeed = prev.ownerId === updated.id ? prev.items : [];
+        const baseFeed = prev.ownerId === ownerKey ? prev.items : [];
         return {
-          ownerId: updated.id,
+          ownerId: ownerKey,
           items: [{ event: profileNotice, read: false }, ...baseFeed].slice(0, MAX_FEED_ITEMS),
         };
       });
@@ -385,21 +389,20 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           }
           coalescer.schedule(targets);
 
+          const ownerKey = `${activeUser.id}:${workspaceVersionRef.current}`;
           const isExternalUpdate =
             msg.fromRemoteTab === true || msg.event.actor_id !== activeUser.id;
           if (isExternalUpdate) {
-            pushToast(activeUser.id, msg.event);
+            pushToast(ownerKey, msg.event);
           }
 
           setSessionFeed((prev) => {
-            const baseFeed = prev.ownerId === activeUser.id ? prev.items : [];
+            const baseFeed = prev.ownerId === ownerKey ? prev.items : [];
             if (baseFeed.some((item) => item.event.id === msg.event.id)) {
-              return prev.ownerId === activeUser.id
-                ? prev
-                : { ownerId: activeUser.id, items: baseFeed };
+              return prev.ownerId === ownerKey ? prev : { ownerId: ownerKey, items: baseFeed };
             }
             return {
-              ownerId: activeUser.id,
+              ownerId: ownerKey,
               items: [{ event: msg.event, read: !isExternalUpdate }, ...baseFeed].slice(
                 0,
                 MAX_FEED_ITEMS,
@@ -450,7 +453,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     }
   }, [user]);
 
-  // Connect or disconnect the SharedWorker WebSocket as the authenticated session changes.
+  // Connect or disconnect the SharedWorker WebSocket as the authenticated session or workspace changes.
   useEffect(() => {
     const previousUserId = previousUserIdRef.current;
     const isSameUserTokenRotation = Boolean(user && userId && previousUserId === userId);
@@ -476,10 +479,19 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
       return;
     }
     client.connect(token, user);
-  }, [userId, tokenVersion, clearAllToastTimers]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId + tokenVersion so live profile updates reuse the open socket while password-change token rotations re-auth it
+  }, [userId, tokenVersion, workspaceVersion, clearAllToastTimers]); // eslint-disable-line react-hooks/exhaustive-deps -- intentionally keyed on userId + tokenVersion + workspaceVersion so live profile updates reuse the open socket while password rotations and workspace switches re-auth it
 
-  const feed = userId && sessionFeed.ownerId === userId ? sessionFeed.items : EMPTY_FEED;
-  const toasts = userId && sessionToasts.ownerId === userId ? sessionToasts.items : EMPTY_TOASTS;
+  useEffect(() => {
+    workspaceVersionRef.current = workspaceVersion;
+    if (workspaceVersion === 0) return;
+    clearAllToastTimers();
+    coalescerRef.current?.clear();
+  }, [workspaceVersion, clearAllToastTimers]);
+
+  const feed =
+    feedOwnerKey && sessionFeed.ownerId === feedOwnerKey ? sessionFeed.items : EMPTY_FEED;
+  const toasts =
+    feedOwnerKey && sessionToasts.ownerId === feedOwnerKey ? sessionToasts.items : EMPTY_TOASTS;
 
   const markRead = useCallback((eventId: string) => {
     setSessionFeed((prev) => {

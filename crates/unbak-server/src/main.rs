@@ -1521,6 +1521,7 @@ mod tests {
         use tokio_tungstenite::tungstenite::Message;
         let auth_frame = serde_json::to_string(&unbak_server::WsClientFrame::Auth {
             token: secret_string("synthetic-invalid-ws-token"),
+            workspace_id: None,
         })
         .expect("serialize auth frame");
         ws.send(Message::Text(auth_frame.into()))

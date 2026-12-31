@@ -153,6 +153,7 @@ async fn login(app: &axum::Router, username: &str, password: &str) -> String {
 fn auth_frame_json(token: &str) -> String {
     serde_json::to_string(&WsClientFrame::Auth {
         token: secret_string(token),
+        workspace_id: None,
     })
     .expect("serialize auth frame")
 }

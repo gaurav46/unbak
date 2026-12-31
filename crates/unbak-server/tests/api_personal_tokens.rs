@@ -1387,6 +1387,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
                 name: "direct-pat".to_owned(),
                 expires_in_days: 7,
                 scopes: Some(vec![Permission::CatalogRead]),
+                workspace_id: None,
             },
         )
         .await
@@ -1419,6 +1420,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
                 name: "should-fail".to_owned(),
                 expires_in_days: 365,
                 scopes: Some(vec![Permission::CatalogRead]),
+                workspace_id: None,
             },
         )
         .await

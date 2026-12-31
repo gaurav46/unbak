@@ -1146,6 +1146,7 @@ async fn process_leased_discovery_sends_heartbeats_during_wide_table_classificat
     let conn_id = uuid::Uuid::new_v4();
     let conn = Connection {
         id: conn_id,
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "wide-synthetic-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
@@ -1369,6 +1370,7 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
     );
     let conn = Connection {
         id: uuid::Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "wide-cancel-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
@@ -1420,6 +1422,7 @@ async fn discover_and_classify_source_aborts_on_cancellation_during_wide_classif
 async fn discover_and_classify_source_releases_byte_budget_sequentially_per_table() {
     let conn = Connection {
         id: uuid::Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "seq-budget-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
@@ -1567,6 +1570,7 @@ async fn discover_and_classify_source_runs_tables_concurrently_with_deterministi
 
     let conn = Connection {
         id: uuid::Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "concurrent-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
@@ -1796,6 +1800,7 @@ async fn discover_and_classify_source_cancels_siblings_and_releases_permits_on_m
     );
     let conn = Connection {
         id: uuid::Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "fail-midflight-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),
@@ -1840,6 +1845,7 @@ async fn discover_and_classify_source_completes_multi_batch_tables_under_tight_s
 {
     let conn = Connection {
         id: uuid::Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "tight-multibatch-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: json!({ "host": "db.example.invalid" }),

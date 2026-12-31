@@ -55,6 +55,10 @@ import type {
   CreateTransformPresetRequest,
   CreateUserInvitationRequest,
   CreateUserRequest,
+  CreateWorkspaceRequest,
+  SetWorkspaceGroupRolesRequest,
+  SetWorkspaceMemberRolesRequest,
+  UpdateWorkspaceRequest,
   UpdateScimGroupMappingRequest,
   ImportTransformPresetsRequest,
   Pipeline,
@@ -3398,5 +3402,123 @@ export function useOidcAdminConfig(enabled = true) {
       apiCall('get', '/auth/oidc/config', {
         signal,
       }),
+  });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Multi-tenant Workspaces
+// ---------------------------------------------------------------------------------------------
+
+export function useWorkspaceDetail(workspaceId: string | null, enabled = true) {
+  return useQuery({
+    queryKey: ['workspaces', 'detail', workspaceId],
+    enabled: enabled && Boolean(workspaceId),
+    queryFn: ({ signal }) =>
+      apiCall('get', '/workspaces/{id}', {
+        path: { id: workspaceId! },
+        signal,
+      }),
+  });
+}
+
+export function useCreateWorkspace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: (body: CreateWorkspaceRequest) => apiCall('post', '/workspaces', { body }),
+    onSuccess: () => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useUpdateWorkspace() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ id, body }: { id: string; body: UpdateWorkspaceRequest }) =>
+      apiCall('patch', '/workspaces/{id}', { path: { id }, body }),
+    onSuccess: (_, { id }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', 'detail', id] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useSetWorkspaceMemberRoles() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      workspaceId,
+      userId,
+      body,
+    }: {
+      workspaceId: string;
+      userId: string;
+      body: SetWorkspaceMemberRolesRequest;
+    }) =>
+      apiCall('put', '/workspaces/{id}/members/{user_id}', {
+        path: { id: workspaceId, user_id: userId },
+        body,
+      }),
+    onSuccess: (_, { workspaceId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', 'detail', workspaceId] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRemoveWorkspaceMember() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ workspaceId, userId }: { workspaceId: string; userId: string }) =>
+      apiCall('delete', '/workspaces/{id}/members/{user_id}', {
+        path: { id: workspaceId, user_id: userId },
+      }),
+    onSuccess: (_, { workspaceId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', 'detail', workspaceId] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useSetWorkspaceGroupRoles() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      workspaceId,
+      groupId,
+      body,
+    }: {
+      workspaceId: string;
+      groupId: string;
+      body: SetWorkspaceGroupRolesRequest;
+    }) =>
+      apiCall('put', '/workspaces/{id}/groups/{group_id}', {
+        path: { id: workspaceId, group_id: groupId },
+        body,
+      }),
+    onSuccess: (_, { workspaceId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', 'detail', workspaceId] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
+  });
+}
+
+export function useRemoveWorkspaceGroup() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ workspaceId, groupId }: { workspaceId: string; groupId: string }) =>
+      apiCall('delete', '/workspaces/{id}/groups/{group_id}', {
+        path: { id: workspaceId, group_id: groupId },
+      }),
+    onSuccess: (_, { workspaceId }) => {
+      void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+      void queryClient.invalidateQueries({ queryKey: ['workspaces', 'detail', workspaceId] });
+      void queryClient.invalidateQueries({ queryKey: ['audit'] });
+    },
   });
 }

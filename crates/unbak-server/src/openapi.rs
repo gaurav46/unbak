@@ -813,6 +813,120 @@ fn build_paths() -> Value {
             "put": op("setGroupRoles", "groups", "Replace a user group's assigned RBAC roles with separation-of-duties enforcement and immediate session revocation when roles are removed (roles:manage)", true, json!([id_param.clone()]), Some(req_body("SetGroupRolesRequest")), "200", ref_schema("UserGroupRecord"))
         }),
     );
+    let group_id_param = json!({
+        "name": "group_id",
+        "in": "path",
+        "required": true,
+        "schema": { "type": "string", "format": "uuid" }
+    });
+    add(
+        "/api/workspaces",
+        json!({
+            "get": op(
+                "listWorkspaces",
+                "workspaces",
+                "List workspaces accessible to the authenticated caller with caller role and resource counts",
+                true,
+                json!([
+                    {
+                        "name": "include_archived",
+                        "in": "query",
+                        "required": false,
+                        "description": "Include archived workspaces (platform admins only; default false)",
+                        "schema": { "type": "boolean", "default": false }
+                    }
+                ]),
+                None,
+                "200",
+                json!({ "type": "array", "items": ref_schema("WorkspaceSummary") })
+            ),
+            "post": op(
+                "createWorkspace",
+                "workspaces",
+                "Create a new multi-tenant workspace (platform admins only)",
+                true,
+                json!([]),
+                Some(req_body("CreateWorkspaceRequest")),
+                "201",
+                ref_schema("Workspace")
+            )
+        }),
+    );
+    add(
+        "/api/workspaces/{id}",
+        json!({
+            "get": op(
+                "getWorkspace",
+                "workspaces",
+                "Get workspace details including direct member and group role bindings",
+                true,
+                json!([id_param.clone()]),
+                None,
+                "200",
+                ref_schema("WorkspaceDetail")
+            ),
+            "patch": op(
+                "updateWorkspace",
+                "workspaces",
+                "Update workspace metadata or archive/unarchive status (platform admins only)",
+                true,
+                json!([id_param.clone()]),
+                Some(req_body("UpdateWorkspaceRequest")),
+                "200",
+                ref_schema("Workspace")
+            )
+        }),
+    );
+    add(
+        "/api/workspaces/{id}/members/{user_id}",
+        json!({
+            "put": op(
+                "setWorkspaceMemberRoles",
+                "workspaces",
+                "Assign or update a user's direct RBAC roles inside a workspace (platform admins only)",
+                true,
+                json!([id_param.clone(), user_id_param.clone()]),
+                Some(req_body("SetWorkspaceMemberRolesRequest")),
+                "200",
+                ref_schema("WorkspaceDetail")
+            ),
+            "delete": op(
+                "removeWorkspaceMember",
+                "workspaces",
+                "Remove a user's direct membership from a workspace (platform admins only)",
+                true,
+                json!([id_param.clone(), user_id_param]),
+                None,
+                "200",
+                ref_schema("RemoveWorkspaceBindingResponse")
+            )
+        }),
+    );
+    add(
+        "/api/workspaces/{id}/groups/{group_id}",
+        json!({
+            "put": op(
+                "setWorkspaceGroupRoles",
+                "workspaces",
+                "Bind or update a user group's RBAC roles inside a workspace (platform admins only)",
+                true,
+                json!([id_param.clone(), group_id_param.clone()]),
+                Some(req_body("SetWorkspaceGroupRolesRequest")),
+                "200",
+                ref_schema("WorkspaceDetail")
+            ),
+            "delete": op(
+                "removeWorkspaceGroup",
+                "workspaces",
+                "Remove a user group role binding from a workspace (platform admins only)",
+                true,
+                json!([id_param.clone(), group_id_param]),
+                None,
+                "200",
+                ref_schema("RemoveWorkspaceBindingResponse")
+            )
+        }),
+    );
     add(
         "/api/connections",
         json!({
@@ -3489,6 +3603,150 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "WorkspaceStatus",
+        json!({
+            "type": "string",
+            "enum": ["active", "archived"]
+        }),
+    );
+    add(
+        "Workspace",
+        json!({
+            "type": "object",
+            "required": ["id", "slug", "display_name", "description", "status", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "slug": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "status": ref_schema("WorkspaceStatus"),
+                "created_by": { "type": ["string", "null"], "format": "uuid" },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "archived_at": { "type": ["string", "null"], "format": "date-time" },
+                "archived_by": { "type": ["string", "null"], "format": "uuid" }
+            }
+        }),
+    );
+    add(
+        "WorkspaceSummary",
+        json!({
+            "type": "object",
+            "required": ["id", "slug", "display_name", "description", "status", "roles", "primary_role", "pipeline_count", "connection_count", "member_count", "created_at", "updated_at"],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "slug": { "type": "string" },
+                "display_name": { "type": "string" },
+                "description": { "type": "string" },
+                "status": ref_schema("WorkspaceStatus"),
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "primary_role": { "type": "string" },
+                "pipeline_count": { "type": "integer", "minimum": 0 },
+                "connection_count": { "type": "integer", "minimum": 0 },
+                "member_count": { "type": "integer", "minimum": 0 },
+                "created_at": { "type": "string", "format": "date-time" },
+                "updated_at": { "type": "string", "format": "date-time" },
+                "archived_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "WorkspaceMemberBinding",
+        json!({
+            "type": "object",
+            "required": ["user_id", "username", "display_name", "roles", "added_at"],
+            "properties": {
+                "user_id": { "type": "string", "format": "uuid" },
+                "username": { "type": "string" },
+                "display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "added_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "WorkspaceGroupBinding",
+        json!({
+            "type": "object",
+            "required": ["group_id", "group_slug", "group_display_name", "roles", "member_count", "added_at"],
+            "properties": {
+                "group_id": { "type": "string", "format": "uuid" },
+                "group_slug": { "type": "string" },
+                "group_display_name": { "type": "string" },
+                "roles": { "type": "array", "items": { "type": "string" } },
+                "member_count": { "type": "integer", "minimum": 0 },
+                "added_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "WorkspaceDetail",
+        json!({
+            "type": "object",
+            "required": ["workspace", "members", "group_bindings"],
+            "properties": {
+                "workspace": ref_schema("WorkspaceSummary"),
+                "members": { "type": "array", "items": ref_schema("WorkspaceMemberBinding") },
+                "group_bindings": { "type": "array", "items": ref_schema("WorkspaceGroupBinding") }
+            }
+        }),
+    );
+    add(
+        "CreateWorkspaceRequest",
+        json!({
+            "type": "object",
+            "required": ["slug", "display_name"],
+            "properties": {
+                "slug": { "type": "string", "minLength": 2, "maxLength": 64 },
+                "display_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+                "description": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "UpdateWorkspaceRequest",
+        json!({
+            "type": "object",
+            "properties": {
+                "display_name": { "type": ["string", "null"] },
+                "description": { "type": ["string", "null"] },
+                "status": { "oneOf": [ref_schema("WorkspaceStatus"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "SetWorkspaceMemberRolesRequest",
+        json!({
+            "type": "object",
+            "required": ["roles"],
+            "properties": {
+                "roles": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "SetWorkspaceGroupRolesRequest",
+        json!({
+            "type": "object",
+            "required": ["roles"],
+            "properties": {
+                "roles": { "type": "array", "minItems": 1, "items": { "type": "string" } }
+            }
+        }),
+    );
+    add(
+        "RemoveWorkspaceBindingResponse",
+        json!({
+            "type": "object",
+            "required": ["workspace_id", "principal_id", "removed"],
+            "properties": {
+                "workspace_id": { "type": "string", "format": "uuid" },
+                "principal_id": { "type": "string", "format": "uuid" },
+                "removed": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "PqcEncryptedEnvelope",
         json!({
             "type": "object",
@@ -3612,6 +3870,8 @@ fn build_schemas() -> Value {
                 "sso_issuer": { "type": ["string", "null"] },
                 "provisioning_source": ref_schema("ProvisioningSource"),
                 "scim_external_id": { "type": ["string", "null"] },
+                "active_workspace_id": { "type": ["string", "null"], "format": "uuid" },
+                "is_platform_admin": { "type": "boolean" },
                 "created_at": { "type": "string", "format": "date-time" }
             }
         }),
@@ -4092,7 +4352,8 @@ fn build_schemas() -> Value {
                     "type": ["array", "null"],
                     "minItems": 1,
                     "items": ref_schema("Permission")
-                }
+                },
+                "workspace_id": { "type": ["string", "null"], "format": "uuid" }
             }
         }),
     );
@@ -4109,6 +4370,7 @@ fn build_schemas() -> Value {
                     "type": ["array", "null"],
                     "items": ref_schema("Permission")
                 },
+                "workspace_id": { "type": ["string", "null"], "format": "uuid" },
                 "created_at": { "type": "string", "format": "date-time" },
                 "last_used_at": { "type": ["string", "null"], "format": "date-time" },
                 "expires_at": { "type": "string", "format": "date-time" },
@@ -9117,6 +9379,9 @@ fn build_schemas() -> Value {
                 "group_created",
                 "group_updated",
                 "group_deleted",
+                "workspace_created",
+                "workspace_updated",
+                "workspace_membership_updated",
                 "key_created",
                 "key_updated",
                 "key_deleted",

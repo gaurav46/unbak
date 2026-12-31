@@ -3,6 +3,12 @@ import type { components } from './generated/schema';
 type Schemas = components['schemas'];
 
 export type Role = Schemas['Role'];
+export type WorkspaceSummary = Schemas['WorkspaceSummary'];
+export type WorkspaceDetail = Schemas['WorkspaceDetail'];
+export type CreateWorkspaceRequest = Schemas['CreateWorkspaceRequest'];
+export type UpdateWorkspaceRequest = Schemas['UpdateWorkspaceRequest'];
+export type SetWorkspaceMemberRolesRequest = Schemas['SetWorkspaceMemberRolesRequest'];
+export type SetWorkspaceGroupRolesRequest = Schemas['SetWorkspaceGroupRolesRequest'];
 export type SystemStatusResponse = Schemas['SystemStatusResponse'];
 export type WorkerHealthStatus = Schemas['WorkerHealthStatus'];
 export type WorkerFleetStatus = Schemas['WorkerFleetStatus'];

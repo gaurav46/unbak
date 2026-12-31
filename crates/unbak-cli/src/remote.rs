@@ -784,6 +784,7 @@ async fn run_auth_token(
                     name: create_args.name,
                     expires_in_days: create_args.expires_in_days,
                     scopes,
+                    workspace_id: None,
                 })
                 .await?;
 

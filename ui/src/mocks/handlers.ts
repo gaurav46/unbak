@@ -73,6 +73,12 @@ import type {
   CreateTransformPresetRequest,
   CreateUserInvitationRequest,
   CreateUserRequest,
+  CreateWorkspaceRequest,
+  SetWorkspaceGroupRolesRequest,
+  SetWorkspaceMemberRolesRequest,
+  UpdateWorkspaceRequest,
+  WorkspaceDetail,
+  WorkspaceSummary,
   DeleteSampleDatasetResponse,
   DiscoveryJob,
   EventSeverity,
@@ -234,6 +240,8 @@ import { publishMockRealtimePacket, subscribeMockStateSync } from '../lib/realti
 import {
   appendMockAuditEntry,
   createInitialMockState,
+  DEFAULT_WORKSPACE_ID,
+  type MockWorkspace,
   definitionHash,
   ensureMockPqc,
   GENESIS_AUDIT_HASH,
@@ -493,6 +501,9 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   group_created: 'users',
   group_updated: 'users',
   group_deleted: 'users',
+  workspace_created: 'users',
+  workspace_updated: 'users',
+  workspace_membership_updated: 'users',
   key_created: 'keys',
   key_updated: 'keys',
   key_deleted: 'keys',
@@ -3797,7 +3808,24 @@ export const handlers: HttpHandler[] = [
     },
     { public: true },
   ),
-  route('get', '/auth/me', ({ caller }) => caller),
+  route('get', '/auth/me', ({ request, caller }) => {
+    const requestedWs = request.headers.get('x-unbak-workspace')?.trim() || DEFAULT_WORKSPACE_ID;
+    const ws = state.workspaces.find((w) => w.id === requestedWs && w.status === 'active');
+    if (!ws) {
+      throw notFound('workspace', requestedWs);
+    }
+    const isPlatformAdmin = caller.roles.includes('admin');
+    const wsRoles = ws.members[caller.id] ?? (ws.id === DEFAULT_WORKSPACE_ID ? caller.roles : []);
+    if (!isPlatformAdmin && wsRoles.length === 0) {
+      throw forbidden('You are not a member of this workspace');
+    }
+    return {
+      ...caller,
+      roles: isPlatformAdmin ? caller.roles : wsRoles,
+      active_workspace_id: ws.id,
+      is_platform_admin: isPlatformAdmin,
+    };
+  }),
   route('get', '/system/status', () => {
     const activeCount = mockWorkers.filter((w) => w.status === 'online').length;
     const staleCount = mockWorkers.filter((w) => w.status === 'stale').length;
@@ -5721,6 +5749,278 @@ export const handlers: HttpHandler[] = [
       severity: 'warning',
     });
     return { role_id: roleId, deleted: true };
+  }),
+
+  // --- workspaces -----------------------------------------------------------------------------
+  route('get', '/workspaces', ({ request, caller }) => {
+    const url = new URL(request.url);
+    const includeArchived = url.searchParams.get('include_archived') === 'true';
+    const isPlatformAdmin = caller.roles.includes('admin');
+    const toSummary = (w: MockWorkspace): WorkspaceSummary => {
+      const roles = w.members[caller.id] ?? (isPlatformAdmin ? ['admin'] : []);
+      const isDefault = w.id === DEFAULT_WORKSPACE_ID;
+      return {
+        id: w.id,
+        slug: w.slug,
+        display_name: w.display_name,
+        description: w.description,
+        status: w.status,
+        created_at: w.created_at,
+        updated_at: w.updated_at,
+        archived_at: w.archived_at,
+        roles,
+        primary_role: roles[0] ?? (isPlatformAdmin ? 'admin' : 'viewer'),
+        member_count: Object.keys(w.members).length,
+        connection_count: isDefault ? state.connections.length : 0,
+        pipeline_count: isDefault ? state.pipelines.length : 0,
+      };
+    };
+    return state.workspaces
+      .filter((w) => (includeArchived && isPlatformAdmin ? true : w.status === 'active'))
+      .filter((w) => isPlatformAdmin || (w.members[caller.id]?.length ?? 0) > 0)
+      .map(toSummary);
+  }),
+  route('post', '/workspaces', async ({ request, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const body = await jsonBody<CreateWorkspaceRequest>(request);
+    const slug = body.slug?.trim().toLowerCase() ?? '';
+    if (!/^[a-z0-9][a-z0-9-]{0,62}[a-z0-9]?$/.test(slug)) {
+      throw validation('workspace slug must be lowercase alphanumeric and hyphens');
+    }
+    const displayName = body.display_name?.trim() ?? '';
+    if (!displayName) throw validation('workspace display_name must be non-empty');
+    if (state.workspaces.some((w) => w.slug === slug)) {
+      throw conflict(`workspace \`${slug}\` already exists`);
+    }
+    const now = new Date().toISOString();
+    const created: MockWorkspace = {
+      id: nextMockId(MOCK_ID_KIND.workspace),
+      slug,
+      display_name: displayName,
+      description: body.description?.trim() ?? '',
+      status: 'active',
+      created_at: now,
+      updated_at: now,
+      archived_at: null,
+      members: { [caller.id]: ['admin'] },
+      groups: {},
+    };
+    state.workspaces.push(created);
+    return {
+      id: created.id,
+      slug: created.slug,
+      display_name: created.display_name,
+      description: created.description,
+      status: created.status,
+      created_at: created.created_at,
+      updated_at: created.updated_at,
+      archived_at: created.archived_at,
+    };
+  }),
+  route('get', '/workspaces/{id}', ({ params, caller }) => {
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    const isPlatformAdmin = caller.roles.includes('admin');
+    if (!isPlatformAdmin && !w.members[caller.id]?.length) {
+      throw forbidden('Not a member of this workspace');
+    }
+    const roles = w.members[caller.id] ?? (isPlatformAdmin ? ['admin'] : []);
+    const isDefault = w.id === DEFAULT_WORKSPACE_ID;
+    const detail: WorkspaceDetail = {
+      workspace: {
+        id: w.id,
+        slug: w.slug,
+        display_name: w.display_name,
+        description: w.description,
+        status: w.status,
+        created_at: w.created_at,
+        updated_at: w.updated_at,
+        archived_at: w.archived_at,
+        roles,
+        primary_role: roles[0] ?? (isPlatformAdmin ? 'admin' : 'viewer'),
+        member_count: Object.keys(w.members).length,
+        connection_count: isDefault ? state.connections.length : 0,
+        pipeline_count: isDefault ? state.pipelines.length : 0,
+      },
+      members: Object.entries(w.members).map(([uid, memberRoles]) => {
+        const u = state.users.find((x) => x.id === uid);
+        return {
+          user_id: uid,
+          username: u?.username ?? uid,
+          display_name: u?.display_name ?? uid,
+          roles: memberRoles,
+          added_at: w.created_at,
+        };
+      }),
+      group_bindings: Object.entries(w.groups).map(([gid, groupRoles]) => {
+        const g = state.groups.find((x) => x.id === gid);
+        return {
+          group_id: gid,
+          group_slug: g?.slug ?? gid,
+          group_display_name: g?.display_name ?? gid,
+          roles: groupRoles,
+          member_count: g?.members.length ?? 0,
+          added_at: w.created_at,
+        };
+      }),
+    };
+    return detail;
+  }),
+  route('patch', '/workspaces/{id}', async ({ params, request, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    const body = await jsonBody<UpdateWorkspaceRequest>(request);
+    if (body.display_name !== undefined && body.display_name !== null) {
+      w.display_name = body.display_name.trim();
+    }
+    if (body.description !== undefined && body.description !== null) {
+      w.description = body.description.trim();
+    }
+    if (body.status !== undefined && body.status !== null) {
+      if (w.id === DEFAULT_WORKSPACE_ID && body.status === 'archived') {
+        throw validation('cannot archive the default workspace');
+      }
+      w.status = body.status;
+      w.archived_at = body.status === 'archived' ? new Date().toISOString() : null;
+    }
+    w.updated_at = new Date().toISOString();
+    return {
+      id: w.id,
+      slug: w.slug,
+      display_name: w.display_name,
+      description: w.description,
+      status: w.status,
+      created_at: w.created_at,
+      updated_at: w.updated_at,
+      archived_at: w.archived_at,
+    };
+  }),
+  route('put', '/workspaces/{id}/members/{user_id}', async ({ params, request, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    const body = await jsonBody<SetWorkspaceMemberRolesRequest>(request);
+    const uid = params.user_id ?? '';
+    w.members[uid] = [...body.roles];
+    w.updated_at = new Date().toISOString();
+    const callerRoles = w.members[caller.id] ?? ['admin'];
+    const isDefault = w.id === DEFAULT_WORKSPACE_ID;
+    return {
+      workspace: {
+        id: w.id,
+        slug: w.slug,
+        display_name: w.display_name,
+        description: w.description,
+        status: w.status,
+        created_at: w.created_at,
+        updated_at: w.updated_at,
+        archived_at: w.archived_at,
+        roles: callerRoles,
+        primary_role: callerRoles[0] ?? 'admin',
+        member_count: Object.keys(w.members).length,
+        connection_count: isDefault ? state.connections.length : 0,
+        pipeline_count: isDefault ? state.pipelines.length : 0,
+      },
+      members: Object.entries(w.members).map(([id, roles]) => {
+        const u = state.users.find((x) => x.id === id);
+        return {
+          user_id: id,
+          username: u?.username ?? id,
+          display_name: u?.display_name ?? id,
+          roles,
+          added_at: w.created_at,
+        };
+      }),
+      group_bindings: Object.entries(w.groups).map(([gid, roles]) => {
+        const g = state.groups.find((x) => x.id === gid);
+        return {
+          group_id: gid,
+          group_slug: g?.slug ?? gid,
+          group_display_name: g?.display_name ?? gid,
+          roles,
+          member_count: g?.members.length ?? 0,
+          added_at: w.created_at,
+        };
+      }),
+    };
+  }),
+  route('delete', '/workspaces/{id}/members/{user_id}', ({ params, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    delete w.members[params.user_id ?? ''];
+    w.updated_at = new Date().toISOString();
+    return { removed: true, principal_id: params.user_id ?? '', workspace_id: w.id };
+  }),
+  route('put', '/workspaces/{id}/groups/{group_id}', async ({ params, request, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    const body = await jsonBody<SetWorkspaceGroupRolesRequest>(request);
+    const gid = params.group_id ?? '';
+    w.groups[gid] = [...body.roles];
+    w.updated_at = new Date().toISOString();
+    const callerRoles = w.members[caller.id] ?? ['admin'];
+    const isDefault = w.id === DEFAULT_WORKSPACE_ID;
+    return {
+      workspace: {
+        id: w.id,
+        slug: w.slug,
+        display_name: w.display_name,
+        description: w.description,
+        status: w.status,
+        created_at: w.created_at,
+        updated_at: w.updated_at,
+        archived_at: w.archived_at,
+        roles: callerRoles,
+        primary_role: callerRoles[0] ?? 'admin',
+        member_count: Object.keys(w.members).length,
+        connection_count: isDefault ? state.connections.length : 0,
+        pipeline_count: isDefault ? state.pipelines.length : 0,
+      },
+      members: Object.entries(w.members).map(([id, roles]) => {
+        const u = state.users.find((x) => x.id === id);
+        return {
+          user_id: id,
+          username: u?.username ?? id,
+          display_name: u?.display_name ?? id,
+          roles,
+          added_at: w.created_at,
+        };
+      }),
+      group_bindings: Object.entries(w.groups).map(([id, roles]) => {
+        const g = state.groups.find((x) => x.id === id);
+        return {
+          group_id: id,
+          group_slug: g?.slug ?? id,
+          group_display_name: g?.display_name ?? id,
+          roles,
+          member_count: g?.members.length ?? 0,
+          added_at: w.created_at,
+        };
+      }),
+    };
+  }),
+  route('delete', '/workspaces/{id}/groups/{group_id}', ({ params, caller }) => {
+    if (!caller.roles.includes('admin')) {
+      throw forbidden('Platform administrator role required');
+    }
+    const w = state.workspaces.find((item) => item.id === (params.id ?? ''));
+    if (!w) throw notFound('workspace', params.id ?? '');
+    delete w.groups[params.group_id ?? ''];
+    w.updated_at = new Date().toISOString();
+    return { removed: true, principal_id: params.group_id ?? '', workspace_id: w.id };
   }),
 
   // --- user groups ----------------------------------------------------------------------------

@@ -119,6 +119,7 @@ fn build_active_run(
         });
     }
     Run {
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         id: run_id,
         pipeline_id: Some(pipeline_id),
         pipeline_name: Some(pipeline_name),

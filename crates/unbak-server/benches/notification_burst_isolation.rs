@@ -30,6 +30,7 @@ use uuid::Uuid;
 fn make_channel(name: &str, url: String) -> NotificationChannel {
     let now = Timestamp::now();
     NotificationChannel {
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         id: Uuid::new_v4(),
         name: name.to_owned(),
         kind: NotificationChannelKind::GenericWebhook,

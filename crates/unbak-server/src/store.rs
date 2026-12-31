@@ -51,10 +51,11 @@ use crate::models::{
     CreateOAuthApplicationResponse, CreatePipelineRequest, CreatePipelineTagRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
     CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    CreateUserInvitationRequest, DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
-    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    CreateUserInvitationRequest, CreateWorkspaceRequest,
+    DEFAULT_OAUTH_APPLICATION_TOKEN_TTL_MINUTES, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteGroupResponse, DeleteNotificationChannelResponse,
+    DeletePipelineResponse, DeletePipelineTagResponse, DeleteRoleResponse,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionOutcome, FailPartitionRequest, FailProbeJobRequest,
     FakeKind, GeneralizeMode, GovernanceReadiness, HeartbeatDiscoveryJobRequest, HeartbeatRequest,
@@ -73,18 +74,19 @@ use crate::models::{
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
-    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
-    RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
-    RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
-    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
-    ScimFilterClause, ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord,
-    ScimGroupSummary, ScimGroupWriteInput, ScimListPage, ScimTokenAuth, ScimTokenSummary,
-    ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef,
-    SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
+    RemoveWorkspaceBindingResponse, ReportProbeProgressRequest, ResetTableWatermarkResponse,
+    ResolveSchemaChangeRequest, RetryFailedPartitionsRequest, ReviewClassificationRequest,
+    RevokeApiTokenResponse, RevokeOAuthApplicationResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotateOAuthApplicationSecretRequest,
+    RotateOAuthApplicationSecretResponse, RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse, RunPartition,
+    RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
+    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
+    ScimActivityEntry, ScimFilterClause, ScimGroupMutationResult, ScimGroupPatchInput,
+    ScimGroupRecord, ScimGroupSummary, ScimGroupWriteInput, ScimListPage, ScimTokenAuth,
+    ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput,
+    ScimUserRecord, SecretRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
+    SetTableWatermarkRequest, SetWorkspaceGroupRolesRequest, SetWorkspaceMemberRolesRequest,
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
     SuggestionStatus, TableWatermark, TableWatermarkListResponse, TimeoutWatchdogOutcome,
     TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
@@ -93,12 +95,14 @@ use crate::models::{
     UpdateOAuthApplicationRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest,
     UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
-    UserGroupRecord, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind,
-    WorkerFleetSummary, WorkerFleetTransition, WorkerMemoryTelemetry, WorkerStatus,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceRequest,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportResult, UsageSummaryResponse, UserGroupRecord, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerMemoryTelemetry, WorkerStatus, Workspace, WorkspaceDetail,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    WorkspaceSummary,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -2694,6 +2698,8 @@ pub struct AuditListParams {
     pub to: Option<Timestamp>,
     /// Optional operation status filter (`succeeded` or `failed`).
     pub status: Option<crate::models::AuditStatus>,
+    /// Optional workspace UUID filter scoping audit entries to a single workspace.
+    pub workspace_id: Option<Uuid>,
 }
 
 impl AuditListParams {
@@ -2725,6 +2731,7 @@ impl AuditListParams {
             from: self.from,
             to: self.to,
             status: self.status,
+            workspace_id: self.workspace_id,
         })
     }
 }
@@ -2826,6 +2833,8 @@ pub struct PipelineListParams {
     pub connection_id: Option<Uuid>,
     /// Optional destination sink UUID filter.
     pub sink_id: Option<Uuid>,
+    /// Optional workspace UUID filter.
+    pub workspace_id: Option<Uuid>,
 }
 
 /// Filter parameters for [`MetadataStore::get_usage_summary`] and
@@ -2844,6 +2853,8 @@ pub struct UsageQueryParams {
     pub sink_id: Option<Uuid>,
     /// Whether to include non-committed runs in addition to committed runs (defaults to `false`).
     pub include_non_committed: bool,
+    /// Optional workspace UUID filter.
+    pub workspace_id: Option<Uuid>,
 }
 
 /// Validated, normalized filter parameters for workspace usage queries.
@@ -2861,6 +2872,8 @@ pub struct NormalizedUsageQueryParams {
     pub sink_id: Option<Uuid>,
     /// Whether non-committed runs are included.
     pub include_non_committed: bool,
+    /// Optional workspace UUID filter.
+    pub workspace_id: Option<Uuid>,
 }
 
 impl UsageQueryParams {
@@ -2890,6 +2903,7 @@ impl UsageQueryParams {
             connection_id: self.connection_id,
             sink_id: self.sink_id,
             include_non_committed: self.include_non_committed,
+            workspace_id: self.workspace_id,
         })
     }
 }
@@ -2922,6 +2936,8 @@ pub struct RunListParams {
     pub from: Option<Timestamp>,
     /// Optional inclusive upper bound on `started_at` (UTC timestamp).
     pub to: Option<Timestamp>,
+    /// Optional workspace UUID filter.
+    pub workspace_id: Option<Uuid>,
 }
 
 impl RunListParams {
@@ -2959,6 +2975,8 @@ pub struct ConnectionsOverviewParams {
     /// Maximum number of newest discovery jobs to return per connection
     /// (defaults to [`DEFAULT_OVERVIEW_DISCOVERY_JOB_LIMIT`], clamped to `1..=MAX_OVERVIEW_DISCOVERY_JOB_LIMIT`).
     pub discovery_job_limit: Option<usize>,
+    /// Optional workspace UUID filter.
+    pub workspace_id: Option<Uuid>,
 }
 
 impl ConnectionsOverviewParams {
@@ -3154,6 +3172,79 @@ pub trait MetadataStore: Send + Sync {
 
     /// Look up the user and token metadata associated with a SHA-256 hashed bearer token.
     async fn authenticate_token(&self, token_hash: &[u8; 32]) -> Result<AuthenticatedToken>;
+
+    /// Resolve workspace membership and workspace-scoped effective RBAC permissions for an
+    /// authenticated caller.
+    ///
+    /// When `requested_workspace` is `Some`, resolves the target workspace by UUID or slug and
+    /// verifies that the caller holds active membership (directly, via group binding, or as a
+    /// platform administrator), returning a uniform [`ServerError::Forbidden`] if unauthorized or
+    /// nonexistent so callers cannot probe foreign workspace identifiers.
+    async fn resolve_workspace_context(
+        &self,
+        caller: &AuthUser,
+        requested_workspace: Option<&str>,
+    ) -> Result<AuthUser>;
+
+    /// List workspaces accessible to `actor` (platform admins see all workspaces; other users see
+    /// only active workspaces where they hold direct or group-inherited membership).
+    async fn list_workspaces(
+        &self,
+        actor: &AuthUser,
+        include_archived: bool,
+    ) -> Result<Vec<WorkspaceSummary>>;
+
+    /// Fetch workspace details including direct member and group role bindings.
+    async fn get_workspace(&self, actor: &AuthUser, workspace_id: Uuid) -> Result<WorkspaceDetail>;
+
+    /// Create a new workspace (platform administrator only).
+    async fn create_workspace(
+        &self,
+        actor: &AuthUser,
+        req: CreateWorkspaceRequest,
+    ) -> Result<Workspace>;
+
+    /// Update workspace metadata or lifecycle status (platform administrator only).
+    async fn update_workspace(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        req: UpdateWorkspaceRequest,
+    ) -> Result<Workspace>;
+
+    /// Set direct role bindings for a user inside a workspace (platform administrator only).
+    async fn set_workspace_member_roles(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        req: SetWorkspaceMemberRolesRequest,
+    ) -> Result<WorkspaceDetail>;
+
+    /// Remove direct role bindings for a user inside a workspace (platform administrator only).
+    async fn remove_workspace_member(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse>;
+
+    /// Set role bindings for a user group inside a workspace (platform administrator only).
+    async fn set_workspace_group_roles(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+        req: SetWorkspaceGroupRolesRequest,
+    ) -> Result<WorkspaceDetail>;
+
+    /// Remove role bindings for a user group inside a workspace (platform administrator only).
+    async fn remove_workspace_group(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse>;
 
     /// List all registered source connections.
     async fn list_connections(&self) -> Result<Vec<Connection>>;
@@ -10253,6 +10344,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
     vec![
         TransformPresetRecord {
             id: BUILTIN_PRESET_HIPAA_DOB_SHIFT_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "HIPAA Safe Harbor DOB Shift".to_owned(),
             description: "Entity-consistent ±90 day date shift with HIPAA age > 89 top-coding."
                 .to_owned(),
@@ -10271,6 +10363,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_ZIP3_SAFE_HARBOR_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "ZIP3 Safe Harbor".to_owned(),
             description:
                 "Truncate US postal codes to 3 digits with low-population prefixes mapped to 000."
@@ -10289,6 +10382,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_LAST4_REDACT_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Last-4 SSN Redact".to_owned(),
             description: "Mask characters with '*' while preserving the trailing 4 characters."
                 .to_owned(),
@@ -10307,6 +10401,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_FPE_TOKEN_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Format-Preserving Token".to_owned(),
             description:
                 "Deterministic Feistel FPE tokenization preserving string length and punctuation."
@@ -10325,6 +10420,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_STANDARD_TOKEN_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Standard Token".to_owned(),
             description: "Deterministic HMAC-SHA256 tokenization.".to_owned(),
             action: ColumnAction::Tokenize,
@@ -10341,6 +10437,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_FAKE_FULL_NAME_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Synthetic Full Name".to_owned(),
             description: "Entity-consistent synthetic full name generator.".to_owned(),
             action: ColumnAction::Fake,
@@ -10357,6 +10454,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_FAKE_EMAIL_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Synthetic Email".to_owned(),
             description: "Entity-consistent synthetic @synthetic.invalid email generator."
                 .to_owned(),
@@ -10374,6 +10472,7 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
         },
         TransformPresetRecord {
             id: BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: "Synthetic Unique Email".to_owned(),
             description:
                 "Deterministic UUID-based synthetic email generator safe for UNIQUE columns."
@@ -10735,6 +10834,7 @@ pub fn builtin_classification_rule_packs() -> Vec<ClassificationRulePackRecord> 
     vec![
         ClassificationRulePackRecord {
             id: BUILTIN_RULE_PACK_HIPAA18_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: hipaa.name,
             version: hipaa.version,
             description: hipaa.description,
@@ -10748,6 +10848,7 @@ pub fn builtin_classification_rule_packs() -> Vec<ClassificationRulePackRecord> 
         },
         ClassificationRulePackRecord {
             id: BUILTIN_RULE_PACK_SECRETS_ID,
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             name: secrets.name,
             version: secrets.version,
             description: secrets.description,
@@ -12140,6 +12241,7 @@ mod tests {
     ) -> (Policy, PolicyVersion) {
         let now = Timestamp::UNIX_EPOCH;
         let policy = Policy {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: policy_id,
             name: name.to_owned(),
             description: String::new(),
@@ -14381,6 +14483,7 @@ mod tests {
         custom_presets.insert(
             custom_id,
             TransformPresetRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: custom_id,
                 name: "Custom MRN Tokenize".to_owned(),
                 description: "Tokenize MRN".to_owned(),

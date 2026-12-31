@@ -24,7 +24,12 @@ use uuid::Uuid;
 
 use crate::api::AppState;
 use crate::error::{Result, ServerError};
-use crate::models::{Permission, PermissionEffect, PermissionOverride, Role, UserProfile};
+use crate::models::{
+    DEFAULT_WORKSPACE_ID, Permission, PermissionEffect, PermissionOverride, Role, UserProfile,
+};
+
+/// HTTP request header carrying the target workspace ID or slug.
+pub const WORKSPACE_HEADER: &str = "x-unbak-workspace";
 
 /// Redacted, automatically zeroized string buffer for passwords, bearer tokens, and secret hashes.
 pub type ZeroizingSecret = Sensitive<Zeroizing<String>>;
@@ -74,6 +79,36 @@ pub fn resolve_effective_permissions_with_groups(
     allowed.into_iter().collect()
 }
 
+/// Compute effective permissions within a specific workspace boundary combining direct workspace
+/// role permissions, group-inherited workspace role permissions, platform administrator
+/// permissions (if any), and both global and workspace-scoped per-user overrides under
+/// deny-by-default resolution.
+///
+/// Explicit `deny` overrides (global or workspace-scoped) unconditionally win over all grants
+/// and role bindings (ADR 0006 & ADR 0012).
+pub fn resolve_workspace_effective_permissions(
+    direct_workspace_role_permissions: impl IntoIterator<Item = Permission>,
+    group_workspace_role_permissions: impl IntoIterator<Item = Permission>,
+    platform_admin_permissions: impl IntoIterator<Item = Permission>,
+    global_overrides: &[PermissionOverride],
+    workspace_overrides: &[PermissionOverride],
+) -> Vec<Permission> {
+    let mut allowed: BTreeSet<Permission> = direct_workspace_role_permissions.into_iter().collect();
+    allowed.extend(group_workspace_role_permissions);
+    allowed.extend(platform_admin_permissions);
+    for ov in global_overrides.iter().chain(workspace_overrides.iter()) {
+        if ov.effect == PermissionEffect::Grant {
+            allowed.insert(ov.permission);
+        }
+    }
+    for ov in global_overrides.iter().chain(workspace_overrides.iter()) {
+        if ov.effect == PermissionEffect::Deny {
+            allowed.remove(&ov.permission);
+        }
+    }
+    allowed.into_iter().collect()
+}
+
 /// Returns `true` if `perm` may be granted to a workspace OAuth2 application.
 ///
 /// Workspace OAuth2 applications are non-human machine principals and are unconditionally
@@ -101,6 +136,8 @@ pub struct AuthenticatedToken {
     /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
     /// tokens and interactive sessions.
     pub explicit_scopes: Option<Vec<Permission>>,
+    /// Optional workspace ID pinned on the authenticating personal API token.
+    pub pinned_workspace_id: Option<Uuid>,
     /// Expiration timestamp of the authenticating bearer token.
     pub expires_at: Timestamp,
 }
@@ -110,6 +147,10 @@ pub struct AuthenticatedToken {
 pub struct AuthUser {
     /// Authenticated user or non-human application profile including resolved effective permissions.
     pub profile: UserProfile,
+    /// Active workspace ID for this request context.
+    pub workspace_id: Uuid,
+    /// Whether the caller holds an instance-level platform administrator role.
+    pub is_platform_admin: bool,
     /// Personal API token ID when authenticated with a personal API token, or `None` for
     /// interactive login sessions and OAuth2 application tokens.
     pub personal_token_id: Option<Uuid>,
@@ -119,6 +160,8 @@ pub struct AuthUser {
     /// Explicit permission scopes pinned on the authenticating token, or `None` for unscoped
     /// tokens and interactive sessions.
     pub explicit_scopes: Option<Vec<Permission>>,
+    /// Optional workspace ID pinned on the authenticating personal API token.
+    pub pinned_workspace_id: Option<Uuid>,
     /// Expiration timestamp of the authenticating bearer token, when authenticated via a token.
     pub expires_at: Option<Timestamp>,
 }
@@ -127,11 +170,17 @@ impl AuthUser {
     /// Construct an [`AuthUser`] representing an interactive login session (not a personal API
     /// token or OAuth2 application token).
     pub fn interactive(profile: UserProfile) -> Self {
+        let workspace_id = profile.active_workspace_id.unwrap_or(DEFAULT_WORKSPACE_ID);
+        let is_platform_admin =
+            profile.is_platform_admin || profile.roles.iter().any(|r| r == Role::Admin.as_str());
         Self {
             profile,
+            workspace_id,
+            is_platform_admin,
             personal_token_id: None,
             oauth_application_id: None,
             explicit_scopes: None,
+            pinned_workspace_id: None,
             expires_at: None,
         }
     }
@@ -139,12 +188,40 @@ impl AuthUser {
     /// Construct an [`AuthUser`] from an [`AuthenticatedToken`] returned by
     /// [`crate::store::MetadataStore::authenticate_token`].
     pub fn from_authenticated_token(token: AuthenticatedToken) -> Self {
+        let workspace_id = token
+            .pinned_workspace_id
+            .or(token.profile.active_workspace_id)
+            .unwrap_or(DEFAULT_WORKSPACE_ID);
+        let is_platform_admin = token.oauth_application_id.is_none()
+            && (token.profile.is_platform_admin
+                || token
+                    .profile
+                    .roles
+                    .iter()
+                    .any(|r| r == Role::Admin.as_str()));
         Self {
             profile: token.profile,
+            workspace_id,
+            is_platform_admin,
             personal_token_id: token.personal_token_id,
             oauth_application_id: token.oauth_application_id,
             explicit_scopes: token.explicit_scopes,
+            pinned_workspace_id: token.pinned_workspace_id,
             expires_at: Some(token.expires_at),
+        }
+    }
+
+    /// Enforce that the caller holds an instance-level platform administrator role.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Forbidden`] if the caller is not a platform administrator.
+    pub fn require_platform_admin(&self) -> Result<()> {
+        if self.is_platform_admin && self.oauth_application_id.is_none() {
+            Ok(())
+        } else {
+            Err(ServerError::Forbidden(
+                "endpoint requires platform administrator role".to_owned(),
+            ))
         }
     }
 
@@ -328,7 +405,18 @@ impl FromRequestParts<AppState> for AuthUser {
             ServerError::Unauthorized("Authorization header must use Bearer scheme".to_owned())
         })?;
 
-        authenticate_bearer_token(state.store.as_ref(), raw_token).await
+        let requested_workspace = parts
+            .headers
+            .get(WORKSPACE_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|v| !v.is_empty());
+
+        let auth_user = authenticate_bearer_token(state.store.as_ref(), raw_token).await?;
+        state
+            .store
+            .resolve_workspace_context(&auth_user, requested_workspace)
+            .await
     }
 }
 
@@ -806,6 +894,8 @@ mod tests {
     #[test]
     fn primary_role_fallback_permissions_malformed_hash_and_dummy_hash_cache() {
         let user = AuthUser::interactive(UserProfile {
+            active_workspace_id: None,
+            is_platform_admin: false,
             id: Uuid::new_v4(),
             username: "empty_roles".to_owned(),
             display_name: "Empty".to_owned(),

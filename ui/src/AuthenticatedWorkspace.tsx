@@ -196,7 +196,7 @@ function AuthenticatedWorkspaceContent({
   onStaySignedIn,
   onSignOutAndContinue,
 }: AuthenticatedWorkspaceProps) {
-  const { logout } = useSession();
+  const { logout, workspaceVersion } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
     resetToDefaultOnMount
       ? { screen: initialScreen, params: {} }
@@ -215,6 +215,17 @@ function AuthenticatedWorkspaceContent({
     setTrackedUserId(user.id);
     // Reset cross-session navigation, snapshot selection, and guard modal state on direct user switch.
     setRoute({ screen: initialScreen, params: {} });
+    setSavedSnapshot({ connectionId: null, snapshotId: null });
+    setPendingNav(null);
+    setGuardSaving(false);
+    setGuardError(null);
+  }
+
+  const [trackedWorkspaceVersion, setTrackedWorkspaceVersion] = useState<number>(workspaceVersion);
+  if (trackedWorkspaceVersion !== workspaceVersion) {
+    setTrackedWorkspaceVersion(workspaceVersion);
+    // Immediately close any open detail drawer or stale snapshot selection from the previous workspace.
+    setRoute((prev) => ({ screen: prev.screen, params: {} }));
     setSavedSnapshot({ connectionId: null, snapshotId: null });
     setPendingNav(null);
     setGuardSaving(false);
@@ -1047,6 +1058,7 @@ function AuthenticatedWorkspaceContent({
                 route.params.tab === 'users' ||
                 route.params.tab === 'groups' ||
                 route.params.tab === 'roles' ||
+                route.params.tab === 'workspaces' ||
                 route.params.tab === 'applications' ||
                 route.params.tab === 'scim'
                   ? route.params.tab

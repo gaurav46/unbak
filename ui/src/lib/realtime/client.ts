@@ -10,7 +10,7 @@
  * 3. Live control-plane server without `SharedWorker` (iOS Safari / mobile WebKit):
  *    direct-tab WebSocket running the identical `SharedWorkerHub` state machine.
  */
-import { buildWsUrl } from '../../api/client';
+import { buildWsUrl, getActiveWorkspaceId } from '../../api/client';
 import type { UserProfile } from '../../api/types';
 import type {
   PortLike,
@@ -51,8 +51,12 @@ export interface RealtimeClientOptions {
  * bearer token (ADR 0013), while keeping tabs signed in as different users strictly isolated on
  * separate WebSocket channels.
  */
-export function deriveSessionKey(userId: string, _token?: string): string {
-  return `user:${userId}`;
+export function deriveSessionKey(
+  userId: string,
+  _token?: string,
+  workspaceId?: string | null,
+): string {
+  return workspaceId ? `user:${userId}:ws:${workspaceId}` : `user:${userId}`;
 }
 
 interface ActiveTransport {
@@ -112,11 +116,13 @@ function createDirectWsTransport(
 
         const session = pendingConnect;
         pendingConnect = null;
+        const workspaceId = getActiveWorkspaceId() ?? session.user.active_workspace_id ?? null;
         sendToHub({
           type: 'connect',
           wsUrl,
           token: session.token,
-          sessionKey: deriveSessionKey(session.user.id, session.token),
+          sessionKey: deriveSessionKey(session.user.id, session.token, workspaceId),
+          workspaceId,
         });
       })
       .catch(() => {
@@ -133,11 +139,13 @@ function createDirectWsTransport(
     connect: (token, user) => {
       if (disposed) return;
       if (workerSidePort) {
+        const workspaceId = getActiveWorkspaceId() ?? user.active_workspace_id ?? null;
         sendToHub({
           type: 'connect',
           wsUrl,
           token,
-          sessionKey: deriveSessionKey(user.id, token),
+          sessionKey: deriveSessionKey(user.id, token, workspaceId),
+          workspaceId,
         });
         return;
       }
@@ -220,11 +228,13 @@ function createSharedWorkerTransport(
     if (!ev.persisted || !lastSession) return;
     closingSent = false;
     try {
+      const workspaceId = getActiveWorkspaceId() ?? lastSession.user.active_workspace_id ?? null;
       port.postMessage({
         type: 'connect',
         wsUrl,
         token: lastSession.token,
-        sessionKey: deriveSessionKey(lastSession.user.id, lastSession.token),
+        sessionKey: deriveSessionKey(lastSession.user.id, lastSession.token, workspaceId),
+        workspaceId,
       });
     } catch {
       // Ignore if worker already terminated.
@@ -242,11 +252,13 @@ function createSharedWorkerTransport(
     connect: (token, user) => {
       closingSent = false;
       lastSession = { token, user };
+      const workspaceId = getActiveWorkspaceId() ?? user.active_workspace_id ?? null;
       port.postMessage({
         type: 'connect',
         wsUrl,
         token,
-        sessionKey: deriveSessionKey(user.id, token),
+        sessionKey: deriveSessionKey(user.id, token, workspaceId),
+        workspaceId,
       });
     },
     updateUser: (user) => {

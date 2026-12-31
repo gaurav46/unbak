@@ -119,7 +119,24 @@ const ID = {
   session: 27,
   pipelineTag: 28,
   group: 29,
+  workspace: 30,
 } as const;
+
+export const DEFAULT_WORKSPACE_ID = '00000000-0000-0000-0000-000000000001';
+
+export interface MockWorkspace {
+  id: string;
+  slug: string;
+  display_name: string;
+  description: string;
+  status: 'active' | 'archived';
+  created_at: string;
+  updated_at: string;
+  archived_at: string | null;
+  members: Record<string, string[]>;
+  groups: Record<string, string[]>;
+}
+
 export { ID as MOCK_ID_KIND };
 
 /** Synthetic mock-only password shared by every demo account. Never used by the real server. */
@@ -1569,6 +1586,7 @@ export interface MockState {
   passwordResets: MockPasswordReset[];
   roles: RoleRecord[];
   groups: MockGroup[];
+  workspaces: MockWorkspace[];
   tokens: Map<string, string>;
   sessions: Map<string, MockInteractiveSession>;
   personalTokens: MockPersonalApiToken[];
@@ -3843,6 +3861,50 @@ export function createInitialMockState(): MockState {
     passwordResets: seededPasswordResets,
     roles: createInitialRoles(),
     groups: createInitialGroups(),
+    workspaces: [
+      {
+        id: DEFAULT_WORKSPACE_ID,
+        slug: 'default',
+        display_name: 'Default Workspace',
+        description: 'Primary clinical & production data pipelines',
+        status: 'active',
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+        archived_at: null,
+        members: Object.fromEntries(MOCK_USERS.map((u) => [u.id, [...u.roles]])),
+        groups: {},
+      },
+      {
+        id: '00000000-0000-0000-0000-000000000002',
+        slug: 'finance-analytics',
+        display_name: 'Finance Analytics',
+        description: 'Isolated financial reporting and billing pipelines',
+        status: 'active',
+        created_at: '2026-06-15T10:00:00Z',
+        updated_at: '2026-06-15T10:00:00Z',
+        archived_at: null,
+        members: {
+          [MOCK_USERS[0]!.id]: ['admin'],
+          ...(MOCK_USERS[1] ? { [MOCK_USERS[1].id]: ['operator'] } : {}),
+        },
+        groups: {},
+      },
+      {
+        id: '00000000-0000-0000-0000-000000000003',
+        slug: 'sandbox',
+        display_name: 'Sandbox',
+        description: 'Non-production experimentation workspace',
+        status: 'active',
+        created_at: '2026-08-01T09:00:00Z',
+        updated_at: '2026-08-01T09:00:00Z',
+        archived_at: null,
+        members: {
+          [MOCK_USERS[0]!.id]: ['admin'],
+          ...(MOCK_USERS[1] ? { [MOCK_USERS[1].id]: ['viewer'] } : {}),
+        },
+        groups: {},
+      },
+    ] as MockWorkspace[],
     tokens: initialTokens,
     sessions: new Map(),
     personalTokens: seededPersonalTokens,

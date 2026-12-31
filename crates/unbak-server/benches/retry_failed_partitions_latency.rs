@@ -74,6 +74,7 @@ fn build_failed_run(
     }
     let finished_at = (status == RunStatus::Failed).then_some(now);
     let run = Run {
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         id: run_id,
         pipeline_id: template.pipeline_id,
         pipeline_name: template.pipeline_name.clone(),

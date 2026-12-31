@@ -515,6 +515,7 @@ mod tests {
 
     fn sample_pipeline(id: Uuid, name: &str) -> Pipeline {
         Pipeline {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             name: name.to_owned(),
             connection_id: Uuid::new_v4(),
@@ -568,6 +569,7 @@ mod tests {
 
     fn sample_run(id: Uuid, pipeline_id: Option<Uuid>, pipeline_name: Option<&str>) -> Run {
         Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id,
             pipeline_name: pipeline_name.map(str::to_owned),

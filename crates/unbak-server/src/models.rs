@@ -933,6 +933,201 @@ impl ProvisioningSource {
     }
 }
 
+/// Deterministic UUID for the default workspace created on startup and during migration.
+pub const DEFAULT_WORKSPACE_ID: Uuid = Uuid::from_u128(1);
+
+/// Canonical URL-safe slug for the default workspace.
+pub const DEFAULT_WORKSPACE_SLUG: &str = "default";
+
+/// Serde default helper returning [`DEFAULT_WORKSPACE_ID`].
+pub const fn default_workspace_id() -> Uuid {
+    DEFAULT_WORKSPACE_ID
+}
+
+/// Lifecycle status of a [`Workspace`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceStatus {
+    /// Active workspace accepting reads and mutations.
+    #[default]
+    Active,
+    /// Archived workspace (read-only; hidden from default active lists unless requested).
+    Archived,
+}
+
+impl WorkspaceStatus {
+    /// Canonical lowercase string representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+}
+
+/// First-class multi-tenant workspace boundary isolating connections, sinks, secrets,
+/// policies, presets, pipelines, runs, notification channels, and audit records.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Workspace {
+    /// Unique workspace identifier.
+    pub id: Uuid,
+    /// Unique lowercase URL-safe workspace slug (`^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$` or `"default"`).
+    pub slug: String,
+    /// Human-readable display name (e.g. `"Finance Analytics"`).
+    pub display_name: String,
+    /// Optional workspace description.
+    #[serde(default)]
+    pub description: String,
+    /// Lifecycle status (`active` or `archived`).
+    #[serde(default)]
+    pub status: WorkspaceStatus,
+    /// Creator user ID (`None` for the migration-seeded default workspace).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<Uuid>,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Last modification timestamp in UTC.
+    pub updated_at: Timestamp,
+    /// Timestamp when the workspace was archived, if archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
+    /// User ID who archived this workspace, if archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_by: Option<Uuid>,
+}
+
+/// Summary of an accessible workspace returned by `GET /api/workspaces` for the switcher and admin list.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSummary {
+    /// Unique workspace identifier.
+    pub id: Uuid,
+    /// Unique lowercase URL-safe slug.
+    pub slug: String,
+    /// Human-readable display name.
+    pub display_name: String,
+    /// Optional workspace description.
+    #[serde(default)]
+    pub description: String,
+    /// Lifecycle status (`active` or `archived`).
+    #[serde(default)]
+    pub status: WorkspaceStatus,
+    /// Caller's effective role slugs inside this workspace (direct + group-inherited).
+    #[serde(default)]
+    pub roles: Vec<String>,
+    /// Primary display role slug for the caller inside this workspace (e.g. `"operator"`, `"viewer"`, `"admin"`).
+    pub primary_role: String,
+    /// Number of pipelines owned by this workspace.
+    #[serde(default)]
+    pub pipeline_count: u32,
+    /// Number of source connections owned by this workspace.
+    #[serde(default)]
+    pub connection_count: u32,
+    /// Number of distinct direct member users assigned to this workspace.
+    #[serde(default)]
+    pub member_count: u32,
+    /// Creation timestamp in UTC.
+    pub created_at: Timestamp,
+    /// Last modification timestamp in UTC.
+    pub updated_at: Timestamp,
+    /// Archive timestamp, if archived.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_at: Option<Timestamp>,
+}
+
+/// Direct user membership and role binding inside a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceMemberBinding {
+    /// Member user ID.
+    pub user_id: Uuid,
+    /// Member username.
+    pub username: String,
+    /// Member display name.
+    pub display_name: String,
+    /// Assigned role slugs for this user inside the workspace.
+    pub roles: Vec<String>,
+    /// Timestamp when the binding was first created.
+    pub added_at: Timestamp,
+}
+
+/// User group role binding inside a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceGroupBinding {
+    /// Bound user group ID.
+    pub group_id: Uuid,
+    /// Bound user group slug.
+    pub group_slug: String,
+    /// Bound user group display name.
+    pub group_display_name: String,
+    /// Assigned role slugs for this group inside the workspace.
+    pub roles: Vec<String>,
+    /// Number of users currently in the group.
+    pub member_count: u32,
+    /// Timestamp when the binding was created.
+    pub added_at: Timestamp,
+}
+
+/// Detailed workspace view including direct member and group role bindings (`GET /api/workspaces/{id}`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceDetail {
+    /// Core workspace metadata and resource counts.
+    pub workspace: WorkspaceSummary,
+    /// Direct user role bindings inside this workspace.
+    pub members: Vec<WorkspaceMemberBinding>,
+    /// Group role bindings inside this workspace.
+    pub group_bindings: Vec<WorkspaceGroupBinding>,
+}
+
+/// Request body for `POST /api/workspaces`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CreateWorkspaceRequest {
+    /// Unique lowercase slug (2..=64 chars, lowercase alphanumeric and hyphens).
+    pub slug: String,
+    /// Human-readable display name (1..=80 chars).
+    pub display_name: String,
+    /// Optional workspace description.
+    #[serde(default)]
+    pub description: String,
+}
+
+/// Request body for `PATCH /api/workspaces/{id}`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateWorkspaceRequest {
+    /// Optional updated display name.
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// Optional updated description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional updated lifecycle status (`active` or `archived`).
+    #[serde(default)]
+    pub status: Option<WorkspaceStatus>,
+}
+
+/// Request body for `PUT /api/workspaces/{id}/members/{user_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetWorkspaceMemberRolesRequest {
+    /// Non-empty list of role slugs to assign to this user inside the workspace.
+    pub roles: Vec<String>,
+}
+
+/// Request body for `PUT /api/workspaces/{id}/groups/{group_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetWorkspaceGroupRolesRequest {
+    /// Non-empty list of role slugs to assign to this group inside the workspace.
+    pub roles: Vec<String>,
+}
+
+/// Response body returned when removing a member or group binding from a workspace.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RemoveWorkspaceBindingResponse {
+    /// Workspace ID from which the binding was removed.
+    pub workspace_id: Uuid,
+    /// Removed principal ID (user ID or group ID).
+    pub principal_id: Uuid,
+    /// Whether a binding existed and was removed.
+    pub removed: bool,
+}
+
 /// Public user profile (never contains password hash or bearer token).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct UserProfile {
@@ -973,6 +1168,12 @@ pub struct UserProfile {
     /// Optional SCIM 2.0 `externalId` assigned by the identity provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scim_external_id: Option<String>,
+    /// Active workspace ID for the current request context, if resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_workspace_id: Option<Uuid>,
+    /// Whether this user holds an instance-level platform administrator role.
+    #[serde(default)]
+    pub is_platform_admin: bool,
     /// Account creation timestamp.
     pub created_at: Timestamp,
 }
@@ -1707,6 +1908,12 @@ pub struct CreateApiTokenRequest {
     /// When omitted (`None`), the token inherits all of the owner's live effective permissions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<Vec<Permission>>,
+    /// Optional workspace ID pinning this API token to a single workspace.
+    ///
+    /// When omitted (`None`), the token defaults to the default workspace unless a caller supplies
+    /// an authorized `X-Unbak-Workspace` header.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<Uuid>,
 }
 
 /// Metadata summary for a personal API token (never contains the cleartext secret or SHA-256 hash).
@@ -1720,6 +1927,9 @@ pub struct ApiTokenSummary {
     pub pqc_key_id: Option<String>,
     /// Immutable permission scopes granted to this token (`None` = inherits all live permissions).
     pub scopes: Option<Vec<Permission>>,
+    /// Optional workspace ID pinning this token to a single workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<Uuid>,
     /// Creation timestamp in UTC.
     pub created_at: Timestamp,
     /// Last UTC timestamp when this token authenticated a request (`None` = never used).
@@ -2428,6 +2638,9 @@ pub struct SecretUsageRef {
 pub struct SecretRef {
     /// Unique secret identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique logical secret name.
     pub name: String,
     /// Purpose tag (for example `"tokenization"`, `"date_shift"`, `"connection_credential"`).
@@ -2618,6 +2831,9 @@ pub struct RotateSecretRequest {
 pub struct Connection {
     /// Unique connection identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique human-readable connection name.
     pub name: String,
     /// Source connector kind (for example `"mssql-bak"`, `"postgres"`).
@@ -2753,6 +2969,9 @@ pub struct DeleteConnectionResponse {
 pub struct SinkRecord {
     /// Unique sink identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique sink name.
     pub name: String,
     /// Sink connector kind (`"clickhouse"`, `"iceberg"`).
@@ -3386,6 +3605,9 @@ pub enum DocObjectKind {
 pub struct DocEntry {
     /// Entry identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Object kind (`table`, `column`, or `glossary`).
     pub object_kind: DocObjectKind,
     /// Canonical object reference (for example `"dbo.patients"` or `"dbo.patients.mrn"`).
@@ -3551,6 +3773,9 @@ pub struct ReviewClassificationRequest {
 pub struct ClassificationRulePackRecord {
     /// Unique rule pack identifier (deterministic UUID for built-in packs).
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Pack identifier (for example `"hipaa-18"`, `"secrets"`, or `"clinical-custom-ids"`).
     pub name: String,
     /// Semantic version of the rule pack.
@@ -4302,6 +4527,9 @@ impl TransformParams {
 pub struct TransformPresetRecord {
     /// Unique preset identifier (deterministic UUID for built-in presets).
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique preset name (case-insensitive within the workspace).
     pub name: String,
     /// Human-readable description of when to use this preset.
@@ -4993,6 +5221,9 @@ pub enum PolicyVersionState {
 pub struct Policy {
     /// Unique policy ID.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique policy name.
     pub name: String,
     /// Human-readable description.
@@ -6666,6 +6897,9 @@ impl PipelineTagColor {
 pub struct PipelineTag {
     /// Unique tag ID.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Trimmed workspace-unique (case-insensitive) tag name (`1..=40` chars).
     pub name: String,
     /// Preset accessible color token.
@@ -6833,6 +7067,9 @@ pub struct DeadLetterArtifact {
 pub struct Pipeline {
     /// Unique pipeline ID.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Unique pipeline name.
     pub name: String,
     /// Source connection ID.
@@ -8059,6 +8296,9 @@ pub struct RunDestinationTarget {
 pub struct Run {
     /// Unique run identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Owning pipeline ID (`None` if the parent pipeline was subsequently deleted).
     pub pipeline_id: Option<Uuid>,
     /// Snapshotted pipeline name captured at run start so history stays readable after deletion.
@@ -9808,6 +10048,9 @@ pub struct AuditEntry {
     pub seq: u64,
     /// Unique entry UUID.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Event timestamp in UTC.
     pub occurred_at: Timestamp,
     /// Actor user ID, if authenticated.
@@ -10202,6 +10445,9 @@ fn redact_webhook_url_for_debug(raw: &str) -> String {
 pub struct NotificationChannel {
     /// Unique channel UUID.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Operator-chosen display name (for example `"Prod Ops Slack"`).
     pub name: String,
     /// Outbound payload/transport format (`generic_webhook`, `slack_webhook`, or `email`).
@@ -10821,6 +11067,8 @@ mod tests {
             pqc_transport: "ML-KEM-768+AES-256-GCM".to_owned(),
             token_signature_algorithm: "ML-DSA-65".to_owned(),
             user: UserProfile {
+                active_workspace_id: None,
+                is_platform_admin: false,
                 id: Uuid::new_v4(),
                 username: "op".to_owned(),
                 display_name: "Op".to_owned(),
@@ -11038,6 +11286,8 @@ mod tests {
         let id = Uuid::new_v4();
 
         let local_profile = UserProfile {
+            active_workspace_id: None,
+            is_platform_admin: false,
             id,
             username: "local.user".to_owned(),
             display_name: "Local User".to_owned(),

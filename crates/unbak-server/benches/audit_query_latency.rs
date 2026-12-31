@@ -64,6 +64,7 @@ fn build_synthetic_entries(count: usize, base_ts: Timestamp) -> Vec<AuditEntry> 
         let role = ROLES[idx % ROLES.len()];
         let actor_id = Some(actors[idx % actors.len()]);
         entries.push(AuditEntry {
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             seq,
             id: Uuid::new_v4(),
             occurred_at,

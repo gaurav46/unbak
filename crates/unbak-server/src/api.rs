@@ -54,10 +54,10 @@ use crate::models::{
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
     CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
     CreateUserInvitationRequest, CreateUserInvitationResponse, CreateUserRequest,
-    DEFAULT_INVITATION_EXPIRY_HOURS, DeleteClassificationRulePackResponse,
-    DeleteConnectionResponse, DeleteGroupResponse, DeleteNotificationChannelResponse,
-    DeletePipelineResponse, DeletePipelineTagResponse, DeleteRoleResponse,
-    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    CreateWorkspaceRequest, DEFAULT_INVITATION_EXPIRY_HOURS, DEFAULT_WORKSPACE_ID,
+    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
+    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
+    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DocEntry, DryRunResponse,
     FailDiscoveryJobRequest, FailPartitionRequest, FailProbeJobRequest, GovernanceReadiness,
     HealthResponse, HeartbeatDiscoveryJobRequest, HeartbeatRequest, ImportPipelineRequest,
@@ -77,24 +77,25 @@ use crate::models::{
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
     PropagateTransformPresetRequest, PropagateTransformPresetResponse, PushPartitionLogsRequest,
-    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
-    RequestPasswordResetRequest, RequestPasswordResetResponse, ResetPasswordRequest,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeOAuthApplicationResponse,
-    RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord,
-    RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
-    RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogMode, RunPartition, RunStatus, RuntimeEnvironmentSettingCategory,
-    RuntimeEnvironmentSettingEntry, RuntimeEnvironmentSettingOverride,
-    RuntimeEnvironmentSettingReloadMode, RuntimeEnvironmentSettingSource,
-    RuntimeEnvironmentSettingValueType, RuntimeEnvironmentSettings,
-    RuntimeEnvironmentSettingsResponse, RuntimeEnvironmentStartupConfig, SchemaChange,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
-    ScimGroupSummary, ScimTokenSummary, SecretRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
-    SetTableWatermarkRequest, SignupRequest, SignupStatusResponse, SinkPolicyTablesEntry,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, SystemStatusResponse,
-    TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, RemoveWorkspaceBindingResponse,
+    ReportProbeProgressRequest, RequestPasswordResetRequest, RequestPasswordResetResponse,
+    ResetPasswordRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse,
+    RevokeUserInvitationResponse, RoleRecord, RotateOAuthApplicationSecretRequest,
+    RotateOAuthApplicationSecretResponse, RotatePqcKeysRequest, RotateSecretRequest, Run,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition, RunStatus,
+    RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
+    RuntimeEnvironmentSettingOverride, RuntimeEnvironmentSettingReloadMode,
+    RuntimeEnvironmentSettingSource, RuntimeEnvironmentSettingValueType,
+    RuntimeEnvironmentSettings, RuntimeEnvironmentSettingsResponse,
+    RuntimeEnvironmentStartupConfig, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, ScimActivityEntry, ScimGroupSummary, ScimTokenSummary, SecretRef,
+    SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
+    SetWorkspaceGroupRolesRequest, SetWorkspaceMemberRolesRequest, SignupRequest,
+    SignupStatusResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, SyncPolicyWithParentRequest, SyncPolicyWithParentResponse,
+    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
     TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
     TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
     TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
@@ -103,12 +104,12 @@ use crate::models::{
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateRuntimeEnvironmentSettingRequest,
     UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
-    UserGroupRecord, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
-    WorkerActivityKind, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
-    normalize_optional_worker_zone,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceRequest,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportRow, UsageSummaryResponse, UserGroupRecord, UserProfile, ValidateInvitationResponse,
+    ValidatePasswordResetResponse, WorkerActivityKind, WorkerMemoryTelemetry, WorkerStatus,
+    Workspace, WorkspaceDetail, WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings,
+    WorkspaceSmtpSettings, WorkspaceSummary, normalize_optional_worker_zone,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -933,19 +934,27 @@ fn emit_event_with_route_context(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
-    state.events.publish(RealtimeEventDraft {
-        kind,
-        actor_id: Some(actor.id()),
-        actor_username: actor.profile.username.clone(),
-        actor_role: actor.primary_role_label(),
-        resource_kind: resource_kind.to_owned(),
-        resource_id: resource_id.into(),
-        parent_id,
-        route_context,
-        summary,
-        affected_user_ids,
-        severity,
-    });
+    let event_workspace_id = if kind.affects_auth_state() {
+        None
+    } else {
+        Some(actor.workspace_id)
+    };
+    state.events.publish_in_workspace(
+        event_workspace_id,
+        RealtimeEventDraft {
+            kind,
+            actor_id: Some(actor.id()),
+            actor_username: actor.profile.username.clone(),
+            actor_role: actor.primary_role_label(),
+            resource_kind: resource_kind.to_owned(),
+            resource_id: resource_id.into(),
+            parent_id,
+            route_context,
+            summary,
+            affected_user_ids,
+            severity,
+        },
+    );
 }
 
 fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
@@ -958,7 +967,11 @@ fn build_cors_layer(allowed_origins: &[HeaderValue]) -> CorsLayer {
             Method::DELETE,
             Method::OPTIONS,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        .allow_headers([
+            header::AUTHORIZATION,
+            header::CONTENT_TYPE,
+            header::HeaderName::from_static(crate::auth::WORKSPACE_HEADER),
+        ])
         .expose_headers([
             header::CONTENT_DISPOSITION,
             header::HeaderName::from_static("x-audit-export-truncated"),
@@ -1170,6 +1183,22 @@ pub fn build_router(mut state: AppState) -> Router {
             delete(remove_group_member),
         )
         .route("/api/groups/{id}/roles", put(set_group_roles))
+        .route(
+            "/api/workspaces",
+            get(list_workspaces).post(create_workspace),
+        )
+        .route(
+            "/api/workspaces/{id}",
+            get(get_workspace).patch(update_workspace),
+        )
+        .route(
+            "/api/workspaces/{id}/members/{user_id}",
+            put(set_workspace_member_roles).delete(remove_workspace_member),
+        )
+        .route(
+            "/api/workspaces/{id}/groups/{group_id}",
+            put(set_workspace_group_roles).delete(remove_workspace_group),
+        )
         .route(
             "/api/scim/tokens",
             get(list_scim_tokens).post(create_scim_token),
@@ -3065,6 +3094,7 @@ async fn oauth_token_exchange(
                     }),
                     status: crate::models::AuditStatus::Failed,
                     error_message: Some("unsupported_grant_type".to_owned()),
+                    workspace_id: DEFAULT_WORKSPACE_ID,
                 })
                 .await;
         } else {
@@ -3098,6 +3128,7 @@ async fn oauth_token_exchange(
                     }),
                     status: crate::models::AuditStatus::Failed,
                     error_message: Some("missing_credentials".to_owned()),
+                    workspace_id: DEFAULT_WORKSPACE_ID,
                 })
                 .await;
         } else {
@@ -4341,12 +4372,196 @@ async fn set_group_roles(
     Ok(Json(updated))
 }
 
+#[derive(Debug, Deserialize)]
+struct ListWorkspacesQuery {
+    #[serde(default)]
+    include_archived: bool,
+}
+
+async fn list_workspaces(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<ListWorkspacesQuery>,
+) -> Result<Json<Vec<WorkspaceSummary>>> {
+    Ok(Json(
+        state
+            .store
+            .list_workspaces(&user, query.include_archived)
+            .await?,
+    ))
+}
+
+async fn create_workspace(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<CreateWorkspaceRequest>,
+) -> Result<(StatusCode, Json<Workspace>)> {
+    user.require_platform_admin()?;
+    let created = state.store.create_workspace(&user, req).await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceCreated,
+        "workspace",
+        created.id.to_string(),
+        None,
+        format!("Created workspace `{}`", created.display_name),
+        None,
+        EventSeverity::Info,
+    );
+    Ok((StatusCode::CREATED, Json(created)))
+}
+
+async fn get_workspace(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(workspace_id): ApiPath<Uuid>,
+) -> Result<Json<WorkspaceDetail>> {
+    Ok(Json(state.store.get_workspace(&user, workspace_id).await?))
+}
+
+async fn update_workspace(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(workspace_id): ApiPath<Uuid>,
+    ApiJson(req): ApiJson<UpdateWorkspaceRequest>,
+) -> Result<Json<Workspace>> {
+    user.require_platform_admin()?;
+    let updated = state
+        .store
+        .update_workspace(&user, workspace_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceUpdated,
+        "workspace",
+        updated.id.to_string(),
+        None,
+        format!("Updated workspace `{}`", updated.display_name),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(updated))
+}
+
+async fn set_workspace_member_roles(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((workspace_id, target_user_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(req): ApiJson<SetWorkspaceMemberRolesRequest>,
+) -> Result<Json<WorkspaceDetail>> {
+    user.require_platform_admin()?;
+    let detail = state
+        .store
+        .set_workspace_member_roles(&user, workspace_id, target_user_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceMembershipUpdated,
+        "workspace",
+        workspace_id.to_string(),
+        None,
+        format!(
+            "Updated member roles in workspace `{}`",
+            detail.workspace.display_name
+        ),
+        Some(vec![target_user_id]),
+        EventSeverity::Info,
+    );
+    Ok(Json(detail))
+}
+
+async fn remove_workspace_member(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((workspace_id, target_user_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<RemoveWorkspaceBindingResponse>> {
+    user.require_platform_admin()?;
+    let res = state
+        .store
+        .remove_workspace_member(&user, workspace_id, target_user_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceMembershipUpdated,
+        "workspace",
+        workspace_id.to_string(),
+        None,
+        "Removed member from workspace".to_owned(),
+        Some(vec![target_user_id]),
+        EventSeverity::Info,
+    );
+    Ok(Json(res))
+}
+
+async fn set_workspace_group_roles(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((workspace_id, group_id)): ApiPath<(Uuid, Uuid)>,
+    ApiJson(req): ApiJson<SetWorkspaceGroupRolesRequest>,
+) -> Result<Json<WorkspaceDetail>> {
+    user.require_platform_admin()?;
+    let detail = state
+        .store
+        .set_workspace_group_roles(&user, workspace_id, group_id, req)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceMembershipUpdated,
+        "workspace",
+        workspace_id.to_string(),
+        None,
+        format!(
+            "Updated group role bindings in workspace `{}`",
+            detail.workspace.display_name
+        ),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(detail))
+}
+
+async fn remove_workspace_group(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((workspace_id, group_id)): ApiPath<(Uuid, Uuid)>,
+) -> Result<Json<RemoveWorkspaceBindingResponse>> {
+    user.require_platform_admin()?;
+    let res = state
+        .store
+        .remove_workspace_group(&user, workspace_id, group_id)
+        .await?;
+    emit_event(
+        &state,
+        &user,
+        RealtimeEventKind::WorkspaceMembershipUpdated,
+        "workspace",
+        workspace_id.to_string(),
+        None,
+        "Removed group binding from workspace".to_owned(),
+        None,
+        EventSeverity::Info,
+    );
+    Ok(Json(res))
+}
+
 async fn list_connections(
     user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<Vec<Connection>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_connections().await?))
+    let items: Vec<Connection> = state
+        .store
+        .list_connections()
+        .await?
+        .into_iter()
+        .filter(|c| c.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn get_connection(
@@ -4355,7 +4570,14 @@ async fn get_connection(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Connection>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_connection(connection_id).await?))
+    let conn = state.store.get_connection(connection_id).await?;
+    if conn.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "connection",
+            id: connection_id.to_string(),
+        });
+    }
+    Ok(Json(conn))
 }
 
 #[derive(Debug, Deserialize)]
@@ -4374,6 +4596,7 @@ async fn list_connections_overview(
         state
             .store
             .list_connections_overview(ConnectionsOverviewParams {
+                workspace_id: Some(user.workspace_id),
                 snapshot_limit: query.snapshot_limit,
                 discovery_job_limit: query.discovery_job_limit,
             })
@@ -4952,7 +5175,14 @@ async fn list_sinks(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<SinkRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_sinks().await?))
+    let items: Vec<SinkRecord> = state
+        .store
+        .list_sinks()
+        .await?
+        .into_iter()
+        .filter(|s| s.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn get_sink(
@@ -4961,7 +5191,14 @@ async fn get_sink(
     ApiPath(sink_id): ApiPath<Uuid>,
 ) -> Result<Json<SinkRecord>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_sink(sink_id).await?))
+    let sink = state.store.get_sink(sink_id).await?;
+    if sink.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "sink",
+            id: sink_id.to_string(),
+        });
+    }
+    Ok(Json(sink))
 }
 
 async fn create_sink(
@@ -5504,7 +5741,14 @@ async fn list_classification_rule_packs(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<ClassificationRulePackRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_classification_rule_packs().await?))
+    let items: Vec<ClassificationRulePackRecord> = state
+        .store
+        .list_classification_rule_packs()
+        .await?
+        .into_iter()
+        .filter(|p| p.built_in || p.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn create_classification_rule_pack(
@@ -5597,7 +5841,14 @@ async fn list_transform_presets(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<TransformPresetRecord>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_transform_presets().await?))
+    let items: Vec<TransformPresetRecord> = state
+        .store
+        .list_transform_presets()
+        .await?
+        .into_iter()
+        .filter(|p| p.built_in || p.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn create_transform_preset(
@@ -5918,9 +6169,14 @@ async fn list_policies(
     ApiQuery(query): ApiQuery<ListPoliciesQuery>,
 ) -> Result<Json<Vec<Policy>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(
-        state.store.list_policies(query.include_archived).await?,
-    ))
+    let items: Vec<Policy> = state
+        .store
+        .list_policies(query.include_archived)
+        .await?
+        .into_iter()
+        .filter(|p| p.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn get_policy(
@@ -5929,7 +6185,14 @@ async fn get_policy(
     ApiPath(policy_id): ApiPath<Uuid>,
 ) -> Result<Json<Policy>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_policy(policy_id).await?))
+    let policy = state.store.get_policy(policy_id).await?;
+    if policy.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "policy",
+            id: policy_id.to_string(),
+        });
+    }
+    Ok(Json(policy))
 }
 
 async fn create_policy(
@@ -6505,7 +6768,14 @@ async fn list_pipeline_tags(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<PipelineTag>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_pipeline_tags().await?))
+    let items: Vec<PipelineTag> = state
+        .store
+        .list_pipeline_tags()
+        .await?
+        .into_iter()
+        .filter(|t| t.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn create_pipeline_tag(
@@ -6629,6 +6899,7 @@ fn parse_pipeline_list_params(query: PipelineListQuery) -> Result<PipelineListPa
     let connection_id = parse_optional_uuid(query.connection_id.as_deref(), "connection_id")?;
     let sink_id = parse_optional_uuid(query.sink_id.as_deref(), "sink_id")?;
     Ok(PipelineListParams {
+        workspace_id: None,
         q: query.q,
         schedule_status: query.schedule_status,
         tag_ids,
@@ -6644,7 +6915,8 @@ async fn list_pipelines(
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<Vec<Pipeline>>> {
     user.require_permission(Permission::CatalogRead)?;
-    let params = parse_pipeline_list_params(query)?;
+    let mut params = parse_pipeline_list_params(query)?;
+    params.workspace_id = Some(user.workspace_id);
     Ok(Json(state.store.list_pipelines_filtered(params).await?))
 }
 
@@ -6654,7 +6926,14 @@ async fn get_pipeline(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<Pipeline>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_pipeline(pipeline_id).await?))
+    let pipeline = state.store.get_pipeline(pipeline_id).await?;
+    if pipeline.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "pipeline",
+            id: pipeline_id.to_string(),
+        });
+    }
+    Ok(Json(pipeline))
 }
 
 async fn get_workspace_pipeline_health_summary(
@@ -6663,7 +6942,8 @@ async fn get_workspace_pipeline_health_summary(
     ApiQuery(query): ApiQuery<PipelineListQuery>,
 ) -> Result<Json<WorkspacePipelineHealthSummaryResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    let params = parse_pipeline_list_params(query)?;
+    let mut params = parse_pipeline_list_params(query)?;
+    params.workspace_id = Some(user.workspace_id);
     Ok(Json(
         state
             .store
@@ -7200,6 +7480,7 @@ async fn list_runs(
         state
             .store
             .list_runs(RunListParams {
+                workspace_id: Some(user.workspace_id),
                 pipeline_id: query.pipeline_id,
                 status: query.status,
                 q: query.q,
@@ -7219,7 +7500,14 @@ async fn get_run(
     ApiPath(run_id): ApiPath<Uuid>,
 ) -> Result<Json<Run>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_run(run_id).await?))
+    let run = state.store.get_run(run_id).await?;
+    if run.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        });
+    }
+    Ok(Json(run))
 }
 
 async fn commit_run(
@@ -8356,7 +8644,14 @@ async fn fail_probe_job(
 
 async fn list_keys(user: AuthUser, State(state): State<AppState>) -> Result<Json<Vec<SecretRef>>> {
     user.require_permission(Permission::KeysRead)?;
-    Ok(Json(state.store.list_secrets().await?))
+    let items: Vec<SecretRef> = state
+        .store
+        .list_secrets()
+        .await?
+        .into_iter()
+        .filter(|s| s.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn get_key(
@@ -8365,7 +8660,14 @@ async fn get_key(
     ApiPath(secret_id): ApiPath<Uuid>,
 ) -> Result<Json<SecretRef>> {
     user.require_permission(Permission::KeysRead)?;
-    Ok(Json(state.store.get_secret(secret_id).await?))
+    let secret = state.store.get_secret(secret_id).await?;
+    if secret.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "secret",
+            id: secret_id.to_string(),
+        });
+    }
+    Ok(Json(secret))
 }
 
 async fn list_connection_credential_keys(
@@ -8379,7 +8681,14 @@ async fn list_connection_credential_keys(
             "endpoint requires permission `connections:manage` or `keys:read`".to_owned(),
         ));
     }
-    Ok(Json(state.store.list_credential_secrets().await?))
+    let items: Vec<SecretRef> = state
+        .store
+        .list_credential_secrets()
+        .await?
+        .into_iter()
+        .filter(|s| s.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn create_key(
@@ -8556,6 +8865,7 @@ async fn list_audit(
         state
             .store
             .list_audit(AuditListParams {
+                workspace_id: Some(user.workspace_id),
                 limit: query.limit,
                 offset: query.offset,
                 order,
@@ -8765,6 +9075,7 @@ async fn export_audit(
 
     let status = parse_audit_status_query(query.status.as_deref())?;
     let params = AuditListParams {
+        workspace_id: Some(user.workspace_id),
         limit: query.limit,
         offset: Some(0),
         order: AuditSortOrder::Asc,
@@ -8916,6 +9227,7 @@ struct UsageQuery {
 impl From<UsageQuery> for UsageQueryParams {
     fn from(query: UsageQuery) -> Self {
         Self {
+            workspace_id: None,
             from: query.from,
             to: query.to,
             pipeline_id: query.pipeline_id,
@@ -8991,7 +9303,8 @@ async fn get_usage_summary(
     ApiQuery(query): ApiQuery<UsageQuery>,
 ) -> Result<Json<UsageSummaryResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    let params = UsageQueryParams::from(query);
+    let mut params = UsageQueryParams::from(query);
+    params.workspace_id = Some(user.workspace_id);
     Ok(Json(state.store.get_usage_summary(params).await?))
 }
 
@@ -9001,7 +9314,8 @@ async fn export_usage(
     ApiQuery(query): ApiQuery<UsageQuery>,
 ) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
-    let params = UsageQueryParams::from(query);
+    let mut params = UsageQueryParams::from(query);
+    params.workspace_id = Some(user.workspace_id);
 
     let export_permit = state
         .usage_export_semaphore
@@ -9200,7 +9514,14 @@ async fn list_notification_channels(
     State(state): State<AppState>,
 ) -> Result<Json<Vec<NotificationChannel>>> {
     user.require_permission(Permission::NotificationsManage)?;
-    Ok(Json(state.store.list_notification_channels().await?))
+    let items: Vec<NotificationChannel> = state
+        .store
+        .list_notification_channels()
+        .await?
+        .into_iter()
+        .filter(|c| c.workspace_id == user.workspace_id)
+        .collect();
+    Ok(Json(items))
 }
 
 async fn get_notification_channel(
@@ -9209,9 +9530,14 @@ async fn get_notification_channel(
     ApiPath(channel_id): ApiPath<Uuid>,
 ) -> Result<Json<NotificationChannel>> {
     user.require_permission(Permission::NotificationsManage)?;
-    Ok(Json(
-        state.store.get_notification_channel(channel_id).await?,
-    ))
+    let channel = state.store.get_notification_channel(channel_id).await?;
+    if channel.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "notification_channel",
+            id: channel_id.to_string(),
+        });
+    }
+    Ok(Json(channel))
 }
 
 async fn create_notification_channel(
@@ -9431,6 +9757,7 @@ mod audit_export_tests {
     #[test]
     fn render_audit_exports_respect_byte_bound_and_compact_json() {
         let make_entry = |seq: u64| AuditEntry {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: Uuid::new_v4(),
             seq,
             occurred_at: Timestamp::now(),
@@ -9882,6 +10209,7 @@ mod audit_export_tests {
         let pqc_sig = "A".repeat(4412);
         let entries: Vec<AuditEntry> = (1..=2_000u64)
             .map(|seq| AuditEntry {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: Uuid::new_v4(),
                 seq,
                 occurred_at: Timestamp::now(),

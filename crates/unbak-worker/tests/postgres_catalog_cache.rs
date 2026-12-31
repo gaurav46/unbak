@@ -241,6 +241,7 @@ fn build_multi_table_backend(
 fn synthetic_connection() -> Connection {
     Connection {
         id: Uuid::new_v4(),
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         name: "synthetic-pg".to_owned(),
         kind: "postgres".to_owned(),
         config: serde_json::json!({ "host": "db.example.invalid" }),

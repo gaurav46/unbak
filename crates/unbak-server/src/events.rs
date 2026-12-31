@@ -213,6 +213,12 @@ pub enum RealtimeEventKind {
     NotificationDeliveryRecorded,
     /// A tracked `unbak-worker` joined, became stale, went offline, or recovered.
     WorkerFleetUpdated,
+    /// A platform administrator created a new workspace.
+    WorkspaceCreated,
+    /// A platform administrator updated, archived, or restored a workspace.
+    WorkspaceUpdated,
+    /// A platform administrator updated direct member or group role bindings inside a workspace.
+    WorkspaceMembershipUpdated,
 }
 
 impl RealtimeEventKind {
@@ -269,7 +275,10 @@ impl RealtimeEventKind {
             | Self::RoleDeleted
             | Self::GroupCreated
             | Self::GroupUpdated
-            | Self::GroupDeleted => "users",
+            | Self::GroupDeleted
+            | Self::WorkspaceCreated
+            | Self::WorkspaceUpdated
+            | Self::WorkspaceMembershipUpdated => "users",
             Self::PqcKeysRotated
             | Self::NotificationChannelCreated
             | Self::NotificationChannelUpdated
@@ -291,11 +300,13 @@ impl RealtimeEventKind {
                 | Self::RoleDeleted
                 | Self::GroupUpdated
                 | Self::GroupDeleted
+                | Self::WorkspaceUpdated
+                | Self::WorkspaceMembershipUpdated
         )
     }
 
     /// Total number of [`RealtimeEventKind`] variants.
-    pub const COUNT: usize = 60;
+    pub const COUNT: usize = 63;
 
     /// Stable compact index in `0..Self::COUNT` for fixed-size bitmask and snapshot indexing.
     #[must_use]
@@ -361,6 +372,9 @@ impl RealtimeEventKind {
             Self::GroupCreated => 57,
             Self::GroupUpdated => 58,
             Self::GroupDeleted => 59,
+            Self::WorkspaceCreated => 60,
+            Self::WorkspaceUpdated => 61,
+            Self::WorkspaceMembershipUpdated => 62,
         }
     }
 }
@@ -580,6 +594,9 @@ pub struct RealtimeEvent {
     pub resource_kind: String,
     /// Resource UUID or slug.
     pub resource_id: String,
+    /// Owning workspace ID for workspace-scoped events (`None` for instance-wide events).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<Uuid>,
     /// Optional parent resource ID (e.g., `snapshot_id`, `policy_id`, `pipeline_id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
@@ -657,6 +674,9 @@ pub enum WsClientFrame {
         /// Zeroizing, redacted bearer token buffer.
         #[serde(with = "serde_zeroizing_secret")]
         token: ZeroizingSecret,
+        /// Optional target workspace ID or slug for scoping the real-time event stream.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workspace_id: Option<String>,
     },
     /// Application-level keepalive ping.
     Ping,
@@ -944,6 +964,18 @@ impl EventHub {
     ///
     /// Publishing never fails when zero subscribers are connected.
     pub fn publish(&self, draft: RealtimeEventDraft) -> RealtimeEvent {
+        self.publish_in_workspace(None, draft)
+    }
+
+    /// Publish a typed [`RealtimeEvent`] scoped to `workspace_id` (`None` for instance-wide
+    /// events) to all currently connected subscribers.
+    ///
+    /// Publishing never fails when zero subscribers are connected.
+    pub fn publish_in_workspace(
+        &self,
+        workspace_id: Option<Uuid>,
+        draft: RealtimeEventDraft,
+    ) -> RealtimeEvent {
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
         let event = RealtimeEvent {
             id: Uuid::new_v4(),
@@ -956,6 +988,7 @@ impl EventHub {
             actor_role: draft.actor_role,
             resource_kind: draft.resource_kind,
             resource_id: draft.resource_id,
+            workspace_id,
             parent_id: draft.parent_id,
             route_context: draft.route_context.filter(|ctx| !ctx.is_empty()),
             summary: draft.summary,
@@ -1094,12 +1127,28 @@ impl EventHub {
     }
 }
 
-/// Enforce deny-by-default per-subscriber RBAC filtering on every outgoing [`RealtimeEvent`].
+/// Enforce deny-by-default per-subscriber workspace isolation and RBAC filtering on every
+/// outgoing [`RealtimeEvent`].
 pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
+    if let Some(event_ws_id) = event.workspace_id
+        && event_ws_id != user.workspace_id
+    {
+        return false;
+    }
     match event.kind {
         // Every active session needs fresh ML-KEM-768 / ML-DSA-65 public keys and worker fleet
         // liveness status immediately (matches authenticated access of /api/system/status).
         RealtimeEventKind::PqcKeysRotated | RealtimeEventKind::WorkerFleetUpdated => true,
+        RealtimeEventKind::WorkspaceCreated
+        | RealtimeEventKind::WorkspaceUpdated
+        | RealtimeEventKind::WorkspaceMembershipUpdated => {
+            user.is_platform_admin
+                || user.has_any_permission(&[
+                    Permission::UsersManage,
+                    Permission::RolesManage,
+                    Permission::AuditRead,
+                ])
+        }
         RealtimeEventKind::SampleUnmasked => {
             user.has_any_permission(&[Permission::AuditRead, Permission::SamplesUnmask])
         }
@@ -1494,20 +1543,38 @@ where
         }
     };
 
-    let WsClientFrame::Auth { token } = frame else {
+    let WsClientFrame::Auth {
+        token,
+        workspace_id,
+    } = frame
+    else {
         return Err(InitialAuthError::Unauthorized(
             "first websocket frame must be an auth frame".to_owned(),
         ));
     };
 
-    match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await {
-        Ok(auth_user) => {
-            let token_hash = hash_bearer_token(&token);
-            Ok((auth_user, token_hash))
+    let auth_user =
+        match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await
+        {
+            Ok(u) => u,
+            Err(ServerError::Unauthorized(msg)) => return Err(InitialAuthError::Unauthorized(msg)),
+            Err(other) => return Err(InitialAuthError::Transient(other.to_string())),
+        };
+
+    let scoped_user = match state
+        .store
+        .resolve_workspace_context(&auth_user, workspace_id.as_deref())
+        .await
+    {
+        Ok(u) => u,
+        Err(ServerError::Forbidden(msg) | ServerError::Unauthorized(msg)) => {
+            return Err(InitialAuthError::Unauthorized(msg));
         }
-        Err(ServerError::Unauthorized(msg)) => Err(InitialAuthError::Unauthorized(msg)),
-        Err(other) => Err(InitialAuthError::Transient(other.to_string())),
-    }
+        Err(other) => return Err(InitialAuthError::Transient(other.to_string())),
+    };
+
+    let token_hash = hash_bearer_token(&token);
+    Ok((scoped_user, token_hash))
 }
 
 /// Re-validate the active bearer token hash and live permissions against `state.store`.
@@ -1552,7 +1619,42 @@ where
             .await;
             false
         }
-        Ok(fresh_user) => {
+        Ok(fresh_base_user) => {
+            let active_ws = current_user.workspace_id.to_string();
+            let fresh_user = match state
+                .store
+                .resolve_workspace_context(&fresh_base_user, Some(active_ws.as_str()))
+                .await
+            {
+                Ok(u) => u,
+                Err(ServerError::Forbidden(_) | ServerError::Unauthorized(_)) => {
+                    close_unauthorized(
+                        ws_tx,
+                        &WsServerFrame::SessionRevoked {
+                            reason:
+                                "Your access to this workspace was revoked by an administrator."
+                                    .to_owned(),
+                        },
+                        "workspace access revoked",
+                    )
+                    .await;
+                    return false;
+                }
+                Err(other) => {
+                    tracing::warn!(
+                        user_id = %current_user.id(),
+                        error = %other,
+                        "transient error re-validating workspace context; closing socket"
+                    );
+                    close_with_code(
+                        ws_tx,
+                        WS_CLOSE_INTERNAL_ERROR,
+                        "temporary verification error",
+                    )
+                    .await;
+                    return false;
+                }
+            };
             let permissions_shrank = current_user
                 .profile
                 .permissions
@@ -1794,14 +1896,50 @@ async fn handle_ws_connection(
                                     break;
                                 }
                             }
-                            Ok(WsClientFrame::Auth { token }) => {
+                            Ok(WsClientFrame::Auth {
+                                token,
+                                workspace_id,
+                            }) => {
                                 match authenticate_bearer_token(
                                     state.store.as_ref(),
                                     token.expose_secret().as_str(),
                                 )
                                 .await
                                 {
-                                    Ok(fresh_user) => {
+                                    Ok(fresh_base_user) => {
+                                        let fresh_user = match state
+                                            .store
+                                            .resolve_workspace_context(
+                                                &fresh_base_user,
+                                                workspace_id.as_deref(),
+                                            )
+                                            .await
+                                        {
+                                            Ok(u) => u,
+                                            Err(ServerError::Forbidden(msg) | ServerError::Unauthorized(msg)) => {
+                                                close_unauthorized(
+                                                    &mut ws_tx,
+                                                    &WsServerFrame::SessionRevoked { reason: msg },
+                                                    "workspace access denied",
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                            Err(other) => {
+                                                tracing::warn!(
+                                                    user_id = %current_user.id(),
+                                                    error = %other,
+                                                    "transient error resolving workspace context on ws re-auth"
+                                                );
+                                                close_with_code(
+                                                    &mut ws_tx,
+                                                    WS_CLOSE_INTERNAL_ERROR,
+                                                    "temporary verification error",
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                        };
                                         if !auth_guard.transfer_user(fresh_user.id()) {
                                             let _ = send_frame(
                                                 &mut ws_tx,
@@ -1909,6 +2047,8 @@ mod tests {
 
     fn user_with_permissions(perms: Vec<Permission>) -> AuthUser {
         AuthUser::interactive(UserProfile {
+            active_workspace_id: None,
+            is_platform_admin: false,
             id: Uuid::new_v4(),
             username: "test.user".to_owned(),
             display_name: "Test User".to_owned(),
@@ -2018,6 +2158,7 @@ mod tests {
 
         // Client auth frame debug redacts bearer token and round-trips through JSON.
         let auth_frame = WsClientFrame::Auth {
+            workspace_id: None,
             token: secret_string("super-secret-bearer"),
         };
         let dbg = format!("{auth_frame:?}");
@@ -2027,7 +2168,7 @@ mod tests {
         let decoded: WsClientFrame =
             serde_json::from_str(&encoded).expect("deserialize auth frame");
         match decoded {
-            WsClientFrame::Auth { token } => {
+            WsClientFrame::Auth { token, .. } => {
                 assert_eq!(token.expose_secret().as_str(), "super-secret-bearer");
             }
             WsClientFrame::Ping => panic!("expected Auth frame"),
@@ -2413,6 +2554,9 @@ mod tests {
             RealtimeEventKind::NotificationChannelDeleted,
             RealtimeEventKind::NotificationDeliveryRecorded,
             RealtimeEventKind::WorkerFleetUpdated,
+            RealtimeEventKind::WorkspaceCreated,
+            RealtimeEventKind::WorkspaceUpdated,
+            RealtimeEventKind::WorkspaceMembershipUpdated,
         ];
         assert_eq!(all_kinds.len(), RealtimeEventKind::COUNT);
 

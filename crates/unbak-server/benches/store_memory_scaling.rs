@@ -195,6 +195,7 @@ async fn bench_pipeline_sync_summary() {
         }
         store
             .seed_historical_run_for_bench(Run {
+                workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
                 id: run_id,
                 pipeline_id: Some(pipeline.id),
                 pipeline_name: Some(pipeline.name.clone()),

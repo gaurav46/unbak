@@ -59,6 +59,7 @@ fn make_run(
     )
     .then_some(started_at);
     Run {
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         id,
         pipeline_id,
         pipeline_name,

@@ -71,6 +71,9 @@ export function canUserReceiveEvent(
     case 'group_created':
     case 'group_updated':
     case 'group_deleted':
+    case 'workspace_created':
+    case 'workspace_updated':
+    case 'workspace_membership_updated':
       return hasAny('users:manage', 'roles:manage', 'audit:read');
     case 'notification_channel_created':
     case 'notification_channel_updated':

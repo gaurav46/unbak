@@ -75,6 +75,7 @@ fn build_completed_run(
     }
     Run {
         id: run_id,
+        workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
         pipeline_id: Some(pipeline_id),
         pipeline_name: Some(pipeline_name),
         connection_id: None,

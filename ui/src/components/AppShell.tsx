@@ -22,7 +22,7 @@ import {
   X,
 } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useSchemaChangesSummary, useSystemStatus } from '../api/shellHooks';
+import { useSchemaChangesSummary, useSystemStatus, useWorkspaces } from '../api/shellHooks';
 import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { CountBadge } from './CountBadge';
 import { DetailPopover } from './DetailPopover';
@@ -34,6 +34,7 @@ import { SsoBadge, SsoIssuerNote } from './SsoIdentity';
 import { ThemeSwitcher } from './ThemeSwitcher';
 import { UserAvatar } from './UserAvatar';
 import { WorkerFleetHeaderControl } from './WorkerFleetStatus';
+import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
@@ -158,7 +159,14 @@ export function AppShell({
     return true;
   };
   const user = useCurrentUser();
-  const { logout, hasPermission } = useSession();
+  const { logout, hasPermission, activeWorkspaceId, workspaceVersion } = useSession();
+  const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
+  const activeWorkspace = (() => {
+    const list = workspacesQuery.data ?? [];
+    const targetId = activeWorkspaceId ?? user.active_workspace_id ?? list[0]?.id ?? null;
+    return list.find((ws) => ws.id === targetId) ?? list[0] ?? null;
+  })();
+  const activeWorkspaceDisplayName = activeWorkspace?.display_name ?? null;
   const handleSignOut = onSignOut ?? logout;
   const canReadCatalog = hasPermission('catalog:read');
   const unresolvedDriftQuery = useSchemaChangesSummary({
@@ -213,7 +221,12 @@ export function AppShell({
     null,
   );
   const isSsoUser = user.auth_source === 'oidc';
-  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [commandPaletteState, setCommandPaletteState] = useState<{
+    open: boolean;
+    workspaceVersion: number;
+  }>({ open: false, workspaceVersion: 0 });
+  const commandPaletteOpen =
+    commandPaletteState.open && commandPaletteState.workspaceVersion === workspaceVersion;
   const [commandPaletteOrigin, setCommandPaletteOrigin] = useState<'desktop' | 'header' | null>(
     null,
   );
@@ -229,13 +242,18 @@ export function AppShell({
     commandPaletteShortcutTriggerRef.current = null;
     commandPaletteRestoreFocusRef.current = true;
     setCommandPaletteOrigin(origin);
-    setCommandPaletteOpen(true);
+    setCommandPaletteState({ open: true, workspaceVersion });
   };
 
   const closeCommandPalette = () => {
     commandPaletteShortcutTriggerRef.current = null;
-    setCommandPaletteOpen(false);
+    setCommandPaletteState({ open: false, workspaceVersion });
     setCommandPaletteOrigin(null);
+  };
+
+  const handleManageWorkspaces = () => {
+    setNavDrawerOpen(false);
+    handleRouteNavigate({ screen: 'users', params: { tab: 'workspaces' } });
   };
 
   const handleCommandPaletteNavigate = (route: AppRoute) => {
@@ -247,7 +265,7 @@ export function AppShell({
           : commandPaletteShortcutTriggerRef.current;
     commandPaletteRestoreFocusRef.current = false;
     commandPaletteShortcutTriggerRef.current = null;
-    setCommandPaletteOpen(false);
+    setCommandPaletteState({ open: false, workspaceVersion });
     setCommandPaletteOrigin(null);
     handleRouteNavigate(route, {
       onComplete: () => {
@@ -290,7 +308,7 @@ export function AppShell({
         event.preventDefault();
         commandPaletteShortcutTriggerRef.current = null;
         commandPaletteRestoreFocusRef.current = true;
-        setCommandPaletteOpen(false);
+        setCommandPaletteState({ open: false, workspaceVersion });
         setCommandPaletteOrigin(null);
         return;
       }
@@ -305,14 +323,14 @@ export function AppShell({
       setMobileMenuOpen(false);
       commandPaletteRestoreFocusRef.current = true;
       setCommandPaletteOrigin(null);
-      setCommandPaletteOpen(true);
+      setCommandPaletteState({ open: true, workspaceVersion });
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [commandPaletteOpen, closeDesktopMenu]);
+  }, [commandPaletteOpen, closeDesktopMenu, workspaceVersion]);
 
   useEffect(() => {
     if (!passwordNotice) return;
@@ -561,8 +579,11 @@ export function AppShell({
         className="hidden lg:flex lg:w-56 lg:shrink-0 bg-surface-container-low border-r border-slate-200 print:hidden"
       >
         <div className="flex flex-col justify-between w-full px-3 py-4 lg:sticky lg:top-0 lg:h-screen">
-          <div className="flex flex-col gap-5 overflow-y-auto pr-0.5">
-            <div className="flex items-center gap-2.5 px-2" title="unbak governance console">
+          <div className="flex flex-col gap-3 min-h-0 flex-1">
+            <div
+              className="flex items-center gap-2.5 px-2 shrink-0"
+              title="unbak governance console"
+            >
               <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-primary text-on-primary">
                 <Shield className="h-4 w-4" aria-hidden="true" />
               </div>
@@ -576,29 +597,35 @@ export function AppShell({
               </div>
             </div>
 
-            <button
-              ref={desktopSearchButtonRef}
-              type="button"
-              onClick={() => openCommandPalette('desktop')}
-              aria-haspopup="dialog"
-              aria-expanded={commandPaletteOpen}
-              aria-controls={commandPaletteOpen ? COMMAND_PALETTE_DIALOG_ID : undefined}
-              aria-keyshortcuts="Control+K Meta+K"
-              className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
-            >
-              <span className="flex items-center gap-2 min-w-0">
-                <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span className="truncate">Search...</span>
-              </span>
-              <kbd
-                aria-hidden="true"
-                className="shrink-0 rounded border border-outline-variant bg-surface-container-low px-1.5 py-0.5 font-mono text-[11px] font-medium text-on-surface-variant"
-              >
-                {shortcutHint}
-              </kbd>
-            </button>
+            <div className="shrink-0">
+              <WorkspaceSwitcher onManageWorkspaces={handleManageWorkspaces} />
+            </div>
 
-            {renderGroupedNavigation()}
+            <div className="flex flex-col gap-5 overflow-y-auto pr-0.5 min-h-0 flex-1">
+              <button
+                ref={desktopSearchButtonRef}
+                type="button"
+                onClick={() => openCommandPalette('desktop')}
+                aria-haspopup="dialog"
+                aria-expanded={commandPaletteOpen}
+                aria-controls={commandPaletteOpen ? COMMAND_PALETTE_DIALOG_ID : undefined}
+                aria-keyshortcuts="Control+K Meta+K"
+                className="w-full flex items-center justify-between gap-2 rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span className="truncate">Search...</span>
+                </span>
+                <kbd
+                  aria-hidden="true"
+                  className="shrink-0 rounded border border-outline-variant bg-surface-container-low px-1.5 py-0.5 font-mono text-[11px] font-medium text-on-surface-variant"
+                >
+                  {shortcutHint}
+                </kbd>
+              </button>
+
+              {renderGroupedNavigation()}
+            </div>
           </div>
 
           {renderStatusFooter(true)}
@@ -647,6 +674,13 @@ export function AppShell({
             </button>
           </div>
 
+          <div className="shrink-0">
+            <WorkspaceSwitcher
+              onManageWorkspaces={handleManageWorkspaces}
+              onWorkspaceSwitched={() => setNavDrawerOpen(false)}
+            />
+          </div>
+
           {renderGroupedNavigation(true)}
         </div>
 
@@ -677,9 +711,19 @@ export function AppShell({
                 <Menu className="h-5 w-5" aria-hidden="true" />
               </button>
               <div className="min-w-0 flex-1 sm:flex-initial">
-                <Heading as="h1" level="page" className="whitespace-normal wrap-break-word">
-                  {activeNav.label}
-                </Heading>
+                <div className="flex flex-wrap items-center gap-2.5">
+                  <Heading as="h1" level="page" className="whitespace-normal wrap-break-word">
+                    {activeNav.label}
+                  </Heading>
+                  {activeWorkspaceDisplayName && (
+                    <span
+                      data-testid="active-workspace-pill"
+                      className="inline-flex items-center rounded-full border border-slate-200/90 bg-slate-50 px-2.5 py-0.5 text-xs font-medium text-slate-600"
+                    >
+                      Workspace: {activeWorkspaceDisplayName}
+                    </span>
+                  )}
+                </div>
                 <p className="hidden sm:block text-sm text-on-surface-variant">
                   {activeNav.description}
                 </p>
@@ -1060,6 +1104,7 @@ export function AppShell({
         >
           <Suspense fallback={null}>
             <GlobalCommandPalette
+              key={workspaceVersion}
               open={true}
               onClose={closeCommandPalette}
               onNavigate={handleCommandPaletteNavigate}

@@ -72,14 +72,15 @@ use crate::models::{
     CreateOAuthApplicationResponse, CreatePipelineRequest, CreatePipelineTagRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateRoleRequest, CreateScimTokenRequest,
     CreateScimTokenResponse, CreateSecretRequest, CreateSinkRequest, CreateTransformPresetRequest,
-    CreateUserInvitationRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
+    CreateUserInvitationRequest, CreateWorkspaceRequest, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
     DEFAULT_FAILURE_WARNING_WINDOW_HOURS, DEFAULT_INVITATION_EXPIRY_HOURS,
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, DEFAULT_RETRY_BACKOFF_MULTIPLIER,
     DEFAULT_RETRY_INITIAL_DELAY_SECS, DEFAULT_RETRY_MAX_ATTEMPTS, DEFAULT_RETRY_MAX_DELAY_SECS,
-    DeleteClassificationRulePackResponse, DeleteConnectionResponse, DeleteGroupResponse,
-    DeleteNotificationChannelResponse, DeletePipelineResponse, DeletePipelineTagResponse,
-    DeleteRoleResponse, DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
+    DEFAULT_WORKSPACE_ID, DEFAULT_WORKSPACE_SLUG, DeleteClassificationRulePackResponse,
+    DeleteConnectionResponse, DeleteGroupResponse, DeleteNotificationChannelResponse,
+    DeletePipelineResponse, DeletePipelineTagResponse, DeleteRoleResponse,
+    DeleteSampleDatasetResponse, DeleteSecretResponse, DeleteSinkResponse,
     DeleteTransformPresetResponse, DeleteUserResponse, DiscoveryJob, DiscoveryJobStatus,
     DiscoveryJobTrigger, DocEntry, DocObjectKind, DriftPolicy, DriftPreviewRow, DryRunResponse,
     EntityType, ExportedTransformPreset, ExternalSecretLeaseRef, FailDiscoveryJobRequest,
@@ -116,37 +117,40 @@ use crate::models::{
     ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
     PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     ProvisioningSource, PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse,
-    RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
-    RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
-    RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
-    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
+    RecordPostJobResultRequest, RemoveWorkspaceBindingResponse, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeOAuthApplicationResponse, RevokeSessionResponse,
+    RevokeSessionsResponse, Role, RoleRecord, RotateOAuthApplicationSecretRequest,
+    RotateOAuthApplicationSecretResponse, RotatePqcKeysRequest, RotateSecretRequest,
+    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
+    ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
     ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput,
     ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult,
     ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SetGroupRolesRequest, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
-    TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
-    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateGroupRequest, UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    SetGroupRolesRequest, SetTableWatermarkRequest, SetWorkspaceGroupRolesRequest,
+    SetWorkspaceMemberRolesRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, SyncPolicyWithParentRequest,
+    SyncPolicyWithParentResponse, TableMode, TableSyncStatus, TableUsageRollup, TableWatermark,
+    TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateGroupRequest,
+    UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceRequest,
     UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
     UsageExportResult, UsageExportRow, UsageSummaryResponse, UserGroupRecord, UserGroupSummary,
     UserInvitation, UserProfile, ValidateExternalSecretRefRequest,
     ValidateExternalSecretRefResponse, ValidateInvitationResponse, ValidatePasswordResetResponse,
     WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus, Workspace, WorkspaceDetail,
+    WorkspaceGroupBinding, WorkspaceMemberBinding, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSignupSettings, WorkspaceSmtpSettings, WorkspaceStatus, WorkspaceSummary,
     normalize_optional_worker_zone,
 };
 use crate::notifications::ResolvedEventScope;
@@ -577,6 +581,11 @@ fn validate_credential_secret_reference(
     let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
         ServerError::Validation("secret_id does not reference an existing key in Keys".to_owned())
     })?;
+    if stored.meta.workspace_id != actor.workspace_id {
+        return Err(ServerError::Validation(
+            "secret_id belongs to a different workspace".to_owned(),
+        ));
+    }
     if !is_allowed_credential_secret_purpose_for_target(
         check.target_kind,
         check.connector_kind,
@@ -2220,6 +2229,11 @@ fn compute_retry_backoff_secs(
 }
 
 fn matches_audit_filters(entry: &AuditEntry, params: &AuditListParams) -> bool {
+    if let Some(workspace_id) = params.workspace_id
+        && entry.workspace_id != workspace_id
+    {
+        return false;
+    }
     if let Some(actor_id) = params.actor_id
         && entry.actor_id != Some(actor_id)
     {
@@ -2786,6 +2800,16 @@ impl Hash for TokenHashKey {
     }
 }
 
+struct StoredWorkspaceMember {
+    roles: Vec<String>,
+    added_at: Timestamp,
+}
+
+struct StoredWorkspaceGroupBinding {
+    roles: Vec<String>,
+    added_at: Timestamp,
+}
+
 struct StoredToken {
     /// Unique identifier for interactive login sessions (`None` for personal API tokens and OAuth2
     /// application tokens).
@@ -2803,6 +2827,8 @@ struct StoredToken {
     oauth_application_id: Option<Uuid>,
     /// Optional immutable permission subset enforced on every authentication (`None` = inherit all).
     scopes: Option<Vec<Permission>>,
+    /// Optional pinned workspace ID for workspace-scoped personal API tokens.
+    workspace_id: Option<Uuid>,
 }
 
 impl StoredToken {
@@ -2823,6 +2849,7 @@ impl StoredToken {
             personal_token_id: None,
             oauth_application_id: None,
             scopes: None,
+            workspace_id: None,
         }
     }
 
@@ -2832,6 +2859,7 @@ impl StoredToken {
         expires_at: Timestamp,
         personal_token_id: Uuid,
         scopes: Option<Vec<Permission>>,
+        workspace_id: Option<Uuid>,
     ) -> Self {
         Self {
             session_id: None,
@@ -2844,6 +2872,7 @@ impl StoredToken {
             personal_token_id: Some(personal_token_id),
             oauth_application_id: None,
             scopes,
+            workspace_id,
         }
     }
 
@@ -2864,6 +2893,7 @@ impl StoredToken {
             personal_token_id: None,
             oauth_application_id: Some(application_id),
             scopes: Some(scopes),
+            workspace_id: None,
         }
     }
 }
@@ -3100,6 +3130,7 @@ struct StoredPersonalToken {
     token_hash: TokenHashKey,
     pqc_key_id: Option<String>,
     scopes: Option<Vec<Permission>>,
+    workspace_id: Option<Uuid>,
     created_at: Timestamp,
     last_used_at: Option<Timestamp>,
     expires_at: Timestamp,
@@ -3123,6 +3154,7 @@ impl StoredPersonalToken {
             name: self.name.clone(),
             pqc_key_id: self.pqc_key_id.clone(),
             scopes: self.scopes.clone(),
+            workspace_id: self.workspace_id,
             created_at: self.created_at,
             last_used_at: self.last_used_at,
             expires_at: self.expires_at,
@@ -4609,6 +4641,11 @@ fn scim_match_group(group: &StoredScimGroup, clause: &ScimFilterClause) -> bool 
 }
 
 struct StoreInner {
+    workspaces: BTreeMap<Uuid, Workspace>,
+    workspace_ids_by_slug: HashMap<String, Uuid>,
+    workspace_members: BTreeMap<(Uuid, Uuid), StoredWorkspaceMember>,
+    workspace_group_roles: BTreeMap<(Uuid, Uuid), StoredWorkspaceGroupBinding>,
+    workspace_permission_overrides: BTreeMap<(Uuid, Uuid), Vec<PermissionOverride>>,
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
     groups: BTreeMap<Uuid, StoredGroup>,
@@ -5112,7 +5149,32 @@ impl StoreInner {
             },
         ];
 
+        let mut workspaces = BTreeMap::new();
+        let mut workspace_ids_by_slug = HashMap::new();
+        workspaces.insert(
+            DEFAULT_WORKSPACE_ID,
+            Workspace {
+                id: DEFAULT_WORKSPACE_ID,
+                slug: DEFAULT_WORKSPACE_SLUG.to_owned(),
+                display_name: "Default Workspace".to_owned(),
+                description: "Default workspace created automatically during initialization."
+                    .to_owned(),
+                status: WorkspaceStatus::Active,
+                created_by: None,
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                archived_by: None,
+            },
+        );
+        workspace_ids_by_slug.insert(DEFAULT_WORKSPACE_SLUG.to_owned(), DEFAULT_WORKSPACE_ID);
+
         Self {
+            workspaces,
+            workspace_ids_by_slug,
+            workspace_members: BTreeMap::new(),
+            workspace_group_roles: BTreeMap::new(),
+            workspace_permission_overrides: BTreeMap::new(),
             roles,
             role_ids_by_name,
             groups: BTreeMap::new(),
@@ -5749,6 +5811,14 @@ impl StoreInner {
 
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
+        if !user.roles.is_empty() {
+            self.workspace_members
+                .entry((DEFAULT_WORKSPACE_ID, user.id))
+                .or_insert_with(|| StoredWorkspaceMember {
+                    roles: user.roles.clone(),
+                    added_at: user.created_at,
+                });
+        }
         if let Some(ref key) = user.oidc_subject {
             self.users_by_oidc_subject.insert(key.clone(), user.id);
         }
@@ -5759,6 +5829,9 @@ impl StoreInner {
     fn remove_user(&mut self, user_id: Uuid) -> Option<StoredUser> {
         let removed = self.users.remove(&user_id)?;
         self.unindex_user_roles(user_id, &removed.roles);
+        self.workspace_members.retain(|(_, uid), _| *uid != user_id);
+        self.workspace_permission_overrides
+            .retain(|(_, uid), _| *uid != user_id);
         if let Some(ref key) = removed.oidc_subject {
             self.users_by_oidc_subject.remove(key);
         }
@@ -5846,6 +5919,167 @@ impl StoreInner {
 
     fn permissions_for_roles(&self, role_names: &[String]) -> Vec<Permission> {
         dedup_permissions(&self.collect_role_permissions(role_names, None))
+    }
+
+    fn workspace_direct_roles(&self, workspace_id: Uuid, user_id: Uuid) -> Vec<String> {
+        self.workspace_members
+            .get(&(workspace_id, user_id))
+            .map(|m| m.roles.clone())
+            .unwrap_or_default()
+    }
+
+    fn workspace_group_inherited_roles(&self, workspace_id: Uuid, user_id: Uuid) -> Vec<String> {
+        let mut names = BTreeSet::new();
+        if let Some(group_ids) = self.group_ids_by_user.get(&user_id) {
+            for gid in group_ids {
+                if let Some(binding) = self.workspace_group_roles.get(&(workspace_id, *gid)) {
+                    names.extend(binding.roles.iter().cloned());
+                } else if workspace_id == DEFAULT_WORKSPACE_ID
+                    && let Some(group) = self.groups.get(gid)
+                {
+                    names.extend(group.roles.iter().cloned());
+                }
+            }
+        }
+        names.into_iter().collect()
+    }
+
+    fn workspace_effective_roles(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        is_platform_admin: bool,
+    ) -> Vec<String> {
+        let mut names: BTreeSet<String> = self
+            .workspace_direct_roles(workspace_id, user_id)
+            .into_iter()
+            .collect();
+        names.extend(self.workspace_group_inherited_roles(workspace_id, user_id));
+        if is_platform_admin {
+            names.insert(Role::Admin.as_str().to_owned());
+        }
+        names.into_iter().collect()
+    }
+
+    fn user_has_workspace_access(
+        &self,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        is_platform_admin: bool,
+    ) -> bool {
+        let Some(ws) = self.workspaces.get(&workspace_id) else {
+            return false;
+        };
+        if ws.status == WorkspaceStatus::Archived && !is_platform_admin {
+            return false;
+        }
+        if is_platform_admin {
+            return true;
+        }
+        !self
+            .workspace_direct_roles(workspace_id, user_id)
+            .is_empty()
+            || !self
+                .workspace_group_inherited_roles(workspace_id, user_id)
+                .is_empty()
+    }
+
+    fn workspace_summary(&self, ws: &Workspace, actor: &AuthUser) -> WorkspaceSummary {
+        let pipeline_count = u32::try_from(
+            self.pipelines
+                .values()
+                .filter(|p| p.workspace_id == ws.id)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let connection_count = u32::try_from(
+            self.connections
+                .values()
+                .filter(|c| c.workspace_id == ws.id)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let member_count = u32::try_from(
+            self.workspace_members
+                .keys()
+                .filter(|(wid, _)| *wid == ws.id)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        let roles = self.workspace_effective_roles(ws.id, actor.id(), actor.is_platform_admin);
+        let primary_role = primary_workspace_role(&roles);
+        WorkspaceSummary {
+            id: ws.id,
+            slug: ws.slug.clone(),
+            display_name: ws.display_name.clone(),
+            description: ws.description.clone(),
+            status: ws.status,
+            roles,
+            primary_role,
+            pipeline_count,
+            connection_count,
+            member_count,
+            created_at: ws.created_at,
+            updated_at: ws.updated_at,
+            archived_at: ws.archived_at,
+        }
+    }
+
+    fn workspace_detail(&self, ws: &Workspace, actor: &AuthUser) -> WorkspaceDetail {
+        let summary = self.workspace_summary(ws, actor);
+        let mut members: Vec<WorkspaceMemberBinding> = self
+            .workspace_members
+            .iter()
+            .filter(|((wid, _), _)| *wid == ws.id)
+            .filter_map(|((_, uid), binding)| {
+                let user = self.users.get(uid)?;
+                Some(WorkspaceMemberBinding {
+                    user_id: user.id,
+                    username: user.username.clone(),
+                    display_name: user.display_name.clone(),
+                    roles: binding.roles.clone(),
+                    added_at: binding.added_at,
+                })
+            })
+            .collect();
+        members.sort_by(|a, b| a.username.cmp(&b.username));
+
+        let mut group_bindings: Vec<WorkspaceGroupBinding> = self
+            .workspace_group_roles
+            .iter()
+            .filter(|((wid, _), _)| *wid == ws.id)
+            .filter_map(|((_, gid), binding)| {
+                let group = self.groups.get(gid)?;
+                Some(WorkspaceGroupBinding {
+                    group_id: group.id,
+                    group_slug: group.slug.clone(),
+                    group_display_name: group.display_name.clone(),
+                    roles: binding.roles.clone(),
+                    member_count: u32::try_from(group.members.len()).unwrap_or(u32::MAX),
+                    added_at: binding.added_at,
+                })
+            })
+            .collect();
+        group_bindings.sort_by(|a, b| a.group_display_name.cmp(&b.group_display_name));
+
+        WorkspaceDetail {
+            workspace: summary,
+            members,
+            group_bindings,
+        }
+    }
+
+    fn lookup_workspace_id(&self, selector: &str) -> Option<Uuid> {
+        let trimmed = selector.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Ok(id) = Uuid::parse_str(trimmed) {
+            return self.workspaces.contains_key(&id).then_some(id);
+        }
+        self.workspace_ids_by_slug
+            .get(&trimmed.to_ascii_lowercase())
+            .copied()
     }
 
     fn effective_permissions_for(
@@ -6230,6 +6464,7 @@ impl StoreInner {
             None => (AuthSource::Local, None),
         };
 
+        let is_platform_admin = user.roles.iter().any(|r| r == Role::Admin.as_str());
         UserProfile {
             id: user.id,
             username: user.username.clone(),
@@ -6251,6 +6486,8 @@ impl StoreInner {
             sso_issuer,
             provisioning_source: user.provisioning_source,
             scim_external_id: user.scim_external_id.clone(),
+            active_workspace_id: Some(DEFAULT_WORKSPACE_ID),
+            is_platform_admin,
             created_at: user.created_at,
         }
     }
@@ -7757,8 +7994,10 @@ impl StoreInner {
         });
         let snapshot_limit = params.resolved_snapshot_limit();
         let discovery_job_limit = params.resolved_discovery_job_limit();
+        let workspace_filter = params.workspace_id;
         self.connections
             .values()
+            .filter(|conn| workspace_filter.is_none_or(|wid| conn.workspace_id == wid))
             .map(|conn| {
                 let (snapshots, total_snapshot_count) = self
                     .snapshots_by_connection
@@ -7988,18 +8227,20 @@ impl StoreInner {
         policy_version: u32,
         target_mode: TargetMode,
     ) -> Result<&Policy> {
-        if !self.connections.contains_key(&connection_id) {
-            return Err(ServerError::NotFound {
+        let conn = self
+            .connections
+            .get(&connection_id)
+            .ok_or_else(|| ServerError::NotFound {
                 resource: "connection",
                 id: connection_id.to_string(),
-            });
-        }
-        if !self.sinks.contains_key(&sink_id) {
-            return Err(ServerError::NotFound {
+            })?;
+        let sink = self
+            .sinks
+            .get(&sink_id)
+            .ok_or_else(|| ServerError::NotFound {
                 resource: "sink",
                 id: sink_id.to_string(),
-            });
-        }
+            })?;
         let policy = self
             .policies
             .get(&policy_id)
@@ -8007,6 +8248,12 @@ impl StoreInner {
                 resource: "policy",
                 id: policy_id.to_string(),
             })?;
+        if conn.workspace_id != policy.workspace_id || sink.workspace_id != policy.workspace_id {
+            return Err(ServerError::Validation(
+                "pipeline connection, sink, and policy must belong to the same workspace"
+                    .to_owned(),
+            ));
+        }
         if policy.archived_at.is_some() {
             return Err(ServerError::Conflict(format!(
                 "archived policy `{}` cannot be bound to a pipeline",
@@ -8312,6 +8559,7 @@ impl StoreInner {
             resolve_run_destination_targets(sink, &pipeline, &pv, selected_table_set.as_ref())?;
         let mut run = Run {
             id: run_id,
+            workspace_id: pipeline.workspace_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline.name.clone()),
             connection_id: Some(pipeline.connection_id),
@@ -8589,6 +8837,7 @@ impl StoreInner {
         let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
         let mut run = Run {
             id: run_id,
+            workspace_id: pipeline_snapshot.workspace_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline_snapshot.name.clone()),
             connection_id: Some(pipeline_snapshot.connection_id),
@@ -11136,7 +11385,8 @@ impl AuditLogState {
     /// whether it already satisfies every active filter in `params`.
     fn candidate_indices(&self, params: &AuditListParams) -> CandidateSelection<'_> {
         let has_time_range = params.from.is_some() || params.to.is_some();
-        let active_filters = usize::from(params.actor_id.is_some())
+        let active_filters = usize::from(params.workspace_id.is_some())
+            + usize::from(params.actor_id.is_some())
             + usize::from(params.actor_role.is_some())
             + usize::from(params.action.is_some())
             + usize::from(params.resource_kind.is_some())
@@ -11305,7 +11555,8 @@ impl AuditLogState {
                 AuditCandidatePlan::Range(full),
             )
         });
-        let exact_match = candidates.is_empty() || active_filters <= 1;
+        let exact_match =
+            candidates.is_empty() || (active_filters <= 1 && params.workspace_id.is_none());
         CandidateSelection {
             candidates,
             plan,
@@ -12439,6 +12690,7 @@ impl InMemoryStore {
             let id = Uuid::new_v4();
             let meta = SecretRef {
                 id,
+                workspace_id: DEFAULT_WORKSPACE_ID,
                 name: "startup-smtp-relay-credential".to_owned(),
                 purpose: "smtp_credential".to_owned(),
                 storage_backend: SecretStorageBackend::InternalEnvelope,
@@ -12693,6 +12945,7 @@ impl InMemoryStore {
                 }),
                 status: AuditStatus::Failed,
                 error_message: Some(reason.to_owned()),
+                workspace_id: DEFAULT_WORKSPACE_ID,
             })
             .await;
     }
@@ -13167,6 +13420,7 @@ impl InMemoryStore {
         let id = Uuid::new_v4();
         let meta = SecretRef {
             id,
+            workspace_id: DEFAULT_WORKSPACE_ID,
             name,
             purpose,
             storage_backend: SecretStorageBackend::InternalEnvelope,
@@ -13255,6 +13509,7 @@ impl InMemoryStore {
             guard.connections.insert(
                 id,
                 Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id,
                     name: name.to_owned(),
                     kind: "mssql-bak".to_owned(),
@@ -13272,6 +13527,7 @@ impl InMemoryStore {
         guard.sinks.insert(
             sink_id,
             SinkRecord {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: sink_id,
                 name: "scale-dst".to_owned(),
                 kind: "clickhouse".to_owned(),
@@ -13333,6 +13589,7 @@ impl InMemoryStore {
             guard.policies.insert(
                 policy_id,
                 Policy {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: policy_id,
                     name: format!("scale-pol-{i}"),
                     description: "scale test".to_owned(),
@@ -13383,6 +13640,7 @@ impl InMemoryStore {
             }
 
             let pipeline = Pipeline {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: Uuid::new_v4(),
                 name: format!("scale-pipe-{i}"),
                 connection_id,
@@ -13457,6 +13715,7 @@ impl InMemoryStore {
             .expect("plan partitions");
         let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
         guard.insert_run(Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: run_id,
             pipeline_id: Some(target_pipeline_id),
             pipeline_name: Some(format!("scale-pipe-{}", num_pipelines - 1)),
@@ -14358,6 +14617,7 @@ impl InMemoryStore {
                         "worker_id": worker_id,
                         "error_detail": error_detail,
                     }),
+                    ..Default::default()
                 },
             };
             Ok((job, Some(audit_event)))
@@ -17871,6 +18131,7 @@ impl InMemoryStore {
 
             let cloned = Policy {
                 id: new_policy_id,
+                workspace_id: actor.workspace_id,
                 name: req.name.clone(),
                 description: ready.target_description,
                 connection_id: ready.source_connection_id,
@@ -19196,6 +19457,11 @@ fn matching_usage_runs(guard: &StoreInner, params: NormalizedUsageQueryParams) -
         let Some(run) = guard.runs.get(&run_id) else {
             continue;
         };
+        if let Some(wid) = params.workspace_id
+            && run.workspace_id != wid
+        {
+            continue;
+        }
         if !params.include_non_committed && run.status != RunStatus::Committed {
             continue;
         }
@@ -19816,6 +20082,7 @@ impl MetadataStore for InMemoryStore {
                     personal_token_id: None,
                     oauth_application_id: Some(app_id),
                     explicit_scopes: tok.scopes.clone(),
+                    pinned_workspace_id: tok.workspace_id,
                     expires_at: tok.expires_at,
                 };
                 (authenticated, None, needs_touch.then_some(app_id), false)
@@ -19843,6 +20110,7 @@ impl MetadataStore for InMemoryStore {
                     personal_token_id: tok.personal_token_id,
                     oauth_application_id: None,
                     explicit_scopes: tok.scopes.clone(),
+                    pinned_workspace_id: tok.workspace_id,
                     expires_at: tok.expires_at,
                 };
                 (
@@ -19970,7 +20238,11 @@ impl MetadataStore for InMemoryStore {
         let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
             .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
-            if guard.connections.values().any(|c| c.name == req.name) {
+            if guard
+                .connections
+                .values()
+                .any(|c| c.workspace_id == actor.workspace_id && c.name == req.name)
+            {
                 return Err(ServerError::Conflict(format!(
                     "connection `{}` already exists",
                     req.name
@@ -20008,6 +20280,7 @@ impl MetadataStore for InMemoryStore {
             )?;
             let conn = Connection {
                 id: Uuid::new_v4(),
+                workspace_id: actor.workspace_id,
                 name: req.name,
                 kind: req.kind,
                 config: req.config,
@@ -20021,6 +20294,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.connections.insert(conn.id, conn.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "connection.create".to_owned(),
@@ -20104,11 +20378,11 @@ impl MetadataStore for InMemoryStore {
                 &next_config,
                 next_ssh_tunnel_secret_id,
             )?;
-            if guard
-                .connections
-                .values()
-                .any(|c| c.id != connection_id && c.name == next_name)
-            {
+            if guard.connections.values().any(|c| {
+                c.workspace_id == existing.workspace_id
+                    && c.id != connection_id
+                    && c.name == next_name
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "connection `{next_name}` already exists"
                 )));
@@ -20139,6 +20413,7 @@ impl MetadataStore for InMemoryStore {
             )?;
             let updated = Connection {
                 id: existing.id,
+                workspace_id: existing.workspace_id,
                 name: next_name,
                 kind: next_kind,
                 config: next_config,
@@ -20307,7 +20582,11 @@ impl MetadataStore for InMemoryStore {
         let worker_zone = normalize_optional_worker_zone(req.worker_zone.as_deref())
             .map_err(ServerError::Validation)?;
         self.audited_write(|guard| {
-            if guard.sinks.values().any(|s| s.name == req.name) {
+            if guard
+                .sinks
+                .values()
+                .any(|s| s.workspace_id == actor.workspace_id && s.name == req.name)
+            {
                 return Err(ServerError::Conflict(format!(
                     "sink `{}` already exists",
                     req.name
@@ -20334,6 +20613,7 @@ impl MetadataStore for InMemoryStore {
             )?;
             let sink = SinkRecord {
                 id: Uuid::new_v4(),
+                workspace_id: actor.workspace_id,
                 name: req.name,
                 kind: req.kind,
                 object_store_url: req.object_store_url,
@@ -20347,6 +20627,7 @@ impl MetadataStore for InMemoryStore {
             };
             guard.sinks.insert(sink.id, sink.clone());
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "sink.create".to_owned(),
@@ -20434,11 +20715,9 @@ impl MetadataStore for InMemoryStore {
                 &next_config,
                 next_ssh_tunnel_secret_id,
             )?;
-            if guard
-                .sinks
-                .values()
-                .any(|s| s.id != sink_id && s.name == next_name)
-            {
+            if guard.sinks.values().any(|s| {
+                s.workspace_id == existing.workspace_id && s.id != sink_id && s.name == next_name
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "sink `{next_name}` already exists"
                 )));
@@ -20458,6 +20737,7 @@ impl MetadataStore for InMemoryStore {
             )?;
             let updated = SinkRecord {
                 id: existing.id,
+                workspace_id: existing.workspace_id,
                 name: next_name,
                 kind: next_kind,
                 object_store_url: next_object_store_url,
@@ -21299,7 +21579,11 @@ impl MetadataStore for InMemoryStore {
         };
 
         self.audited_write(|guard| {
-            if guard.secret_by_name(&name).is_some() {
+            if guard
+                .secrets
+                .values()
+                .any(|s| s.meta.workspace_id == actor.workspace_id && s.meta.name == name)
+            {
                 return Err(ServerError::Conflict(format!(
                     "secret `{name}` already exists",
                 )));
@@ -21307,6 +21591,7 @@ impl MetadataStore for InMemoryStore {
 
             let meta = SecretRef {
                 id: secret_id,
+                workspace_id: actor.workspace_id,
                 name,
                 purpose,
                 storage_backend,
@@ -21325,6 +21610,7 @@ impl MetadataStore for InMemoryStore {
                 bound_target: None,
             });
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.create".to_owned(),
@@ -22259,6 +22545,7 @@ impl MetadataStore for InMemoryStore {
                         "timeout_secs": timeout_secs,
                         "reason": reason,
                     }),
+                    ..Default::default()
                 });
 
                 if let Some(run_snapshot) = guard.runs.get(&run_id).cloned() {
@@ -22496,6 +22783,7 @@ impl MetadataStore for InMemoryStore {
                         "will_retry": will_retry,
                         "reason": reason,
                     }),
+                    ..Default::default()
                 });
 
                 if let Some(run_snapshot) = guard.runs.get(&run_id).cloned() {
@@ -22715,6 +23003,7 @@ impl MetadataStore for InMemoryStore {
                     "worker_id": req.worker_id,
                     "error_detail": sanitized,
                 }),
+                ..Default::default()
             };
             Ok((job, audit_event))
         })
@@ -23374,6 +23663,7 @@ impl MetadataStore for InMemoryStore {
                 .unwrap_or_else(Uuid::new_v4);
             let entry = DocEntry {
                 id,
+                workspace_id: actor.workspace_id,
                 object_kind: req.object_kind,
                 object_ref: req.object_ref.clone(),
                 description: req.description,
@@ -23830,6 +24120,7 @@ impl MetadataStore for InMemoryStore {
             let id = Uuid::new_v4();
             let record = ClassificationRulePackRecord {
                 id,
+                workspace_id: actor.workspace_id,
                 name: candidate.name,
                 version: candidate.version,
                 description: candidate.description,
@@ -24064,6 +24355,7 @@ impl MetadataStore for InMemoryStore {
             let id = Uuid::new_v4();
             let record = TransformPresetRecord {
                 id,
+                workspace_id: actor.workspace_id,
                 name,
                 description,
                 action: req.action,
@@ -24617,6 +24909,7 @@ impl MetadataStore for InMemoryStore {
                 let id = Uuid::new_v4();
                 let record = TransformPresetRecord {
                     id,
+                    workspace_id: actor.workspace_id,
                     name: final_name.clone(),
                     description,
                     action: item.action,
@@ -24717,23 +25010,36 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         self.audited_write(|guard| {
-            if !guard.connections.contains_key(&req.connection_id) {
-                return Err(ServerError::NotFound {
-                    resource: "connection",
-                    id: req.connection_id.to_string(),
-                });
+            let conn =
+                guard
+                    .connections
+                    .get(&req.connection_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "connection",
+                        id: req.connection_id.to_string(),
+                    })?;
+            if conn.workspace_id != actor.workspace_id {
+                return Err(ServerError::Validation(
+                    "connection belongs to a different workspace".to_owned(),
+                ));
             }
-            if !guard.sinks.contains_key(&req.sink_id) {
-                return Err(ServerError::NotFound {
+            let sink = guard
+                .sinks
+                .get(&req.sink_id)
+                .ok_or_else(|| ServerError::NotFound {
                     resource: "sink",
                     id: req.sink_id.to_string(),
-                });
+                })?;
+            if sink.workspace_id != actor.workspace_id {
+                return Err(ServerError::Validation(
+                    "sink belongs to a different workspace".to_owned(),
+                ));
             }
-            if guard
-                .policies
-                .values()
-                .any(|p| p.archived_at.is_none() && p.name == req.name)
-            {
+            if guard.policies.values().any(|p| {
+                p.workspace_id == actor.workspace_id
+                    && p.archived_at.is_none()
+                    && p.name == req.name
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "policy `{}` already exists",
                     req.name
@@ -24742,6 +25048,7 @@ impl MetadataStore for InMemoryStore {
 
             let policy = Policy {
                 id: Uuid::new_v4(),
+                workspace_id: actor.workspace_id,
                 name: req.name,
                 description: req.description,
                 connection_id: req.connection_id,
@@ -25367,6 +25674,7 @@ impl MetadataStore for InMemoryStore {
                     "version": version,
                     "approval_id": approval.id
                 }),
+                ..Default::default()
             };
             Ok((
                 PolicyDecisionResponse {
@@ -25920,17 +26228,17 @@ impl MetadataStore for InMemoryStore {
         let normalized_lower = trimmed_name.to_lowercase();
         let now = Timestamp::now();
         self.audited_write(|guard| {
-            if guard
-                .pipeline_tags
-                .values()
-                .any(|existing| existing.name.to_lowercase() == normalized_lower)
-            {
+            if guard.pipeline_tags.values().any(|existing| {
+                existing.workspace_id == actor.workspace_id
+                    && existing.name.to_lowercase() == normalized_lower
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "pipeline tag `{trimmed_name}` already exists"
                 )));
             }
             let tag = PipelineTag {
                 id: Uuid::new_v4(),
+                workspace_id: actor.workspace_id,
                 name: trimmed_name.clone(),
                 color: req.color,
                 created_by: actor.id(),
@@ -25978,7 +26286,9 @@ impl MetadataStore for InMemoryStore {
                 Some(ref name) => {
                     let normalized_lower = name.to_lowercase();
                     if guard.pipeline_tags.values().any(|other| {
-                        other.id != tag_id && other.name.to_lowercase() == normalized_lower
+                        other.workspace_id == existing.workspace_id
+                            && other.id != tag_id
+                            && other.name.to_lowercase() == normalized_lower
                     }) {
                         return Err(ServerError::Conflict(format!(
                             "pipeline tag `{name}` already exists"
@@ -25991,6 +26301,7 @@ impl MetadataStore for InMemoryStore {
             let next_color = req.color.unwrap_or(existing.color);
             let updated = PipelineTag {
                 id: existing.id,
+                workspace_id: existing.workspace_id,
                 name: next_name,
                 color: next_color,
                 created_by: existing.created_by,
@@ -26093,6 +26404,11 @@ impl MetadataStore for InMemoryStore {
             .pipelines
             .values()
             .filter(|p| {
+                if let Some(wid) = params.workspace_id
+                    && p.workspace_id != wid
+                {
+                    return false;
+                }
                 if !pipeline_matches_base_filters(
                     &guard,
                     p,
@@ -26133,6 +26449,11 @@ impl MetadataStore for InMemoryStore {
         let mut items = Vec::new();
 
         for p in guard.pipelines.values() {
+            if let Some(wid) = params.workspace_id
+                && p.workspace_id != wid
+            {
+                continue;
+            }
             if !pipeline_matches_base_filters(
                 &guard,
                 p,
@@ -26312,13 +26633,18 @@ impl MetadataStore for InMemoryStore {
                 // Phase 1: Snapshot minimal sink and policy-version validation inputs under a
                 // short read lock.
                 |guard| {
-                    guard.validate_pipeline_write_bindings(
+                    let policy = guard.validate_pipeline_write_bindings(
                         connection_id,
                         sink_id,
                         policy_id,
                         policy_version,
                         target_mode,
                     )?;
+                    if policy.workspace_id != actor.workspace_id {
+                        return Err(ServerError::Validation(
+                            "pipeline bindings must belong to the active workspace".to_owned(),
+                        ));
+                    }
                     let (sink, pv) = guard.lookup_pipeline_sink_and_policy_version(
                         sink_id,
                         policy_id,
@@ -26397,7 +26723,9 @@ impl MetadataStore for InMemoryStore {
                             (scripts, naming)
                         };
 
-                        if guard.pipelines.values().any(|p| p.name == *pipeline_name) {
+                        if guard.pipelines.values().any(|p| {
+                            p.workspace_id == actor.workspace_id && p.name == *pipeline_name
+                        }) {
                             return Err(ServerError::Conflict(format!(
                                 "pipeline `{pipeline_name}` already exists"
                             )));
@@ -26424,6 +26752,7 @@ impl MetadataStore for InMemoryStore {
 
                         let mut pipeline = Pipeline {
                             id: Uuid::new_v4(),
+                            workspace_id: actor.workspace_id,
                             name: pipeline_name.clone(),
                             connection_id,
                             sink_id,
@@ -26836,6 +27165,7 @@ impl MetadataStore for InMemoryStore {
 
                     let mut pipeline = Pipeline {
                         id: Uuid::new_v4(),
+                        workspace_id: actor.workspace_id,
                         name: trimmed_name_ref.clone(),
                         connection_id,
                         sink_id,
@@ -27384,6 +27714,7 @@ impl MetadataStore for InMemoryStore {
 
                         let mut updated = Pipeline {
                             id: existing.id,
+                            workspace_id: existing.workspace_id,
                             name: next_name,
                             connection_id: next_connection_id,
                             sink_id: next_sink_id,
@@ -27998,6 +28329,7 @@ impl MetadataStore for InMemoryStore {
                             Some(prev) => {
                                 let mut updated = Pipeline {
                                     id: prev.id,
+                                    workspace_id: prev.workspace_id,
                                     name: next_name_ref.clone(),
                                     connection_id: next_connection_id,
                                     sink_id: next_sink_id,
@@ -28086,6 +28418,7 @@ impl MetadataStore for InMemoryStore {
                             None => {
                                 let mut created = Pipeline {
                                     id: Uuid::new_v4(),
+                                    workspace_id: actor.workspace_id,
                                     name: next_name_ref.clone(),
                                     connection_id: next_connection_id,
                                     sink_id: next_sink_id,
@@ -30595,6 +30928,7 @@ impl MetadataStore for InMemoryStore {
                     };
                     let mut run = Run {
                         id: run_id,
+                        workspace_id: actor.workspace_id,
                         pipeline_id: Some(pipeline_id),
                         pipeline_name: Some(pipeline_name),
                         connection_id: Some(connection_id),
@@ -30721,8 +31055,11 @@ impl MetadataStore for InMemoryStore {
             match guard.runs.get(&exact_id) {
                 Some(run)
                     if params
-                        .pipeline_id
-                        .is_none_or(|pid| run.pipeline_id == Some(pid))
+                        .workspace_id
+                        .is_none_or(|wid| run.workspace_id == wid)
+                        && params
+                            .pipeline_id
+                            .is_none_or(|pid| run.pipeline_id == Some(pid))
                         && params.status.is_none_or(|status| run.status == status)
                         && params.from.is_none_or(|from| run.started_at >= from)
                         && params.to.is_none_or(|to| run.started_at <= to) =>
@@ -30755,7 +31092,11 @@ impl MetadataStore for InMemoryStore {
                     has_more: false,
                 });
             };
-            if query.is_none() && params.from.is_none() && params.to.is_none() {
+            if params.workspace_id.is_none()
+                && query.is_none()
+                && params.from.is_none()
+                && params.to.is_none()
+            {
                 // Fast path: all secondary run indexes stay in sync with `StoreInner.runs`,
                 // so `index.len()` gives the exact total in O(1) time and we only hydrate the
                 // requested page entries.
@@ -30793,24 +31134,34 @@ impl MetadataStore for InMemoryStore {
                 if let Some(ref needle) = query {
                     let mut id_buf = [0_u8; 36];
                     for (_, run_id) in index.range((lower, upper)).rev() {
+                        let Some(run) = guard.runs.get(run_id) else {
+                            continue;
+                        };
+                        if let Some(wid) = params.workspace_id
+                            && run.workspace_id != wid
+                        {
+                            continue;
+                        }
                         let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
                         if !id_str.contains(needle.as_str()) {
                             continue;
                         }
-                        if total >= offset
-                            && page.len() < limit
-                            && let Some(run) = guard.runs.get(run_id)
-                        {
+                        if total >= offset && page.len() < limit {
                             page.push(run.clone());
                         }
                         total += 1;
                     }
                 } else {
                     for (_, run_id) in index.range((lower, upper)).rev() {
-                        if total >= offset
-                            && page.len() < limit
-                            && let Some(run) = guard.runs.get(run_id)
+                        let Some(run) = guard.runs.get(run_id) else {
+                            continue;
+                        };
+                        if let Some(wid) = params.workspace_id
+                            && run.workspace_id != wid
                         {
+                            continue;
+                        }
+                        if total >= offset && page.len() < limit {
                             page.push(run.clone());
                         }
                         total += 1;
@@ -31036,6 +31387,7 @@ impl MetadataStore for InMemoryStore {
                         "leak_scan_passed": false,
                         "reason": "canary leak scan failed"
                     }),
+                    ..Default::default()
                 });
                 Err(audit_rx)
             } else {
@@ -31578,6 +31930,7 @@ impl MetadataStore for InMemoryStore {
                     resource_kind: "run".to_owned(),
                     resource_id: run_id.to_string(),
                     metadata: json!({"reason": req.reason}),
+                    ..Default::default()
                 };
                 Ok((run, audit_event))
             })
@@ -31910,6 +32263,7 @@ impl MetadataStore for InMemoryStore {
                         "requeued_pending_count": requeued_pending_count,
                         "reset_checkpoint": req.reset_checkpoint,
                     }),
+                    ..Default::default()
                 };
                 Ok((updated_run, audit_event))
 }).await
@@ -33545,6 +33899,7 @@ impl MetadataStore for InMemoryStore {
                         expires_at,
                         token_id,
                         validated_scopes.clone(),
+                        req.workspace_id,
                     ),
                 );
                 let stored = StoredPersonalToken {
@@ -33554,6 +33909,7 @@ impl MetadataStore for InMemoryStore {
                     token_hash: TokenHashKey(token_hash),
                     pqc_key_id: Some(pqc_key_id),
                     scopes: validated_scopes,
+                    workspace_id: req.workspace_id,
                     created_at,
                     last_used_at: None,
                     expires_at,
@@ -35251,6 +35607,25 @@ impl MetadataStore for InMemoryStore {
                 }
                 if let Some(old_roles) = old_roles {
                     guard.reindex_user_roles(user_id, &old_roles);
+                    if let Some(u_roles) = guard.users.get(&user_id).map(|u| u.roles.clone()) {
+                        if u_roles.is_empty() {
+                            guard
+                                .workspace_members
+                                .remove(&(DEFAULT_WORKSPACE_ID, user_id));
+                        } else {
+                            let added_at = guard
+                                .workspace_members
+                                .get(&(DEFAULT_WORKSPACE_ID, user_id))
+                                .map_or_else(Timestamp::now, |b| b.added_at);
+                            guard.workspace_members.insert(
+                                (DEFAULT_WORKSPACE_ID, user_id),
+                                StoredWorkspaceMember {
+                                    roles: u_roles,
+                                    added_at,
+                                },
+                            );
+                        }
+                    }
                 }
 
                 let revoked_sessions = if downgraded {
@@ -37966,6 +38341,7 @@ impl MetadataStore for InMemoryStore {
                 .count();
             let channel = NotificationChannel {
                 id: Uuid::new_v4(),
+                workspace_id: actor.workspace_id,
                 name,
                 kind: req.kind,
                 url,
@@ -38787,6 +39163,611 @@ impl MetadataStore for InMemoryStore {
             url_changed,
         )
     }
+
+    async fn resolve_workspace_context(
+        &self,
+        caller: &AuthUser,
+        requested_workspace: Option<&str>,
+    ) -> Result<AuthUser> {
+        let guard = self.read()?;
+        let requested_trimmed = requested_workspace.map(str::trim).filter(|s| !s.is_empty());
+
+        // OAuth2 application principals are not backed by `guard.users`.
+        if caller.oauth_application_id.is_some() {
+            let target_id = caller.pinned_workspace_id.unwrap_or(DEFAULT_WORKSPACE_ID);
+            if let Some(req) = requested_trimmed {
+                let resolved_req = guard.lookup_workspace_id(req);
+                if resolved_req != Some(target_id) {
+                    return Err(ServerError::Forbidden("workspace access denied".to_owned()));
+                }
+            }
+            let Some(ws) = guard.workspaces.get(&target_id) else {
+                return Err(ServerError::Forbidden("workspace access denied".to_owned()));
+            };
+            if ws.status == WorkspaceStatus::Archived {
+                return Err(ServerError::Forbidden("workspace access denied".to_owned()));
+            }
+            let mut scoped = caller.clone();
+            scoped.workspace_id = target_id;
+            return Ok(scoped);
+        }
+
+        let user = guard
+            .users
+            .get(&caller.id())
+            .ok_or_else(|| ServerError::Unauthorized("token owner not found".to_owned()))?;
+        let is_platform_admin =
+            caller.is_platform_admin || user.roles.iter().any(|r| r == Role::Admin.as_str());
+
+        let target_id = if let Some(pinned) = caller.pinned_workspace_id {
+            if let Some(req) = requested_trimmed {
+                let resolved_req = guard.lookup_workspace_id(req);
+                if resolved_req != Some(pinned) {
+                    return Err(ServerError::Forbidden("workspace access denied".to_owned()));
+                }
+            }
+            pinned
+        } else if let Some(req) = requested_trimmed {
+            guard
+                .lookup_workspace_id(req)
+                .ok_or_else(|| ServerError::Forbidden("workspace access denied".to_owned()))?
+        } else if guard.user_has_workspace_access(DEFAULT_WORKSPACE_ID, user.id, is_platform_admin)
+        {
+            DEFAULT_WORKSPACE_ID
+        } else {
+            let mut accessible: Vec<&Workspace> = guard
+                .workspaces
+                .values()
+                .filter(|ws| guard.user_has_workspace_access(ws.id, user.id, is_platform_admin))
+                .collect();
+            accessible.sort_by(|a, b| {
+                a.created_at
+                    .cmp(&b.created_at)
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            accessible
+                .first()
+                .map(|ws| ws.id)
+                .ok_or_else(|| ServerError::Forbidden("workspace access denied".to_owned()))?
+        };
+
+        if !guard.user_has_workspace_access(target_id, user.id, is_platform_admin) {
+            return Err(ServerError::Forbidden("workspace access denied".to_owned()));
+        }
+
+        let direct_roles = guard.workspace_direct_roles(target_id, user.id);
+        let group_roles = guard.workspace_group_inherited_roles(target_id, user.id);
+        let effective_roles =
+            guard.workspace_effective_roles(target_id, user.id, is_platform_admin);
+        let direct_perms = guard.collect_role_permissions(&direct_roles, None);
+        let group_perms = guard.collect_role_permissions(&group_roles, None);
+        let platform_perms = if is_platform_admin {
+            guard.collect_role_permissions(&[Role::Admin.as_str().to_owned()], None)
+        } else {
+            Vec::new()
+        };
+        let ws_overrides = guard
+            .workspace_permission_overrides
+            .get(&(target_id, user.id))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut effective_perms = crate::auth::resolve_workspace_effective_permissions(
+            direct_perms,
+            group_perms,
+            platform_perms,
+            &user.permission_overrides,
+            ws_overrides,
+        );
+        if let Some(scopes) = &caller.explicit_scopes {
+            effective_perms.retain(|p| scopes.contains(p));
+        }
+
+        let mut scoped = caller.clone();
+        scoped.workspace_id = target_id;
+        scoped.is_platform_admin = is_platform_admin;
+        scoped.profile.active_workspace_id = Some(target_id);
+        scoped.profile.is_platform_admin = is_platform_admin;
+        scoped.profile.roles = effective_roles;
+        scoped.profile.permissions = effective_perms;
+        Ok(scoped)
+    }
+
+    async fn list_workspaces(
+        &self,
+        actor: &AuthUser,
+        include_archived: bool,
+    ) -> Result<Vec<WorkspaceSummary>> {
+        let guard = self.read()?;
+        let mut items: Vec<WorkspaceSummary> = guard
+            .workspaces
+            .values()
+            .filter(|ws| {
+                if ws.status == WorkspaceStatus::Archived
+                    && (!include_archived || !actor.is_platform_admin)
+                {
+                    return false;
+                }
+                guard.user_has_workspace_access(ws.id, actor.id(), actor.is_platform_admin)
+            })
+            .map(|ws| guard.workspace_summary(ws, actor))
+            .collect();
+        items.sort_by(|a, b| {
+            (b.id == DEFAULT_WORKSPACE_ID)
+                .cmp(&(a.id == DEFAULT_WORKSPACE_ID))
+                .then_with(|| {
+                    a.display_name
+                        .to_ascii_lowercase()
+                        .cmp(&b.display_name.to_ascii_lowercase())
+                })
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(items)
+    }
+
+    async fn get_workspace(&self, actor: &AuthUser, workspace_id: Uuid) -> Result<WorkspaceDetail> {
+        let guard = self.read()?;
+        let ws = guard
+            .workspaces
+            .get(&workspace_id)
+            .filter(|_| {
+                guard.user_has_workspace_access(workspace_id, actor.id(), actor.is_platform_admin)
+            })
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "workspace",
+                id: workspace_id.to_string(),
+            })?;
+        Ok(guard.workspace_detail(ws, actor))
+    }
+
+    async fn create_workspace(
+        &self,
+        actor: &AuthUser,
+        req: CreateWorkspaceRequest,
+    ) -> Result<Workspace> {
+        actor.require_platform_admin()?;
+        let display_name = req.display_name.trim().to_owned();
+        if display_name.is_empty() || display_name.len() > 80 {
+            return Err(ServerError::Validation(
+                "workspace display_name must be between 1 and 80 characters".to_owned(),
+            ));
+        }
+        let slug = if req.slug.trim().is_empty() {
+            derive_workspace_slug(&display_name)?
+        } else {
+            validate_workspace_slug(&req.slug)?
+        };
+        let description = req.description.trim().to_owned();
+        if description.len() > 512 {
+            return Err(ServerError::Validation(
+                "workspace description must be at most 512 characters".to_owned(),
+            ));
+        }
+
+        self.audited_write(|guard| {
+            if guard.workspace_ids_by_slug.contains_key(&slug) {
+                return Err(ServerError::Conflict(format!(
+                    "workspace slug `{slug}` already exists"
+                )));
+            }
+            let now = Timestamp::now();
+            let ws = Workspace {
+                id: Uuid::new_v4(),
+                slug: slug.clone(),
+                display_name: display_name.clone(),
+                description: description.clone(),
+                status: WorkspaceStatus::Active,
+                created_by: Some(actor.id()),
+                created_at: now,
+                updated_at: now,
+                archived_at: None,
+                archived_by: None,
+            };
+            guard.workspace_ids_by_slug.insert(ws.slug.clone(), ws.id);
+            guard.workspaces.insert(ws.id, ws.clone());
+
+            let audit_event = AuditEvent {
+                workspace_id: ws.id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.created".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: ws.id.to_string(),
+                metadata: json!({
+                    "workspace_id": ws.id,
+                    "slug": ws.slug,
+                    "display_name": ws.display_name,
+                }),
+                ..Default::default()
+            };
+            Ok((ws, audit_event))
+        })
+        .await
+    }
+
+    async fn update_workspace(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        req: UpdateWorkspaceRequest,
+    ) -> Result<Workspace> {
+        actor.require_platform_admin()?;
+        self.audited_write(|guard| {
+            let ws =
+                guard
+                    .workspaces
+                    .get_mut(&workspace_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "workspace",
+                        id: workspace_id.to_string(),
+                    })?;
+            if let Some(raw_name) = req.display_name {
+                let display_name = raw_name.trim().to_owned();
+                if display_name.is_empty() || display_name.len() > 80 {
+                    return Err(ServerError::Validation(
+                        "workspace display_name must be between 1 and 80 characters".to_owned(),
+                    ));
+                }
+                ws.display_name = display_name;
+            }
+            if let Some(raw_desc) = req.description {
+                let trimmed = raw_desc.trim();
+                if trimmed.len() > 512 {
+                    return Err(ServerError::Validation(
+                        "workspace description must be at most 512 characters".to_owned(),
+                    ));
+                }
+                ws.description = trimmed.to_owned();
+            }
+            let now = Timestamp::now();
+            if let Some(status) = req.status {
+                if ws.id == DEFAULT_WORKSPACE_ID && status == WorkspaceStatus::Archived {
+                    return Err(ServerError::Validation(
+                        "the default workspace cannot be archived".to_owned(),
+                    ));
+                }
+                if status == WorkspaceStatus::Archived && ws.status != WorkspaceStatus::Archived {
+                    ws.archived_at = Some(now);
+                    ws.archived_by = Some(actor.id());
+                } else if status == WorkspaceStatus::Active {
+                    ws.archived_at = None;
+                    ws.archived_by = None;
+                }
+                ws.status = status;
+            }
+            ws.updated_at = now;
+            let updated = ws.clone();
+            let audit_event = AuditEvent {
+                workspace_id: updated.id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.updated".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: updated.id.to_string(),
+                metadata: json!({
+                    "workspace_id": updated.id,
+                    "display_name": updated.display_name,
+                    "status": updated.status,
+                }),
+                ..Default::default()
+            };
+            Ok((updated, audit_event))
+        })
+        .await
+    }
+
+    async fn set_workspace_member_roles(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        user_id: Uuid,
+        req: SetWorkspaceMemberRolesRequest,
+    ) -> Result<WorkspaceDetail> {
+        actor.require_platform_admin()?;
+        self.audited_write(|guard| {
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                });
+            }
+            if !guard.users.contains_key(&user_id) {
+                return Err(ServerError::NotFound {
+                    resource: "user",
+                    id: user_id.to_string(),
+                });
+            }
+            let normalized_roles =
+                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
+            if normalized_roles.is_empty() {
+                return Err(ServerError::Validation(
+                    "at least one role must be assigned to a workspace member".to_owned(),
+                ));
+            }
+            let now = Timestamp::now();
+            guard
+                .workspace_members
+                .entry((workspace_id, user_id))
+                .and_modify(|m| m.roles = normalized_roles.clone())
+                .or_insert(StoredWorkspaceMember {
+                    roles: normalized_roles.clone(),
+                    added_at: now,
+                });
+            let ws = guard
+                .workspaces
+                .get(&workspace_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                })?
+                .clone();
+            let detail = guard.workspace_detail(&ws, actor);
+            let audit_event = AuditEvent {
+                workspace_id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.member_roles_updated".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: workspace_id.to_string(),
+                metadata: json!({
+                    "workspace_id": workspace_id,
+                    "user_id": user_id,
+                    "roles": normalized_roles,
+                }),
+                ..Default::default()
+            };
+            Ok((detail, audit_event))
+        })
+        .await
+    }
+
+    async fn remove_workspace_member(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse> {
+        actor.require_platform_admin()?;
+        self.audited_write(|guard| {
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                });
+            }
+            let removed = guard
+                .workspace_members
+                .remove(&(workspace_id, user_id))
+                .is_some();
+            if !removed {
+                return Err(ServerError::NotFound {
+                    resource: "workspace_member",
+                    id: user_id.to_string(),
+                });
+            }
+            let audit_event = AuditEvent {
+                workspace_id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.member_removed".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: workspace_id.to_string(),
+                metadata: json!({
+                    "workspace_id": workspace_id,
+                    "user_id": user_id,
+                }),
+                ..Default::default()
+            };
+            Ok((
+                RemoveWorkspaceBindingResponse {
+                    workspace_id,
+                    principal_id: user_id,
+                    removed: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+
+    async fn set_workspace_group_roles(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+        req: SetWorkspaceGroupRolesRequest,
+    ) -> Result<WorkspaceDetail> {
+        actor.require_platform_admin()?;
+        self.audited_write(|guard| {
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                });
+            }
+            if !guard.groups.contains_key(&group_id) {
+                return Err(ServerError::NotFound {
+                    resource: "group",
+                    id: group_id.to_string(),
+                });
+            }
+            let normalized_roles =
+                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
+            if normalized_roles.is_empty() {
+                return Err(ServerError::Validation(
+                    "at least one role must be assigned to a workspace group".to_owned(),
+                ));
+            }
+            let now = Timestamp::now();
+            guard
+                .workspace_group_roles
+                .entry((workspace_id, group_id))
+                .and_modify(|g| g.roles = normalized_roles.clone())
+                .or_insert(StoredWorkspaceGroupBinding {
+                    roles: normalized_roles.clone(),
+                    added_at: now,
+                });
+            let ws = guard
+                .workspaces
+                .get(&workspace_id)
+                .ok_or_else(|| ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                })?
+                .clone();
+            let detail = guard.workspace_detail(&ws, actor);
+            let audit_event = AuditEvent {
+                workspace_id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.group_roles_updated".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: workspace_id.to_string(),
+                metadata: json!({
+                    "workspace_id": workspace_id,
+                    "group_id": group_id,
+                    "roles": normalized_roles,
+                }),
+                ..Default::default()
+            };
+            Ok((detail, audit_event))
+        })
+        .await
+    }
+
+    async fn remove_workspace_group(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse> {
+        actor.require_platform_admin()?;
+        self.audited_write(|guard| {
+            if !guard.workspaces.contains_key(&workspace_id) {
+                return Err(ServerError::NotFound {
+                    resource: "workspace",
+                    id: workspace_id.to_string(),
+                });
+            }
+            let removed = guard
+                .workspace_group_roles
+                .remove(&(workspace_id, group_id))
+                .is_some();
+            if !removed {
+                return Err(ServerError::NotFound {
+                    resource: "workspace_group",
+                    id: group_id.to_string(),
+                });
+            }
+            let audit_event = AuditEvent {
+                workspace_id,
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "workspace.group_removed".to_owned(),
+                resource_kind: "workspace".to_owned(),
+                resource_id: workspace_id.to_string(),
+                metadata: json!({
+                    "workspace_id": workspace_id,
+                    "group_id": group_id,
+                }),
+                ..Default::default()
+            };
+            Ok((
+                RemoveWorkspaceBindingResponse {
+                    workspace_id,
+                    principal_id: group_id,
+                    removed: true,
+                },
+                audit_event,
+            ))
+        })
+        .await
+    }
+}
+
+fn primary_workspace_role(roles: &[String]) -> String {
+    for preferred in [
+        Role::Admin.as_str(),
+        "security_admin",
+        Role::Operator.as_str(),
+        Role::Approver.as_str(),
+        "auditor",
+        Role::Viewer.as_str(),
+    ] {
+        if roles.iter().any(|r| r == preferred) {
+            return preferred.to_owned();
+        }
+    }
+    roles
+        .first()
+        .cloned()
+        .unwrap_or_else(|| Role::Viewer.as_str().to_owned())
+}
+
+fn validate_workspace_slug(raw: &str) -> Result<String> {
+    let slug = raw.trim().to_ascii_lowercase();
+    if slug.len() < 2 || slug.len() > 64 {
+        return Err(ServerError::Validation(
+            "workspace slug must be between 2 and 64 characters".to_owned(),
+        ));
+    }
+    if slug.starts_with('-')
+        || slug.ends_with('-')
+        || slug.contains("--")
+        || !slug
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        return Err(ServerError::Validation(
+            "workspace slug must contain only lowercase letters, digits, and single hyphens"
+                .to_owned(),
+        ));
+    }
+    Ok(slug)
+}
+
+fn derive_workspace_slug(name: &str) -> Result<String> {
+    let mut out = String::with_capacity(name.len());
+    let mut prev_hyphen = true;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_hyphen = false;
+        } else if !prev_hyphen {
+            out.push('-');
+            prev_hyphen = true;
+        }
+    }
+    while out.ends_with('-') {
+        out.pop();
+    }
+    if out.len() > 64 {
+        out.truncate(64);
+        while out.ends_with('-') {
+            out.pop();
+        }
+    }
+    validate_workspace_slug(&out)
+}
+
+fn normalize_workspace_role_names(
+    role_ids_by_name: &HashMap<String, Uuid>,
+    roles: &[String],
+) -> Result<Vec<String>> {
+    let mut deduped = Vec::new();
+    let mut seen = HashSet::new();
+    for raw in roles {
+        let role = raw.trim();
+        if role.is_empty() {
+            continue;
+        }
+        if !role_ids_by_name.contains_key(role) {
+            return Err(ServerError::Validation(format!("unknown role `{role}`")));
+        }
+        if seen.insert(role.to_owned()) {
+            deduped.push(role.to_owned());
+        }
+    }
+    Ok(deduped)
 }
 
 /// Scoped SoD-excluded permissions that an active full administrator holding both `users:manage`
@@ -41227,6 +42208,7 @@ mod tests {
         // Filter by actor_id + action prefix + resource_kind + actor_role (case-insensitive).
         let filtered = store
             .list_audit(AuditListParams {
+                workspace_id: None,
                 limit: Some(1),
                 offset: Some(0),
                 order: AuditSortOrder::Asc,
@@ -41556,6 +42538,7 @@ mod tests {
             {
                 let seq = u64::try_from(idx + 1).expect("seq");
                 log.push(AuditEntry {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     seq,
                     id: Uuid::new_v4(),
                     occurred_at: base_ts + SignedDuration::from_secs(ts_offset),
@@ -41781,6 +42764,7 @@ mod tests {
         for (idx, offset_secs) in ts_offsets.into_iter().enumerate() {
             let seq = u64::try_from(idx + 1).expect("seq");
             seeded.push(AuditEntry {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 seq,
                 id: Uuid::new_v4(),
                 occurred_at: base_ts + SignedDuration::from_secs(offset_secs),
@@ -41908,6 +42892,7 @@ mod tests {
         for (idx, offset_secs) in ts_offsets.into_iter().enumerate() {
             let seq = u64::try_from(idx + 1).expect("seq");
             seeded.push(AuditEntry {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 seq,
                 id: Uuid::new_v4(),
                 occurred_at: base_ts + SignedDuration::from_secs(offset_secs),
@@ -42012,6 +42997,7 @@ mod tests {
         for idx in 0..48usize {
             let seq = u64::try_from(idx + 1).expect("seq");
             seeded.push(AuditEntry {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 seq,
                 id: Uuid::new_v4(),
                 occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
@@ -42114,6 +43100,7 @@ mod tests {
         for idx in 0..total_entries {
             let seq = u64::try_from(idx + 1).expect("seq");
             seeded.push(AuditEntry {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 seq,
                 id: Uuid::new_v4(),
                 occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
@@ -45249,6 +46236,7 @@ mod tests {
                 }
                 guard.partitions_by_run.insert(hist_run_id, by_run);
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -46268,6 +47256,7 @@ mod tests {
         let policy_version_id = Uuid::new_v4();
 
         let make_run = |id: Uuid, status: RunStatus, offset_secs: i64| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
@@ -46676,6 +47665,7 @@ mod tests {
 
                 // Deliberately pass non-empty partitions into insert_run to confirm stripping.
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline_a.name.clone()),
@@ -46899,6 +47889,7 @@ mod tests {
                 guard.partitions_by_run.insert(hist_run_id, by_run);
                 let ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -47008,6 +47999,7 @@ mod tests {
                     pipeline.id
                 };
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -47169,6 +48161,7 @@ mod tests {
             let mut guard = store.write().expect("write");
             for (run_id, ts, status) in entries {
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -55542,6 +56535,7 @@ mod tests {
             guard.policies.insert(
                 policy_id,
                 Policy {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: policy_id,
                     name: "Patient Policy".to_owned(),
                     description: String::new(),
@@ -56257,6 +57251,7 @@ mod tests {
                 guard.connections.insert(
                     conn_id,
                     Connection {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id: conn_id,
                         name: format!("Scale Connection {c_idx:03}"),
                         kind: "postgres".to_owned(),
@@ -56276,6 +57271,7 @@ mod tests {
                 guard.policies.insert(
                     policy_id,
                     Policy {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id: policy_id,
                         name: format!("Scale Policy {p_idx:02}"),
                         description: String::new(),
@@ -56486,6 +57482,7 @@ mod tests {
             guard.policies.insert(
                 policy_id,
                 Policy {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: policy_id,
                     name: "Index Policy".to_owned(),
                     description: String::new(),
@@ -57705,6 +58702,7 @@ mod tests {
                 guard.policies.insert(
                     policy_id,
                     Policy {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id: policy_id,
                         name: format!("Bench Policy {p_idx:02}"),
                         description: String::new(),
@@ -60244,6 +61242,7 @@ mod tests {
                 guard.connections.insert(
                     id,
                     Connection {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id,
                         name: format!("synthetic-conn-{i:02}"),
                         kind: "mssql-bak".to_owned(),
@@ -60305,6 +61304,7 @@ mod tests {
 
         let overview = store
             .list_connections_overview(ConnectionsOverviewParams {
+                workspace_id: None,
                 snapshot_limit: Some(20),
                 discovery_job_limit: Some(20),
             })
@@ -60365,6 +61365,7 @@ mod tests {
         let t2 = t1 + SignedDuration::from_secs(10);
 
         let mk = |pipeline_id, policy_version_id, status, started_at| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: run_id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
@@ -60913,6 +61914,7 @@ mod tests {
 
         let t0 = Timestamp::now();
         let mk_seeded = |id: Uuid, pvid: Uuid, status: RunStatus| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id: None,
             pipeline_name: Some("deleted-pipe".to_owned()),
@@ -63443,6 +64445,7 @@ mod tests {
     #[test]
     fn validate_and_normalize_post_job_scripts_rejects_dot_commands_and_unsafe_sql() {
         let iceberg_sink = SinkRecord {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: Uuid::new_v4(),
             name: "duckdb-test-sink".to_owned(),
             kind: "iceberg".to_owned(),
@@ -63611,6 +64614,7 @@ mod tests {
             guard.connections.insert(
                 conn_id,
                 Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: conn_id,
                     name: "Scale Source Conn".to_owned(),
                     kind: "postgres".to_owned(),
@@ -63631,6 +64635,7 @@ mod tests {
                 guard.policies.insert(
                     policy_id,
                     Policy {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id: policy_id,
                         name: format!("Scale Policy {p_idx:03}"),
                         description: String::new(),
@@ -63820,6 +64825,7 @@ mod tests {
             let part_id = Uuid::new_v4();
             store
                 .seed_historical_run_for_bench(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
@@ -63916,6 +64922,7 @@ mod tests {
             let part_id = Uuid::new_v4();
             store
                 .seed_historical_run_for_bench(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
@@ -64159,6 +65166,7 @@ mod tests {
             guard.connections.insert(
                 conn_id,
                 Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: conn_id,
                     name: "Iso Conn".to_owned(),
                     kind: "postgres".to_owned(),
@@ -64198,6 +65206,7 @@ mod tests {
                 guard.policies.insert(
                     pid,
                     Policy {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         id: pid,
                         name: name.to_owned(),
                         description: String::new(),
@@ -64341,6 +65350,7 @@ mod tests {
                              latest_version: u32,
                              latest_version_state: Option<PolicyVersionState>,
                              archived: bool| Policy {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id,
                 name: name.to_owned(),
                 description: String::new(),
@@ -64577,6 +65587,7 @@ mod tests {
             guard.policies.insert(
                 policy_id,
                 Policy {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: policy_id,
                     name: "Indexed Run Policy".to_owned(),
                     description: String::new(),
@@ -64657,6 +65668,7 @@ mod tests {
         }
 
         let seed_run = |run_id: Uuid, run_status: RunStatus, part_status: PartitionStatus| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: run_id,
             pipeline_id: None,
             pipeline_name: None,
@@ -64957,6 +65969,7 @@ mod tests {
         let t2 = t1 + SignedDuration::from_secs(10);
 
         let mk = |policy_version_id, status, data_committed, started_at| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: run_id,
             pipeline_id: None,
             pipeline_name: Some("pipe-calib".to_owned()),
@@ -65264,6 +66277,7 @@ mod tests {
             let part_id = Uuid::new_v4();
             let partition_key = "dbo.orders#0".to_owned();
             guard.insert_run(Run {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: run_id,
                 pipeline_id: None,
                 pipeline_name: Some("seeded".to_owned()),
@@ -67137,6 +68151,7 @@ mod tests {
             let target_part_id = Uuid::new_v4();
             let partition_key = "dbo.orders#0".to_owned();
             guard.insert_run(Run {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: target_run_id,
                 pipeline_id: None,
                 pipeline_name: Some("target-pipe".to_owned()),
@@ -67233,6 +68248,7 @@ mod tests {
                 let ts = base_ts + SignedDuration::from_secs(i as i64);
                 let run_id = Uuid::new_v4();
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: Some("other-pipe".to_owned()),
@@ -67773,6 +68789,7 @@ mod tests {
         actor_id: Uuid,
     ) -> Run {
         Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
@@ -68240,6 +69257,7 @@ mod tests {
                     for &(from, to) in &window_choices {
                         for &(limit, offset) in &page_choices {
                             let params = RunListParams {
+                                workspace_id: None,
                                 pipeline_id,
                                 status,
                                 q: q.clone(),
@@ -69256,6 +70274,7 @@ mod tests {
                         data_committed: bool,
                         partitions_total: u32,
                         partitions_completed: u32| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
@@ -69695,6 +70714,7 @@ mod tests {
                 guard.partitions_by_run.insert(run_id, by_run);
                 let is_last = run_idx == num_runs - 1;
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -69878,6 +70898,7 @@ mod tests {
                 incomplete_run_id,
             ] {
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: rid,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -70607,6 +71628,7 @@ mod tests {
                 guard.personal_tokens.insert(
                     id,
                     StoredPersonalToken {
+                        workspace_id: None,
                         id,
                         user_id,
                         name: format!("tok-{i}"),
@@ -70639,6 +71661,7 @@ mod tests {
             guard.personal_tokens.insert(
                 extra_id,
                 StoredPersonalToken {
+                    workspace_id: None,
                     id: extra_id,
                     user_id,
                     name: "tok-cap".to_owned(),
@@ -71808,6 +72831,7 @@ mod tests {
             let now = Timestamp::now();
             guard.insert_secret(StoredSecret {
                 meta: SecretRef {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     id,
@@ -71826,6 +72850,7 @@ mod tests {
             });
             guard.insert_secret(StoredSecret {
                 meta: SecretRef {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
                     external_ref: None,
                     id,
@@ -72595,6 +73620,7 @@ mod tests {
                         started_at: Timestamp,
                         finished_at: Option<Timestamp>,
                         rows_out: u64| Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
@@ -72797,6 +73823,7 @@ mod tests {
                                   metadata: serde_json::Value| {
                 let seq = u64::try_from(log.entries.len() + 1).expect("seq");
                 log.push(AuditEntry {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     seq,
                     id: Uuid::new_v4(),
                     occurred_at,
@@ -73165,6 +74192,7 @@ mod tests {
                 }
                 guard.partitions_by_run.insert(run_id, by_run);
                 guard.insert_run(Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
@@ -73220,6 +74248,7 @@ mod tests {
             for i in 0..UNRELATED_AUDITS {
                 let seq = u64::try_from(log.entries.len() + 1).expect("seq");
                 log.push(AuditEntry {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     seq,
                     id: Uuid::new_v4(),
                     occurred_at: base_ts
@@ -73257,6 +74286,7 @@ mod tests {
                 ] {
                     let seq = u64::try_from(log.entries.len() + 1).expect("seq");
                     log.push(AuditEntry {
+                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                         seq,
                         id: Uuid::new_v4(),
                         occurred_at,
@@ -75951,6 +76981,7 @@ mod tests {
             guard.connections.insert(
                 conn_id,
                 Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: conn_id,
                     name: format!("synthetic-overview-conn-{c:02}"),
                     kind: "mssql-bak".to_owned(),
@@ -76102,6 +77133,7 @@ mod tests {
         // Custom small limits.
         let custom_overview = store
             .list_connections_overview(ConnectionsOverviewParams {
+                workspace_id: None,
                 snapshot_limit: Some(3),
                 discovery_job_limit: Some(2),
             })
@@ -76119,6 +77151,7 @@ mod tests {
         // Limits above the hard upper bound are clamped to 100; 0 is clamped to 1.
         let clamped_high = store
             .list_connections_overview(ConnectionsOverviewParams {
+                workspace_id: None,
                 snapshot_limit: Some(500),
                 discovery_job_limit: Some(500),
             })
@@ -76138,6 +77171,7 @@ mod tests {
 
         let clamped_low = store
             .list_connections_overview(ConnectionsOverviewParams {
+                workspace_id: None,
                 snapshot_limit: Some(0),
                 discovery_job_limit: Some(0),
             })
@@ -83390,6 +84424,7 @@ mod tests {
             }
             guard.partitions_by_run.insert(run_id, by_run);
             guard.insert_run(Run {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id: run_id,
                 pipeline_id: Some(pipe_id),
                 pipeline_name: Some("bench-pipe".to_owned()),
@@ -83554,6 +84589,7 @@ mod tests {
                 let started_at =
                     t0 + SignedDuration::from_secs(i64::try_from(i * 10).expect("i64"));
                 let mut run = Run {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some("expcap".to_owned()),
@@ -84162,6 +85198,7 @@ mod tests {
         }
 
         Run {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             id: run_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline_name.to_owned()),

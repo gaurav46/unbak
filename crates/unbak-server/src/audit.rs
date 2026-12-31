@@ -16,7 +16,7 @@ use unbak_keys::{MlDsa65Keypair, MlDsa65VerifyingKey, PQC_AUDIT_SIG_CONTEXT, PQC
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
-use crate::models::{AuditEntry, AuditStatus, AuditVerifyResponse};
+use crate::models::{AuditEntry, AuditStatus, AuditVerifyResponse, DEFAULT_WORKSPACE_ID};
 use crate::store::sanitize_error_detail;
 
 /// Legacy domain-separation prefix for historical canonical audit log hashing (`v1`).
@@ -32,6 +32,8 @@ pub const GENESIS_PREV_HASH: &str =
 /// Parameters required to append a new entry to the hash-chained audit log.
 #[derive(Debug, Clone)]
 pub struct AuditEvent {
+    /// Owning workspace identifier (defaults to [`DEFAULT_WORKSPACE_ID`]).
+    pub workspace_id: Uuid,
     /// Authenticated actor user ID, if any.
     pub actor_id: Option<Uuid>,
     /// Primary actor role string (or `"anonymous"`).
@@ -53,6 +55,7 @@ pub struct AuditEvent {
 impl Default for AuditEvent {
     fn default() -> Self {
         Self {
+            workspace_id: DEFAULT_WORKSPACE_ID,
             actor_id: None,
             actor_role: String::new(),
             action: String::new(),
@@ -216,6 +219,7 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
     Ok(AuditEntry {
         seq,
         id,
+        workspace_id: event.workspace_id,
         occurred_at,
         actor_id: event.actor_id,
         actor_role: event.actor_role,
@@ -1035,6 +1039,7 @@ mod tests {
             .sign_with_context(PQC_AUDIT_SIG_CONTEXT, v1_hash.as_bytes())
             .expect("v1 sig");
         let v1_entry = AuditEntry {
+            workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
             seq: 1,
             id: v1_id,
             occurred_at: v1_ts,
@@ -1058,6 +1063,7 @@ mod tests {
             2,
             &v1_entry.entry_hash,
             AuditEvent {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 actor_id: Some(Uuid::new_v4()),
                 actor_role: "operator".to_owned(),
                 action: "probe.fail".to_owned(),

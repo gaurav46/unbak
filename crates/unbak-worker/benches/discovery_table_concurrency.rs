@@ -221,6 +221,7 @@ fn main() {
 
         let conn = Connection {
             id: uuid::Uuid::new_v4(),
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             name: "bench-discovery-pg".to_owned(),
             kind: "postgres".to_owned(),
             config: json!({ "host": "db.example.invalid" }),

@@ -13,6 +13,7 @@ import {
   ApiClientError,
   apiCall,
   getBearerToken,
+  setActiveWorkspaceId,
   setBearerToken,
   setUnauthorizedListener,
 } from '../api/client';
@@ -54,6 +55,14 @@ interface SessionContextValue {
   user: UserProfile | null;
   /** Monotonic counter incremented when the active bearer token is rotated (e.g. password change). */
   tokenVersion: number;
+  /** Active workspace ID sent on API requests via `X-Unbak-Workspace`. */
+  activeWorkspaceId: string | null;
+  /** Monotonic counter incremented whenever the user switches workspaces. */
+  workspaceVersion: number;
+  /** True while a workspace switch is refreshing `/auth/me`. */
+  isSwitchingWorkspace: boolean;
+  /** Switch the active workspace, clearing cached queries and reloading effective permissions. */
+  switchWorkspace: (workspaceId: string) => Promise<void>;
   /** True when the signed-in user holds any of the given role slugs (the server still enforces it). */
   hasAnyRole: (...roles: string[]) => boolean;
   /** True when the signed-in user's server-resolved effective permissions include `permission`. */
@@ -97,9 +106,15 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   const [user, setUser] = useState<UserProfile | null>(() => {
     if (!initialSession) return null;
     setBearerToken(initialSession.accessToken);
+    setActiveWorkspaceId(initialSession.user.active_workspace_id ?? null);
     return initialSession.user;
   });
   const [tokenVersion, setTokenVersion] = useState(0);
+  const [activeWorkspaceId, setActiveWorkspaceIdState] = useState<string | null>(
+    () => initialSession?.user.active_workspace_id ?? null,
+  );
+  const [workspaceVersion, setWorkspaceVersion] = useState(0);
+  const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
   const [sessionEndedReason, setSessionEndedReason] = useState<string | null>(null);
   const [sessionEndKind, setSessionEndKind] = useState<SessionEndKind | null>(null);
   const [lastSignedInUser, setLastSignedInUser] = useState<{
@@ -126,6 +141,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       suppressRevocationRef.current = false;
       const endKind: SessionEndKind = reason === null ? 'voluntary' : 'involuntary';
       setBearerToken(null);
+      setActiveWorkspaceId(null);
+      setActiveWorkspaceIdState(null);
       setUser(null);
       setSessionEndedReason(reason);
       setSessionEndKind(endKind);
@@ -151,6 +168,9 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       queryClient.clear();
       clearOtherUserPolicyDrafts(response.user.id);
       setBearerToken(response.access_token);
+      const nextWorkspaceId = response.user.active_workspace_id ?? null;
+      setActiveWorkspaceId(nextWorkspaceId);
+      setActiveWorkspaceIdState(nextWorkspaceId);
       setSessionEndedReason(null);
       setSessionEndKind(null);
       setLastSignedInUser({ id: response.user.id, username: response.user.username });
@@ -255,6 +275,33 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
   }, []);
 
+  const switchWorkspace = useCallback(
+    async (workspaceId: string) => {
+      if (!user || workspaceId === activeWorkspaceId) return;
+      const previousWorkspaceId = activeWorkspaceId;
+      setIsSwitchingWorkspace(true);
+      setActiveWorkspaceId(workspaceId);
+      setActiveWorkspaceIdState(workspaceId);
+      setWorkspaceVersion((v) => v + 1);
+      queryClient.clear();
+      try {
+        const refreshed = await apiCall('get', '/auth/me');
+        const resolvedId = refreshed.active_workspace_id ?? workspaceId;
+        setActiveWorkspaceId(resolvedId);
+        setActiveWorkspaceIdState(resolvedId);
+        setUser(refreshed);
+      } catch (err) {
+        setActiveWorkspaceId(previousWorkspaceId);
+        setActiveWorkspaceIdState(previousWorkspaceId);
+        queryClient.clear();
+        throw err;
+      } finally {
+        setIsSwitchingWorkspace(false);
+      }
+    },
+    [activeWorkspaceId, queryClient, user],
+  );
+
   const hasAnyRole = useCallback(
     (...roles: string[]) => Boolean(user && roles.some((role) => user.roles.includes(role))),
     [user],
@@ -275,6 +322,10 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     () => ({
       user,
       tokenVersion,
+      activeWorkspaceId,
+      workspaceVersion,
+      isSwitchingWorkspace,
+      switchWorkspace,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,
@@ -292,6 +343,10 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     [
       user,
       tokenVersion,
+      activeWorkspaceId,
+      workspaceVersion,
+      isSwitchingWorkspace,
+      switchWorkspace,
       hasAnyRole,
       hasPermission,
       hasAnyPermission,

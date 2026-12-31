@@ -63,6 +63,7 @@ const fn sample_uuid(kind: u16, index: u32) -> Uuid {
 pub fn build_sample_connection(now: Timestamp, actor_id: Option<Uuid>) -> Connection {
     Connection {
         id: SAMPLE_CONNECTION_ID,
+        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
         name: SAMPLE_CONNECTION_NAME.to_owned(),
         kind: "mssql-bak".to_owned(),
         config: json!({
@@ -84,6 +85,7 @@ pub fn build_sample_connection(now: Timestamp, actor_id: Option<Uuid>) -> Connec
 pub fn build_sample_sink(now: Timestamp, actor_id: Option<Uuid>) -> SinkRecord {
     SinkRecord {
         id: SAMPLE_SINK_ID,
+        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
         name: SAMPLE_SINK_NAME.to_owned(),
         kind: "clickhouse".to_owned(),
         object_store_url: None,

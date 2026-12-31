@@ -1,7 +1,7 @@
 import type { RealtimeEvent } from '../api/types';
 import type { ScreenId } from './screenMeta';
 
-export type AccessTab = 'users' | 'groups' | 'roles' | 'applications' | 'scim';
+export type AccessTab = 'users' | 'groups' | 'roles' | 'applications' | 'scim' | 'workspaces';
 export type CatalogView = 'tree' | 'changes';
 export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
@@ -199,7 +199,14 @@ const VALID_SCREENS = new Set<ScreenId>([
   'account',
 ]);
 
-const VALID_ACCESS_TABS = new Set<AccessTab>(['users', 'groups', 'roles', 'applications', 'scim']);
+const VALID_ACCESS_TABS = new Set<AccessTab>([
+  'users',
+  'groups',
+  'roles',
+  'applications',
+  'scim',
+  'workspaces',
+]);
 const VALID_CLASSIFICATION_TABS = new Set<ClassificationTab>(['queue', 'rules']);
 const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
 const VALID_SYSTEM_TABS = new Set<SystemTab>(['status', 'settings']);
@@ -579,6 +586,17 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
       };
 
     case 'users':
+      if (
+        event.kind === 'workspace_created' ||
+        event.kind === 'workspace_updated' ||
+        event.kind === 'workspace_membership_updated' ||
+        event.resource_kind === 'workspace'
+      ) {
+        return {
+          screen: 'users',
+          params: { tab: 'workspaces' },
+        };
+      }
       if (
         event.kind === 'group_created' ||
         event.kind === 'group_updated' ||
