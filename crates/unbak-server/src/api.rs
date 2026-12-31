@@ -131,7 +131,7 @@ use crate::probes::{
     partial_timeout_response_for_target, preflight_connection_probe_for_user,
     preflight_sink_probe_for_user,
 };
-use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
+use crate::sample_dataset::{sample_connection_id, sample_sink_id};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, ClassificationListParams, ConnectionsOverviewParams,
@@ -5607,7 +5607,7 @@ async fn delete_sample_dataset(
                 &user,
                 RealtimeEventKind::ConnectionDeleted,
                 "connection",
-                SAMPLE_CONNECTION_ID.to_string(),
+                sample_connection_id(user.workspace_id).to_string(),
                 None,
                 format!("{} removed the sample dataset", user.profile.username),
                 None,
@@ -5620,7 +5620,7 @@ async fn delete_sample_dataset(
                 &user,
                 RealtimeEventKind::SinkDeleted,
                 "sink",
-                SAMPLE_SINK_ID.to_string(),
+                sample_sink_id(user.workspace_id).to_string(),
                 None,
                 format!("{} removed the sample target sink", user.profile.username),
                 None,

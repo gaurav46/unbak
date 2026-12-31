@@ -1267,3 +1267,81 @@ describe('ESLint interactive control border-slate-300 guardrails', () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe('ESLint low-opacity focus ring guardrails', () => {
+  async function lintFocusRingGuardrails(
+    code: string,
+    relativePath = 'src/components/RealtimeNotifications.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects focus, focus-visible, and focus-within ring utilities with opacity <= 40%', async () => {
+    const violations = await lintFocusRingGuardrails(`
+      export function BadFocusRings({ hasError }: { hasError: boolean }) {
+        return (
+          <div>
+            <input type="text" aria-label="Search" className="focus:ring-2 focus:ring-indigo-500/25" />
+            <div
+              className={\`rounded-lg border \${
+                hasError
+                  ? 'border-rose-600 focus-within:ring-rose-600/20'
+                  : 'border-outline focus-within:ring-indigo-500/20'
+              }\`}
+            />
+            <button type="button" className="focus-visible:ring-emerald-600/20">
+              Filter
+            </button>
+            <input type="text" aria-label="Low" className="focus:ring-primary/5" />
+            <input type="text" aria-label="Boundary" className={\`focus:ring-primary/40 \${'w-full'}\`} />
+            <input type="text" aria-label="Arbitrary" className="focus:ring-indigo-500/[0.25]" />
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(7);
+    for (const v of violations) {
+      expect(v.message).toContain('focus-ring-visible');
+      expect(v.message).toContain('WCAG 2.2 SC 1.4.11');
+    }
+  });
+
+  it('allows solid focus outlines, focus-ring-visible, high-opacity focus rings, and non-focus validation halos', async () => {
+    const violations = await lintFocusRingGuardrails(`
+      export function GoodFocusIndicators({ hasError }: { hasError: boolean }) {
+        return (
+          <div>
+            <input type="text" aria-label="Search" className="focus-ring-visible focus:border-primary" />
+            <div
+              className={\`rounded-lg border focus-within:outline-2 focus-within:outline-offset-2 \${
+                hasError
+                  ? 'border-rose-600 focus-within:outline-rose-600'
+                  : 'border-outline focus-within:outline-indigo-600'
+              }\`}
+            />
+            <input
+              type="text"
+              aria-label="Invalid"
+              aria-invalid="true"
+              className="border-rose-600 ring-2 ring-rose-600/20 focus:border-rose-600"
+            />
+            <button type="button" className="focus:ring-2 focus:ring-indigo-600">
+              Solid ring
+            </button>
+            <button type="button" className="focus:ring-2 focus:ring-indigo-600/50">
+              Higher opacity ring
+            </button>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});
