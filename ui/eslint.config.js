@@ -260,8 +260,7 @@ const NO_DEPRECATED_REACT_IMPORT_PATHS = [
   {
     name: 'react',
     importNames: ['FormEvent'],
-    message:
-      'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `FormEvent`.',
+    message: 'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `FormEvent`.',
   },
 ];
 
