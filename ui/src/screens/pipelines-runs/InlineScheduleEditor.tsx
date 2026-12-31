@@ -185,6 +185,7 @@ export function InlineScheduleEditor({
   const memoryBudgetMibId = `${executionLimitsIdPrefix}-memory-budget-mib`;
   const runTimeoutMinsId = `${executionLimitsIdPrefix}-run-timeout-mins`;
   const partitionTimeoutSecsId = `${executionLimitsIdPrefix}-partition-timeout-secs`;
+  const stallTimeoutSecsId = `${executionLimitsIdPrefix}-stall-timeout-secs`;
 
   const warnCountInvalidBase = !Number.isInteger(parsedWarnCount) || parsedWarnCount < 1;
   const warnDaysInvalid = !Number.isInteger(parsedWarnDays) || parsedWarnDays < 1;
@@ -294,7 +295,9 @@ export function InlineScheduleEditor({
                           ? runTimeoutMinsId
                           : executionLimitsValidation.partitionTimeoutInvalid
                             ? partitionTimeoutSecsId
-                            : null;
+                            : executionLimitsValidation.stallTimeoutInvalid
+                              ? stallTimeoutSecsId
+                              : null;
 
   const backoffPreview = formatBackoffSchedulePreview(
     parsedRetryMaxAttempts,
@@ -326,7 +329,8 @@ export function InlineScheduleEditor({
     executionLimits.memoryBudgetMibInput !== initialBaseline.executionLimits.memoryBudgetMibInput ||
     executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
     executionLimits.partitionTimeoutSecsInput !==
-      initialBaseline.executionLimits.partitionTimeoutSecsInput;
+      initialBaseline.executionLimits.partitionTimeoutSecsInput ||
+    executionLimits.stallTimeoutSecsInput !== initialBaseline.executionLimits.stallTimeoutSecsInput;
 
   const saveDisabledReason = canSave
     ? undefined
@@ -386,6 +390,7 @@ export function InlineScheduleEditor({
           max_concurrent_partitions: executionLimitsValidation.parsedMaxConcurrent,
           run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs,
           partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs,
+          stall_timeout_secs: executionLimitsValidation.parsedStallTimeoutSecs,
           memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
         },
       });

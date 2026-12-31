@@ -359,6 +359,8 @@ export function EditPipelineForm({
     executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
     executionLimits.partitionTimeoutSecsInput !==
       initialBaseline.executionLimits.partitionTimeoutSecsInput ||
+    executionLimits.stallTimeoutSecsInput !==
+      initialBaseline.executionLimits.stallTimeoutSecsInput ||
     deadLetterPolicyChanged ||
     schedulesChanged ||
     hasScheduleDraftChanges ||
@@ -447,7 +449,9 @@ export function EditPipelineForm({
           ? `${idPrefix}-memory-budget-mib`
           : executionLimitsValidation.runTimeoutInvalid
             ? `${idPrefix}-run-timeout-mins`
-            : `${idPrefix}-partition-timeout-secs`;
+            : executionLimitsValidation.partitionTimeoutInvalid
+              ? `${idPrefix}-partition-timeout-secs`
+              : `${idPrefix}-stall-timeout-secs`;
       focusFieldById(targetId);
       throw new Error(executionLimitsValidation.error);
     }
@@ -484,6 +488,7 @@ export function EditPipelineForm({
           memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
           run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs,
           partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs,
+          stall_timeout_secs: executionLimitsValidation.parsedStallTimeoutSecs,
           ...(deadLetterPolicyChanged || deadLetterPolicy.mode === 'quarantine_continue'
             ? {
                 dead_letter_policy: serializeDeadLetterPolicy(
