@@ -1353,7 +1353,7 @@ export function DataUsageScreen({
 
             <div
               aria-label="Breakdown grouping"
-              className="inline-flex flex-wrap items-center max-w-full rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+              className="inline-flex flex-wrap items-center max-w-full rounded-lg border border-outline bg-slate-50 p-0.5"
               role="group"
             >
               <button

@@ -1036,7 +1036,7 @@ function CascadePreviewBody({
             <div
               role="group"
               aria-label="Cascade preview view"
-              className="inline-flex items-center rounded-md border border-slate-200 bg-white p-0.5 text-[11px]"
+              className="inline-flex items-center rounded-md border border-outline bg-white p-0.5 text-[11px]"
             >
               <button
                 type="button"

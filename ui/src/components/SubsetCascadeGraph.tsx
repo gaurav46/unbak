@@ -217,9 +217,9 @@ const DagNodeCard = memo(function DagNodeCard({
         isDimmed ? 'bg-slate-100' : 'bg-white'
       } p-3 text-left transition-all focus-ring-visible ${
         isSelected
-          ? 'border-2 border-indigo-600 ring-2 ring-indigo-200 z-20'
+          ? 'border-2 border-indigo-600 ring-2 ring-primary/30 z-20'
           : isSearchMatch
-            ? 'border-2 border-indigo-400 z-10'
+            ? 'border-2 border-primary z-10'
             : isDimmed
               ? 'border border-dashed border-outline hover:border-slate-500 z-10'
               : 'border border-outline hover:border-slate-500 z-10'
@@ -295,7 +295,7 @@ function ForeignKeyEdgeListSection({
                   onClick={() => onSelectTable(linkedTable)}
                   className={`w-full rounded-lg border p-2 text-left transition-colors ${
                     isVirtual
-                      ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
+                      ? 'border-violet-600 bg-violet-50/70 hover:bg-violet-100/70'
                       : 'border-outline bg-white hover:bg-slate-50'
                   }`}
                 >

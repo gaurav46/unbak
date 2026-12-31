@@ -259,7 +259,7 @@ export function CatalogSchemaSidebar({
                             onClick={() => onSelectTable(tbl)}
                             className={`w-full rounded-lg px-2.5 py-2 text-left transition-colors ${
                               isSelected
-                                ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
+                                ? 'bg-indigo-50 text-indigo-950 ring-1 ring-primary'
                                 : 'hover:bg-slate-50 text-slate-800'
                             }`}
                           >

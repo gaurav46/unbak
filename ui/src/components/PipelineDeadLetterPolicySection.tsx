@@ -563,7 +563,7 @@ export function PipelineDeadLetterPolicySection({
         <div
           role="group"
           aria-label="Dead-letter quarantine mode"
-          className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-1 gap-1"
+          className="inline-flex rounded-lg border border-outline bg-slate-50 p-1 gap-1"
         >
           <button
             type="button"
