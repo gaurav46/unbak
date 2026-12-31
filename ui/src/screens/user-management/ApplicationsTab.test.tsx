@@ -781,8 +781,7 @@ describe('ApplicationsTab in Users & Access', () => {
 
       // Copying Client ID alone does not satisfy secret copy guard.
       await user.click(within(banner).getByRole('button', { name: 'Copy Client ID' }));
-      const dismissBtn = within(banner).getByRole('button', { name: /dismiss credential banner/i });
-      await user.click(dismissBtn);
+      await user.click(within(banner).getByRole('button', { name: /dismiss credential banner/i }));
 
       const confirmGroup = within(banner).getByRole('group', {
         name: /confirm dismissing uncopied secret/i,
@@ -796,11 +795,13 @@ describe('ApplicationsTab in Users & Access', () => {
         within(banner).queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
       ).not.toBeInTheDocument();
       await waitFor(() => {
-        expect(dismissBtn).toHaveFocus();
+        expect(
+          within(banner).getByRole('button', { name: /dismiss credential banner/i }),
+        ).toHaveFocus();
       });
 
       // Re-open confirmation, then copy curl command -> confirmation clears and dismiss succeeds immediately.
-      await user.click(dismissBtn);
+      await user.click(within(banner).getByRole('button', { name: /dismiss credential banner/i }));
       expect(
         within(banner).getByRole('group', { name: /confirm dismissing uncopied secret/i }),
       ).toBeInTheDocument();
@@ -811,7 +812,7 @@ describe('ApplicationsTab in Users & Access', () => {
         ).not.toBeInTheDocument();
       });
 
-      await user.click(dismissBtn);
+      await user.click(within(banner).getByRole('button', { name: /dismiss credential banner/i }));
       expect(
         screen.queryByRole('region', { name: /one-time client secret reveal/i }),
       ).not.toBeInTheDocument();

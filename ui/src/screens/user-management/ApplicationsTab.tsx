@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type FormEvent,
-  type KeyboardEvent,
-} from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   CircleCheck,
   Info,
@@ -46,6 +38,7 @@ import {
   Select,
   TextInput,
 } from '../../components/FormControls';
+import { InlineConfirmAction } from '../../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
@@ -155,8 +148,6 @@ export function ApplicationsTab({
   const [revokeError, setRevokeError] = useState<string | null>(null);
 
   const createButtonRef = useRef<HTMLButtonElement>(null);
-  const dismissBannerButtonRef = useRef<HTMLButtonElement>(null);
-  const cancelDismissButtonRef = useRef<HTMLButtonElement>(null);
   const mountedRef = useRef(true);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
@@ -185,12 +176,6 @@ export function ApplicationsTab({
     };
   }, []);
 
-  useEffect(() => {
-    if (confirmingDismiss) {
-      cancelDismissButtonRef.current?.focus();
-    }
-  }, [confirmingDismiss]);
-
   const clearRevealed = () => {
     setCopyError(null);
     setHasCopiedSecret(false);
@@ -214,9 +199,11 @@ export function ApplicationsTab({
     setConfirmingDismiss(false);
   };
 
+  const revealedRef = useRef<RevealedCredentials | null>(revealed);
   const clearRevealedRef = useRef(clearRevealed);
   const copySecretForGuardRef = useRef(copySecretForGuard);
   useEffect(() => {
+    revealedRef.current = revealed;
     clearRevealedRef.current = clearRevealed;
     copySecretForGuardRef.current = copySecretForGuard;
   });
@@ -246,35 +233,18 @@ export function ApplicationsTab({
     return () => onRegisterDirtyGuard(null);
   }, [hasUncopiedSecret, onRegisterDirtyGuard, revealed]);
 
-  const handleDismissBanner = () => {
+  const handleBeforeDismissBanner = (): boolean => {
     if (hasCopiedSecret) {
       armBannerDismissFocus();
       clearRevealed();
-      return;
+      return false;
     }
-    setConfirmingDismiss(true);
-  };
-
-  const handleCancelDismiss = () => {
-    setConfirmingDismiss(false);
-    window.requestAnimationFrame(() => {
-      if (mountedRef.current) {
-        dismissBannerButtonRef.current?.focus();
-      }
-    });
+    return true;
   };
 
   const handleConfirmDismiss = () => {
     armBannerDismissFocus();
     clearRevealed();
-  };
-
-  const handleDismissGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-      handleCancelDismiss();
-    }
   };
 
   const isEditorPending = createApp.isPending || updateApp.isPending;
@@ -386,7 +356,7 @@ export function ApplicationsTab({
     );
   };
 
-  const handleSubmitEditor = async (event: FormEvent) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isEditorPending || isCreateBlocked) return;
     setFormError(null);
@@ -471,7 +441,7 @@ export function ApplicationsTab({
     }
   };
 
-  const handleConfirmRotate = async (event: FormEvent) => {
+  const handleConfirmRotate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);
@@ -510,7 +480,7 @@ export function ApplicationsTab({
     try {
       const res = await revokeApp.mutateAsync(revokingApp.id);
       revokeRestoreFocusRef.current = false;
-      if (revealed && revealed.clientId === res.client_id) {
+      if (revealedRef.current?.clientId === res.client_id) {
         clearRevealed();
       }
       setFeedback({
@@ -594,7 +564,7 @@ export function ApplicationsTab({
           aria-label="One-time client secret reveal"
           className="space-y-3.5 rounded-xl border border-emerald-200 bg-emerald-50/90 p-4 shadow-sm"
         >
-          <div className="flex items-start justify-between gap-3">
+          <div className="flex flex-wrap items-start justify-between gap-3">
             <div className="flex items-center gap-2 text-emerald-900">
               <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
               <h2 className="text-xs font-semibold sm:text-sm">
@@ -603,53 +573,36 @@ export function ApplicationsTab({
                 not be shown again
               </h2>
             </div>
-            <button
-              ref={dismissBannerButtonRef}
-              type="button"
-              aria-label="Dismiss credential banner"
-              onClick={handleDismissBanner}
-              className="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
+            <InlineConfirmAction
+              confirming={confirmingDismiss}
+              onConfirmingChange={setConfirmingDismiss}
+              onBeforeOpen={handleBeforeDismissBanner}
+              triggerLabel=""
+              triggerAriaLabel="Dismiss credential banner"
+              triggerIcon={<X className="h-4 w-4" aria-hidden="true" />}
+              triggerClassName="rounded px-1.5 py-0.5 text-emerald-700 transition-colors hover:bg-emerald-100 hover:text-emerald-900"
+              confirmLabel="Dismiss anyway"
+              cancelLabel="Cancel"
+              confirmGroupLabel="Confirm dismissing uncopied secret"
+              confirmGroupClassName="flex w-full flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+              confirmActionsClassName="flex shrink-0 items-center gap-2"
+              confirmClassName="rounded-full bg-amber-800 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-900"
+              cancelClassName="inline-flex items-center justify-center rounded-full border border-outline bg-white px-3 py-1 text-xs font-semibold text-slate-700 transition-colors hover:bg-slate-50"
+              confirmSummary={
+                <div className="flex min-w-0 items-center gap-2">
+                  <TriangleExclamationPoint
+                    className="h-4 w-4 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <p className="font-medium">
+                    You have not copied this secret yet. Once dismissed, it cannot be recovered.
+                  </p>
+                </div>
+              }
+              onConfirm={handleConfirmDismiss}
+              fallbackFocusRef={createButtonRef}
+            />
           </div>
-
-          {confirmingDismiss && (
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-            <div
-              role="group"
-              aria-label="Confirm dismissing uncopied secret"
-              onKeyDown={handleDismissGroupKeyDown}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
-            >
-              <div className="flex min-w-0 items-center gap-2">
-                <TriangleExclamationPoint
-                  className="h-4 w-4 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <p className="font-medium">
-                  You have not copied this secret yet. Once dismissed, it cannot be recovered.
-                </p>
-              </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <OutlinedButton
-                  ref={cancelDismissButtonRef}
-                  type="button"
-                  size="sm"
-                  onClick={handleCancelDismiss}
-                >
-                  Cancel
-                </OutlinedButton>
-                <button
-                  type="button"
-                  onClick={handleConfirmDismiss}
-                  className="rounded-full bg-amber-800 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-900"
-                >
-                  Dismiss anyway
-                </button>
-              </div>
-            </div>
-          )}
 
           <LiveStatusRegion
             message={copyError}
@@ -782,7 +735,10 @@ export function ApplicationsTab({
               axis="x"
               ariaLabel="Workspace OAuth2 applications table"
             >
-              <table className="w-full border-collapse text-left">
+              <table
+                aria-label="Workspace OAuth2 applications"
+                className="w-full border-collapse text-left"
+              >
                 <thead>
                   <tr className="border-b border-slate-200 bg-slate-50/70 text-[11px] font-semibold tracking-wider text-slate-500 uppercase">
                     <th scope="col" className="py-3 pr-3 pl-5">
