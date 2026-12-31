@@ -970,7 +970,7 @@ async fn policy_governance_and_preset_cross_workspace_isolation() {
         .await
         .expect("insert wsb_actor");
 
-    let store_dyn: Arc<dyn MetadataStore> = store;
+    let store_dyn: Arc<dyn MetadataStore> = store.clone();
     let state = AppState::new(store_dyn).with_events(EventHub::new());
     let app = build_router(state);
 
@@ -1415,6 +1415,113 @@ async fn policy_governance_and_preset_cross_workspace_isolation() {
             st,
             StatusCode::NOT_FOUND,
             "expected 404 for cross-workspace {path}, got {st}: {resp}"
+        );
+    }
+
+    // 2b. Passing a foreign workspace's snapshot_id to Workspace B's own policy on
+    //     preview, privacy-summary, and subset-estimate must return 404 Not Found
+    //     (not 400 Validation) to avoid cross-workspace snapshot existence oracles.
+    let conn_a_uuid = Uuid::parse_str(&conn_a_id).expect("conn_a uuid");
+    let snap_a = store
+        .register_snapshot(
+            conn_a_uuid,
+            "wsa_snapshot.bak".to_owned(),
+            Some("WsaDb".to_owned()),
+            None,
+            vec![],
+        )
+        .await
+        .expect("register Workspace A snapshot");
+
+    let (st, conn_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-source",
+            "kind": "postgres",
+            "config": { "host": "db-b.local", "port": 5432, "database": "app_b" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "conn_b: {conn_b}");
+    let conn_b_id = conn_b["id"].as_str().expect("conn_b id").to_owned();
+
+    let (st, sink_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-sink",
+            "kind": "local",
+            "config": { "path": "/tmp/wsb-out" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "sink_b: {sink_b}");
+    let sink_b_id = sink_b["id"].as_str().expect("sink_b id").to_owned();
+
+    let (st, pol_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-policy",
+            "environment": "lower-env",
+            "connection_id": conn_b_id,
+            "sink_id": sink_b_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "pol_b: {pol_b}");
+    let pol_b_id = pol_b["id"].as_str().expect("pol_b id").to_owned();
+
+    let wsb_policy_definition = json!({
+        "tables": [{
+            "schema_name": "public",
+            "table_name": "records",
+            "columns": [{
+                "column": "secret_code",
+                "classification": "phi.direct",
+                "action": "redact",
+                "preset_id": builtin_preset_id
+            }]
+        }]
+    });
+    for (path, body) in [
+        (
+            format!("/api/policies/{pol_b_id}/preview"),
+            json!({ "table_rule": table_rule, "snapshot_id": snap_a.id }),
+        ),
+        (
+            format!("/api/policies/{pol_b_id}/privacy-summary"),
+            json!({ "definition": wsb_policy_definition, "snapshot_id": snap_a.id }),
+        ),
+        (
+            format!("/api/policies/{pol_b_id}/subset-estimate"),
+            json!({ "definition": wsb_policy_definition, "snapshot_id": snap_a.id }),
+        ),
+    ] {
+        let (st, resp) = send_json(
+            &app,
+            Method::POST,
+            &path,
+            Some(&wsb_actor_token),
+            Some(&ws_b_id),
+            Some(body),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "expected 404 for foreign snapshot_id on {path}, got {st}: {resp}"
         );
     }
 

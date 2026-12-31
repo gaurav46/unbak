@@ -10983,6 +10983,7 @@ impl StoreInner {
         &self,
         snapshot_id: Uuid,
         connection_id: Uuid,
+        workspace_id: Uuid,
         owner_label: &str,
     ) -> Result<()> {
         let Some(snap) = self.snapshots.get(&snapshot_id) else {
@@ -10991,6 +10992,16 @@ impl StoreInner {
                 id: snapshot_id.to_string(),
             });
         };
+        let snap_workspace_id = self
+            .connections
+            .get(&snap.connection_id)
+            .map(|c| c.workspace_id);
+        if snap_workspace_id != Some(workspace_id) {
+            return Err(ServerError::NotFound {
+                resource: "snapshot",
+                id: snapshot_id.to_string(),
+            });
+        }
         if snap.connection_id != connection_id {
             return Err(ServerError::Validation(format!(
                 "snapshot `{snapshot_id}` does not belong to {owner_label} `{connection_id}`"
@@ -11003,11 +11014,17 @@ impl StoreInner {
         &self,
         requested_snapshot_id: Option<Uuid>,
         connection_id: Uuid,
+        workspace_id: Uuid,
         owner_label: &str,
     ) -> Result<Option<Uuid>> {
         match requested_snapshot_id {
             Some(sid) => {
-                self.validate_snapshot_for_connection(sid, connection_id, owner_label)?;
+                self.validate_snapshot_for_connection(
+                    sid,
+                    connection_id,
+                    workspace_id,
+                    owner_label,
+                )?;
                 Ok(Some(sid))
             }
             None => Ok(self.latest_snapshot_id_for_connection(connection_id)),
@@ -26273,6 +26290,7 @@ impl MetadataStore for InMemoryStore {
             let snapshot_id = guard.resolve_snapshot_id_for_connection(
                 req.snapshot_id,
                 policy.connection_id,
+                actor.workspace_id,
                 "policy connection",
             )?;
 
@@ -26486,6 +26504,7 @@ impl MetadataStore for InMemoryStore {
         let snapshot_id = guard.resolve_snapshot_id_for_connection(
             req.snapshot_id,
             policy.connection_id,
+            workspace_id,
             "policy connection",
         )?;
 
@@ -26580,6 +26599,7 @@ impl MetadataStore for InMemoryStore {
         let snapshot_id = guard.resolve_snapshot_id_for_connection(
             req.snapshot_id,
             connection_id,
+            workspace_id,
             "policy connection",
         )?;
 
@@ -31343,6 +31363,7 @@ impl MetadataStore for InMemoryStore {
                     guard.validate_snapshot_for_connection(
                         sid,
                         ctx.pipeline.connection_id,
+                        actor.workspace_id,
                         "pipeline connection",
                     )?;
                 }
@@ -31410,6 +31431,7 @@ impl MetadataStore for InMemoryStore {
                             guard.validate_snapshot_for_connection(
                                 sid,
                                 ctx.pipeline.connection_id,
+                                actor.workspace_id,
                                 "pipeline connection",
                             )?;
                         }
@@ -76573,6 +76595,7 @@ mod tests {
                     .resolve_snapshot_id_for_connection(
                         None,
                         policy.connection_id,
+                        DEFAULT_WORKSPACE_ID,
                         "policy connection",
                     )
                     .expect("no snapshots yet"),
@@ -76582,6 +76605,7 @@ mod tests {
             match guard.validate_snapshot_for_connection(
                 missing_snapshot_id,
                 policy.connection_id,
+                DEFAULT_WORKSPACE_ID,
                 "policy connection",
             ) {
                 Err(ServerError::NotFound { resource, id }) => {
@@ -76657,6 +76681,7 @@ mod tests {
                 .validate_snapshot_for_connection(
                     older_snap.id,
                     policy.connection_id,
+                    DEFAULT_WORKSPACE_ID,
                     "policy connection",
                 )
                 .expect("valid snapshot accepted");
@@ -76666,6 +76691,7 @@ mod tests {
                     .resolve_snapshot_id_for_connection(
                         Some(older_snap.id),
                         policy.connection_id,
+                        DEFAULT_WORKSPACE_ID,
                         "policy connection",
                     )
                     .expect("explicit valid snapshot"),
@@ -76677,6 +76703,7 @@ mod tests {
                     .resolve_snapshot_id_for_connection(
                         None,
                         policy.connection_id,
+                        DEFAULT_WORKSPACE_ID,
                         "policy connection",
                     )
                     .expect("latest snapshot fallback"),
@@ -76686,6 +76713,7 @@ mod tests {
             match guard.resolve_snapshot_id_for_connection(
                 Some(other_snap.id),
                 policy.connection_id,
+                DEFAULT_WORKSPACE_ID,
                 "policy connection",
             ) {
                 Err(ServerError::Validation(msg)) => {
@@ -76705,6 +76733,7 @@ mod tests {
             match guard.validate_snapshot_for_connection(
                 other_snap.id,
                 policy.connection_id,
+                DEFAULT_WORKSPACE_ID,
                 "pipeline connection",
             ) {
                 Err(ServerError::Validation(msg)) => {
@@ -76718,6 +76747,23 @@ mod tests {
                 }
                 other => {
                     panic!("expected Validation for pipeline connection mismatch, got {other:?}")
+                }
+            }
+
+            // Cross-workspace snapshot must return NotFound (not Validation) to avoid an existence oracle.
+            let foreign_workspace_id = Uuid::new_v4();
+            match guard.validate_snapshot_for_connection(
+                other_snap.id,
+                policy.connection_id,
+                foreign_workspace_id,
+                "policy connection",
+            ) {
+                Err(ServerError::NotFound { resource, id }) => {
+                    assert_eq!(resource, "snapshot");
+                    assert_eq!(id, other_snap.id.to_string());
+                }
+                other => {
+                    panic!("expected NotFound for cross-workspace snapshot, got {other:?}")
                 }
             }
 
