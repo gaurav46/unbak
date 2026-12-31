@@ -263,8 +263,23 @@ export function parseJsonPathSegments(expr: string): ParsedSegment[] {
 
 const CANONICAL_EXACT_JSONPATH_RE = /^\$(?:\.[A-Za-z0-9_-]+)+$/;
 
+export interface ResolvedJsonPathRuleMatch {
+  rule: PathRuleParam;
+  ruleIndex: number;
+  matchKind: 'direct' | 'inherited';
+  sourcePattern: string;
+}
+
+interface CompiledExactRule {
+  rule: PathRuleParam;
+  ruleIndex: number;
+  trimmedPath: string;
+}
+
 interface CompiledPatternRule {
   rule: PathRuleParam;
+  ruleIndex: number;
+  trimmedPath: string;
   segments: readonly ParsedSegment[];
   hasRecursive: boolean;
 }
@@ -348,15 +363,17 @@ function matchJsonPathSegments(
  */
 export function compileJsonPathRuleMatcher(rules: readonly PathRuleParam[]): {
   findMatchingRule: (normalizedTargetPath: string) => PathRuleParam | undefined;
+  resolveRule: (normalizedTargetPath: string) => ResolvedJsonPathRuleMatch | undefined;
 } {
-  const exactByPath = new Map<string, PathRuleParam>();
+  const exactByPath = new Map<string, CompiledExactRule>();
   const patternRules: CompiledPatternRule[] = [];
 
-  for (const rule of rules) {
+  for (let ruleIndex = 0; ruleIndex < rules.length; ruleIndex += 1) {
+    const rule = rules[ruleIndex]!;
     const trimmed = rule.path.trim();
     if (!trimmed) continue;
     if (!exactByPath.has(trimmed)) {
-      exactByPath.set(trimmed, rule);
+      exactByPath.set(trimmed, { rule, ruleIndex, trimmedPath: trimmed });
     }
     if (trimmed === '$' || CANONICAL_EXACT_JSONPATH_RE.test(trimmed)) {
       continue;
@@ -365,24 +382,43 @@ export function compileJsonPathRuleMatcher(rules: readonly PathRuleParam[]): {
     if (segments.length === 0) continue;
     patternRules.push({
       rule,
+      ruleIndex,
+      trimmedPath: trimmed,
       segments,
       hasRecursive: hasRecursiveSegment(segments),
     });
   }
 
-  return {
-    findMatchingRule(normalizedTargetPath: string): PathRuleParam | undefined {
-      const exact = exactByPath.get(normalizedTargetPath);
-      if (exact) return exact;
-      if (patternRules.length === 0) return undefined;
-      const targetSegs = parseJsonPathSegments(normalizedTargetPath);
-      if (targetSegs.length === 0) return undefined;
-      for (const compiled of patternRules) {
-        if (matchJsonPathSegments(compiled.segments, targetSegs, compiled.hasRecursive)) {
-          return compiled.rule;
-        }
+  const resolveRule = (normalizedTargetPath: string): ResolvedJsonPathRuleMatch | undefined => {
+    const exact = exactByPath.get(normalizedTargetPath);
+    if (exact) {
+      return {
+        rule: exact.rule,
+        ruleIndex: exact.ruleIndex,
+        matchKind: 'direct',
+        sourcePattern: exact.trimmedPath,
+      };
+    }
+    if (patternRules.length === 0) return undefined;
+    const targetSegs = parseJsonPathSegments(normalizedTargetPath);
+    if (targetSegs.length === 0) return undefined;
+    for (const compiled of patternRules) {
+      if (matchJsonPathSegments(compiled.segments, targetSegs, compiled.hasRecursive)) {
+        return {
+          rule: compiled.rule,
+          ruleIndex: compiled.ruleIndex,
+          matchKind: 'inherited',
+          sourcePattern: compiled.trimmedPath,
+        };
       }
-      return undefined;
+    }
+    return undefined;
+  };
+
+  return {
+    resolveRule,
+    findMatchingRule(normalizedTargetPath: string): PathRuleParam | undefined {
+      return resolveRule(normalizedTargetPath)?.rule;
     },
   };
 }
@@ -528,7 +564,7 @@ export function evaluateJsonMaskPreview(
     node: unknown,
     segs: readonly ParsedSegment[],
     segIdx: number,
-    normalizedPath: string,
+    currentPath: string,
     rule: PathRuleParam,
     depth: number,
   ): unknown => {
@@ -537,10 +573,10 @@ export function evaluateJsonMaskPreview(
       return node;
     }
     if (segIdx >= segs.length) {
-      matchedPaths.add(normalizedPath);
-      const next = applyLeafActionPreview(node, normalizedPath, rule.action, rule.transform_params);
+      matchedPaths.add(currentPath);
+      const next = applyLeafActionPreview(node, currentPath, rule.action, rule.transform_params);
       if (next !== node) {
-        transformedPaths.add(normalizedPath);
+        transformedPaths.add(currentPath);
       }
       return next;
     }
@@ -553,7 +589,9 @@ export function evaluateJsonMaskPreview(
           return current;
         }
         if (Array.isArray(current)) {
-          return current.map((item) => walkRecursive(item, `${currPath}[*]`, currDepth + 1));
+          return current.map((item, idx) =>
+            walkRecursive(item, `${currPath}[${idx}]`, currDepth + 1),
+          );
         }
         if (current !== null && typeof current === 'object') {
           const obj = current as Record<string, unknown>;
@@ -576,7 +614,7 @@ export function evaluateJsonMaskPreview(
         }
         return current;
       };
-      return walkRecursive(node, normalizedPath, depth);
+      return walkRecursive(node, currentPath, depth);
     }
 
     if (Array.isArray(node)) {
@@ -585,7 +623,7 @@ export function evaluateJsonMaskPreview(
         return (node as unknown[])
           .map((item: unknown, idx): unknown =>
             seg.kind === 'wildcard' || idx === targetIdx
-              ? transformNode(item, segs, segIdx + 1, `${normalizedPath}[*]`, rule, depth + 1)
+              ? transformNode(item, segs, segIdx + 1, `${currentPath}[${idx}]`, rule, depth + 1)
               : item,
           )
           .filter((item) => item !== undefined);
@@ -604,7 +642,7 @@ export function evaluateJsonMaskPreview(
       if (seg.kind === 'wildcard') {
         for (const [k, v] of Object.entries(obj)) {
           if (isUnsafeObjectKey(k)) continue;
-          const childPath = formatChildFieldPath(normalizedPath, k);
+          const childPath = formatChildFieldPath(currentPath, k);
           const nextVal = transformNode(v, segs, segIdx + 1, childPath, rule, depth + 1);
           if (nextVal === undefined) {
             delete copy[k];
@@ -617,7 +655,7 @@ export function evaluateJsonMaskPreview(
         !isUnsafeObjectKey(seg.value) &&
         Object.hasOwn(obj, seg.value)
       ) {
-        const childPath = formatChildFieldPath(normalizedPath, seg.value);
+        const childPath = formatChildFieldPath(currentPath, seg.value);
         const nextVal = transformNode(obj[seg.value], segs, segIdx + 1, childPath, rule, depth + 1);
         if (nextVal === undefined) {
           delete copy[seg.value];
