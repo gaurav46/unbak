@@ -568,7 +568,7 @@ function WriteStrategyControl({
             writeStrategy === 'upsert'
               ? hasError
                 ? 'bg-white text-rose-700 border border-rose-500 shadow-2xs'
-                : 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                : 'bg-white text-emerald-800 border border-outline shadow-2xs'
               : 'text-slate-600 hover:text-slate-900'
           } disabled:cursor-not-allowed disabled:opacity-60`}
         >
@@ -582,7 +582,7 @@ function WriteStrategyControl({
           onClick={() => onChangeStrategy('append_only')}
           className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
             writeStrategy === 'append_only'
-              ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+              ? 'bg-white text-emerald-800 border border-outline shadow-2xs'
               : 'text-slate-600 hover:text-slate-900'
           } disabled:cursor-not-allowed disabled:opacity-60`}
         >
@@ -1152,7 +1152,7 @@ export function IncrementalTableModeConfig({
             onClick={() => handleMethodChange('watermark')}
             className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
               !isWalCdc
-                ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                ? 'bg-white text-emerald-800 border border-outline shadow-2xs'
                 : 'text-slate-600 hover:text-slate-900'
             } disabled:cursor-not-allowed disabled:opacity-60`}
           >
@@ -1172,7 +1172,7 @@ export function IncrementalTableModeConfig({
             onClick={() => handleMethodChange('wal_cdc')}
             className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
               isWalCdc
-                ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                ? 'bg-white text-emerald-800 border border-outline shadow-2xs'
                 : !editable || !isPostgresSource
                   ? 'text-slate-600'
                   : 'text-slate-600 hover:text-slate-900'
@@ -1426,7 +1426,7 @@ export function IncrementalTableModeConfig({
                     onClick={() => handleDeleteModeChange('tombstone')}
                     className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
                       deleteMode === 'tombstone'
-                        ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                        ? 'bg-white text-emerald-800 border border-outline shadow-2xs'
                         : 'text-slate-600 hover:text-slate-900'
                     } disabled:cursor-not-allowed disabled:opacity-60`}
                   >
@@ -1444,7 +1444,7 @@ export function IncrementalTableModeConfig({
                       deleteMode === 'hard_delete'
                         ? isMissingPrimaryKeyForHardDelete
                           ? 'bg-white text-rose-700 border border-rose-500 shadow-2xs'
-                          : 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                          : 'bg-white text-emerald-800 border border-outline shadow-2xs'
                         : 'text-slate-600 hover:text-slate-900'
                     } disabled:cursor-not-allowed disabled:opacity-60`}
                   >

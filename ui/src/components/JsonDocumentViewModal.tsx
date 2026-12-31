@@ -1257,7 +1257,7 @@ export function JsonDocumentViewModal({
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'all'
                       ? 'bg-emerald-700 text-white'
-                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                      : 'border border-outline bg-slate-50 text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   All fields
@@ -1270,7 +1270,7 @@ export function JsonDocumentViewModal({
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'masked'
                       ? 'bg-emerald-700 text-white'
-                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                      : 'border border-outline bg-slate-50 text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   Masked ({maskedFieldCount})
@@ -1283,7 +1283,7 @@ export function JsonDocumentViewModal({
                   className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
                     fieldFilter === 'sensitive'
                       ? 'bg-emerald-700 text-white'
-                      : 'border border-slate-200 bg-slate-50 text-slate-600 hover:text-slate-900'
+                      : 'border border-outline bg-slate-50 text-slate-600 hover:text-slate-900'
                   }`}
                 >
                   Sensitive
@@ -1323,7 +1323,7 @@ export function JsonDocumentViewModal({
                   aria-label="Previous sampled row"
                   data-testid="single-view-prev-row"
                   onClick={() => stepRow(-1)}
-                  className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  className="flex h-6 w-6 items-center justify-center rounded border border-outline bg-white text-slate-600 hover:bg-slate-100"
                 >
                   <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -1338,7 +1338,7 @@ export function JsonDocumentViewModal({
                   aria-label="Next sampled row"
                   data-testid="single-view-next-row"
                   onClick={() => stepRow(1)}
-                  className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                  className="flex h-6 w-6 items-center justify-center rounded border border-outline bg-white text-slate-600 hover:bg-slate-100"
                 >
                   <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
@@ -1770,7 +1770,7 @@ export function JsonDocumentViewModal({
                     aria-label="Previous preview row"
                     data-testid="preview-prev-row"
                     onClick={() => stepRow(-1)}
-                    className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    className="flex h-6 w-6 items-center justify-center rounded border border-outline bg-white text-slate-600 hover:bg-slate-100"
                   >
                     <ChevronLeft className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>
@@ -1785,7 +1785,7 @@ export function JsonDocumentViewModal({
                     aria-label="Next preview row"
                     data-testid="preview-next-row"
                     onClick={() => stepRow(1)}
-                    className="flex h-6 w-6 items-center justify-center rounded border border-slate-200 bg-white text-slate-600 hover:bg-slate-100"
+                    className="flex h-6 w-6 items-center justify-center rounded border border-outline bg-white text-slate-600 hover:bg-slate-100"
                   >
                     <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
                   </button>

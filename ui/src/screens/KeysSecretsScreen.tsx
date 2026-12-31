@@ -136,7 +136,7 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
         heading="Connection probe job"
         content="Transient connection test job — no dedicated screen"
         ariaLabel={`Details for ${label}`}
-        triggerClassName="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70 whitespace-nowrap cursor-pointer"
+        triggerClassName="inline-flex items-center rounded-full border border-outline bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-200/70 whitespace-nowrap cursor-pointer"
       >
         {label}
       </DetailPopover>
@@ -1109,7 +1109,8 @@ export function KeysSecretsScreen({
                                   onClick={() => openDeleteModal(secret)}
                                   aria-label={`Delete secret ${secret.name}`}
                                   size="sm"
-                                  className="border-rose-200! text-rose-700! hover:bg-rose-50! whitespace-nowrap"
+                                  tone="danger"
+                                  className="whitespace-nowrap"
                                 >
                                   <Trash className="h-3 w-3" aria-hidden="true" />
                                   Delete

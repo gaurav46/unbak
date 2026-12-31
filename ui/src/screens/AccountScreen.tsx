@@ -301,8 +301,8 @@ function TokenScopesBadge({
         ariaLabel={`Permission scope details for ${tokenName}`}
         triggerClassName={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
           isInactive
-            ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
-            : 'border-amber-200 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
+            ? 'border-outline bg-surface-container-low text-on-surface-variant'
+            : 'border-amber-600 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
         }`}
       >
         All permissions
@@ -2338,7 +2338,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                       activePreset === 'worker'
                         ? 'bg-primary text-on-primary'
-                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                        : 'border border-outline bg-surface text-on-surface-variant hover:bg-surface-container-low'
                     }`}
                   >
                     Worker
@@ -2362,7 +2362,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                       activePreset === 'read_only'
                         ? 'bg-primary text-on-primary'
-                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                        : 'border border-outline bg-surface text-on-surface-variant hover:bg-surface-container-low'
                     }`}
                   >
                     Read-only
@@ -2375,7 +2375,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
                       activePreset === 'all'
                         ? 'bg-primary text-on-primary'
-                        : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
+                        : 'border border-outline bg-surface text-on-surface-variant hover:bg-surface-container-low'
                     }`}
                   >
                     All my permissions

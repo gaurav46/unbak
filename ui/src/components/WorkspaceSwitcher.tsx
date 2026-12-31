@@ -1,9 +1,10 @@
 import { Check, ChevronsUpDown, Plus } from 'lucide-react';
-import { useEffect, useId, useRef, useState } from 'react';
+import { useId, useState } from 'react';
 import { errorMessage } from '../api/client';
 import { useWorkspaces } from '../api/shellHooks';
 import type { WorkspaceSummary } from '../api/types';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import { useMenuButton } from '../lib/useMenuButton';
 
 export interface WorkspaceSwitcherProps {
   /** Called when the user selects "Manage workspaces" or "+ New workspace". */
@@ -25,10 +26,18 @@ export function WorkspaceSwitcher({
   const user = useCurrentUser();
   const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, hasAnyRole } = useSession();
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
-  const [open, setOpen] = useState(false);
+  const {
+    open,
+    close,
+    containerRef,
+    triggerRef,
+    setTriggerRef,
+    menuRef,
+    handleTriggerClick,
+    handleTriggerKeyDown,
+    handleMenuKeyDown,
+  } = useMenuButton();
   const [switchError, setSwitchError] = useState<string | null>(null);
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const menuId = useId();
 
   const workspaces = workspacesQuery.data ?? [];
@@ -42,38 +51,25 @@ export function WorkspaceSwitcher({
   );
   const isPlatformAdmin = Boolean(user.is_platform_admin || hasAnyRole('admin'));
 
-  useEffect(() => {
-    if (!open) return;
-    const handlePointerDown = (event: MouseEvent) => {
-      if (containerRef.current && !containerRef.current.contains(event.target as Node)) {
-        setOpen(false);
-      }
-    };
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === 'Escape') {
-        event.preventDefault();
-        setOpen(false);
-        triggerRef.current?.focus();
-      }
-    };
-    document.addEventListener('mousedown', handlePointerDown);
-    document.addEventListener('keydown', handleKeyDown);
-    return () => {
-      document.removeEventListener('mousedown', handlePointerDown);
-      document.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [open]);
-
   const handleSelectWorkspace = async (workspace: WorkspaceSummary) => {
+    if (isSwitchingWorkspace) return;
     setSwitchError(null);
     if (workspace.id === effectiveActiveId) {
-      setOpen(false);
+      close();
+      triggerRef.current?.focus();
       return;
     }
     try {
       await switchWorkspace(workspace.id);
-      setOpen(false);
-      onWorkspaceSwitched?.();
+      const active = document.activeElement;
+      const shouldRestoreFocus =
+        !active || active === document.body || (containerRef.current?.contains(active) ?? false);
+      close();
+      if (onWorkspaceSwitched) {
+        onWorkspaceSwitched();
+      } else if (shouldRestoreFocus) {
+        triggerRef.current?.focus();
+      }
     } catch (err) {
       setSwitchError(errorMessage(err, 'Failed to switch workspace.'));
     }
@@ -82,17 +78,19 @@ export function WorkspaceSwitcher({
   return (
     <div ref={containerRef} className="relative">
       <button
-        ref={triggerRef}
+        ref={setTriggerRef}
         type="button"
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        disabled={isSwitchingWorkspace}
+        aria-disabled={isSwitchingWorkspace || undefined}
         onClick={() => {
+          if (isSwitchingWorkspace) return;
           setSwitchError(null);
-          setOpen((prev) => !prev);
+          handleTriggerClick();
         }}
-        className="flex w-full items-center justify-between gap-2 rounded-lg border border-slate-200/90 bg-white px-3 py-2 text-left transition-colors hover:border-slate-300 hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 disabled:opacity-60"
+        onKeyDown={handleTriggerKeyDown}
+        className="flex w-full items-center justify-between gap-2 rounded-lg border border-outline bg-white px-3 py-2 text-left transition-colors hover:border-slate-500 hover:bg-slate-50/80 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-emerald-700 aria-disabled:opacity-60"
       >
         <div className="min-w-0 flex-1">
           <p className="truncate text-[13px] font-semibold leading-tight text-slate-900">
@@ -108,9 +106,12 @@ export function WorkspaceSwitcher({
 
       {open && (
         <div
+          ref={menuRef}
           id={menuId}
           role="menu"
+          tabIndex={-1}
           aria-label="Workspaces"
+          onKeyDown={handleMenuKeyDown}
           className="absolute left-0 top-full z-50 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white p-1.5 shadow-lg ring-1 ring-slate-900/5"
         >
           <p className="px-2.5 py-1.5 text-[11px] font-medium text-slate-500">Workspaces</p>
@@ -139,9 +140,9 @@ export function WorkspaceSwitcher({
                     type="button"
                     role="menuitemradio"
                     aria-checked={isActive}
-                    disabled={isSwitchingWorkspace}
+                    aria-disabled={isSwitchingWorkspace || undefined}
                     onClick={() => void handleSelectWorkspace(ws)}
-                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700 ${
+                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700 aria-disabled:opacity-60 ${
                       isActive
                         ? 'bg-emerald-50/90 text-emerald-900'
                         : 'text-slate-900 hover:bg-slate-50'
@@ -182,7 +183,7 @@ export function WorkspaceSwitcher({
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  setOpen(false);
+                  close();
                   onManageWorkspaces({ openCreate: true });
                 }}
                 className="flex w-full items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-emerald-800 transition-colors hover:bg-emerald-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700"
@@ -194,7 +195,7 @@ export function WorkspaceSwitcher({
                 type="button"
                 role="menuitem"
                 onClick={() => {
-                  setOpen(false);
+                  close();
                   onManageWorkspaces();
                 }}
                 className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[13px] font-medium text-slate-700 transition-colors hover:bg-slate-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700"

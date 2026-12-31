@@ -2000,7 +2000,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                                   key={varName}
                                   type="button"
                                   onClick={() => handleInsertVariableChip(varName)}
-                                  className="rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 focus-ring-visible"
+                                  className="rounded-lg border border-primary bg-indigo-50 px-2 py-1 font-mono text-[11px] font-medium text-indigo-800 hover:bg-indigo-100 focus-ring-visible"
                                 >
                                   {`{${varName}}`}
                                 </button>
@@ -2022,7 +2022,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
                                           key={varName}
                                           type="button"
                                           onClick={() => handleInsertVariableChip(varName)}
-                                          className="rounded-lg border border-slate-200 bg-slate-100 px-2 py-1 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-200 focus-ring-visible"
+                                          className="rounded-lg border border-outline bg-slate-100 px-2 py-1 font-mono text-[11px] font-medium text-slate-700 hover:bg-slate-200 focus-ring-visible"
                                         >
                                           {`{${varName}}`}
                                         </button>
