@@ -139,6 +139,7 @@ interface ExportScopeMenuProps {
   menuLabel: string;
   tone: 'primary' | 'neutral';
   disabled?: boolean;
+  disabledReason?: string;
   onExportCsv: () => void;
   onExportJson: () => void;
 }
@@ -148,6 +149,7 @@ function ExportScopeMenu({
   menuLabel,
   tone,
   disabled = false,
+  disabledReason,
   onExportCsv,
   onExportJson,
 }: ExportScopeMenuProps) {
@@ -177,9 +179,10 @@ function ExportScopeMenu({
         size="sm"
         tone={tone}
         disabled={disabled}
+        disabledReason={disabledReason}
         aria-haspopup="menu"
-        aria-expanded={open}
-        aria-controls={open ? menuId : undefined}
+        aria-expanded={open && !disabled}
+        aria-controls={open && !disabled ? menuId : undefined}
         onClick={handleTriggerClick}
         onKeyDown={handleTriggerKeyDown}
       >
@@ -187,7 +190,7 @@ function ExportScopeMenu({
         <span className="tabular-nums">{label}</span>
         <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
       </OutlinedButton>
-      {open && (
+      {open && !disabled && (
         <div
           ref={menuRef}
           id={menuId}
@@ -434,7 +437,6 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const hashCopy = useCopyFeedback({
     allowExecCommandFallback: true,
-    resetStatusOnTimeout: true,
   });
 
   const report = reportQuery.data;
@@ -486,8 +488,7 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
   }, [selectedStatus, selectedRank, trimmedSearchQuery]);
 
   const canClearFilters = Boolean(report && report.columns.length > 0);
-  const isClearFiltersVisible =
-    canClearFilters && (hasActiveFilter || filteredColumns.length === 0);
+  const isClearFiltersVisible = canClearFilters && hasActiveFilter;
   const armClearFiltersFocusRestore = useDismissFocusRestore({
     isVisible: isClearFiltersVisible,
     returnFocusRef: searchInputRef,
@@ -599,6 +600,11 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
                     menuLabel="Export filtered privacy report columns"
                     tone="primary"
                     disabled={filteredColumns.length === 0}
+                    disabledReason={
+                      filteredColumns.length === 0
+                        ? 'No matching columns to export. Clear or adjust filters first.'
+                        : undefined
+                    }
                     onExportCsv={() =>
                       triggerBlobDownload(
                         formatRunPrivacyReportCsv(report, {
@@ -846,13 +852,6 @@ export function RunPrivacyReportPanel({ runId, enabled }: RunPrivacyReportPanelP
               icon={<Funnel className="h-4 w-4" />}
               title="No matching columns"
               description="Adjust the rank, privacy status, or search filter to view columns in this privacy report."
-              action={
-                canClearFilters && !hasActiveFilter ? (
-                  <OutlinedButton size="sm" onClick={handleClearFilters}>
-                    Clear filters
-                  </OutlinedButton>
-                ) : undefined
-              }
             />
           ) : (
             <VirtualizedPrivacyTable columns={filteredColumns} />

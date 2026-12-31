@@ -517,4 +517,45 @@ describe('RunPrivacyReportPanel', () => {
 
     downloadSpy.mockRestore();
   });
+
+  it('soft-disables Export filtered (0) with an accessible disabledReason when filters match zero columns', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/runs/${samplePrivacyReport.run_id}/privacy-report`, () =>
+        HttpResponse.json(samplePrivacyReport),
+      ),
+    );
+
+    renderPanel(samplePrivacyReport.run_id);
+
+    expect(await screen.findByText('Immutable Privacy Report')).toBeInTheDocument();
+
+    const searchInput = screen.getByRole('searchbox', { name: 'Filter privacy report columns' });
+    await user.type(searchInput, 'no_such_column');
+
+    const exportFilteredBtn = screen.getByRole('button', { name: 'Export filtered (0)' });
+    expect(exportFilteredBtn).not.toBeDisabled();
+    expect(exportFilteredBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(exportFilteredBtn).toHaveAccessibleDescription(
+      'No matching columns to export. Clear or adjust filters first.',
+    );
+
+    // Clicking or pressing ArrowDown does not open the menu while soft-disabled
+    await user.click(exportFilteredBtn);
+    expect(
+      screen.queryByRole('menu', { name: 'Export filtered privacy report columns' }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('tooltip', {
+        name: 'No matching columns to export. Clear or adjust filters first.',
+      }),
+    ).toBeInTheDocument();
+
+    exportFilteredBtn.focus();
+    await user.keyboard('{ArrowDown}');
+    expect(
+      screen.queryByRole('menu', { name: 'Export filtered privacy report columns' }),
+    ).not.toBeInTheDocument();
+  });
 });
