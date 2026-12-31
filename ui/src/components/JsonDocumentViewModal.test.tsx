@@ -992,7 +992,7 @@ describe('JsonDocumentViewModal', () => {
     expect(searchInput.className).not.toContain('focus:ring-emerald-600/20');
   });
 
-  it('omits integer_key from the field inspector and surfaces unsupported-action alerts without synthetic preview for legacy drafts', () => {
+  it('omits integer_key from the field inspector select options', () => {
     const onApplyRules = vi.fn();
     renderModal({
       pathRules: [{ path: '$.patient.ssn', action: 'redact' }],
@@ -1003,7 +1003,7 @@ describe('JsonDocumentViewModal', () => {
     expect(Array.from(select.options).map((o) => o.value)).not.toContain('integer_key');
   });
 
-  it('handles a loaded legacy nested integer_key rule without mutating it, warns in inspector and preview, and blocks Apply until replaced', () => {
+  it('handles a loaded legacy nested integer_key rule without mutating it, warns in inspector and preview without dual role="alert", and blocks Apply until replaced', () => {
     const onApplyRules = vi.fn();
     renderModal({
       pathRules: [
@@ -1022,15 +1022,26 @@ describe('JsonDocumentViewModal', () => {
     expect(select).toHaveAttribute('aria-invalid', 'true');
     const legacyOption = Array.from(select.options).find((o) => o.value === 'integer_key');
     expect(legacyOption?.disabled).toBe(true);
-    expect(legacyOption?.textContent).toContain('not supported in composite rules');
+    expect(legacyOption?.textContent).toContain('Integer Key (not supported in composite rules)');
 
     const inspectorAlert = within(dialog).getByTestId('inspector-blocked-action-warning');
     expect(inspectorAlert).toHaveAttribute('role', 'alert');
     expect(inspectorAlert).toHaveTextContent(/not supported inside JSON mask rules/i);
 
+    // Preview warning is visible with formatted label, but omits role="alert" while inspector alert is active.
     const previewAlert = within(dialog).getByTestId('preview-unsupported-action-warning');
-    expect(previewAlert).toHaveAttribute('role', 'alert');
-    expect(previewAlert).toHaveTextContent(/integer_key/);
+    expect(previewAlert).not.toHaveAttribute('role', 'alert');
+    expect(previewAlert).toHaveTextContent(/Integer Key/);
+
+    // Selecting another field without an unsupported action promotes the preview warning to role="alert".
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.email'));
+    expect(within(dialog).queryByTestId('inspector-blocked-action-warning')).toBeNull();
+    expect(within(dialog).getByTestId('preview-unsupported-action-warning')).toHaveAttribute(
+      'role',
+      'alert',
+    );
+    // Select the legacy field back to replace its action.
+    fireEvent.click(within(dialog).getByTestId('doc-tree-node-$.patient.ssn'));
 
     // Original worker-masked value is preserved instead of a fabricated integer preview.
     const transformedPre = within(dialog).getByTestId('preview-transformed-json');
@@ -1041,7 +1052,9 @@ describe('JsonDocumentViewModal', () => {
     expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Selecting a valid composite leaf action clears the warnings and enables Apply.
-    fireEvent.change(select, { target: { value: 'tokenize' } });
+    fireEvent.change(within(dialog).getByTestId<HTMLSelectElement>('inspector-transform-select'), {
+      target: { value: 'tokenize' },
+    });
     expect(within(dialog).queryByTestId('inspector-blocked-action-warning')).toBeNull();
     expect(within(dialog).queryByTestId('preview-unsupported-action-warning')).toBeNull();
     expect(applyBtn).not.toHaveAttribute('aria-disabled');

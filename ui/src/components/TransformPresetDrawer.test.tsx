@@ -1178,7 +1178,8 @@ describe('TransformPresetDrawer', () => {
     expect(defaultSelectOptions).not.toContain('integer_key');
   });
 
-  it('surfaces a disabled legacy option and inline alert for a loaded csv_mask default_rule with integer_key without mutating it', () => {
+  it('surfaces a disabled legacy option, inline alert, and blocks preset save for a loaded csv_mask default_rule with integer_key without mutating it', async () => {
+    const user = userEvent.setup();
     const { onUpdateColumn } = renderDrawer({
       column: 'billing_csv',
       action: 'csv_mask',
@@ -1202,12 +1203,55 @@ describe('TransformPresetDrawer', () => {
       (opt) => opt.value === 'integer_key',
     );
     expect(legacyOption?.disabled).toBe(true);
-    expect(legacyOption?.textContent).toBe('integer_key (not supported in composite rules)');
+    expect(legacyOption?.textContent).toBe('Integer Key (not supported in composite rules)');
 
     const alert = screen.getByTestId('csv-default-rule-blocked-warning');
     expect(alert).toHaveAttribute('role', 'alert');
     expect(alert.textContent).toContain(
-      'Default rule action integer_key is not supported inside composite transforms.',
+      'Default rule action Integer Key is not supported inside composite transforms.',
+    );
+
+    // Save/Apply is blocked cleanly via hasInvalidCsvMask / csvMaskError.
+    await user.click(screen.getByRole('button', { name: /save as preset/i }));
+    const saveForm = screen.getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeDisabled();
+
+    fireEvent.submit(saveForm);
+    expect(defaultSelect).toHaveFocus();
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      /default rule action integer key is not supported/i,
+    );
+  });
+
+  it('blocks preset save and focuses the invalid index rule select when csv_mask index_rules contains integer_key', async () => {
+    const user = userEvent.setup();
+    renderDrawer({
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: ',',
+        quote_char: '"',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'integer_key' }],
+        default_rule: { action: 'null' },
+        on_parse_error: 'null',
+      },
+    });
+
+    await user.click(screen.getByRole('button', { name: /save as preset/i }));
+    const saveForm = screen.getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeDisabled();
+
+    fireEvent.submit(saveForm);
+    const indexRuleSelect = within(screen.getByTestId('csv-index-rule-0')).getByLabelText(
+      /leaf action/i,
+    );
+    expect(indexRuleSelect).toHaveFocus();
+    expect(within(saveForm).getByRole('alert')).toHaveTextContent(
+      /leaf action integer key is not supported/i,
     );
   });
 

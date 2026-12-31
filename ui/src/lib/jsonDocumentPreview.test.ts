@@ -331,4 +331,21 @@ describe('jsonDocumentPreview helpers', () => {
     expect(transformed.patient.id).toBe('12345');
     expect(transformed.patient.ssn).toBeNull();
   });
+
+  it('still records unsupported rules even when an earlier rule exhausts the preview step budget', () => {
+    // 5000 elements guarantees the first wildcard rule exceeds MAX_PREVIEW_STEPS (4096).
+    const doc = {
+      items: Array.from({ length: 5000 }, (_, i) => ({ v: `val-${i}` })),
+      target: '12345',
+    };
+    const unsupportedRule: PathRuleParam = {
+      path: '$.target',
+      action: 'integer_key',
+    };
+    const result = evaluateJsonMaskPreview(doc, [
+      { path: '$.items[*].v', action: 'redact' },
+      unsupportedRule,
+    ]);
+    expect(result.unsupportedRules).toEqual([unsupportedRule]);
+  });
 });

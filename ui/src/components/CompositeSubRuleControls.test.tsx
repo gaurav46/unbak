@@ -263,12 +263,12 @@ describe('CompositeLeafSubRuleControls', () => {
 
     const legacyOption = Array.from(select.options).find((opt) => opt.value === 'integer_key');
     expect(legacyOption?.disabled).toBe(true);
-    expect(legacyOption?.textContent).toBe('integer_key (not supported in composite rules)');
+    expect(legacyOption?.textContent).toBe('Integer Key (not supported in composite rules)');
 
     const alert = screen.getByTestId('path-rule-0-blocked-action-warning');
     expect(alert).toHaveAttribute('role', 'alert');
     expect(alert.textContent).toContain(
-      'Leaf action integer_key is not supported inside composite transforms.',
+      'Leaf action Integer Key is not supported inside composite transforms.',
     );
   });
 });

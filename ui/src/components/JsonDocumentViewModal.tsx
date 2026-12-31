@@ -1868,7 +1868,7 @@ export function JsonDocumentViewModal({
                   </p>
                   {previewResult.unsupportedRules.length > 0 && (
                     <p
-                      role="alert"
+                      role={activeUnsupportedAction === null ? 'alert' : undefined}
                       data-testid="preview-unsupported-action-warning"
                       className="mb-2 flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
                     >
@@ -1882,9 +1882,13 @@ export function JsonDocumentViewModal({
                           ? '1 rule'
                           : `${previewResult.unsupportedRules.length} rules`}{' '}
                         using unsupported nested action{' '}
-                        <span className="font-mono">
+                        <span className="font-medium">
                           {Array.from(
-                            new Set(previewResult.unsupportedRules.map((r) => r.action)),
+                            new Set(
+                              previewResult.unsupportedRules.map((r) =>
+                                formatColumnAction(r.action),
+                              ),
+                            ),
                           ).join(', ')}
                         </span>
                         . Replace with a supported composite leaf action before applying.

@@ -8,6 +8,7 @@ import type {
   SecretRef,
   TransformParams,
 } from '../api/types';
+import { formatColumnAction } from '../lib/presentation';
 import {
   actionSupportsKeyName,
   COMPOSITE_LEAF_ACTIONS,
@@ -92,6 +93,8 @@ export interface CompositeLeafSubRuleControlsProps {
    * `regex_mask` capture groups for `Group N`). When provided, `KeyReferenceField` renders below.
    */
   inlineLeadingBadge?: ReactNode;
+  /** Optional `id` for the action `<Select>` so parent validation can focus it directly. */
+  actionId?: string;
   /** Optional `aria-label` for the action `<Select>` when rendered with `inlineLeadingBadge`. */
   actionAriaLabel?: string;
   onChange: (patch: Partial<LeafSubRuleShape>) => void;
@@ -116,6 +119,7 @@ export function CompositeLeafSubRuleControls({
   draftSourceKey,
   leadingGridControl,
   inlineLeadingBadge,
+  actionId,
   actionAriaLabel,
   onChange,
 }: CompositeLeafSubRuleControlsProps) {
@@ -125,6 +129,7 @@ export function CompositeLeafSubRuleControls({
 
   const actionSelectElement = (
     <Select
+      id={actionId}
       aria-label={inlineLeadingBadge ? (actionAriaLabel ?? 'Leaf action') : undefined}
       disabled={!editable}
       aria-invalid={hasActionError || undefined}
@@ -143,7 +148,7 @@ export function CompositeLeafSubRuleControls({
     >
       {isUnsupportedCompositeAction && (
         <option value={action} disabled>
-          {action} (not supported in composite rules)
+          {formatColumnAction(action)} (not supported in composite rules)
         </option>
       )}
       {COMPOSITE_LEAF_ACTIONS.map((leaf) => {
@@ -197,8 +202,9 @@ export function CompositeLeafSubRuleControls({
         aria-hidden="true"
       />
       <span>
-        Leaf action <span className="font-mono">{action}</span> is not supported inside composite
-        transforms. Choose a supported composite leaf action before saving.
+        Leaf action <span className="font-medium">{formatColumnAction(action)}</span> is not
+        supported inside composite transforms. Choose a supported composite leaf action before
+        saving.
       </span>
     </p>
   ) : isLeafActionBlocked ? (

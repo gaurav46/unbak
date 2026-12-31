@@ -23,6 +23,7 @@ import type {
   TransformParams,
 } from '../api/types';
 import type { PathRuleDiffEntry } from '../lib/policyDiff';
+import { formatColumnAction } from '../lib/presentation';
 import {
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
@@ -586,6 +587,19 @@ export function useCsvMaskEditorState({
     active && activeCsvQuoteDraft === ''
       ? 'Must be a single non-control character.'
       : (csvValidation?.quoteError ?? null);
+  const firstUnsupportedIndexRulePos = active
+    ? currentCsvIndexRules.findIndex((rule) => !isCompositeLeafActionSupported(rule.action))
+    : -1;
+  const unsupportedIndexRuleError =
+    firstUnsupportedIndexRulePos >= 0
+      ? `Leaf action ${formatColumnAction(currentCsvIndexRules[firstUnsupportedIndexRulePos]!.action)} is not supported inside composite transforms.`
+      : null;
+  const unsupportedDefaultRuleError =
+    active &&
+    currentCsvDefaultRule !== null &&
+    !isCompositeLeafActionSupported(currentCsvDefaultRule.action)
+      ? `Default rule action ${formatColumnAction(currentCsvDefaultRule.action)} is not supported inside composite transforms.`
+      : null;
   const csvMaskError =
     csvDelimiterError ??
     csvQuoteError ??
@@ -594,6 +608,8 @@ export function useCsvMaskEditorState({
       ? (csvValidation.indexErrors[csvValidation.firstInvalidIndexPos] ?? null)
       : null) ??
     csvValidation?.rulesError ??
+    unsupportedIndexRuleError ??
+    unsupportedDefaultRuleError ??
     null;
   const hasInvalidCsvMask = active && csvMaskError !== null;
 
@@ -622,6 +638,14 @@ export function useCsvMaskEditorState({
       csvValidation?.firstInvalidIndexPos !== undefined
     ) {
       focusFieldById(`${csvRuleIdPrefix}-${csvValidation.firstInvalidIndexPos}-index`);
+      return;
+    }
+    if (firstUnsupportedIndexRulePos >= 0) {
+      focusFieldById(`${csvRuleIdPrefix}-${firstUnsupportedIndexRulePos}-action`);
+      return;
+    }
+    if (unsupportedDefaultRuleError) {
+      focusFieldById(`${csvRuleIdPrefix}-default-action`);
       return;
     }
     addCsvRuleButtonRef.current?.focus();
@@ -1159,6 +1183,7 @@ export function CsvMaskRulesEditor({
 
               <CompositeLeafSubRuleControls
                 action={sub.action}
+                actionId={`${csvRuleIdPrefix}-${idx}-action`}
                 keyName={sub.key_name}
                 transformParams={sub.transform_params}
                 classification={classification}
@@ -1227,6 +1252,7 @@ export function CsvMaskRulesEditor({
               <label className="block text-xs font-medium text-slate-700">
                 Default rule for unmapped fields
                 <Select
+                  id={`${csvRuleIdPrefix}-default-action`}
                   data-testid="csv-default-rule-select"
                   disabled={!editable}
                   aria-invalid={hasDefaultRuleError || undefined}
@@ -1248,7 +1274,8 @@ export function CsvMaskRulesEditor({
                   </option>
                   {isDefaultRuleUnsupported && currentCsvDefaultRule && (
                     <option value={currentCsvDefaultRule.action} disabled>
-                      {currentCsvDefaultRule.action} (not supported in composite rules)
+                      {formatColumnAction(currentCsvDefaultRule.action)} (not supported in composite
+                      rules)
                     </option>
                   )}
                   {COMPOSITE_LEAF_ACTIONS.map((leaf) => {
@@ -1276,9 +1303,11 @@ export function CsvMaskRulesEditor({
                   />
                   <span>
                     Default rule action{' '}
-                    <span className="font-mono">{currentCsvDefaultRule.action}</span> is not
-                    supported inside composite transforms. Choose a supported composite leaf action
-                    before saving.
+                    <span className="font-medium">
+                      {formatColumnAction(currentCsvDefaultRule.action)}
+                    </span>{' '}
+                    is not supported inside composite transforms. Choose a supported composite leaf
+                    action before saving.
                   </span>
                 </p>
               ) : isDefaultRuleBlocked ? (

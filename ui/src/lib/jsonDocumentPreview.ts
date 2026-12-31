@@ -677,11 +677,11 @@ export function evaluateJsonMaskPreview(
   let transformed: unknown = originalDoc !== undefined ? structuredClone(originalDoc) : originalDoc;
 
   for (const rule of rules) {
-    if (steps > MAX_PREVIEW_STEPS) break;
     if (!isCompositeLeafActionSupported(rule.action)) {
       unsupportedRules.push(rule);
       continue;
     }
+    if (steps > MAX_PREVIEW_STEPS) continue;
     const segs = parseJsonPathSegments(rule.path);
     if (segs.length === 0) continue;
     transformed = transformNode(transformed, segs, 0, '$', rule, 0);
