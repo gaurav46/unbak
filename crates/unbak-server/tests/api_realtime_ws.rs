@@ -417,19 +417,22 @@ async fn websocket_revalidates_session_on_lagged_broadcast_before_resync() {
         .expect("revoke viewer");
 
     for idx in 0..600_u32 {
-        srv.events.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::ConnectionCreated,
-            actor_id: Some(srv.admin_id),
-            actor_username: "ws.admin".to_owned(),
-            actor_role: "admin".to_owned(),
-            resource_kind: "connection".to_owned(),
-            resource_id: format!("conn-{idx}"),
-            parent_id: None,
-            route_context: None,
-            summary: format!("burst connection {idx}"),
-            affected_user_ids: None,
-            severity: EventSeverity::Info,
-        });
+        srv.events.publish_in_workspace(
+            Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::ConnectionCreated,
+                actor_id: Some(srv.admin_id),
+                actor_username: "ws.admin".to_owned(),
+                actor_role: "admin".to_owned(),
+                resource_kind: "connection".to_owned(),
+                resource_id: format!("conn-{idx}"),
+                parent_id: None,
+                route_context: None,
+                summary: format!("burst connection {idx}"),
+                affected_user_ids: None,
+                severity: EventSeverity::Info,
+            },
+        );
     }
 
     // Must fail closed with `SessionRevoked` + Close(4401) rather than sending `Resync` and continuing.
@@ -735,7 +738,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
 
     // Targeted auth event runs authenticate_token without verify_pqc_token.
     let before_event = inner.token_auth_count();
-    events.publish(RealtimeEventDraft {
+    events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserUpdated,
         actor_id: Some(admin.id),
         actor_username: "ws.ping.admin".to_owned(),
@@ -758,7 +761,7 @@ async fn websocket_ping_bounds_pqc_reverification_while_enforcing_revocation() {
     // Overflowing the broadcast ring buffer (Lagged) runs authenticate_token without verify_pqc_token.
     // Publish an admin-only event kind so the viewer receives only `Resync` without 512 queued `Event` frames.
     for idx in 0..600_u32 {
-        events.publish(RealtimeEventDraft {
+        events.publish_global(RealtimeEventDraft {
             kind: RealtimeEventKind::UserCreated,
             actor_id: Some(admin.id),
             actor_username: "ws.ping.admin".to_owned(),
@@ -1095,19 +1098,22 @@ async fn websocket_fanout_delivers_identical_preserialized_wire_json_to_subscrib
         ));
     }
 
-    let published = srv.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::PolicyVersionSubmitted,
-        actor_id: Some(srv.admin_id),
-        actor_username: "ws.admin".to_owned(),
-        actor_role: "admin".to_owned(),
-        resource_kind: "policy_version".to_owned(),
-        resource_id: "pol-v42".to_owned(),
-        parent_id: Some("pol-parent".to_owned()),
-        route_context: None,
-        summary: "Submitted policy version for review".to_owned(),
-        affected_user_ids: None,
-        severity: EventSeverity::Info,
-    });
+    let published = srv.events.publish_in_workspace(
+        Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::PolicyVersionSubmitted,
+            actor_id: Some(srv.admin_id),
+            actor_username: "ws.admin".to_owned(),
+            actor_role: "admin".to_owned(),
+            resource_kind: "policy_version".to_owned(),
+            resource_id: "pol-v42".to_owned(),
+            parent_id: Some("pol-parent".to_owned()),
+            route_context: None,
+            summary: "Submitted policy version for review".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
     let expected_json = serde_json::to_string(&WsServerFrame::Event { event: published })
         .expect("expected event JSON");
 
@@ -1785,6 +1791,195 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
         !frame_json.contains(synthetic_canary_sample),
         "raw sample leaked into realtime event frame"
     );
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}
+
+#[tokio::test]
+async fn websocket_isolates_workspace_scoped_events_across_workspaces() {
+    let srv = spawn_test_server().await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+
+    // Create Workspace A and Workspace B as platform admin.
+    let (st_a, ws_a) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        Some(json!({
+            "slug": "ws-alpha",
+            "display_name": "Workspace Alpha",
+            "description": "Synthetic tenant A"
+        })),
+    )
+    .await;
+    assert_eq!(st_a, StatusCode::CREATED, "create ws_a failed: {ws_a}");
+    let ws_a_id: Uuid = serde_json::from_value(ws_a["id"].clone()).expect("ws_a id");
+
+    let (st_b, ws_b) = http_json(
+        &srv.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        Some(json!({
+            "slug": "ws-beta",
+            "display_name": "Workspace Beta",
+            "description": "Synthetic tenant B"
+        })),
+    )
+    .await;
+    assert_eq!(st_b, StatusCode::CREATED, "create ws_b failed: {ws_b}");
+    let ws_b_id: Uuid = serde_json::from_value(ws_b["id"].clone()).expect("ws_b id");
+
+    // Create a non-admin operator assigned to Workspace B only.
+    let op_user = srv
+        .store
+        .create_user(NewUser {
+            username: "ws.beta.operator".to_owned(),
+            display_name: "Beta Operator".to_owned(),
+            password_hash: hash_password(&secret_string("operator-pass-123")).expect("hash"),
+            roles: vec![Role::Operator],
+        })
+        .await
+        .expect("create operator");
+
+    let (bind_st, bind_body) = http_json(
+        &srv.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", op_user.id),
+        Some(&admin_token),
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(bind_st, StatusCode::OK, "bind operator failed: {bind_body}");
+
+    let op_token = login(&srv.app, "ws.beta.operator", "operator-pass-123").await;
+
+    // Connect the Workspace B operator to GET /api/events/ws scoped to ws_b_id.
+    let (mut ws_b_client, _) = connect_async(&srv.ws_url).await.expect("connect ws_b");
+    let ws_b_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&op_token),
+        workspace_id: Some(ws_b_id.to_string()),
+    })
+    .expect("serialize ws_b auth");
+    ws_b_client
+        .send(Message::Text(ws_b_auth.into()))
+        .await
+        .expect("send ws_b auth");
+    assert!(matches!(
+        read_ws_frame(&mut ws_b_client).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == op_user.id
+    ));
+
+    // Create a notification channel in Workspace A using X-Unbak-Workspace: <ws_a_id>.
+    let create_a_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/notifications/channels")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Unbak-Workspace", ws_a_id.to_string())
+        .body(Body::from(
+            json!({
+                "name": "ws-alpha-canary-channel",
+                "kind": "email",
+                "recipients": ["alerts@example.com"],
+                "events": ["run_failed"]
+            })
+            .to_string(),
+        ))
+        .expect("build ws_a channel request");
+    let create_a_resp = srv
+        .app
+        .clone()
+        .oneshot(create_a_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(create_a_resp.status(), StatusCode::CREATED);
+
+    // Also emit an unscoped workspace-scoped event (workspace_id: None) to verify fail-closed filtering.
+    srv.events.publish_in_workspace(
+        None,
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::RunStarted,
+            actor_id: None,
+            actor_username: "system:scheduler".to_owned(),
+            actor_role: "system:scheduler".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: "Unscoped run started should fail closed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
+
+    // Send a Ping fence; if any Workspace A or unscoped event leaked, it would arrive before Pong.
+    let ping_json = serde_json::to_string(&WsClientFrame::Ping).expect("serialize ping");
+    ws_b_client
+        .send(Message::Text(ping_json.into()))
+        .await
+        .expect("send ping");
+    assert!(
+        matches!(read_ws_frame(&mut ws_b_client).await, WsServerFrame::Pong),
+        "Workspace B operator must not receive Workspace A or unscoped events"
+    );
+
+    // Now create a notification channel in Workspace B; Workspace B operator MUST receive it.
+    let create_b_req = Request::builder()
+        .method(Method::POST)
+        .uri("/api/notifications/channels")
+        .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .header("X-Unbak-Workspace", ws_b_id.to_string())
+        .body(Body::from(
+            json!({
+                "name": "ws-beta-channel",
+                "kind": "email",
+                "recipients": ["beta-alerts@example.com"],
+                "events": ["run_failed"]
+            })
+            .to_string(),
+        ))
+        .expect("build ws_b channel request");
+    let create_b_resp = srv
+        .app
+        .clone()
+        .oneshot(create_b_req)
+        .await
+        .expect("oneshot");
+    assert_eq!(create_b_resp.status(), StatusCode::CREATED);
+
+    match read_ws_frame(&mut ws_b_client).await {
+        WsServerFrame::Event { event } => {
+            assert_eq!(event.kind, RealtimeEventKind::NotificationChannelCreated);
+            assert_eq!(event.workspace_id, Some(ws_b_id));
+        }
+        other => panic!("expected Workspace B NotificationChannelCreated event, got {other:?}"),
+    }
+
+    // Explicitly global events still reach Workspace B subscribers.
+    srv.events.publish_global(RealtimeEventDraft {
+        kind: RealtimeEventKind::WorkerFleetUpdated,
+        actor_id: None,
+        actor_username: "system:worker-registry".to_owned(),
+        actor_role: "system:worker-registry".to_owned(),
+        resource_kind: "worker".to_owned(),
+        resource_id: "worker-01".to_owned(),
+        parent_id: None,
+        route_context: None,
+        summary: "Worker \"worker-01\" is online".to_owned(),
+        affected_user_ids: None,
+        severity: EventSeverity::Success,
+    });
+    match read_ws_frame(&mut ws_b_client).await {
+        WsServerFrame::Event { event } => {
+            assert_eq!(event.kind, RealtimeEventKind::WorkerFleetUpdated);
+            assert_eq!(event.workspace_id, None);
+        }
+        other => panic!("expected global WorkerFleetUpdated event, got {other:?}"),
+    }
 
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;

@@ -980,7 +980,7 @@ fn emit_event_with_route_context(
     affected_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
-    let event_workspace_id = if kind.affects_auth_state() {
+    let event_workspace_id = if kind.is_instance_wide() {
         None
     } else {
         Some(actor.workspace_id)
@@ -3833,7 +3833,7 @@ async fn accept_user_invitation(
         .accept_user_invitation(&token, password_hash, pqc_transport, &device)
         .await?;
 
-    state.events.publish(RealtimeEventDraft {
+    state.events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserCreated,
         actor_id: Some(login_res.user.id),
         actor_username: login_res.user.username.clone(),
@@ -3941,7 +3941,7 @@ async fn signup(
         )
         .await?;
 
-    state.events.publish(RealtimeEventDraft {
+    state.events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::UserCreated,
         actor_id: Some(login_res.user.id),
         actor_username: login_res.user.username.clone(),
@@ -9800,22 +9800,25 @@ async fn create_notification_channel(
 ) -> Result<(StatusCode, Json<NotificationChannel>)> {
     user.require_permission(Permission::NotificationsManage)?;
     let created = state.store.create_notification_channel(&user, req).await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelCreated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: created.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} created alert channel {}",
-            user.profile.username, created.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Success,
-    });
+    state.events.publish_in_workspace(
+        Some(created.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelCreated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: created.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} created alert channel {}",
+                user.profile.username, created.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Success,
+        },
+    );
     Ok((StatusCode::CREATED, Json(created)))
 }
 
@@ -9830,22 +9833,25 @@ async fn update_notification_channel(
         .store
         .update_notification_channel(&user, channel_id, req)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelUpdated,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: updated.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} updated alert channel {}",
-            user.profile.username, updated.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Info,
-    });
+    state.events.publish_in_workspace(
+        Some(updated.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelUpdated,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: updated.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} updated alert channel {}",
+                user.profile.username, updated.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
     Ok(Json(updated))
 }
 
@@ -9859,22 +9865,25 @@ async fn delete_notification_channel(
         .store
         .delete_notification_channel(&user, channel_id)
         .await?;
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationChannelDeleted,
-        actor_id: Some(user.id()),
-        actor_username: user.profile.username.clone(),
-        actor_role: user.primary_role_label(),
-        resource_kind: "notification_channel".to_owned(),
-        resource_id: deleted.id.to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: format!(
-            "{} deleted alert channel {}",
-            user.profile.username, deleted.id
-        ),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    state.events.publish_in_workspace(
+        Some(user.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationChannelDeleted,
+            actor_id: Some(user.id()),
+            actor_username: user.profile.username.clone(),
+            actor_role: user.primary_role_label(),
+            resource_kind: "notification_channel".to_owned(),
+            resource_id: deleted.id.to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: format!(
+                "{} deleted alert channel {}",
+                user.profile.username, deleted.id
+            ),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
     Ok(Json(deleted))
 }
 
@@ -9903,6 +9912,7 @@ async fn test_notification_channel(
     .await;
     publish_delivery_recorded_event(
         &state.events,
+        channel.workspace_id,
         &delivery,
         Some(user.id()),
         user.profile.username.clone(),
@@ -9951,6 +9961,7 @@ async fn retry_notification_delivery(
     .await?;
     publish_delivery_recorded_event(
         &state.events,
+        channel.workspace_id,
         &replayed,
         Some(user.id()),
         user.profile.username.clone(),

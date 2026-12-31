@@ -1619,7 +1619,7 @@ fn emit_scim_event(
     target_user_ids: Option<Vec<Uuid>>,
     severity: EventSeverity,
 ) {
-    state.events.publish(RealtimeEventDraft {
+    state.events.publish_global(RealtimeEventDraft {
         kind,
         resource_kind: resource_kind.to_owned(),
         resource_id,

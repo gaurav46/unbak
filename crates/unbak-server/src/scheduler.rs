@@ -30,8 +30,10 @@ pub const DEFAULT_WORKER_SWEEP_INTERVAL: Duration = Duration::from_secs(5);
 
 const SCHEDULER_ACTOR: &str = "system:scheduler";
 
+#[expect(clippy::too_many_arguments)]
 fn publish_scheduler_event(
     events: &EventHub,
+    workspace_id: uuid::Uuid,
     kind: RealtimeEventKind,
     resource_kind: &str,
     resource_id: String,
@@ -39,19 +41,22 @@ fn publish_scheduler_event(
     summary: String,
     severity: EventSeverity,
 ) {
-    events.publish(RealtimeEventDraft {
-        kind,
-        actor_id: None,
-        actor_username: SCHEDULER_ACTOR.to_owned(),
-        actor_role: SCHEDULER_ACTOR.to_owned(),
-        resource_kind: resource_kind.to_owned(),
-        resource_id,
-        parent_id,
-        route_context: None,
-        summary,
-        affected_user_ids: None,
-        severity,
-    });
+    events.publish_in_workspace(
+        Some(workspace_id),
+        RealtimeEventDraft {
+            kind,
+            actor_id: None,
+            actor_username: SCHEDULER_ACTOR.to_owned(),
+            actor_role: SCHEDULER_ACTOR.to_owned(),
+            resource_kind: resource_kind.to_owned(),
+            resource_id,
+            parent_id,
+            route_context: None,
+            summary,
+            affected_user_ids: None,
+            severity,
+        },
+    );
 }
 
 fn short_run_id(run_id: uuid::Uuid) -> String {
@@ -91,7 +96,7 @@ pub fn publish_worker_fleet_transition(events: &EventHub, transition: &WorkerFle
         ),
     };
 
-    events.publish(RealtimeEventDraft {
+    events.publish_global(RealtimeEventDraft {
         kind: RealtimeEventKind::WorkerFleetUpdated,
         actor_id: None,
         actor_username: "system:worker-registry".to_owned(),
@@ -165,15 +170,28 @@ pub async fn run_scheduler_tick(
 
     let reaped_discovery_jobs = store.reap_expired_pending_discovery_jobs(now).await?;
     for job in reaped_discovery_jobs {
-        publish_scheduler_event(
-            events,
-            RealtimeEventKind::DiscoveryJobUpdated,
-            "discovery_job",
-            job.id.to_string(),
-            Some(job.connection_id.to_string()),
-            "Discovery scan timed out waiting for an active worker".to_owned(),
-            EventSeverity::Warning,
-        );
+        match store.get_connection(job.connection_id).await {
+            Ok(conn) => {
+                publish_scheduler_event(
+                    events,
+                    conn.workspace_id,
+                    RealtimeEventKind::DiscoveryJobUpdated,
+                    "discovery_job",
+                    job.id.to_string(),
+                    Some(job.connection_id.to_string()),
+                    "Discovery scan timed out waiting for an active worker".to_owned(),
+                    EventSeverity::Warning,
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    job_id = %job.id,
+                    connection_id = %job.connection_id,
+                    error = %err,
+                    "skipping discovery timeout event because owning connection could not be resolved"
+                );
+            }
+        }
     }
 
     let timeout_outcomes = store.reap_timed_out_executions(now).await?;
@@ -219,6 +237,7 @@ fn publish_pipeline_failure_alert(
     };
     publish_scheduler_event(
         events,
+        pipeline.workspace_id,
         kind,
         "pipeline",
         pipeline.id.to_string(),
@@ -258,6 +277,7 @@ pub fn publish_timeout_watchdog_outcomes(events: &EventHub, outcomes: &[TimeoutW
             } => {
                 publish_scheduler_event(
                     events,
+                    run.workspace_id,
                     RealtimeEventKind::RunUpdated,
                     "run",
                     run.id.to_string(),
@@ -282,6 +302,7 @@ pub fn publish_timeout_watchdog_outcomes(events: &EventHub, outcomes: &[TimeoutW
             } => {
                 publish_scheduler_event(
                     events,
+                    run.workspace_id,
                     RealtimeEventKind::RunFailed,
                     "run",
                     run.id.to_string(),
@@ -319,6 +340,7 @@ pub fn publish_timeout_watchdog_outcomes(events: &EventHub, outcomes: &[TimeoutW
             };
             publish_scheduler_event(
                 events,
+                pipe.workspace_id,
                 RealtimeEventKind::PipelineUpdated,
                 "pipeline",
                 pipe.id.to_string(),
@@ -342,6 +364,7 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 let short_prefix = short_run_id(run.id);
                 publish_scheduler_event(
                     events,
+                    run.workspace_id,
                     RealtimeEventKind::RunStarted,
                     "run",
                     run.id.to_string(),
@@ -356,6 +379,7 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 );
                 publish_scheduler_event(
                     events,
+                    pipeline.workspace_id,
                     RealtimeEventKind::PipelineUpdated,
                     "pipeline",
                     pipeline.id.to_string(),
@@ -414,6 +438,7 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 };
                 publish_scheduler_event(
                     events,
+                    pipeline.workspace_id,
                     RealtimeEventKind::PipelineUpdated,
                     "pipeline",
                     pipeline.id.to_string(),
@@ -430,6 +455,7 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 if *queued_new_job {
                     publish_scheduler_event(
                         events,
+                        pipeline.workspace_id,
                         RealtimeEventKind::DiscoveryJobUpdated,
                         "discovery_job",
                         discovery_job.id.to_string(),
@@ -443,6 +469,7 @@ pub fn publish_scheduled_tick_outcomes(events: &EventHub, outcomes: &[ScheduledT
                 }
                 publish_scheduler_event(
                     events,
+                    pipeline.workspace_id,
                     RealtimeEventKind::PipelineUpdated,
                     "pipeline",
                     pipeline.id.to_string(),

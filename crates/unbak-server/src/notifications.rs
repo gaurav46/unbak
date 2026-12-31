@@ -2816,6 +2816,7 @@ pub async fn test_notification_channel_draft(
 /// Security invariant: never includes webhook URLs, signing secrets, response bodies, or PHI.
 pub fn publish_delivery_recorded_event(
     events: &EventHub,
+    workspace_id: Uuid,
     delivery: &NotificationDelivery,
     actor_id: Option<Uuid>,
     actor_username: String,
@@ -2832,22 +2833,25 @@ pub fn publish_delivery_recorded_event(
             EventSeverity::Warning
         }
     };
-    events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::NotificationDeliveryRecorded,
-        actor_id,
-        actor_username,
-        actor_role,
-        resource_kind: "notification_delivery".to_owned(),
-        resource_id: delivery.id.to_string(),
-        parent_id: Some(delivery.channel_id.to_string()),
-        route_context: None,
-        summary: format!(
-            "Notification delivery {} ({status_label}) recorded for channel {}",
-            delivery.id, delivery.channel_id
-        ),
-        affected_user_ids: None,
-        severity,
-    });
+    events.publish_in_workspace(
+        Some(workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::NotificationDeliveryRecorded,
+            actor_id,
+            actor_username,
+            actor_role,
+            resource_kind: "notification_delivery".to_owned(),
+            resource_id: delivery.id.to_string(),
+            parent_id: Some(delivery.channel_id.to_string()),
+            route_context: None,
+            summary: format!(
+                "Notification delivery {} ({status_label}) recorded for channel {}",
+                delivery.id, delivery.channel_id
+            ),
+            affected_user_ids: None,
+            severity,
+        },
+    );
 }
 
 struct QueuedChannelDelivery {
@@ -2902,6 +2906,7 @@ fn spawn_delivery_task(
         .await;
         publish_delivery_recorded_event(
             &events,
+            item.channel.workspace_id,
             &delivery,
             item.event.actor_id,
             item.event.actor_username.clone(),
@@ -3071,8 +3076,8 @@ fn prune_workers_for_snapshot(
 
 /// Spawn the background Tokio notification dispatcher loop.
 ///
-/// Consumes every [`RealtimeEvent`] forwarded by [`crate::events::EventHub::publish`] (even when
-/// zero WebSocket browser clients are connected), fans out to matching enabled
+/// Consumes every [`RealtimeEvent`] forwarded by [`crate::events::EventHub::publish_in_workspace`]
+/// (even when zero WebSocket browser clients are connected), fans out to matching enabled
 /// [`NotificationChannel`]s via isolated per-channel bounded queues and workers, enforces
 /// attempt-scoped global concurrency permits, publishes
 /// [`RealtimeEventKind::NotificationDeliveryRecorded`] after each delivery completes, and exits
@@ -3750,19 +3755,22 @@ mod tests {
             RealtimeEventKind::SchemaDriftDetected,
             RealtimeEventKind::PolicyVersionSubmitted,
         ] {
-            hub.publish(RealtimeEventDraft {
-                kind,
-                actor_id: None,
-                actor_username: "system".to_owned(),
-                actor_role: "operator".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: Uuid::new_v4().to_string(),
-                parent_id: None,
-                summary: format!("Event {kind:?}"),
-                affected_user_ids: None,
-                route_context: None,
-                severity: EventSeverity::Warning,
-            });
+            hub.publish_in_workspace(
+                Some(crate::models::DEFAULT_WORKSPACE_ID),
+                RealtimeEventDraft {
+                    kind,
+                    actor_id: None,
+                    actor_username: "system".to_owned(),
+                    actor_role: "operator".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: Uuid::new_v4().to_string(),
+                    parent_id: None,
+                    summary: format!("Event {kind:?}"),
+                    affected_user_ids: None,
+                    route_context: None,
+                    severity: EventSeverity::Warning,
+                },
+            );
         }
 
         let e1 = timeout(Duration::from_secs(1), rx.recv())
@@ -4047,22 +4055,25 @@ mod tests {
             cfg,
         );
 
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: Uuid::new_v4().to_string(),
-            parent_id: None,
-            route_context: Some(crate::events::RealtimeEventRouteContext {
-                environment: Some(PolicyEnvironment::LowerEnv),
-                ..Default::default()
-            }),
-            summary: "Lower-env run failed".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: Uuid::new_v4().to_string(),
+                parent_id: None,
+                route_context: Some(crate::events::RealtimeEventRouteContext {
+                    environment: Some(PolicyEnvironment::LowerEnv),
+                    ..Default::default()
+                }),
+                summary: "Lower-env run failed".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
 
         let mut deliveries = Vec::new();
         for _ in 0..50 {
@@ -6415,35 +6426,41 @@ mod tests {
             RealtimeEventKind::ProbeJobUpdated,
         ];
         for i in 0..1_500usize {
-            hub.publish(RealtimeEventDraft {
-                kind: unsubscribed_kinds[i % unsubscribed_kinds.len()],
-                actor_id: None,
-                actor_username: "worker-1".to_owned(),
-                actor_role: "operator".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: format!("run-{i}"),
-                parent_id: None,
-                route_context: None,
-                summary: format!("High-frequency status update #{i}"),
-                affected_user_ids: None,
-                severity: EventSeverity::Info,
-            });
+            hub.publish_in_workspace(
+                Some(crate::models::DEFAULT_WORKSPACE_ID),
+                RealtimeEventDraft {
+                    kind: unsubscribed_kinds[i % unsubscribed_kinds.len()],
+                    actor_id: None,
+                    actor_username: "worker-1".to_owned(),
+                    actor_role: "operator".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("run-{i}"),
+                    parent_id: None,
+                    route_context: None,
+                    summary: format!("High-frequency status update #{i}"),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Info,
+                },
+            );
         }
 
         let failed_run_id = Uuid::new_v4().to_string();
-        let published_alert = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: Some(admin.id()),
-            actor_username: admin.profile.username.clone(),
-            actor_role: admin.primary_role_label(),
-            resource_kind: "run".to_owned(),
-            resource_id: failed_run_id,
-            parent_id: None,
-            route_context: None,
-            summary: "Critical pipeline run failed".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        let published_alert = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: Some(admin.id()),
+                actor_username: admin.profile.username.clone(),
+                actor_role: admin.primary_role_label(),
+                resource_kind: "run".to_owned(),
+                resource_id: failed_run_id,
+                parent_id: None,
+                route_context: None,
+                summary: "Critical pipeline run failed".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
 
         let read_locks_before = store.inner_read_lock_count();
 
@@ -6473,19 +6490,22 @@ mod tests {
 
         // Also publish another unsubscribed burst while the dispatcher is running.
         for i in 0..1_000usize {
-            hub.publish(RealtimeEventDraft {
-                kind: RealtimeEventKind::RunUpdated,
-                actor_id: None,
-                actor_username: "worker-2".to_owned(),
-                actor_role: "operator".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: format!("live-{i}"),
-                parent_id: None,
-                route_context: None,
-                summary: "Live run update".to_owned(),
-                affected_user_ids: None,
-                severity: EventSeverity::Info,
-            });
+            hub.publish_in_workspace(
+                Some(crate::models::DEFAULT_WORKSPACE_ID),
+                RealtimeEventDraft {
+                    kind: RealtimeEventKind::RunUpdated,
+                    actor_id: None,
+                    actor_username: "worker-2".to_owned(),
+                    actor_role: "operator".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("live-{i}"),
+                    parent_id: None,
+                    route_context: None,
+                    summary: "Live run update".to_owned(),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Info,
+                },
+            );
         }
         tokio::time::sleep(Duration::from_millis(30)).await;
 
@@ -7822,19 +7842,22 @@ mod tests {
         );
 
         for i in 0..BURST_COUNT {
-            let _ = hub.publish(RealtimeEventDraft {
-                kind: RealtimeEventKind::RunFailed,
-                actor_id: None,
-                actor_username: "ops.user".to_owned(),
-                actor_role: "operator".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: format!("run-burst-{i}"),
-                parent_id: None,
-                route_context: None,
-                summary: format!("Burst alert #{i}"),
-                affected_user_ids: None,
-                severity: EventSeverity::Warning,
-            });
+            let _ = hub.publish_in_workspace(
+                Some(crate::models::DEFAULT_WORKSPACE_ID),
+                RealtimeEventDraft {
+                    kind: RealtimeEventKind::RunFailed,
+                    actor_id: None,
+                    actor_username: "ops.user".to_owned(),
+                    actor_role: "operator".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("run-burst-{i}"),
+                    parent_id: None,
+                    route_context: None,
+                    summary: format!("Burst alert #{i}"),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Warning,
+                },
+            );
             // Pace each 64-event micro-batch by 1ms so the dispatcher task is reliably scheduled
             // to drain EventHub's 512-item channel even under heavy parallel CI load; a stalled
             // dispatcher (blocked on 5s slow-channel retries) still overflows and drops alerts.
@@ -7973,19 +7996,22 @@ mod tests {
         );
 
         // Publish first event and wait for slow channel to hold its single in-flight slot.
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "fifo-0".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Event 0".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "fifo-0".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Event 0".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         tokio::time::timeout(Duration::from_secs(2), slow_first_entered.notified())
             .await
             .expect("slow worker should start event 0");
@@ -7993,19 +8019,22 @@ mod tests {
         // Publish remaining events while pacing slightly so the healthy channel drains without
         // filling its own small queue, whereas the blocked slow channel overflows its 6-slot queue.
         for i in 1..TOTAL_EVENTS {
-            hub.publish(RealtimeEventDraft {
-                kind: RealtimeEventKind::RunFailed,
-                actor_id: None,
-                actor_username: "ops.user".to_owned(),
-                actor_role: "operator".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: format!("fifo-{i}"),
-                parent_id: None,
-                route_context: None,
-                summary: format!("Event {i}"),
-                affected_user_ids: None,
-                severity: EventSeverity::Warning,
-            });
+            hub.publish_in_workspace(
+                Some(crate::models::DEFAULT_WORKSPACE_ID),
+                RealtimeEventDraft {
+                    kind: RealtimeEventKind::RunFailed,
+                    actor_id: None,
+                    actor_username: "ops.user".to_owned(),
+                    actor_role: "operator".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("fifo-{i}"),
+                    parent_id: None,
+                    route_context: None,
+                    summary: format!("Event {i}"),
+                    affected_user_ids: None,
+                    severity: EventSeverity::Warning,
+                },
+            );
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
 
@@ -8142,19 +8171,22 @@ mod tests {
             cfg,
         );
 
-        let failing_event = hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "run-retry-check".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Retry semantics check".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        let failing_event = hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "run-retry-check".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Retry semantics check".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
 
         // Wait until attempt 1 hits the failing server and enters its 250ms backoff sleep.
         tokio::time::timeout(Duration::from_secs(2), first_failure_done.notified())
@@ -8165,19 +8197,22 @@ mod tests {
         // Because `max_concurrency == 1`, this can ONLY complete before attempt 4 finishes if the
         // failing delivery released the single global permit before its backoff sleep.
         let healthy_pub_time = Instant::now();
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunCommitted,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "run-healthy-during-backoff".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Healthy alert during backoff".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Success,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunCommitted,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "run-healthy-during-backoff".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Healthy alert during backoff".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Success,
+            },
+        );
 
         tokio::time::timeout(Duration::from_millis(500), healthy_delivered.notified())
             .await
@@ -8351,19 +8386,22 @@ mod tests {
         disable_ch.name = "Disable Target".to_owned();
         store.insert_test_notification_channel(disable_ch.clone());
 
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunFailed,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "disable-test".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Trigger hang before disable".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunFailed,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "disable-test".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Trigger hang before disable".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
             .await
             .expect("disable target worker should enter request");
@@ -8382,19 +8420,22 @@ mod tests {
         delete_ch.name = "Delete Target".to_owned();
         store.insert_test_notification_channel(delete_ch.clone());
 
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunAborted,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "delete-test".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Trigger hang before delete".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunAborted,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "delete-test".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Trigger hang before delete".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
             .await
             .expect("delete target worker should enter request");
@@ -8416,19 +8457,22 @@ mod tests {
         idle_ch.name = "Idle Target".to_owned();
         store.insert_test_notification_channel(idle_ch.clone());
 
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunCommitted,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "idle-1".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "First idle test event".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Success,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunCommitted,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "idle-1".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "First idle test event".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Success,
+            },
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while ok_count.load(Ordering::SeqCst) < 1 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -8438,19 +8482,22 @@ mod tests {
         wait_for_workers(0).await;
 
         // Publishing another event respawns a fresh worker and delivers it.
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::RunCommitted,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "run".to_owned(),
-            resource_id: "idle-2".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Second idle test event".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Success,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::RunCommitted,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: "idle-2".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Second idle test event".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Success,
+            },
+        );
         let deadline = Instant::now() + Duration::from_secs(2);
         while ok_count.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -8467,19 +8514,22 @@ mod tests {
         shutdown_ch.name = "Shutdown Target".to_owned();
         store.insert_test_notification_channel(shutdown_ch);
 
-        hub.publish(RealtimeEventDraft {
-            kind: RealtimeEventKind::SchemaDriftDetected,
-            actor_id: None,
-            actor_username: "ops.user".to_owned(),
-            actor_role: "operator".to_owned(),
-            resource_kind: "snapshot".to_owned(),
-            resource_id: "shutdown-test".to_owned(),
-            parent_id: None,
-            route_context: None,
-            summary: "Trigger hang before shutdown".to_owned(),
-            affected_user_ids: None,
-            severity: EventSeverity::Warning,
-        });
+        hub.publish_in_workspace(
+            Some(crate::models::DEFAULT_WORKSPACE_ID),
+            RealtimeEventDraft {
+                kind: RealtimeEventKind::SchemaDriftDetected,
+                actor_id: None,
+                actor_username: "ops.user".to_owned(),
+                actor_role: "operator".to_owned(),
+                resource_kind: "snapshot".to_owned(),
+                resource_id: "shutdown-test".to_owned(),
+                parent_id: None,
+                route_context: None,
+                summary: "Trigger hang before shutdown".to_owned(),
+                affected_user_ids: None,
+                severity: EventSeverity::Warning,
+            },
+        );
         tokio::time::timeout(Duration::from_secs(2), hang_entered.notified())
             .await
             .expect("shutdown target worker should enter request");

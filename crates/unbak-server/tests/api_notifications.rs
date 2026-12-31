@@ -1230,19 +1230,22 @@ async fn notification_channel_and_delivery_realtime_events_are_published_and_rba
         cfg,
     );
 
-    events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::RunFailed,
-        actor_id: Some(op_user.id()),
-        actor_username: op_user.profile.username.clone(),
-        actor_role: op_user.primary_role_label(),
-        resource_kind: "run".to_owned(),
-        resource_id: Uuid::new_v4().to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: "Synthetic run failed".to_owned(),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    events.publish_in_workspace(
+        Some(op_user.workspace_id),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: Some(op_user.id()),
+            actor_username: op_user.profile.username.clone(),
+            actor_role: op_user.primary_role_label(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: "Synthetic run failed".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
 
     let mut saw_bg_delivery = false;
     for _ in 0..5 {
@@ -1334,38 +1337,44 @@ async fn notification_channel_http_crud_immediately_updates_routing_snapshot_and
     );
 
     // Unsubscribed RunUpdated must be filtered out by AppState's wired EventHub.
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::RunUpdated,
-        actor_id: None,
-        actor_username: "operator.notif".to_owned(),
-        actor_role: "operator".to_owned(),
-        resource_kind: "run".to_owned(),
-        resource_id: Uuid::new_v4().to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: "Unsubscribed update".to_owned(),
-        affected_user_ids: None,
-        severity: EventSeverity::Info,
-    });
+    state.events.publish_in_workspace(
+        Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::RunUpdated,
+            actor_id: None,
+            actor_username: "operator.notif".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: "Unsubscribed update".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Info,
+        },
+    );
     assert!(
         notification_rx.try_recv().is_err(),
         "AppState EventHub must skip unsubscribed RunUpdated"
     );
 
     // Subscribed RunFailed must be enqueued.
-    state.events.publish(RealtimeEventDraft {
-        kind: RealtimeEventKind::RunFailed,
-        actor_id: None,
-        actor_username: "operator.notif".to_owned(),
-        actor_role: "operator".to_owned(),
-        resource_kind: "run".to_owned(),
-        resource_id: Uuid::new_v4().to_string(),
-        parent_id: None,
-        route_context: None,
-        summary: "Subscribed failure".to_owned(),
-        affected_user_ids: None,
-        severity: EventSeverity::Warning,
-    });
+    state.events.publish_in_workspace(
+        Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+        RealtimeEventDraft {
+            kind: RealtimeEventKind::RunFailed,
+            actor_id: None,
+            actor_username: "operator.notif".to_owned(),
+            actor_role: "operator".to_owned(),
+            resource_kind: "run".to_owned(),
+            resource_id: Uuid::new_v4().to_string(),
+            parent_id: None,
+            route_context: None,
+            summary: "Subscribed failure".to_owned(),
+            affected_user_ids: None,
+            severity: EventSeverity::Warning,
+        },
+    );
     let queued = notification_rx
         .try_recv()
         .expect("AppState EventHub must enqueue subscribed RunFailed");
