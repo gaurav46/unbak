@@ -8731,14 +8731,19 @@ impl StoreInner {
         pipeline_id: Uuid,
         selected_tables: Option<Vec<String>>,
     ) -> Result<(Run, AuditEvent)> {
+        if self
+            .pipelines
+            .get(&pipeline_id)
+            .filter(|p| p.workspace_id == actor.workspace_id)
+            .is_none()
+        {
+            return Err(ServerError::NotFound {
+                resource: "pipeline",
+                id: pipeline_id.to_string(),
+            });
+        }
         let (pipeline, conn_kind, pv) = {
             let ctx = self.resolve_pipeline_execution_context(pipeline_id)?;
-            if ctx.pipeline.workspace_id != actor.workspace_id {
-                return Err(ServerError::NotFound {
-                    resource: "pipeline",
-                    id: pipeline_id.to_string(),
-                });
-            }
             (
                 ctx.pipeline.clone(),
                 ctx.connection.kind.clone(),
@@ -76305,6 +76310,74 @@ mod tests {
         ] {
             assert!(obj.contains_key(key), "missing audit metadata key {key}");
         }
+    }
+
+    #[tokio::test]
+    async fn clear_pipeline_checks_workspace_ownership_before_resolving_execution_context() {
+        let store = InMemoryStore::new();
+        let (op, pipeline) = setup_lineage_test_pipeline(
+            &store,
+            vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "patient_id".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: vec![],
+                where_filter: None,
+            }],
+        )
+        .await;
+
+        {
+            let mut guard = store.write().expect("lock to archive policy");
+            guard
+                .policies
+                .get_mut(&pipeline.policy_id)
+                .expect("policy")
+                .archived_at = Some(Timestamp::now());
+        }
+
+        let mut other_ws_op = op.clone();
+        other_ws_op.workspace_id = Uuid::new_v4();
+
+        let err = store
+            .clear_pipeline(&other_ws_op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect_err("cross-workspace clear must return NotFound even when policy is archived");
+        assert!(
+            matches!(
+                &err,
+                ServerError::NotFound {
+                    resource: "pipeline",
+                    id,
+                } if id == &pipeline.id.to_string()
+            ),
+            "expected NotFound without leaking archived policy details, got: {err:?}"
+        );
+
+        let same_ws_err = store
+            .clear_pipeline(&op, pipeline.id, ClearPipelineRequest::default())
+            .await
+            .expect_err("same-workspace clear on archived policy should still conflict");
+        assert!(
+            matches!(same_ws_err, ServerError::Conflict(_)),
+            "expected Conflict for same-workspace archived policy, got: {same_ws_err:?}"
+        );
     }
 
     #[tokio::test]
