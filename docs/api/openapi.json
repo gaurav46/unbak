@@ -1246,6 +1246,9 @@
       },
       "ClonePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -2583,6 +2586,9 @@
       },
       "CreatePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -5960,6 +5966,9 @@
               "null"
             ]
           },
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -6268,6 +6277,9 @@
       "PipelineExportConfig": {
         "additionalProperties": false,
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -6839,6 +6851,9 @@
       "PipelineTableFreshness": {
         "additionalProperties": false,
         "properties": {
+          "backfill_queued": {
+            "type": "boolean"
+          },
           "bytes_written": {
             "minimum": 0,
             "type": "integer"
@@ -13808,6 +13823,9 @@
       },
       "UpdatePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"

@@ -1048,6 +1048,15 @@ const TableFreshnessSection = memo(function TableFreshnessSection({
                           >
                             {badge.label}
                           </span>
+                          {table.backfill_queued && (
+                            <span
+                              data-testid={`backfill-queued-badge-${fullTableName}`}
+                              className="inline-flex items-center gap-1 rounded-full border border-emerald-300 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-900"
+                            >
+                              <RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />
+                              Full backfill queued
+                            </span>
+                          )}
                           {errorLabel && (
                             <span
                               title={table.error_kind ?? undefined}

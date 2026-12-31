@@ -3280,6 +3280,7 @@ export interface components {
             selected_tables?: string[] | null;
         };
         ClonePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id?: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -3575,6 +3576,7 @@ export interface components {
             client_secret: string;
         };
         CreatePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -4349,6 +4351,7 @@ export interface components {
             auto_disable_reason?: string | null;
             /** Format: date-time */
             auto_disabled_at?: string | null;
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             consecutive_failures: number;
@@ -4418,6 +4421,7 @@ export interface components {
             references?: components["schemas"]["PipelineExportReferences"];
         };
         PipelineExportConfig: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -4545,6 +4549,7 @@ export interface components {
             tables: components["schemas"]["PipelineTableFreshness"][];
         };
         PipelineTableFreshness: {
+            backfill_queued?: boolean;
             bytes_written: number;
             error_kind: string | null;
             /** Format: date-time */
@@ -6114,6 +6119,7 @@ export interface components {
             token_ttl_minutes?: number | null;
         };
         UpdatePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id?: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;

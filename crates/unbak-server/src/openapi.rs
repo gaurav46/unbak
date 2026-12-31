@@ -2968,6 +2968,7 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "pre_run_freshness_limit_secs",
                 json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
             ),
+            ("backfill_new_columns", json!({ "type": "boolean" })),
             (
                 "destination_namespace_mode",
                 ref_schema("DestinationNamespaceMode"),
@@ -8977,7 +8978,8 @@ fn build_schemas() -> Value {
                 "rows_out": { "type": "integer", "minimum": 0 },
                 "bytes_written": { "type": "integer", "minimum": 0 },
                 "error_kind": { "type": ["string", "null"] },
-                "latest_run_id": { "type": "string", "format": "uuid" }
+                "latest_run_id": { "type": "string", "format": "uuid" },
+                "backfill_queued": { "type": "boolean" }
             }
         }),
     );

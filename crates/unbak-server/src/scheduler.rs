@@ -525,6 +525,7 @@ mod tests {
             drift_policy: DriftPolicy::Warn,
             pre_run_freshness_check_enabled: false,
             pre_run_freshness_limit_secs: 900,
+            backfill_new_columns: false,
             pending_freshness_discovery_job_id: None,
             pending_freshness_scheduled_for: None,
             pending_freshness_snapshot_at: None,

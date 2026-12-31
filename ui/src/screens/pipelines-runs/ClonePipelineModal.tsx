@@ -227,6 +227,7 @@ export function ClonePipelineModal({
           drift_policy: driftPolicy,
           pre_run_freshness_check_enabled: preRunFreshnessEnabled,
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+          backfill_new_columns: Boolean(source.backfill_new_columns),
           ...(shouldSendSchedules ? { schedules: currentSerializedSchedules } : {}),
           schedule_enabled: hasAnyEnabledSchedule,
           destination_namespace_mode: effectiveNamingMode ?? undefined,

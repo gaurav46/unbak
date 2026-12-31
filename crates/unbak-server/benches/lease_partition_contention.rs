@@ -171,6 +171,7 @@ fn create_pipeline_req(
         drift_policy: None,
         pre_run_freshness_check_enabled: None,
         pre_run_freshness_limit_secs: None,
+        backfill_new_columns: false,
         schedule_cron: None,
         schedule_timezone: None,
         schedules: None,

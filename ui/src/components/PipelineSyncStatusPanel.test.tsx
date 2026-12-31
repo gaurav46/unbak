@@ -1705,4 +1705,46 @@ describe('PipelineSyncStatusPanel', () => {
       screen.queryByRole('table', { name: 'Table freshness for clinical-warehouse-sync' }),
     ).not.toBeInTheDocument();
   });
+
+  it('shows Full backfill queued badge only for incremental tables whose watermark was reset', async () => {
+    server.use(
+      http.get(`${API_BASE}/pipelines/${PIPELINE_ID}/sync-summary`, () =>
+        HttpResponse.json({
+          ...PARTIAL_SYNC_SUMMARY,
+          tables: [
+            {
+              table_schema: 'public',
+              table_name: 'orders',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: RUN_ID,
+              rows_out: 1000,
+              bytes_written: 65536,
+              error_kind: null,
+              backfill_queued: true,
+            },
+            {
+              table_schema: 'public',
+              table_name: 'audit_events',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: RUN_ID,
+              rows_out: 500,
+              bytes_written: 16384,
+              error_kind: null,
+              backfill_queued: false,
+            },
+          ],
+        } satisfies PipelineSyncSummaryResponse),
+      ),
+    );
+
+    renderPanel();
+
+    const ordersBadge = await screen.findByTestId('backfill-queued-badge-public.orders');
+    expect(ordersBadge).toHaveTextContent('Full backfill queued');
+    expect(
+      screen.queryByTestId('backfill-queued-badge-public.audit_events'),
+    ).not.toBeInTheDocument();
+  });
 });

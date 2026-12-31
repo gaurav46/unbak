@@ -1059,6 +1059,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 drift_policy: None,
                 pre_run_freshness_check_enabled: None,
                 pre_run_freshness_limit_secs: None,
+                backfill_new_columns: false,
                 post_job_scripts: Vec::new(),
                 retry_max_attempts: None,
                 retry_initial_delay_secs: None,

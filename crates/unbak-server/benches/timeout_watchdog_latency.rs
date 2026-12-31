@@ -200,6 +200,7 @@ async fn setup_seeded_store(
                 drift_policy: None,
                 pre_run_freshness_check_enabled: None,
                 pre_run_freshness_limit_secs: None,
+                backfill_new_columns: None,
                 schedule_cron: None,
                 schedule_timezone: None,
                 schedules: None,
