@@ -443,6 +443,18 @@ impl fmt::Debug for ContinuousProfiler {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PartitionInput<'a> {
+    Raw(&'a [&'a dyn Array]),
+    Encoded(&'a EncodedPartitionKeys),
+}
+
+enum PreparedPartitions<'a> {
+    Unpartitioned,
+    Raw(Vec<PartitionKeyColumn<'a>>),
+    Encoded(&'a EncodedPartitionKeys),
+}
+
 impl ContinuousProfiler {
     /// Create a new [`ContinuousProfiler`] from the given configuration using the default
     /// internal [`ByteBudget`] (64 MiB).
@@ -576,18 +588,24 @@ impl ContinuousProfiler {
         Ok(())
     }
 
-    /// Observe a batch of aligned numeric arrays and optional partition-key arrays.
-    ///
-    /// # Errors
-    /// Returns [`DeidError::UnsupportedType`] if any target array is non-numeric,
-    /// [`DeidError::LengthMismatch`] if array lengths differ, or
-    /// [`DeidError::ContinuousPartitionLimitExceeded`] if distinct partitions exceed
-    /// `max_partitions`.
-    pub fn observe_arrays_with_partitions(
-        &mut self,
+    fn dp_clip_bounds(&self) -> Result<Vec<(f64, f64)>> {
+        if self.config.differential_privacy {
+            self.config
+                .bounds
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
+                .collect()
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn validate_batch_lengths(
+        &self,
         arrays: &[&dyn Array],
-        partition_arrays: &[&dyn Array],
-    ) -> Result<()> {
+        partitions: PartitionInput<'_>,
+    ) -> Result<(usize, usize)> {
         let dim = self.config.columns.len();
         if arrays.len() != dim || dim == 0 {
             return Err(DeidError::LengthMismatch {
@@ -611,15 +629,37 @@ impl ContinuousProfiler {
                 });
             }
         }
-        for part_arr in partition_arrays {
-            if part_arr.len() != num_rows {
-                return Err(DeidError::LengthMismatch {
-                    column: self.config.columns[0].clone(),
-                    expected: num_rows,
-                    actual: part_arr.len(),
-                });
+        match partitions {
+            PartitionInput::Raw(partition_arrays) => {
+                for part_arr in partition_arrays {
+                    if part_arr.len() != num_rows {
+                        return Err(DeidError::LengthMismatch {
+                            column: self.config.columns[0].clone(),
+                            expected: num_rows,
+                            actual: part_arr.len(),
+                        });
+                    }
+                }
+            }
+            PartitionInput::Encoded(encoded_partitions) => {
+                if encoded_partitions.len() != num_rows {
+                    return Err(DeidError::LengthMismatch {
+                        column: self.config.columns[0].clone(),
+                        expected: num_rows,
+                        actual: encoded_partitions.len(),
+                    });
+                }
             }
         }
+        Ok((dim, num_rows))
+    }
+
+    fn observe_arrays(
+        &mut self,
+        arrays: &[&dyn Array],
+        partitions: PartitionInput<'_>,
+    ) -> Result<()> {
+        let (dim, num_rows) = self.validate_batch_lengths(arrays, partitions)?;
 
         let readers: Vec<NumericColumnReader<'_>> = arrays
             .iter()
@@ -627,23 +667,25 @@ impl ContinuousProfiler {
             .map(|(i, arr)| NumericColumnReader::new(&self.config.columns[i], *arr))
             .collect::<Result<Vec<_>>>()?;
 
-        let part_cols: Vec<PartitionKeyColumn<'_>> = partition_arrays
-            .iter()
-            .map(|arr| PartitionKeyColumn::new(*arr))
-            .collect::<Result<Vec<_>>>()?;
+        let prepared_partitions = match partitions {
+            PartitionInput::Raw(partition_arrays) => {
+                let part_cols = partition_arrays
+                    .iter()
+                    .map(|arr| PartitionKeyColumn::new(*arr))
+                    .collect::<Result<Vec<_>>>()?;
+                if part_cols.is_empty() {
+                    PreparedPartitions::Unpartitioned
+                } else {
+                    PreparedPartitions::Raw(part_cols)
+                }
+            }
+            PartitionInput::Encoded(encoded_partitions) => {
+                PreparedPartitions::Encoded(encoded_partitions)
+            }
+        };
 
         self.validate_config()?;
-
-        let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
-            self.config
-                .bounds
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        let dp_clips = self.dp_clip_bounds()?;
 
         if num_rows == 0 {
             return Ok(());
@@ -652,24 +694,52 @@ impl ContinuousProfiler {
         let acc_bytes = PartitionAccumulator::estimated_bytes(dim);
         let mut row_vals = vec![None; dim];
 
-        if part_cols.is_empty() {
-            let acc = self.ensure_unpartitioned_accumulator(dim, acc_bytes)?;
-            for row in 0..num_rows {
-                read_row_values(&readers, &dp_clips, row, &mut row_vals);
-                acc.observe_row(&row_vals);
+        match prepared_partitions {
+            PreparedPartitions::Unpartitioned => {
+                let acc = self.ensure_unpartitioned_accumulator(dim, acc_bytes)?;
+                for row in 0..num_rows {
+                    read_row_values(&readers, &dp_clips, row, &mut row_vals);
+                    acc.observe_row(&row_vals);
+                }
             }
-            return Ok(());
-        }
-
-        let mut key_buf = Vec::new();
-        let mut scratch = String::new();
-        for row in 0..num_rows {
-            encode_partition_key_into(&part_cols, row, &mut key_buf, &mut scratch)?;
-            read_row_values(&readers, &dp_clips, row, &mut row_vals);
-            self.observe_partitioned_row(&key_buf, dim, acc_bytes, &row_vals)?;
+            PreparedPartitions::Raw(part_cols) => {
+                let mut key_buf = Vec::new();
+                let mut scratch = String::new();
+                for row in 0..num_rows {
+                    encode_partition_key_into(&part_cols, row, &mut key_buf, &mut scratch)?;
+                    read_row_values(&readers, &dp_clips, row, &mut row_vals);
+                    self.observe_partitioned_row(&key_buf, dim, acc_bytes, &row_vals)?;
+                }
+            }
+            PreparedPartitions::Encoded(encoded_partitions) => {
+                for row in 0..num_rows {
+                    read_row_values(&readers, &dp_clips, row, &mut row_vals);
+                    self.observe_partitioned_row(
+                        encoded_partitions.row_key(row),
+                        dim,
+                        acc_bytes,
+                        &row_vals,
+                    )?;
+                }
+            }
         }
 
         Ok(())
+    }
+
+    /// Observe a batch of aligned numeric arrays and optional partition-key arrays.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::UnsupportedType`] if any target array is non-numeric,
+    /// [`DeidError::LengthMismatch`] if array lengths differ, or
+    /// [`DeidError::ContinuousPartitionLimitExceeded`] if distinct partitions exceed
+    /// `max_partitions`.
+    pub fn observe_arrays_with_partitions(
+        &mut self,
+        arrays: &[&dyn Array],
+        partition_arrays: &[&dyn Array],
+    ) -> Result<()> {
+        self.observe_arrays(arrays, PartitionInput::Raw(partition_arrays))
     }
 
     /// Observe a batch of aligned numeric arrays using pre-encoded partition keys shared across
@@ -685,73 +755,7 @@ impl ContinuousProfiler {
         arrays: &[&dyn Array],
         encoded_partitions: &EncodedPartitionKeys,
     ) -> Result<()> {
-        let dim = self.config.columns.len();
-        if arrays.len() != dim || dim == 0 {
-            return Err(DeidError::LengthMismatch {
-                column: self
-                    .config
-                    .columns
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "<continuous>".to_owned()),
-                expected: dim,
-                actual: arrays.len(),
-            });
-        }
-        let num_rows = arrays[0].len();
-        for (i, arr) in arrays.iter().enumerate() {
-            if arr.len() != num_rows {
-                return Err(DeidError::LengthMismatch {
-                    column: self.config.columns[i].clone(),
-                    expected: num_rows,
-                    actual: arr.len(),
-                });
-            }
-        }
-        if encoded_partitions.len() != num_rows {
-            return Err(DeidError::LengthMismatch {
-                column: self.config.columns[0].clone(),
-                expected: num_rows,
-                actual: encoded_partitions.len(),
-            });
-        }
-
-        let readers: Vec<NumericColumnReader<'_>> = arrays
-            .iter()
-            .enumerate()
-            .map(|(i, arr)| NumericColumnReader::new(&self.config.columns[i], *arr))
-            .collect::<Result<Vec<_>>>()?;
-
-        self.validate_config()?;
-
-        let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
-            self.config
-                .bounds
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
-
-        if num_rows == 0 {
-            return Ok(());
-        }
-
-        let acc_bytes = PartitionAccumulator::estimated_bytes(dim);
-        let mut row_vals = vec![None; dim];
-        for row in 0..num_rows {
-            read_row_values(&readers, &dp_clips, row, &mut row_vals);
-            self.observe_partitioned_row(
-                encoded_partitions.row_key(row),
-                dim,
-                acc_bytes,
-                &row_vals,
-            )?;
-        }
-
-        Ok(())
+        self.observe_arrays(arrays, PartitionInput::Encoded(encoded_partitions))
     }
 
     /// Finalize accumulated Pass 1 sufficient statistics into an immutable [`ContinuousProfile`].
@@ -774,16 +778,7 @@ impl ContinuousProfiler {
 
         let dim = self.config.columns.len();
         let mut rng = CsprngStream::default();
-        let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
-            self.config
-                .bounds
-                .iter()
-                .enumerate()
-                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
-                .collect::<Result<Vec<_>>>()?
-        } else {
-            Vec::new()
-        };
+        let dp_clips = self.dp_clip_bounds()?;
 
         let mut distributions = HashMap::with_capacity(self.partitions.len());
         let mut observed_partitions = 0usize;
@@ -2297,6 +2292,76 @@ mod tests {
             )
             .expect_err("unsupported Arrow type must fail even on empty or suppressed batches");
             assert!(matches!(err, DeidError::UnsupportedType { .. }));
+        }
+    }
+
+    #[test]
+    fn observe_arrays_error_precedence_between_partition_types_and_dp_config() {
+        use arrow_array::TimestampSecondArray;
+
+        let invalid_dp_cfg = ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(None, None)],
+            max_partitions: 4,
+            differential_privacy: true,
+            epsilon: -1.0,
+            min_partition_size: 25,
+        };
+
+        // An invalid timezone causes ArrayFormatter::try_new (and thus PartitionKeyColumn::new)
+        // to fail before validate_config runs.
+        let bad_part_non_empty: ArrayRef =
+            Arc::new(TimestampSecondArray::from(vec![Some(0)]).with_timezone("Invalid/Timezone"));
+        let bad_part_empty: ArrayRef = Arc::new(
+            TimestampSecondArray::from(Vec::<Option<i64>>::new()).with_timezone("Invalid/Timezone"),
+        );
+
+        let good_f64: ArrayRef = Arc::new(Float64Array::from(vec![1.0]));
+        let empty_f64: ArrayRef = Arc::new(Float64Array::from(Vec::<Option<f64>>::new()));
+        let bad_num: ArrayRef = Arc::new(StringArray::from(vec!["not-numeric"]));
+        let good_part: ArrayRef = Arc::new(StringArray::from(vec!["east"]));
+        let empty_part: ArrayRef = Arc::new(StringArray::from(Vec::<Option<&str>>::new()));
+
+        let mut profiler = ContinuousProfiler::new(invalid_dp_cfg);
+
+        // NumericColumnReader::new must fail before PartitionKeyColumn::new and validate_config.
+        let err = profiler
+            .observe_arrays_with_partitions(&[bad_num.as_ref()], &[bad_part_non_empty.as_ref()])
+            .expect_err("invalid numeric column must fail first");
+        assert!(matches!(err, DeidError::UnsupportedType { .. }));
+
+        // PartitionKeyColumn::new must fail before validate_config on both non-empty and empty
+        // batches.
+        for (num_arr, part_arr) in [
+            (&good_f64, &bad_part_non_empty),
+            (&empty_f64, &bad_part_empty),
+        ] {
+            let err = profiler
+                .observe_arrays_with_partitions(&[num_arr.as_ref()], &[part_arr.as_ref()])
+                .expect_err("invalid partition column must fail before DP config validation");
+            assert!(matches!(
+                err,
+                DeidError::Arrow {
+                    context: "categorical_partition_formatter",
+                    ..
+                }
+            ));
+        }
+
+        // Valid numeric and partition columns with invalid DP config must fail with
+        // InvalidDpConfig on both raw and encoded paths, including empty batches.
+        for (num_arr, part_arr) in [(&good_f64, &good_part), (&empty_f64, &empty_part)] {
+            let err = profiler
+                .observe_arrays_with_partitions(&[num_arr.as_ref()], &[part_arr.as_ref()])
+                .expect_err("invalid DP config must fail on raw partition path");
+            assert!(matches!(err, DeidError::InvalidDpConfig { .. }));
+
+            let encoded =
+                EncodedPartitionKeys::encode("x", &[part_arr.as_ref()], num_arr.len()).unwrap();
+            let err = profiler
+                .observe_arrays_with_encoded_partitions(&[num_arr.as_ref()], &encoded)
+                .expect_err("invalid DP config must fail on encoded partition path");
+            assert!(matches!(err, DeidError::InvalidDpConfig { .. }));
         }
     }
 }
