@@ -1191,18 +1191,16 @@ describe('AccountScreen', () => {
       'true',
     );
     expect(within(dialog).getByText('1 scope selected')).toBeInTheDocument();
-    expect(await within(dialog).findByLabelText('Execute Runs & Workers')).toBeChecked();
+    expect(await within(dialog).findByLabelText('Execute Runs')).toBeChecked();
     expect(within(dialog).getByLabelText('Manage Users & Sessions')).not.toBeChecked();
     expect(within(dialog).getByText('runs:execute')).toBeInTheDocument();
     expect(
-      within(dialog).getByText(
-        /start, commit, and abort runs and lease\/heartbeat\/complete worker partitions/i,
-      ),
+      within(dialog).getByText(/start, commit, and abort pipeline runs within a workspace/i),
     ).toBeInTheDocument();
     expect(within(dialog).getAllByText('High risk').length).toBeGreaterThan(0);
 
     // Unchecking the last scope and submitting triggers inline validation error.
-    await user.click(within(dialog).getByLabelText('Execute Runs & Workers'));
+    await user.click(within(dialog).getByLabelText('Execute Runs'));
     expect(within(dialog).getByText('0 scopes selected')).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(/token name/i), 'worker-eu-2');
     await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
@@ -1236,7 +1234,7 @@ describe('AccountScreen', () => {
     expect(workerPresetBtn).toHaveAttribute('aria-disabled', 'true');
     expect(workerPresetBtn).toHaveAccessibleDescription('Requires runs:execute permission');
     expect(await within(dialog).findByLabelText('Read Catalog')).toBeChecked();
-    expect(within(dialog).queryByLabelText('Execute Runs & Workers')).not.toBeInTheDocument();
+    expect(within(dialog).queryByLabelText('Execute Runs')).not.toBeInTheDocument();
     expect(within(dialog).queryByLabelText('Manage Users & Sessions')).not.toBeInTheDocument();
   });
 
@@ -1450,7 +1448,7 @@ describe('AccountScreen', () => {
     }
 
     const runsCheckbox = within(pipelinesGroup).getByRole('checkbox', {
-      name: 'Execute Runs & Workers',
+      name: 'Execute Runs',
     });
     expect(runsCheckbox).not.toHaveAttribute('aria-invalid');
     const runsDescribedByIds = (runsCheckbox.getAttribute('aria-describedby') ?? '')

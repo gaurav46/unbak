@@ -84,7 +84,8 @@ async fn create_and_login(
 ) -> String {
     let pw = secret_string(password);
     let hash = hash_password_async(pw).await.expect("hash password");
-    store
+    let is_worker = roles.contains(&Role::Operator);
+    let user = store
         .create_user(NewUser {
             username: username.to_owned(),
             display_name: format!("Synthetic {username}"),
@@ -93,6 +94,12 @@ async fn create_and_login(
         })
         .await
         .expect("create user");
+    if is_worker {
+        store
+            .mark_service_account(user.id)
+            .await
+            .expect("mark worker service account");
+    }
 
     let (status, body) = send_json(
         app,

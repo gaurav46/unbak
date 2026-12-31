@@ -117,7 +117,10 @@ pub fn resolve_workspace_effective_permissions(
 pub const fn is_oauth_application_allowed_permission(perm: Permission) -> bool {
     !matches!(
         perm,
-        Permission::UsersManage | Permission::RolesManage | Permission::SamplesUnmask
+        Permission::UsersManage
+            | Permission::RolesManage
+            | Permission::SamplesUnmask
+            | Permission::WorkerExecute
     )
 }
 
@@ -271,6 +274,9 @@ impl AuthUser {
     /// Returns `true` if the user's resolved effective permission set includes `perm`.
     pub fn has_permission(&self, perm: Permission) -> bool {
         if self.oauth_application_id.is_some() && !is_oauth_application_allowed_permission(perm) {
+            return false;
+        }
+        if perm.is_platform_only() && self.pinned_workspace_id.is_some() {
             return false;
         }
         self.profile.permissions.contains(&perm)
