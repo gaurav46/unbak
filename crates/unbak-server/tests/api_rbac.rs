@@ -1325,7 +1325,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "bad-hex-ct",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "not-hex!"
         })),
@@ -1340,7 +1340,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "bad-hex-dek",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "deadbeef",
             "wrapped_dek_hex": "zz"
@@ -1356,7 +1356,7 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
         Some(&admin_tok),
         Some(json!({
             "name": "valid-hex-key",
-            "purpose": "tokenization",
+            "purpose": "connection_credential",
             "kek_id": "kek-1",
             "ciphertext_hex": "deadbeef",
             "wrapped_dek_hex": "cafebabe"
