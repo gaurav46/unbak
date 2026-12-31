@@ -47,7 +47,7 @@ Without real-time server push:
 
 ### 3. Live Cache Invalidation & Accessible Notifications UI (`ui/`)
 
-- `RealtimeProvider` (`ui/src/context/RealtimeContext.tsx`) always runs `resolveRealtimeInvalidations` on incoming events across all 60 event kinds (keeping same-user multi-tab sessions, CLI mutations, and `['audit']` queries live while suppressing duplicate self-toasts) — including live `['runs']` invalidation so concurrent runs started by another operator or the UTC cron scheduler automatically appear and stream progress on `Pipelines & Runs`.
+- `RealtimeProvider` (`ui/src/context/RealtimeContext.tsx`) always runs `resolveRealtimeInvalidations` on incoming events across all 63 event kinds (keeping same-user multi-tab sessions, CLI mutations, and `['audit']` queries live while suppressing duplicate self-toasts) — including live `['runs']` invalidation so concurrent runs started by another operator or the UTC cron scheduler automatically appear and stream progress on `Pipelines & Runs`.
 - `RealtimeHeaderControls` and `RealtimeToastStack` (`ui/src/components/RealtimeNotifications.tsx`) render a compact live sync status pill (`SharedWorker WS` / `Direct WS` / `Live Sync`), a Notifications Bell with unread badge and responsive Activity Feed popover with one-click screen jumps and focus restoration on close (`Escape` / Close button), and a persistently mounted `aria-live="polite"` toast container that avoids `role="status"` collisions with form banners and preserves Material 3 light/dark contrast and 0 px horizontal overflow across `375×667` iPhone SE through `3840×2160` Apple TV 4K.
 
 ## Consequences
