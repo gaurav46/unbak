@@ -22,8 +22,11 @@ use crate::store::sanitize_error_detail;
 /// Legacy domain-separation prefix for historical canonical audit log hashing (`v1`).
 const AUDIT_DOMAIN_V1: &[u8] = b"unbak:audit:v1\0";
 
-/// Domain-separation prefix for canonical audit log hashing (`v2`, committing `status` and `error_message`).
+/// Legacy domain-separation prefix for canonical audit log hashing (`v2`, committing `status` and `error_message`).
 const AUDIT_DOMAIN_V2: &[u8] = b"unbak:audit:v2\0";
+
+/// Domain-separation prefix for canonical audit log hashing (`v3`, committing `workspace_id`, `status`, and `error_message`).
+const AUDIT_DOMAIN_V3: &[u8] = b"unbak:audit:v3\0";
 
 /// Previous hash used by the first entry (`seq == 1`) in an audit chain.
 pub const GENESIS_PREV_HASH: &str =
@@ -90,6 +93,11 @@ enum EntryHashVersion<'a> {
         status: AuditStatus,
         error_message: Option<&'a str>,
     },
+    V3 {
+        workspace_id: Uuid,
+        status: AuditStatus,
+        error_message: Option<&'a str>,
+    },
 }
 
 impl EntryHashVersion<'_> {
@@ -97,16 +105,18 @@ impl EntryHashVersion<'_> {
         match self {
             Self::V1 => AUDIT_DOMAIN_V1,
             Self::V2 { .. } => AUDIT_DOMAIN_V2,
+            Self::V3 { .. } => AUDIT_DOMAIN_V3,
         }
     }
 }
 
-/// Compute the deterministic canonical SHA-256 hex digest (`v2`) for an audit entry,
-/// committing `status` and optional `error_message` alongside all canonical fields.
+/// Compute the deterministic canonical SHA-256 hex digest (`v3`) for an audit entry,
+/// committing `workspace_id`, `status`, and optional `error_message` alongside all canonical fields.
 #[expect(clippy::too_many_arguments)]
 pub fn compute_entry_hash(
     seq: u64,
     id: Uuid,
+    workspace_id: Uuid,
     occurred_at: Timestamp,
     actor_id: Option<Uuid>,
     actor_role: &str,
@@ -120,7 +130,8 @@ pub fn compute_entry_hash(
 ) -> Result<String> {
     let mut meta_buf = Vec::new();
     compute_entry_hash_with_buf(
-        EntryHashVersion::V2 {
+        EntryHashVersion::V3 {
+            workspace_id,
             status,
             error_message,
         },
@@ -157,6 +168,9 @@ fn compute_entry_hash_with_buf(
     hasher.update(version.domain());
     hasher.update(seq.to_be_bytes());
     hasher.update(id.as_bytes());
+    if let EntryHashVersion::V3 { workspace_id, .. } = version {
+        hasher.update(workspace_id.as_bytes());
+    }
     hasher.update(occurred_at.as_nanosecond().to_be_bytes());
 
     match actor_id {
@@ -169,18 +183,25 @@ fn compute_entry_hash_with_buf(
 
     hash_str(&mut hasher, actor_role);
     hash_str(&mut hasher, action);
-    if let EntryHashVersion::V2 {
-        status,
-        error_message,
-    } = version
-    {
-        hash_str(&mut hasher, status.as_str());
-        match error_message {
-            Some(msg) => {
-                hasher.update([1u8]);
-                hash_str(&mut hasher, msg);
+    match version {
+        EntryHashVersion::V1 => {}
+        EntryHashVersion::V2 {
+            status,
+            error_message,
+        }
+        | EntryHashVersion::V3 {
+            status,
+            error_message,
+            ..
+        } => {
+            hash_str(&mut hasher, status.as_str());
+            match error_message {
+                Some(msg) => {
+                    hasher.update([1u8]);
+                    hash_str(&mut hasher, msg);
+                }
+                None => hasher.update([0u8]),
             }
-            None => hasher.update([0u8]),
         }
     }
     hash_str(&mut hasher, resource_kind);
@@ -204,6 +225,7 @@ pub fn build_entry(seq: u64, prev_hash: &str, event: AuditEvent) -> Result<Audit
     let entry_hash = compute_entry_hash(
         seq,
         id,
+        event.workspace_id,
         occurred_at,
         event.actor_id,
         &event.actor_role,
@@ -399,8 +421,9 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
             });
         }
 
-        let recomputed_v2 = compute_entry_hash_with_buf(
-            EntryHashVersion::V2 {
+        let recomputed_v3 = compute_entry_hash_with_buf(
+            EntryHashVersion::V3 {
+                workspace_id: entry.workspace_id,
                 status: entry.status,
                 error_message: entry.error_message.as_deref(),
             },
@@ -417,12 +440,16 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
             &mut meta_buf,
         )?;
 
-        let matches_hash = if recomputed_v2 == entry.entry_hash {
+        let matches_hash = if recomputed_v3 == entry.entry_hash {
             true
-        } else if entry.status == AuditStatus::Succeeded && entry.error_message.is_none() {
-            // Fall back to legacy `unbak:audit:v1` only for pre-migration default entries.
-            let recomputed_v1 = compute_entry_hash_with_buf(
-                EntryHashVersion::V1,
+        } else if entry.workspace_id == DEFAULT_WORKSPACE_ID {
+            // Fall back to legacy `unbak:audit:v2` / `unbak:audit:v1` only for pre-workspace
+            // default-workspace entries.
+            let recomputed_v2 = compute_entry_hash_with_buf(
+                EntryHashVersion::V2 {
+                    status: entry.status,
+                    error_message: entry.error_message.as_deref(),
+                },
                 entry.seq,
                 entry.id,
                 entry.occurred_at,
@@ -435,7 +462,27 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
                 &entry.prev_hash,
                 &mut meta_buf,
             )?;
-            recomputed_v1 == entry.entry_hash
+            if recomputed_v2 == entry.entry_hash {
+                true
+            } else if entry.status == AuditStatus::Succeeded && entry.error_message.is_none() {
+                let recomputed_v1 = compute_entry_hash_with_buf(
+                    EntryHashVersion::V1,
+                    entry.seq,
+                    entry.id,
+                    entry.occurred_at,
+                    entry.actor_id,
+                    &entry.actor_role,
+                    &entry.action,
+                    &entry.resource_kind,
+                    &entry.resource_id,
+                    &entry.metadata,
+                    &entry.prev_hash,
+                    &mut meta_buf,
+                )?;
+                recomputed_v1 == entry.entry_hash
+            } else {
+                false
+            }
         } else {
             false
         };
@@ -914,6 +961,7 @@ mod tests {
         let h_reordered = compute_entry_hash(
             anon.seq,
             anon.id,
+            anon.workspace_id,
             anon.occurred_at,
             anon.actor_id,
             &anon.actor_role,
@@ -927,6 +975,14 @@ mod tests {
         )
         .expect("recomputed");
         assert_eq!(h_reordered, anon.entry_hash);
+
+        // Tampering with workspace_id breaks hash-chain verification.
+        let mut tampered_ws = anon.clone();
+        tampered_ws.workspace_id = Uuid::new_v4();
+        assert!(matches!(
+            verify_chain(&[tampered_ws]),
+            Err(ServerError::AuditIntegrity { seq: 1, .. })
+        ));
 
         // Non-contiguous sequence number is rejected.
         let mut bad_seq = anon;
@@ -1225,21 +1281,25 @@ mod tests {
                 "v1 digest mismatch for case {idx}"
             );
 
-            let actual_v2_hash = compute_entry_hash(
+            let mut v2_meta_buf = Vec::new();
+            let actual_v2_hash = compute_entry_hash_with_buf(
+                EntryHashVersion::V2 {
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
+                },
                 seq,
                 id,
                 occurred_at,
                 actor_id,
                 "operator",
                 "policy.approve",
-                AuditStatus::Succeeded,
-                None,
                 "policy",
                 "pol-1",
                 metadata,
                 GENESIS_PREV_HASH,
+                &mut v2_meta_buf,
             )
-            .expect("compute_entry_hash");
+            .expect("compute_entry_hash_with_buf v2");
 
             let mut expected_v2_hasher = Sha256::new();
             expected_v2_hasher.update(AUDIT_DOMAIN_V2);
@@ -1261,6 +1321,47 @@ mod tests {
             assert_eq!(
                 actual_v2_hash, expected_v2_hash,
                 "v2 digest mismatch for case {idx}"
+            );
+
+            let ws_id = Uuid::from_u128(0xdead_beef_0000_0000_0000_0000_0000_0042);
+            let actual_v3_hash = compute_entry_hash(
+                seq,
+                id,
+                ws_id,
+                occurred_at,
+                actor_id,
+                "operator",
+                "policy.approve",
+                AuditStatus::Succeeded,
+                None,
+                "policy",
+                "pol-1",
+                metadata,
+                GENESIS_PREV_HASH,
+            )
+            .expect("compute_entry_hash");
+
+            let mut expected_v3_hasher = Sha256::new();
+            expected_v3_hasher.update(AUDIT_DOMAIN_V3);
+            expected_v3_hasher.update(seq.to_be_bytes());
+            expected_v3_hasher.update(id.as_bytes());
+            expected_v3_hasher.update(ws_id.as_bytes());
+            expected_v3_hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+            expected_v3_hasher.update([1u8]);
+            expected_v3_hasher.update(actor_uuid.as_bytes());
+            hash_str(&mut expected_v3_hasher, "operator");
+            hash_str(&mut expected_v3_hasher, "policy.approve");
+            hash_str(&mut expected_v3_hasher, AuditStatus::Succeeded.as_str());
+            expected_v3_hasher.update([0u8]);
+            hash_str(&mut expected_v3_hasher, "policy");
+            hash_str(&mut expected_v3_hasher, "pol-1");
+            expected_v3_hasher.update(meta_len.to_be_bytes());
+            expected_v3_hasher.update(&legacy_bytes);
+            hash_str(&mut expected_v3_hasher, GENESIS_PREV_HASH);
+            let expected_v3_hash = hex::encode(expected_v3_hasher.finalize());
+            assert_eq!(
+                actual_v3_hash, expected_v3_hash,
+                "v3 digest mismatch for case {idx}"
             );
         }
     }
