@@ -729,9 +729,9 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-interactive span, div, code, and p elements', async () => {
+  it('rejects hover-only title attributes on non-interactive span, div, code, p, td, time, and non-focusable span[role="group"] elements', async () => {
     const violations = await lintTitleGuardrails(`
-      export function BadTitleElements({ issuer, id, desc }: { issuer: string; id: string; desc: string }) {
+      export function BadTitleElements({ issuer, id, desc, iso }: { issuer: string; id: string; desc: string; iso: string }) {
         return (
           <div>
             <span title={\`SSO (\${issuer})\`} className="rounded-full bg-indigo-50 px-2 py-0.5 text-xs">
@@ -746,19 +746,32 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <p title={desc} className="text-xs">
               Summary
             </p>
+            <table>
+              <tbody>
+                <tr>
+                  <td title={iso}>2m ago</td>
+                </tr>
+              </tbody>
+            </table>
+            <time dateTime={iso} title={iso}>
+              2m ago
+            </time>
+            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+              Live
+            </span>
           </div>
         );
       }
     `);
 
-    expect(violations).toHaveLength(4);
+    expect(violations).toHaveLength(7);
     for (const v of violations) {
       expect(v.message).toContain('DetailPopover');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });
 
-  it('allows non-interactive elements without title, role=img/group indicators, and interactive elements', async () => {
+  it('allows non-interactive elements without title, role=img indicators, and interactive elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function GoodElements({ label }: { label: string }) {
         return (
@@ -768,7 +781,7 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <code className="font-mono text-xs">{label}</code>
             <p className="text-xs">{label}</p>
             <span role="img" aria-label="Healthy" title="Healthy" className="h-2 w-2 rounded-full" />
-            <span role="group" aria-label="Live" title="Live" className="rounded-full px-2 py-0.5">
+            <span role="group" aria-label="Live" className="rounded-full px-2 py-0.5">
               Live
             </span>
             <button type="button" title="Copy value">

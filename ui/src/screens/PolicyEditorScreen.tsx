@@ -1500,7 +1500,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
               content="No source rows are emitted"
               ariaLabel={`Zero-row protection details for ${key}`}
               triggerTestId={`table-zero-row-protected-badge-${key}`}
-              triggerClassName="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+              triggerClassName="inline-flex items-center gap-1 shrink-0 whitespace-nowrap rounded-full border border-emerald-500 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
             >
               <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
               <span>Protected · 0 rows</span>
@@ -1512,7 +1512,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
             content={`${atRiskCount} at-risk sensitive ${atRiskCount === 1 ? 'column' : 'columns'}`}
             ariaLabel={`At-risk column details for ${key}`}
             triggerTestId={`table-at-risk-badge-${key}`}
-            triggerClassName="shrink-0 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 hover:bg-rose-100 tabular-nums cursor-pointer"
+            triggerClassName="shrink-0 rounded-full border border-rose-500 bg-rose-50 px-2 py-0.5 text-[10px] font-semibold text-rose-800 hover:bg-rose-100 tabular-nums cursor-pointer"
           >
             {atRiskCount} at risk
           </DetailPopover>
@@ -1525,8 +1525,8 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
             triggerTestId={`table-drift-badge-${key}`}
             triggerClassName={`inline-flex items-center gap-1 shrink-0 whitespace-nowrap tabular-nums rounded-full border px-1.5 py-0.5 text-[10px] font-bold cursor-pointer ${
               hasBreakingDrift
-                ? 'border-rose-200 bg-rose-100 text-rose-800 hover:bg-rose-200/70'
-                : 'border-amber-200 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
+                ? 'border-rose-500 bg-rose-100 text-rose-800 hover:bg-rose-200/70'
+                : 'border-amber-500 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
             }`}
           >
             {hasBreakingDrift ? (

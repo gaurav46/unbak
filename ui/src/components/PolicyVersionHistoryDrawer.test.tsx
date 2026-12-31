@@ -219,9 +219,10 @@ describe('PolicyVersionHistoryDrawer', () => {
     expect(v1Card.contains(v1HashTrigger)).toBe(false);
     v1HashTrigger.focus();
     await user.keyboard('{Enter}');
-    expect(
-      screen.getByRole('dialog', { name: 'Full definition hash for version v1' }),
-    ).toHaveTextContent(/^[0-9a-f]{64}$|hash/i);
+    const hashDialog = screen.getByRole('dialog', {
+      name: 'Full definition hash for version v1',
+    });
+    expect(within(hashDialog).getByText(/^fnv1a:[0-9a-f]{8}$/)).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(
       screen.queryByRole('dialog', { name: 'Full definition hash for version v1' }),

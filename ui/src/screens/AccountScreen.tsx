@@ -301,8 +301,8 @@ function TokenScopesBadge({
         ariaLabel={`Permission scope details for ${tokenName}`}
         triggerClassName={`inline-flex items-center rounded-full border px-2.5 py-0.5 text-xs font-medium whitespace-nowrap cursor-pointer ${
           isInactive
-            ? 'border-outline-variant bg-surface-container-low text-on-surface-variant'
-            : 'border-amber-200 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
+            ? 'border-outline bg-surface-container-low text-on-surface-variant'
+            : 'border-amber-500 bg-amber-100 text-amber-900 hover:bg-amber-200/70'
         }`}
       >
         All permissions

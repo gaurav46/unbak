@@ -1264,7 +1264,7 @@ describe('AccountScreen', () => {
     const row = within(table).getByText('prod-admin-cli').closest('tr')!;
 
     const allPermBadge = within(row).getByText('All permissions');
-    expect(allPermBadge).toHaveClass('border-amber-200', 'bg-amber-100', 'text-amber-900');
+    expect(allPermBadge).toHaveClass('border-amber-500', 'bg-amber-100', 'text-amber-900');
     expect(allPermBadge.className).not.toContain('dark:');
 
     const neverUsed = within(row).getByText('Never used');
