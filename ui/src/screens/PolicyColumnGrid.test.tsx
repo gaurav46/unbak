@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { ColumnFkInheritanceDto, PolicyColumnRule, PolicyEnvironment } from '../api/types';
@@ -2000,5 +2000,185 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(row0).toHaveClass('py-1.5');
     expect(row1.style.height).toBe('');
     expect(row1.style.minHeight).toBe('68px');
+  });
+
+  it('keeps parameter buttons keyboard-focusable with disabledReason for preserved, parent-locked, and read-only rows', async () => {
+    const user = userEvent.setup();
+    const onConfigureColumn = vi.fn();
+
+    const rows: PolicyColumnGridRow[] = [
+      {
+        rowKey: 'dbo.Preserved.mrn',
+        tableKey: 'dbo.Preserved',
+        name: 'mrn',
+        ariaLabelName: 'dbo.Preserved.mrn',
+        catalogLabel: 'phi.direct',
+        rule: { column: 'mrn', action: 'tokenize', classification: 'phi.direct' },
+        tableIncluded: true,
+        tablePreserved: true,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+      },
+      {
+        rowKey: 'dbo.Patients.ssn',
+        tableKey: 'dbo.Patients',
+        name: 'ssn',
+        ariaLabelName: 'dbo.Patients.ssn',
+        catalogLabel: 'phi.direct',
+        rule: { column: 'ssn', action: 'redact', classification: 'phi.direct' },
+        tableIncluded: true,
+        tablePreserved: false,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+        policyInheritance: {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          column: 'ssn',
+          origin: 'locked_by_parent',
+        },
+      },
+      {
+        rowKey: 'dbo.Patients.notes',
+        tableKey: 'dbo.Patients',
+        name: 'notes',
+        ariaLabelName: 'dbo.Patients.notes',
+        catalogLabel: 'free_text_possible_phi',
+        rule: { column: 'notes', action: 'redact', classification: 'free_text_possible_phi' },
+        tableIncluded: true,
+        tablePreserved: false,
+        selected: false,
+        isPreviewing: false,
+        isConfiguring: false,
+      },
+    ];
+
+    const { rerender } = render(
+      <div>
+        <h2 id="soft-disabled-params-heading">Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="soft-disabled-params-grid"
+          scrollContainerAriaLabel="Soft disabled parameter columns"
+          scrollContainerClassName="h-[360px]"
+          tableAriaLabelledBy="soft-disabled-params-heading"
+          rowCount={rows.length}
+          estimateRowHeight={56}
+          initialRect={{ width: 1120, height: 360 }}
+          getRow={(index) => rows[index]}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable={true}
+          environment="lower-env"
+          canPreview={false}
+          presetsById={new Map()}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+          onConfigureColumn={onConfigureColumn}
+        />
+      </div>,
+    );
+
+    const preservedBtn = screen.getByRole('button', {
+      name: /Configure parameters for dbo\.Preserved\.mrn/i,
+    });
+    expect(preservedBtn).not.toBeDisabled();
+    expect(preservedBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(preservedBtn).toHaveAttribute('aria-describedby');
+    expect(preservedBtn).toHaveAccessibleDescription(
+      'dbo.Preserved is in Preserve destination mode. Saved column rules are read-only until you switch table mode.',
+    );
+    act(() => {
+      preservedBtn.focus();
+    });
+    expect(preservedBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'dbo.Preserved is in Preserve destination mode. Saved column rules are read-only until you switch table mode.',
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(preservedBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(preservedBtn);
+    expect(onConfigureColumn).not.toHaveBeenCalled();
+    await user.unhover(preservedBtn);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    const parentLockedBtn = screen.getByRole('button', {
+      name: /Configure parameters for dbo\.Patients\.ssn/i,
+    });
+    expect(parentLockedBtn).not.toBeDisabled();
+    expect(parentLockedBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(parentLockedBtn).toHaveAccessibleDescription(
+      'Locked by parent policy — mandatory parent rule cannot be overridden or removed.',
+    );
+    act(() => {
+      parentLockedBtn.focus();
+    });
+    expect(parentLockedBtn).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Locked by parent policy — mandatory parent rule cannot be overridden or removed.',
+    );
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(parentLockedBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(parentLockedBtn);
+    expect(onConfigureColumn).not.toHaveBeenCalled();
+    await user.unhover(parentLockedBtn);
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+
+    // Read-only policy version (parametersDisabled=true) explains read-only state on normal rows too.
+    rerender(
+      <div>
+        <h2 id="soft-disabled-params-heading">Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="soft-disabled-params-grid"
+          scrollContainerAriaLabel="Soft disabled parameter columns"
+          scrollContainerClassName="h-[360px]"
+          tableAriaLabelledBy="soft-disabled-params-heading"
+          rowCount={rows.length}
+          estimateRowHeight={56}
+          initialRect={{ width: 1120, height: 360 }}
+          getRow={(index) => rows[index]}
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable={false}
+          parametersDisabled={true}
+          environment="lower-env"
+          canPreview={false}
+          presetsById={new Map()}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+          onConfigureColumn={onConfigureColumn}
+        />
+      </div>,
+    );
+
+    const readOnlyBtn = screen.getByRole('button', {
+      name: /Configure parameters for dbo\.Patients\.notes/i,
+    });
+    expect(readOnlyBtn).not.toBeDisabled();
+    expect(readOnlyBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(readOnlyBtn).toHaveAccessibleDescription('Policy version is read-only.');
+    act(() => {
+      readOnlyBtn.focus();
+    });
+    expect(screen.getByRole('tooltip')).toHaveTextContent('Policy version is read-only.');
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(readOnlyBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(readOnlyBtn);
+    expect(onConfigureColumn).not.toHaveBeenCalled();
   });
 });

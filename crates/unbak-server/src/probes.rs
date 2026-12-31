@@ -2789,8 +2789,8 @@ mod tests {
                     name: "prod-bastion-ssh".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: None,
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -2805,8 +2805,8 @@ mod tests {
                     name: "pg-cred-only".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: None,
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )
@@ -3126,8 +3126,8 @@ mod tests {
                     name: "bastion-key".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: None,
-                    ciphertext_hex: None,
-                    wrapped_dek_hex: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
                     pqc_encrypted_secret: None,
                 },
             )

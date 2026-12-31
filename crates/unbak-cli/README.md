@@ -36,6 +36,11 @@ Remote control-plane commands (aligned with `docs/api/openapi.json`; configure v
 - `unbak pipelines list|get|create|update|delete|run` — manage pipelines and trigger runs.
 - `unbak runs list|get|abort` — inspect and abort pipeline runs.
 - `unbak keys list|get|create|delete` — manage envelope-encrypted secret references (metadata only).
+  Server-generated purposes (`tokenization`, `date_shift`, `fake_seed`) generate random keys
+  server-side; credential purposes (`connection_credential`, `sink_credential`,
+  `ssh_tunnel_credential`, etc.) with `internal_envelope` storage require `--secret-file` or
+  `--secret-stdin` (sealed client-side with ML-KEM-768 before upload) or an external
+  `--storage-backend` with `--external-ref`.
 - `unbak system status|readiness` — inspect live server status and governance readiness.
 
 ## Invariants

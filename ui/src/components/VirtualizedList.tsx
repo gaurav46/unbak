@@ -5,6 +5,7 @@ import {
   type Key,
   type ReactNode,
   type Ref,
+  type RefObject,
 } from 'react';
 import {
   useVirtualizer,
@@ -68,6 +69,8 @@ type VirtualizedListBaseProps<T> = {
   listClassName?: string;
   itemClassName?: string | ((item: T, index: number) => string | undefined);
   'data-testid'?: string;
+  /** Optional external ref forwarded to the internal scroll container so callers can observe scroll events. */
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
   ref?: Ref<VirtualizedListHandle>;
 };
 
@@ -99,10 +102,12 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
     listClassName,
     itemClassName,
     'data-testid': dataTestId,
+    scrollContainerRef: externalScrollContainerRef,
     ref,
   } = props;
 
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const internalScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = externalScrollContainerRef ?? internalScrollContainerRef;
   const dynamicMeasurement = Boolean(measureElement);
   const useFixedItemHeight = !dynamicMeasurement;
 
@@ -152,7 +157,7 @@ export function VirtualizedList<T>(props: VirtualizedListProps<T>) {
         rowVirtualizer.scrollToOffset(toOffset, options);
       },
     }),
-    [rowVirtualizer],
+    [rowVirtualizer, scrollContainerRef],
   );
 
   const virtualItems = rowVirtualizer.getVirtualItems();
