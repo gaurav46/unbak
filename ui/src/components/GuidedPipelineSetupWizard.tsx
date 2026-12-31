@@ -1057,6 +1057,7 @@ export function GuidedPipelineSetupWizard({
     setNamingModeOverride(null);
     setNamingFormat('');
     setTablePrefix('');
+    setIncludeMetadataColumns(false);
     setScheduleRows(createInitialScheduleRows());
     setExpandedScheduleKey('schedule-init-0');
     setPipelineCreateError(null);
@@ -3400,6 +3401,7 @@ export function GuidedPipelineSetupWizard({
                 !isPolicyEndpointConsistent ||
                 !isSelectedVersionApproved ||
                 isScheduleInvalid ||
+                !workerZoneValidation.ok ||
                 !namingValidation.isValid
               }
               disabledReason={
@@ -3407,7 +3409,9 @@ export function GuidedPipelineSetupWizard({
                   ? formatRbacRequirement('pipelines:manage', 'create pipelines')
                   : !isPolicyEndpointConsistent
                     ? 'Select an approved policy matching the chosen source and target sink on Step 3.'
-                    : undefined
+                    : !workerZoneValidation.ok
+                      ? workerZoneValidation.error
+                      : undefined
               }
               pending={createPipeline.isPending}
               pendingLabel="Creating…"

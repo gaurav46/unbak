@@ -4326,4 +4326,53 @@ describe('GuidedPipelineSetupWizard', () => {
       within(wizard).queryByTestId('wizard-pipeline-worker-zone-zero-online-warning'),
     ).not.toBeInTheDocument();
   });
+
+  it('disables Step 5 Create Pipeline when either workerZoneValidation or schedule validation fails', async () => {
+    const user = userEvent.setup();
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+
+    const createBtn = within(wizard).getByRole('button', { name: /^create pipeline$/i });
+    await waitFor(() => {
+      expect(createBtn).toBeEnabled();
+    });
+
+    // Enter an invalid custom worker zone -> disables Create Pipeline with reason
+    const zoneSelect = within(wizard).getByTestId('wizard-pipeline-worker-zone-select');
+    await user.selectOptions(zoneSelect, '__custom__');
+    const customZoneInput = within(wizard).getByTestId('wizard-pipeline-worker-zone-custom-input');
+    await user.type(customZoneInput, 'BAD_ZONE!');
+
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(createBtn).toHaveAttribute(
+      'title',
+      expect.stringMatching(/lowercase letters, digits, and hyphens/i),
+    );
+
+    // Fix the custom worker zone -> re-enables Create Pipeline
+    await user.clear(customZoneInput);
+    await user.type(customZoneInput, 'us-west-vpc');
+    await waitFor(() => {
+      expect(createBtn).toBeEnabled();
+      expect(createBtn).not.toHaveAttribute('aria-disabled', 'true');
+    });
+
+    // Make schedule invalid while worker zone is valid -> disables Create Pipeline
+    const step5 = within(wizard).getByTestId('wizard-step-5');
+    const row0 = within(step5).getByTestId('schedule-config-row-0');
+    await user.click(within(row0).getByRole('tab', { name: /^cron$/i }));
+    const cronInput = within(row0).getByLabelText(/cron expression/i);
+    await user.clear(cronInput);
+    await user.type(cronInput, 'not a cron');
+
+    expect(createBtn).toBeDisabled();
+  });
 });
