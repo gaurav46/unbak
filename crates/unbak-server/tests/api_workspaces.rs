@@ -921,3 +921,861 @@ async fn cross_workspace_mutations_and_token_pinning_fail_closed() {
         "expected 403 when pinning token to inaccessible workspace: {resp}"
     );
 }
+
+#[tokio::test]
+async fn policy_governance_and_preset_cross_workspace_isolation() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsa_author_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsa_approver_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsb_actor_pw = format!("Pw-{}!", Uuid::new_v4());
+
+    store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("insert admin");
+
+    let wsa_author = store
+        .create_user(NewUser {
+            username: "wsa_author".to_owned(),
+            display_name: "Workspace A Author".to_owned(),
+            password_hash: hash_password(&secret_string(&wsa_author_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsa_author");
+
+    let wsa_approver = store
+        .create_user(NewUser {
+            username: "wsa_approver".to_owned(),
+            display_name: "Workspace A Approver".to_owned(),
+            password_hash: hash_password(&secret_string(&wsa_approver_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsa_approver");
+
+    let wsb_actor = store
+        .create_user(NewUser {
+            username: "wsb_actor".to_owned(),
+            display_name: "Workspace B Actor".to_owned(),
+            password_hash: hash_password(&secret_string(&wsb_actor_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsb_actor");
+
+    let store_dyn: Arc<dyn MetadataStore> = store;
+    let state = AppState::new(store_dyn).with_events(EventHub::new());
+    let app = build_router(state);
+
+    let admin_token = login(&app, "admin", &admin_pw).await;
+    let wsa_author_token = login(&app, "wsa_author", &wsa_author_pw).await;
+    let wsa_approver_token = login(&app, "wsa_approver", &wsa_approver_pw).await;
+    let wsb_actor_token = login(&app, "wsb_actor", &wsb_actor_pw).await;
+
+    // Create Workspace A and Workspace B.
+    let (st, ws_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        None,
+        Some(json!({ "slug": "workspace-alpha", "display_name": "Workspace Alpha" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws_a: {ws_a}");
+    let ws_a_id = ws_a["id"].as_str().expect("ws_a id").to_owned();
+
+    let (st, ws_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        None,
+        Some(json!({ "slug": "workspace-beta", "display_name": "Workspace Beta" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ws_b: {ws_b}");
+    let ws_b_id = ws_b["id"].as_str().expect("ws_b id").to_owned();
+
+    // Grant workspace-scoped memberships.
+    for (ws_id, user_id, roles) in [
+        (&ws_a_id, wsa_author.id, json!(["operator", "data_steward"])),
+        (
+            &ws_a_id,
+            wsa_approver.id,
+            json!(["approver", "data_steward"]),
+        ),
+        (
+            &ws_b_id,
+            wsb_actor.id,
+            json!(["operator", "data_steward", "approver"]),
+        ),
+    ] {
+        let (st, body) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/workspaces/{ws_id}/members/{user_id}"),
+            Some(&admin_token),
+            None,
+            Some(json!({ "roles": roles })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "add member: {body}");
+    }
+
+    // Fetch a built-in rule pack ID and built-in transform preset ID.
+    let (st, rule_packs_a) = send_json(
+        &app,
+        Method::GET,
+        "/api/classification-rules",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let builtin_rule_pack_id = rule_packs_a
+        .as_array()
+        .expect("rule packs array")
+        .iter()
+        .find(|p| p["built_in"].as_bool() == Some(true))
+        .expect("built-in rule pack")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    let (st, presets_a) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let builtin_preset_id = presets_a
+        .as_array()
+        .expect("presets array")
+        .iter()
+        .find(|p| p["built_in"].as_bool() == Some(true))
+        .expect("built-in preset")["id"]
+        .as_str()
+        .expect("id")
+        .to_owned();
+
+    // Create custom transform preset and custom classification rule pack in Workspace A.
+    let (st, preset_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/transform-presets",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-redact-preset",
+            "description": "Workspace A custom redaction preset",
+            "action": "redact"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create preset_a: {preset_a}");
+    let preset_a_id = preset_a["id"].as_str().expect("preset_a id").to_owned();
+
+    let (st, pack_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/classification-rules",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-custom-pack",
+            "version": "1.0.0",
+            "description": "Workspace A custom rule pack",
+            "rules": [{
+                "id": "wsa.custom_code",
+                "description": "Workspace A custom code",
+                "label": "phi.direct",
+                "name_pattern": "(?i)^wsa_code$",
+                "preferred_types": ["string"],
+                "required_types": [],
+                "base_score": 0.9,
+                "type_match_bonus": 0.05,
+                "recommended_preset_id": preset_a_id
+            }],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pack_a: {pack_a}");
+    let pack_a_id = pack_a["id"].as_str().expect("pack_a id").to_owned();
+
+    // Create connection, sink, active policy, and archived policy in Workspace A.
+    let (st, conn_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-conn",
+            "kind": "postgres",
+            "config": { "host": "wsa.internal", "port": 5432, "database": "app", "username": "svc" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "conn_a: {conn_a}");
+    let conn_a_id = conn_a["id"].as_str().expect("conn_a id").to_owned();
+
+    let (st, sink_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-sink",
+            "kind": "postgres",
+            "config": { "host": "dw.wsa.internal", "port": 5432, "database": "dw", "username": "svc" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "sink_a: {sink_a}");
+    let sink_a_id = sink_a["id"].as_str().expect("sink_a id").to_owned();
+
+    let (st, pol_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-parent-policy",
+            "environment": "lower-env",
+            "connection_id": conn_a_id,
+            "sink_id": sink_a_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "pol_a: {pol_a}");
+    let pol_a_id = pol_a["id"].as_str().expect("pol_a id").to_owned();
+
+    let (st, pol_archived) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-archived-policy",
+            "environment": "lower-env",
+            "connection_id": conn_a_id,
+            "sink_id": sink_a_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "pol_archived: {pol_archived}");
+    let pol_archived_id = pol_archived["id"]
+        .as_str()
+        .expect("pol_archived id")
+        .to_owned();
+
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_archived_id}/archive"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let policy_definition = json!({
+        "tables": [{
+            "schema_name": "public",
+            "table_name": "records",
+            "columns": [
+                {
+                    "column": "secret_code",
+                    "classification": "phi.direct",
+                    "action": "redact",
+                    "preset_id": preset_a_id
+                },
+                {
+                    "column": "notes",
+                    "classification": "phi.direct",
+                    "action": "redact",
+                    "preset_id": builtin_preset_id
+                }
+            ]
+        }]
+    });
+
+    // Create v1, submit, and approve in Workspace A so we can derive a linked child.
+    let (st, v1) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({ "definition": policy_definition })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create v1: {v1}");
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions/1/submit"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "submit v1: {body}");
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions/1/approve"),
+        Some(&wsa_approver_token),
+        Some(&ws_a_id),
+        Some(json!({ "comment": "Approved in Workspace A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve v1: {body}");
+
+    // Clone as linked child in Workspace A.
+    let (st, pol_child) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/clone"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "wsa-child-policy",
+            "copy_rules": true,
+            "inheritance_mode": "linked_child"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "clone child: {pol_child}");
+    let pol_child_id = pol_child["id"].as_str().expect("pol_child id").to_owned();
+
+    // Create v2 and submit in Workspace A so there is a pending approval entry.
+    let (st, v2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        Some(json!({ "definition": policy_definition })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create v2: {v2}");
+    let v2_id = v2["id"].as_str().expect("v2 id").to_owned();
+
+    let (st, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions/2/submit"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "submit v2: {body}");
+
+    // -------------------------------------------------------------------------
+    // Workspace B cross-workspace isolation checks
+    // -------------------------------------------------------------------------
+
+    // 1. Approval queue in Workspace B must never expose Workspace A policies/versions.
+    for query in [
+        "/api/approvals/queue".to_owned(),
+        "/api/approvals/queue?show_all=true".to_owned(),
+        format!("/api/approvals/queue?include_policy_id={pol_a_id}"),
+        format!("/api/approvals/queue?version_id={v2_id}"),
+    ] {
+        let (st, body) = send_json(
+            &app,
+            Method::GET,
+            &query,
+            Some(&wsb_actor_token),
+            Some(&ws_b_id),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "approval queue {query}: {body}");
+        assert_eq!(
+            body.as_array().expect("queue array").len(),
+            0,
+            "Workspace B saw foreign approval queue entries for {query}: {body}"
+        );
+    }
+
+    // 2. All cross-workspace policy governance, inheritance, preview, privacy-summary, and
+    //    subset-estimate endpoints must return 404 Not Found.
+    let table_rule = json!({
+        "schema_name": "public",
+        "table_name": "records",
+        "columns": [{ "column": "secret_code", "action": "redact" }]
+    });
+    for (method, path, body) in [
+        (
+            Method::GET,
+            format!("/api/policies/{pol_a_id}/export"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/policies/{pol_a_id}/versions"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/policies/{pol_child_id}/inheritance"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/versions"),
+            Some(json!({ "definition": policy_definition })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/versions/2/submit"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/versions/2/approve"),
+            Some(json!({ "comment": "Cross-workspace approval attempt" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/versions/2/reject"),
+            Some(json!({ "comment": "Cross-workspace rejection attempt" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/clone"),
+            Some(json!({ "name": "hijacked-clone", "copy_rules": true })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_archived_id}/restore"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_child_id}/detach"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_child_id}/sync-parent"),
+            Some(json!({})),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/preview"),
+            Some(json!({ "table_rule": table_rule })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/privacy-summary"),
+            Some(json!({ "definition": policy_definition })),
+        ),
+        (
+            Method::POST,
+            format!("/api/policies/{pol_a_id}/subset-estimate"),
+            Some(json!({ "definition": policy_definition })),
+        ),
+    ] {
+        let (st, resp) = send_json(
+            &app,
+            method,
+            &path,
+            Some(&wsb_actor_token),
+            Some(&ws_b_id),
+            body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "expected 404 for cross-workspace {path}, got {st}: {resp}"
+        );
+    }
+
+    // 3. Custom classification rule pack isolation + built-in pack preservation.
+    let (st, packs_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/classification-rules",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let packs_b_arr = packs_b.as_array().expect("packs_b array");
+    assert!(
+        packs_b_arr
+            .iter()
+            .any(|p| p["id"].as_str() == Some(builtin_rule_pack_id.as_str())),
+        "built-in rule packs must remain readable in Workspace B"
+    );
+    assert!(
+        !packs_b_arr
+            .iter()
+            .any(|p| p["id"].as_str() == Some(pack_a_id.as_str())),
+        "Workspace A custom rule pack leaked into Workspace B list"
+    );
+
+    let (st, resp) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/classification-rules/{pack_a_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({ "description": "hijacked" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "patch foreign pack: {resp}");
+
+    let (st, resp) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/classification-rules/{pack_a_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND, "delete foreign pack: {resp}");
+
+    // Built-in rule pack write/delete remains 403 Forbidden.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/classification-rules/{builtin_rule_pack_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({ "description": "attempt built-in edit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/classification-rules/{builtin_rule_pack_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Workspace B cannot create a rule pack referencing Workspace A's custom preset.
+    let (st, resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/classification-rules",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-cross-preset-pack",
+            "version": "1.0.0",
+            "rules": [{
+                "id": "wsb.ref_foreign_preset",
+                "description": "Cross-workspace preset reference",
+                "label": "phi.direct",
+                "name_pattern": "(?i)^code$",
+                "preferred_types": ["string"],
+                "required_types": [],
+                "base_score": 0.9,
+                "type_match_bonus": 0.05,
+                "recommended_preset_id": preset_a_id
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "referencing foreign custom preset in rule pack must fail validation: {resp}"
+    );
+
+    // 4. Custom transform preset isolation + usage/propagate/export filtering.
+    let (st, presets_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let presets_b_arr = presets_b.as_array().expect("presets_b array");
+    assert!(
+        presets_b_arr
+            .iter()
+            .any(|p| p["id"].as_str() == Some(builtin_preset_id.as_str())),
+        "built-in transform presets must remain readable in Workspace B"
+    );
+    assert!(
+        !presets_b_arr
+            .iter()
+            .any(|p| p["id"].as_str() == Some(preset_a_id.as_str())),
+        "Workspace A custom preset leaked into Workspace B list"
+    );
+
+    for (method, path, body) in [
+        (
+            Method::PATCH,
+            format!("/api/transform-presets/{preset_a_id}"),
+            Some(json!({ "description": "hijacked" })),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/transform-presets/{preset_a_id}"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/transform-presets/{preset_a_id}/propagate"),
+            Some(json!({ "policy_ids": [pol_a_id], "include_overrides": false })),
+        ),
+        (
+            Method::POST,
+            format!("/api/transform-presets/{builtin_preset_id}/propagate"),
+            Some(json!({ "policy_ids": [pol_a_id], "include_overrides": false })),
+        ),
+    ] {
+        let (st, resp) = send_json(
+            &app,
+            method,
+            &path,
+            Some(&wsb_actor_token),
+            Some(&ws_b_id),
+            body,
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::NOT_FOUND,
+            "expected 404 for cross-workspace preset {path}, got {st}: {resp}"
+        );
+    }
+
+    // Filtered usage and export queries for a foreign custom preset return 200 OK with empty results.
+    let (st, usage_foreign_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/usage?preset_id={preset_a_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "usage_foreign_b: {usage_foreign_b}");
+    assert_eq!(
+        usage_foreign_b
+            .as_array()
+            .expect("usage_foreign_b array")
+            .len(),
+        0,
+        "Workspace B saw foreign custom preset usage: {usage_foreign_b}"
+    );
+
+    let (st, export_foreign_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/export?ids={preset_a_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export_foreign_b: {export_foreign_b}");
+    assert_eq!(
+        export_foreign_b["presets"]
+            .as_array()
+            .expect("export_foreign_b presets")
+            .len(),
+        0,
+        "Workspace B exported foreign custom preset: {export_foreign_b}"
+    );
+
+    // Built-in preset write/delete remains 403 Forbidden.
+    let (st, _) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/transform-presets/{builtin_preset_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        Some(json!({ "description": "attempt built-in edit" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/transform-presets/{builtin_preset_id}"),
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Unfiltered usage in Workspace B must exclude preset_a and report 0 occurrences for built-ins used in Workspace A.
+    let (st, usage_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets/usage",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "usage_b: {usage_b}");
+    let usage_b_arr = usage_b.as_array().expect("usage_b array");
+    assert!(
+        !usage_b_arr
+            .iter()
+            .any(|u| u["preset_id"].as_str() == Some(preset_a_id.as_str())),
+        "Workspace A custom preset appeared in Workspace B usage"
+    );
+    for entry in usage_b_arr {
+        assert_eq!(
+            entry["affected_policy_count"].as_u64(),
+            Some(0),
+            "Workspace A policy usage leaked into Workspace B: {entry}"
+        );
+    }
+
+    // Unfiltered export in Workspace B must exclude preset_a.
+    let (st, export_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/transform-presets/export",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export_b: {export_b}");
+    assert!(
+        !export_b["presets"]
+            .as_array()
+            .expect("presets array")
+            .iter()
+            .any(|p| p["name"].as_str() == Some("wsa-redact-preset")),
+        "Workspace A custom preset leaked into Workspace B export: {export_b}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Workspace A same-workspace happy paths & audit workspace_id attribution
+    // -------------------------------------------------------------------------
+    let (st, queue_a) = send_json(
+        &app,
+        Method::GET,
+        "/api/approvals/queue",
+        Some(&wsa_approver_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "queue_a: {queue_a}");
+    assert_eq!(queue_a.as_array().expect("queue_a array").len(), 1);
+
+    let (st, usage_a) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/usage?preset_id={preset_a_id}"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "usage_a: {usage_a}");
+    assert_eq!(usage_a[0]["affected_policy_count"].as_u64(), Some(2));
+
+    let (st, export_a) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/transform-presets/export?ids={preset_a_id}"),
+        Some(&wsa_author_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export_a: {export_a}");
+    assert_eq!(export_a["presets"].as_array().expect("presets").len(), 1);
+
+    let (st, approve_v2) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions/2/approve"),
+        Some(&wsa_approver_token),
+        Some(&ws_a_id),
+        Some(json!({ "comment": "Approved v2 in Workspace A" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "approve v2 in ws_a: {approve_v2}");
+
+    // Verify audit attribution to Workspace A and isolation from Workspace B.
+    let (st, audit_a) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=policy.version.approve",
+        Some(&wsa_approver_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit_a: {audit_a}");
+    let events_a = audit_a["entries"].as_array().expect("entries_a");
+    assert!(
+        !events_a.is_empty(),
+        "expected policy.version.approve audit events in Workspace A"
+    );
+    for ev in events_a {
+        assert_eq!(
+            ev["workspace_id"].as_str(),
+            Some(ws_a_id.as_str()),
+            "audit event missing Workspace A workspace_id: {ev}"
+        );
+    }
+
+    let (st, audit_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=policy.version.approve",
+        Some(&wsb_actor_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "audit_b: {audit_b}");
+    assert_eq!(
+        audit_b["entries"].as_array().expect("entries_b").len(),
+        0,
+        "Workspace A audit events leaked into Workspace B"
+    );
+}

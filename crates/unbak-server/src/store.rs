@@ -3725,9 +3725,11 @@ pub trait MetadataStore: Send + Sync {
         preset_id: Uuid,
     ) -> Result<DeleteTransformPresetResponse>;
 
-    /// Compute baseline and override occurrence counts across active policies' latest versions.
+    /// Compute baseline and override occurrence counts across active policies' latest versions
+    /// within the given workspace.
     async fn list_transform_preset_usage(
         &self,
+        workspace_id: Uuid,
         params: TransformPresetUsageParams,
     ) -> Result<Vec<TransformPresetUsage>>;
 
@@ -3742,6 +3744,7 @@ pub trait MetadataStore: Send + Sync {
     /// Export custom workspace transform presets as a portable JSON bundle (no raw key material).
     async fn export_transform_presets(
         &self,
+        workspace_id: Uuid,
         ids: Option<Vec<Uuid>>,
     ) -> Result<TransformPresetExportBundle>;
 
@@ -3786,6 +3789,7 @@ pub trait MetadataStore: Send + Sync {
     /// Return parent-child inheritance status, pending parent deltas, and per-column origins.
     async fn get_policy_inheritance(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
     ) -> Result<crate::models::PolicyInheritanceStatusResponse>;
 
@@ -3805,6 +3809,7 @@ pub trait MetadataStore: Send + Sync {
     /// When `include_definition` is `false`, `definition` is omitted without cloning rule trees.
     async fn list_policy_versions(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         state: Option<PolicyVersionState>,
         include_definition: bool,
@@ -3846,9 +3851,14 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<PolicyDecisionResponse>;
 
     /// Export a policy and its latest approved (or requested) version.
-    async fn export_policy(&self, policy_id: Uuid, version: Option<u32>) -> Result<PolicyExport>;
+    async fn export_policy(
+        &self,
+        workspace_id: Uuid,
+        policy_id: Uuid,
+        version: Option<u32>,
+    ) -> Result<PolicyExport>;
 
-    /// List aggregated approval queue entries for policies with versions.
+    /// List aggregated approval queue entries for policies with versions in the given workspace.
     ///
     /// By default returns policies whose latest version is `in_review`, plus any policy in
     /// `include_policy_ids` and any entry matching `version_id`. When `show_all` is `true`,
@@ -3858,8 +3868,10 @@ pub trait MetadataStore: Send + Sync {
     /// `previous.version.definition` are `None` (avoiding deep clones of rule trees) and
     /// `table_count` is populated. Optional `offset` and `limit` slice the deterministically
     /// ordered queue before assembling export payloads.
+    #[expect(clippy::too_many_arguments)]
     async fn list_approval_queue(
         &self,
+        workspace_id: Uuid,
         show_all: bool,
         include_policy_ids: &[Uuid],
         version_id: Option<Uuid>,
@@ -3891,6 +3903,7 @@ pub trait MetadataStore: Send + Sync {
     /// Never accesses or returns raw or unmasked sample values.
     async fn load_policy_privacy_summary_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicyPrivacySummaryRequest,
     ) -> Result<crate::privacy::PolicyPrivacySummaryContext>;
@@ -3901,6 +3914,7 @@ pub trait MetadataStore: Send + Sync {
     /// Never mutates policy versions and never accesses raw or unmasked cell values.
     async fn load_policy_subset_estimate_context(
         &self,
+        workspace_id: Uuid,
         policy_id: Uuid,
         req: &crate::models::PolicySubsetEstimateRequest,
     ) -> Result<crate::subset_estimate::PolicySubsetEstimateContext>;

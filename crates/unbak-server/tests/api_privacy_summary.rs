@@ -768,7 +768,11 @@ async fn load_policy_privacy_summary_context_filters_rejected_suggestions_and_st
     };
 
     let ctx = store
-        .load_policy_privacy_summary_context(policy_id, &req)
+        .load_policy_privacy_summary_context(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            policy_id,
+            &req,
+        )
         .await
         .expect("load context");
 
@@ -964,7 +968,11 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
     // Measure read-lock context load time vs offloaded compute time.
     let t_load = Instant::now();
     let ctx = store
-        .load_policy_privacy_summary_context(policy_id, &req)
+        .load_policy_privacy_summary_context(
+            unbak_server::models::DEFAULT_WORKSPACE_ID,
+            policy_id,
+            &req,
+        )
         .await
         .expect("load wide context");
     let load_elapsed = t_load.elapsed();
