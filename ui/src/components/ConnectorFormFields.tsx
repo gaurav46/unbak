@@ -1020,7 +1020,9 @@ function useConnectorKindChange<
   };
 
   const handleTailPatch = (
-    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+    patch: Partial<
+      SshTunnelFormFields & { advancedJson: string; secretId: string; workerZone?: string | null }
+    >,
   ) => {
     if ('secretId' in patch && patch.secretId) setClearedSecretNotice(null);
     onChange({ ...value, ...patch });

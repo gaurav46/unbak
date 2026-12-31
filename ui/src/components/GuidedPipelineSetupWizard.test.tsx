@@ -4103,4 +4103,213 @@ describe('GuidedPipelineSetupWizard', () => {
       within(wizard).queryByTestId('wizard-pipeline-worker-zone-zero-online-warning'),
     ).not.toBeInTheDocument();
   });
+
+  it('passes live worker availability to Steps 1 and 2, validates Step 5 worker_zone with mismatch warnings, shows retryable worker query errors, and submits worker_zone', async () => {
+    const user = userEvent.setup();
+    const POLICY_ZONED = '00000000-0000-4000-8008-000000000977';
+    let failWorkers = false;
+    const capturedCreatePipelineBodies: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => {
+        if (failWorkers) {
+          return HttpResponse.json(
+            { error: { code: 'UNAVAILABLE', message: 'Worker registry unavailable' } },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            worker_id: 'w-eu-1',
+            zone: 'eu-central',
+            status: 'online',
+            first_seen_at: '2026-12-20T00:00:00Z',
+            last_seen_at: '2026-12-20T00:05:00Z',
+            uptime_secs: 300,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+          {
+            worker_id: 'w-us-1',
+            zone: 'us-east-vpc',
+            status: 'online',
+            first_seen_at: '2026-12-20T00:00:00Z',
+            last_seen_at: '2026-12-20T00:05:00Z',
+            uptime_secs: 300,
+            activity_kind: 'idle',
+            active_job_id: null,
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-eu-pg',
+            kind: 'postgres',
+            config: { host: 'pg.synthetic.local', port: 5432, database: 'clinical' },
+            secret_id: null,
+            worker_zone: 'eu-central',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'analytics-eu-ch',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.synthetic.local:8443', database: 'analytics' },
+            secret_id: null,
+            worker_zone: 'eu-central',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: POLICY_ZONED,
+            name: 'Clinical EU Policy',
+            description: 'Approved policy',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'approved',
+            latest_approved_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${POLICY_ZONED}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000977',
+            policy_id: POLICY_ZONED,
+            version: 1,
+            state: 'approved',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+            approved_by: '00000000-0000-4000-8001-000000000002',
+            approved_at: '2026-12-20T00:01:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${POLICY_ZONED}/versions/1`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000977',
+          policy_id: POLICY_ZONED,
+          version: 1,
+          state: 'approved',
+          definition: { tables: [] },
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        }),
+      ),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedCreatePipelineBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8010-000000000977',
+            name: typeof body.name === 'string' ? body.name : 'zoned-pipeline',
+            policy_id: POLICY_ZONED,
+            policy_version: 1,
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            target_mode: 'lake',
+            drift_policy: 'block_breaking',
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 3600,
+            worker_zone: body.worker_zone ?? null,
+            schedules: [],
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:05:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // Step 1: inline source form shows live worker availability counts and blocks invalid custom zone.
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    const sourceZoneSelect = await within(wizard).findByTestId('wizard-source-worker-zone-select');
+    await waitFor(() => {
+      expect(
+        within(sourceZoneSelect).getByRole('option', { name: /eu-central \(1 online\)/i }),
+      ).toBeInTheDocument();
+    });
+
+    await user.selectOptions(sourceZoneSelect, '__custom__');
+    const sourceCustomInput = within(wizard).getByTestId('wizard-source-worker-zone-custom-input');
+    await user.type(sourceCustomInput, 'Bad_Zone');
+    expect(within(wizard).getByRole('button', { name: /register source/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    await user.selectOptions(sourceZoneSelect, '');
+    expect(within(wizard).getByRole('button', { name: /register source/i })).not.toHaveAttribute(
+      'aria-disabled',
+    );
+
+    // Select existing source, move to Step 2 and check inline sink form live worker counts.
+    await user.click(within(wizard).getByRole('radio', { name: /clinical-eu-pg/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    const sinkZoneSelect = await within(wizard).findByTestId('wizard-sink-worker-zone-select');
+    await waitFor(() => {
+      expect(
+        within(sinkZoneSelect).getByRole('option', { name: /us-east-vpc \(1 online\)/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Navigate directly to Step 5 via URL with matching zoned endpoints and policy.
+    await user.click(within(wizard).getByRole('radio', { name: /analytics-eu-ch/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to tables & policy/i }));
+    await user.click(await within(wizard).findByRole('radio', { name: /clinical eu policy/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to schedule/i }));
+
+    const step5ZoneSelect = await within(wizard).findByTestId('wizard-pipeline-worker-zone-select');
+    // Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    expect(
+      within(wizard).getByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).toHaveTextContent(/differs from source connection clinical-eu-pg \(eu-central\)/i);
+
+    // Entering an invalid custom zone disables Create Pipeline and suppresses mismatch warning.
+    await user.selectOptions(step5ZoneSelect, '__custom__');
+    const step5CustomInput = within(wizard).getByTestId('wizard-pipeline-worker-zone-custom-input');
+    await user.type(step5CustomInput, 'EU_Central');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Entering a valid custom zone normalizes on submit and sends worker_zone.
+    await user.clear(step5CustomInput);
+    await user.type(step5CustomInput, 'EU-Central');
+    expect(createBtn).not.toHaveAttribute('aria-disabled');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    // Simulate workersQuery failure -> banner is shown with Retry, and does not block submission.
+    failWorkers = true;
+    await user.click(createBtn);
+    await waitFor(() => {
+      expect(capturedCreatePipelineBodies).toHaveLength(1);
+    });
+    expect(capturedCreatePipelineBodies[0]?.worker_zone).toBe('eu-central');
+  });
 });

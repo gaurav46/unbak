@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Database } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -830,5 +830,38 @@ describe('ConnectorResourceSection', () => {
     await user.click(screen.getByRole('button', { name: 'Clear filters' }));
     expect(announcer).toHaveTextContent('Showing 2 of 2 source connections.');
     expect(searchInput).toHaveFocus();
+  });
+
+  it('disables Save Changes and blocks submission while an edit form custom worker zone draft is invalid', async () => {
+    const user = userEvent.setup();
+    const onUpdate = vi.fn().mockResolvedValue({});
+
+    render(<SectionHarness canManageKeys={true} items={[PG_CONNECTION]} onUpdate={onUpdate} />);
+
+    await user.click(screen.getByRole('button', { name: 'Edit prod-clinical-pg' }));
+    const editForm = screen.getByRole('form', { name: /edit source connection/i });
+    const zoneSelect = within(editForm).getByTestId(
+      `edit-conn-${PG_CONNECTION.id}-worker-zone-select`,
+    );
+    await user.selectOptions(zoneSelect, '__custom__');
+
+    const customInput = within(editForm).getByTestId(
+      `edit-conn-${PG_CONNECTION.id}-worker-zone-custom-input`,
+    );
+    await user.type(customInput, 'EU_Central');
+
+    const saveBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBtn).toHaveAccessibleDescription(/use lowercase letters, digits, and hyphens/i);
+
+    // Programmatic form submission is also blocked and focuses the invalid custom input.
+    fireEvent.submit(editForm);
+    expect(onUpdate).not.toHaveBeenCalled();
+    expect(customInput).toHaveFocus();
+
+    // Switching back to Default clears the error and re-enables submission.
+    await user.selectOptions(zoneSelect, '');
+    expect(saveBtn).not.toHaveAttribute('aria-disabled');
+    expect(saveBtn).toBeEnabled();
   });
 });
