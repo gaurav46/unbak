@@ -670,7 +670,7 @@ fn build_synthetic_v2_multichunk(algorithm: CompressionAlgorithm, num_chunks: us
     }
     bak.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
     bak.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
-    let aligned = bak.len().div_ceil(4096) * 4096;
+    let aligned = bak.len().next_multiple_of(4096);
     bak.resize(aligned, 0);
     bak
 }

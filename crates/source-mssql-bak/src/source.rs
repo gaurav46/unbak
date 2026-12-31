@@ -7444,7 +7444,7 @@ mod tests {
 
         // Segment end marker (0x24) padded to next 4 KiB boundary.
         buf.extend_from_slice(&0x24u32.to_le_bytes());
-        let aligned = buf.len().div_ceil(4096) * 4096;
+        let aligned = buf.len().next_multiple_of(4096);
         buf.resize(aligned, 0);
         buf
     }
@@ -7808,7 +7808,7 @@ mod tests {
             mtf.extend_from_slice(p);
         }
         let after_spad = mtf.len() + 22;
-        let target = after_spad.div_ceil(65536) * 65536;
+        let target = after_spad.next_multiple_of(65536);
         let spad_len = u64::try_from(target - after_spad).expect("u64");
         let mut spad2 = [0u8; 22];
         spad2[0..4].copy_from_slice(b"SPAD");
@@ -7823,7 +7823,7 @@ mod tests {
         let chunk_size = 64 * 1024;
         for chunk in mtf.chunks(chunk_size) {
             let mut padded = chunk.to_vec();
-            padded.resize(padded.len().div_ceil(512) * 512, 0);
+            padded.resize(padded.len().next_multiple_of(512), 0);
             let sectors = u32::try_from(padded.len() / 512).expect("u32");
             let w0 = 0x20u32 | (sectors << 8);
             v2.extend_from_slice(&w0.to_le_bytes());
@@ -11553,7 +11553,7 @@ mod tests {
         v2_zstd[12..16].copy_from_slice(&4u32.to_le_bytes()); // ZSTD
         for chunk in mtf.chunks(64 * 1024) {
             let mut padded = chunk.to_vec();
-            padded.resize(padded.len().div_ceil(512) * 512, 0);
+            padded.resize(padded.len().next_multiple_of(512), 0);
             let comp = compress_to_vec(padded.as_slice(), CompressionLevel::Fastest);
             let sectors = u32::try_from(padded.len() / 512).expect("sectors");
             let comp_len = u32::try_from(comp.len()).expect("comp_len");

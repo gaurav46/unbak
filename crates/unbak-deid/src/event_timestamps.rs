@@ -758,28 +758,6 @@ impl fmt::Debug for EventTimestampsProfiler {
     }
 }
 
-fn reserve_budget_bytes(
-    budget: &ByteBudget,
-    permit: &mut Option<BudgetPermit>,
-    bytes: usize,
-) -> Result<()> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    let Some(new_permit) = budget.try_acquire(bytes)? else {
-        return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
-            requested: bytes,
-            capacity: budget.capacity(),
-        }));
-    };
-    if let Some(existing) = permit.as_mut() {
-        existing.merge(new_permit)?;
-    } else {
-        *permit = Some(new_permit);
-    }
-    Ok(())
-}
-
 #[expect(clippy::too_many_arguments)]
 fn observe_budgeted_histogram(
     hist: &mut BoundedHistogram,
@@ -799,12 +777,12 @@ fn observe_budgeted_histogram(
                     max_total_bins,
                 });
             }
-            reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
+            crate::reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
             *total_bins = total_bins.saturating_add(1);
             Ok(true)
         }
         HistogramAllocKind::PendingBuffer(pending_bytes) => {
-            reserve_budget_bytes(budget, permit, pending_bytes)?;
+            crate::reserve_budget_bytes(budget, permit, pending_bytes)?;
             Ok(true)
         }
     })
@@ -1121,7 +1099,7 @@ impl EventTimestampsProfiler {
             });
         }
         let entry_bytes = per_partition_struct_bytes.saturating_add(part_key.len());
-        reserve_budget_bytes(&self.budget, &mut self.permit, entry_bytes)?;
+        crate::reserve_budget_bytes(&self.budget, &mut self.permit, entry_bytes)?;
         let part_acc = self
             .partitions
             .entry(part_key.to_vec())
