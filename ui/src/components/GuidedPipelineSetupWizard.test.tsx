@@ -3736,7 +3736,14 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(within(wizard).getByRole('button', { name: /continue to schedule/i }));
 
     const step5ZoneSelect = await within(wizard).findByTestId('wizard-pipeline-worker-zone-select');
-    // Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    // Both endpoints share eu-central -> Step 5 auto-defaults to eu-central with no mismatch warning.
+    expect(step5ZoneSelect).toHaveValue('eu-central');
+    expect(
+      within(wizard).queryByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    // Switching to Default (Unzoned) differs from eu-central source & sink -> mismatch warning shown.
+    await user.selectOptions(step5ZoneSelect, '');
     expect(
       within(wizard).getByTestId('wizard-pipeline-worker-zone-mismatch-warning'),
     ).toHaveTextContent(/differs from source connection clinical-eu-pg \(eu-central\)/i);

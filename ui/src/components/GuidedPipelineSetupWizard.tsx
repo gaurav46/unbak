@@ -117,7 +117,7 @@ import {
   type SinkFieldErrors,
   type SinkFormState,
 } from '../lib/connectorFormState';
-import { validateWorkerZone } from '../lib/workerZone';
+import { normalizeWorkerZoneOrNull, validateWorkerZone } from '../lib/workerZone';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
@@ -838,9 +838,23 @@ export function GuidedPipelineSetupWizard({
     : suggestPipelineName(selectedConnection?.name, selectedSink?.name);
 
   const [driftPolicy, setDriftPolicy] = useState<DriftPolicy | ''>('');
-  const [workerZone, setWorkerZone] = useState<string | null>(null);
-  const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const sharedEndpointWorkerZone = useMemo(() => {
+    const sourceZone = normalizeWorkerZoneOrNull(selectedConnection?.worker_zone);
+    const sinkZone = normalizeWorkerZoneOrNull(selectedSink?.worker_zone);
+    return sourceZone !== null && sourceZone === sinkZone ? sourceZone : null;
+  }, [selectedConnection?.worker_zone, selectedSink?.worker_zone]);
+  const [workerZoneInput, setWorkerZoneInput] = useState<string | null>(null);
+  const [workerZoneTouched, setWorkerZoneTouched] = useState(false);
+  const resolvedWorkerZone = workerZoneTouched ? workerZoneInput : sharedEndpointWorkerZone;
+  const workerZoneValidation = useMemo(
+    () => validateWorkerZone(resolvedWorkerZone ?? ''),
+    [resolvedWorkerZone],
+  );
   const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
+  const step5KnownZones = useMemo(
+    () => [selectedConnection?.worker_zone, selectedSink?.worker_zone],
+    [selectedConnection?.worker_zone, selectedSink?.worker_zone],
+  );
   const sourceWorkerZoneValidation = useMemo(
     () => validateWorkerZone(sourceForm.workerZone ?? ''),
     [sourceForm.workerZone],
@@ -893,6 +907,8 @@ export function GuidedPipelineSetupWizard({
       if (endpointChanged) {
         setPipelineNameTouched(false);
         setPipelineNameInput('');
+        setWorkerZoneTouched(false);
+        setWorkerZoneInput(null);
         setPolicyModeOverride(null);
         setNamingModeOverride(null);
         setApprovalActionError(null);
@@ -1013,7 +1029,7 @@ export function GuidedPipelineSetupWizard({
     if (approvalComment.trim().length > 0) return true;
     if (
       driftPolicy !== '' ||
-      workerZone !== null ||
+      (workerZoneTouched && workerZoneInput !== sharedEndpointWorkerZone) ||
       namingModeOverride !== null ||
       namingFormat.trim().length > 0 ||
       tablePrefix.trim().length > 0 ||
@@ -1038,7 +1054,9 @@ export function GuidedPipelineSetupWizard({
     draftPolicyTargetMode,
     approvalComment,
     driftPolicy,
-    workerZone,
+    workerZoneTouched,
+    workerZoneInput,
+    sharedEndpointWorkerZone,
     namingModeOverride,
     namingFormat,
     tablePrefix,
@@ -1065,7 +1083,8 @@ export function GuidedPipelineSetupWizard({
     setApprovalComment('');
     setApprovalActionError(null);
     setDriftPolicy('');
-    setWorkerZone(null);
+    setWorkerZoneTouched(false);
+    setWorkerZoneInput(null);
     setNamingModeOverride(null);
     setNamingFormat('');
     setTablePrefix('');
@@ -1871,7 +1890,12 @@ export function GuidedPipelineSetupWizard({
                   <ConnectionStructuredFields
                     idPrefix="wizard-source"
                     value={sourceForm}
-                    onChange={setSourceForm}
+                    onChange={(next) => {
+                      setSourceForm(next);
+                      setSourceFieldErrors((prev) =>
+                        prev.workerZone ? { ...prev, workerZone: undefined } : prev,
+                      );
+                    }}
                     fieldErrors={sourceFieldErrors}
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
@@ -2161,7 +2185,12 @@ export function GuidedPipelineSetupWizard({
                   <SinkStructuredFields
                     idPrefix="wizard-sink"
                     value={sinkForm}
-                    onChange={setSinkForm}
+                    onChange={(next) => {
+                      setSinkForm(next);
+                      setSinkFieldErrors((prev) =>
+                        prev.workerZone ? { ...prev, workerZone: undefined } : prev,
+                      );
+                    }}
                     fieldErrors={sinkFieldErrors}
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
@@ -3265,20 +3294,21 @@ export function GuidedPipelineSetupWizard({
               <WorkerZoneSelector
                 id="wizard-pipeline-worker-zone"
                 testIdPrefix="wizard-pipeline-worker-zone"
-                value={workerZone}
+                value={resolvedWorkerZone}
                 onChange={(nextZone) => {
-                  setWorkerZone(nextZone);
+                  setWorkerZoneTouched(true);
+                  setWorkerZoneInput(nextZone);
                   setPipelineCreateError(null);
                 }}
                 error={workerZoneError}
                 workers={workers}
                 workersLoaded={workersQuery.isSuccess}
-                knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
+                knownZones={step5KnownZones}
                 disabled={createPipeline.isPending}
                 hint="Routes pipeline runs and partition work strictly to workers in this zone."
               />
               <PipelineZoneMismatchWarning
-                pipelineZone={workerZone}
+                pipelineZone={resolvedWorkerZone}
                 sourceConnectionName={selectedConnection?.name}
                 sourceConnectionZone={selectedConnection?.worker_zone}
                 targetSinkName={selectedSink?.name}

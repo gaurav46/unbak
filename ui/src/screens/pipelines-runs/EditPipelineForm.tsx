@@ -801,6 +801,7 @@ export function EditPipelineForm({
             Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }
+          disabledReason={workerZoneError ?? undefined}
           pending={update.isPending}
           preserveFocusWhenPending
           pendingLabel="Saving…"

@@ -113,7 +113,7 @@ describe('CreatePipelineForm worker zone validation and query errors', () => {
     await user.type(customInput, 'EU_Central');
 
     const submitBtn = within(form).getByRole('button', { name: /^create pipeline$/i });
-    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
     expect(
       within(form).queryByTestId('create-pipeline-worker-zone-mismatch-warning'),
     ).not.toBeInTheDocument();
@@ -125,7 +125,7 @@ describe('CreatePipelineForm worker zone validation and query errors', () => {
 
     // Switching back to a known zone clears the error and restores normal submission.
     await user.selectOptions(zoneSelect, 'eu-central');
-    expect(submitBtn).toBeEnabled();
+    expect(submitBtn).not.toHaveAttribute('aria-disabled');
 
     await user.click(submitBtn);
     await waitFor(() => expect(onDone).toHaveBeenCalledTimes(1));
@@ -278,7 +278,7 @@ describe('EditPipelineForm worker zone validation, dirty guard, and query errors
     expect(latestGuard!.saveDisabledReason).toMatch(/use lowercase letters, digits, and hyphens/i);
 
     const saveBtn = within(form).getByRole('button', { name: /save changes/i });
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Programmatic submit blocks mutation and focuses the custom input.
     fireEvent.submit(form);
@@ -287,7 +287,7 @@ describe('EditPipelineForm worker zone validation, dirty guard, and query errors
 
     // Switching back to Default clears the error and saves null worker_zone.
     await user.selectOptions(zoneSelect, '');
-    expect(saveBtn).toBeEnabled();
+    expect(saveBtn).not.toHaveAttribute('aria-disabled');
     await waitFor(() => {
       expect(latestGuard?.canSave).toBe(true);
     });

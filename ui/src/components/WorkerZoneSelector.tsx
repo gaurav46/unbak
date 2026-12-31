@@ -45,9 +45,29 @@ export function WorkerZoneSelector({
   hint = 'Leave as Default (Unzoned) to run on unzoned workers, or pin to a specific zone for strict isolation.',
   testIdPrefix = 'worker-zone',
 }: WorkerZoneSelectorProps) {
-  const [customMode, setCustomMode] = useState(false);
-
   const validation = useMemo(() => validateWorkerZone(value ?? ''), [value]);
+  const [customMode, setCustomMode] = useState(!validation.ok);
+  const [prevValue, setPrevValue] = useState(value);
+  const [lastCustomValue, setLastCustomValue] = useState<string | null | undefined>(undefined);
+
+  if (value !== prevValue) {
+    setPrevValue(value);
+    const matchesLastCustom =
+      lastCustomValue !== undefined &&
+      (value === lastCustomValue ||
+        (validation.ok &&
+          (() => {
+            const lastValidation = validateWorkerZone(lastCustomValue ?? '');
+            return lastValidation.ok && lastValidation.value === validation.value;
+          })()));
+    if (!matchesLastCustom) {
+      setLastCustomValue(undefined);
+      if (validation.ok) {
+        setCustomMode(false);
+      }
+    }
+  }
+
   const effectiveCustomMode = customMode || !validation.ok;
   const validatedZone = validation.ok ? validation.value : null;
 
@@ -84,9 +104,11 @@ export function WorkerZoneSelector({
               const next = e.target.value;
               if (next === CUSTOM_ZONE_OPTION) {
                 setCustomMode(true);
+                setLastCustomValue(value);
                 return;
               }
               setCustomMode(false);
+              setLastCustomValue(undefined);
               onChange(next ? next : null);
             }}
             className="w-full"
@@ -124,7 +146,9 @@ export function WorkerZoneSelector({
               placeholder="e.g. us-east-vpc"
               onChange={(e) => {
                 const raw = e.target.value;
-                onChange(raw ? raw : null);
+                const next = raw ? raw : null;
+                setLastCustomValue(next);
+                onChange(next);
               }}
               className="w-full font-mono text-xs"
             />

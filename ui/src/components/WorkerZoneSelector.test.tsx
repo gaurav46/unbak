@@ -228,3 +228,23 @@ describe('PipelineZoneMismatchWarning', () => {
     );
   });
 });
+
+describe('WorkerZoneSelector external value reset sync', () => {
+  it('exits custom mode when parent externally resets value to a valid zone or null', async () => {
+    const user = userEvent.setup();
+    const workers = [mkWorker({ worker_id: 'w1', zone: 'us-east-vpc' })];
+    const { rerender } = render(
+      <WorkerZoneSelector value="us-east-vpc" onChange={vi.fn()} workers={workers} workersLoaded />,
+    );
+
+    await user.selectOptions(screen.getByTestId('worker-zone-select'), '__custom__');
+    expect(screen.getByTestId('worker-zone-custom-input')).toBeInTheDocument();
+
+    // External reset to null (e.g. discard changes or endpoint change) exits custom mode.
+    rerender(
+      <WorkerZoneSelector value={null} onChange={vi.fn()} workers={workers} workersLoaded />,
+    );
+    expect(screen.queryByTestId('worker-zone-custom-input')).not.toBeInTheDocument();
+    expect(screen.getByTestId('worker-zone-select')).toHaveValue('');
+  });
+});

@@ -833,6 +833,7 @@ export function CreatePipelineForm({
             Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }
+          disabledReason={workerZoneError ?? undefined}
           pending={createLock.isPending || create.isPending}
           pendingLabel="Creating…"
         >
