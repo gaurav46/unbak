@@ -313,7 +313,7 @@ async fn run_benchmark() {
     let iterations = 200u32;
 
     // 1. evaluate_scheduled_pipelines
-    let mut tick_now = base_ts + SignedDuration::from_secs(120);
+    let mut tick_now = base_ts + SignedDuration::from_mins(2);
     let t_sched = Instant::now();
     for _ in 0..iterations {
         let outcomes = black_box(
@@ -323,7 +323,7 @@ async fn run_benchmark() {
                 .expect("evaluate_scheduled_pipelines"),
         );
         assert_eq!(outcomes.len(), 1);
-        tick_now += SignedDuration::from_secs(60);
+        tick_now += SignedDuration::from_mins(1);
     }
     let sched_elapsed = t_sched.elapsed();
 

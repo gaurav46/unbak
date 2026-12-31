@@ -1030,4 +1030,49 @@ describe('TemplateEditorDrawer', () => {
     const searchInput = screen.getByRole('textbox', { name: /Search Liquid filters/i });
     expect(searchInput).toHaveFocus();
   });
+
+  it('uses focus-ring-visible without focus:outline-hidden on form controls and high-contrast error border when invalid', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    const nullRefSelect = screen.getByRole('combobox', { name: /On Null Reference/i });
+
+    expect(editor).toHaveClass('focus-ring-visible', 'border-outline');
+    expect(editor).not.toHaveClass('focus:outline-hidden');
+    expect(editor).toHaveAttribute('aria-invalid', 'false');
+
+    expect(nullRefSelect).toHaveClass('focus-ring-visible', 'border-outline');
+    expect(nullRefSelect).not.toHaveClass('focus:outline-hidden');
+
+    // Open filter picker and verify search input and 28x28px close button classes
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+    await user.click(filtersBtn);
+
+    const searchInput = screen.getByRole('textbox', { name: /Search Liquid filters/i });
+    expect(searchInput).toHaveClass('focus-ring-visible', 'border-outline');
+    expect(searchInput).not.toHaveClass('focus:outline-hidden');
+
+    const closePickerBtn = screen.getByRole('button', { name: /Close filter picker/i });
+    expect(closePickerBtn).toHaveClass('h-7', 'w-7', 'shrink-0');
+    expect(closePickerBtn).toHaveAttribute('aria-label', 'Close filter picker');
+
+    // Clicking close restores focus to Filters; Escape also restores focus to Filters
+    await user.click(closePickerBtn);
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(filtersBtn).toHaveFocus();
+
+    await user.click(filtersBtn);
+    expect(screen.getByRole('textbox', { name: /Search Liquid filters/i })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(filtersBtn).toHaveFocus();
+
+    // Invalid template expression applies border-rose-600 and aria-invalid="true"
+    await user.clear(editor);
+    await user.type(editor, '{{{{ ssn }}@example.test');
+    expect(editor).toHaveClass('border-rose-600', 'focus-ring-visible');
+    expect(editor).not.toHaveClass('focus:outline-hidden');
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+  });
 });

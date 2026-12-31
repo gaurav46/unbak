@@ -76,7 +76,7 @@ fn make_partition(
         wave_index: Some(0),
         status,
         lease_owner: is_leased.then(|| format!("worker-{}", part_idx % 4)),
-        lease_expires_at: is_leased.then(|| started_at + SignedDuration::from_secs(300)),
+        lease_expires_at: is_leased.then(|| started_at + SignedDuration::from_mins(5)),
         checkpoint: None,
         write_manifest: None,
         attempts: u32::from(is_leased || is_completed),

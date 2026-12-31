@@ -31,6 +31,7 @@ import {
   PipelineZoneMismatchWarning,
   WorkerZoneSelector,
 } from '../../components/WorkerZoneSelector';
+import { validateWorkerZone } from '../../lib/workerZone';
 import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import {
   draftsToPostJobScriptInputs,
@@ -150,6 +151,7 @@ export function CreatePipelineForm({
   );
   const [backfillNewColumns, setBackfillNewColumns] = useState<boolean>(false);
   const [workerZone, setWorkerZone] = useState<string | null>(null);
+  const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
     createExecutionLimitsDraft(null),
   );
@@ -307,6 +309,10 @@ export function CreatePipelineForm({
     ) {
       return;
     }
+    if (!workerZoneValidation.ok) {
+      focusFieldById('create-pipeline-worker-zone-custom');
+      return;
+    }
     if (executionLimitsValidation.error) {
       const targetId = executionLimitsValidation.maxConcurrentInvalid
         ? 'create-pipeline-max-concurrent'
@@ -370,7 +376,7 @@ export function CreatePipelineForm({
           include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
-          ...(workerZone ? { worker_zone: workerZone } : {}),
+          ...(workerZoneValidation.value ? { worker_zone: workerZoneValidation.value } : {}),
         },
         {
           onSuccess: onDone,
@@ -592,6 +598,7 @@ export function CreatePipelineForm({
             setWorkerZone(nextZone);
             setError(null);
           }}
+          error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
           workers={workers}
           workersLoaded={workersQuery.isSuccess}
           knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}

@@ -560,12 +560,12 @@ async fn lease_loss_409_and_404_cancels_active_partition_skips_complete_fail_and
 
         let started = Instant::now();
         let completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 None,
                 &outer_cancel,
                 Some(1),
-                move |part, part_cancel| {
+                move |part, part_cancel, _tracker, _budget| {
                     let flag = Arc::clone(&part_cancelled_flag);
                     async move {
                         if part.partition_id == "part-aborted" {
@@ -652,7 +652,12 @@ async fn transient_heartbeat_503_429_and_timeout_do_not_cancel_partition() {
 
     let outer_cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(&client, None, &outer_cancel, Some(1), |part, part_cancel| {
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &outer_cancel,
+            Some(1),
+            |part, part_cancel, _tracker, _budget| {
             let notify = Arc::clone(&hb_notify);
             async move {
                 // Wait for all 4 heartbeats (503, 429, timeout, 200 OK) while asserting the
@@ -710,12 +715,12 @@ async fn fatal_auth_on_heartbeat_cancels_partition_and_exits_fail_fast() {
         let observed_cancel_clone = Arc::clone(&observed_cancel);
 
         let err = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 None,
                 &cancel,
                 Some(5),
-                move |_part, part_cancel| {
+                move |_part, part_cancel, _tracker, _budget| {
                     let flag = Arc::clone(&observed_cancel_clone);
                     async move {
                         part_cancel.cancelled().await;
@@ -773,12 +778,12 @@ async fn uncooperative_executor_is_dropped_after_bounded_grace_period() {
 
     let started = Instant::now();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &outer_cancel,
             Some(1),
-            move |part, _part_cancel| {
+            move |part, _part_cancel, _tracker, _budget| {
                 let dropped_flag = Arc::clone(&dropped_clone);
                 async move {
                     if part.partition_id == "part-stuck" {
@@ -857,12 +862,12 @@ async fn outer_shutdown_token_cancels_active_partition_and_exits_cleanly() {
 
     let runner_for_exec = runner.clone();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &outer_cancel,
             Some(1),
-            move |leased, part_cancel| {
+            move |leased, part_cancel, _tracker, _budget| {
                 let runner = runner_for_exec.clone();
                 let source = Arc::clone(&source);
                 let sink = Arc::clone(&sink);
@@ -1152,12 +1157,12 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
     let runner_for_exec = runner.clone();
     let cancel = CancellationToken::new();
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             Some(run.id),
             &cancel,
             Some(1),
-            move |leased, part_cancel| {
+            move |leased, part_cancel, _tracker, _budget| {
                 let runner = runner_for_exec.clone();
                 let source = Arc::clone(&source);
                 let sink = Arc::clone(&sink);
