@@ -25,7 +25,7 @@ futures.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread"] }
+tokio = { workspace = true, features = ["io-std", "io-util", "rt-multi-thread"] }
 tokio-util.workspace = true
 unbak-core.workspace = true
 unbak-keys.workspace = true
