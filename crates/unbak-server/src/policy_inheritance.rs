@@ -518,6 +518,9 @@ pub fn resolve_child_definition(
                     cleaned_ov.mode = None;
                 } else {
                     merged_table.mode = mode;
+                    if matches!(mode, TableMode::Truncate | TableMode::PreserveDestination) {
+                        merged_table.where_filter = None;
+                    }
                 }
             }
             if let Some(ref inc) = ov.incremental {
@@ -1430,5 +1433,41 @@ mod tests {
                 parent_locked_second,
             ]
         );
+    }
+
+    #[test]
+    fn mode_override_to_non_row_emitting_clears_inherited_where_filter() {
+        let mut parent = base_def(vec![
+            col("customer_id", ColumnAction::Keep, false),
+            col("email", ColumnAction::Redact, false),
+        ]);
+        parent.tables[0].where_filter = Some("status = 'active'".to_owned());
+
+        for target_mode in [TableMode::Truncate, TableMode::PreserveDestination] {
+            let patch = PolicyOverridePatch {
+                table_overrides: vec![PolicyTableOverride {
+                    schema_name: "public".to_owned(),
+                    table_name: "customers".to_owned(),
+                    excluded: false,
+                    mode: Some(target_mode),
+                    incremental: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                }],
+                column_overrides: vec![],
+                row_overrides: vec![],
+                subsetting_override: None,
+                virtual_foreign_keys_override: None,
+            };
+
+            let merged =
+                resolve_child_definition(&parent, &patch, None, PolicyEnvironment::LowerEnv);
+            assert!(merged.conflicts.is_empty());
+            assert_eq!(merged.definition.tables[0].mode, target_mode);
+            assert_eq!(
+                merged.definition.tables[0].where_filter, None,
+                "where_filter must be cleared when overriding mode to {target_mode:?}"
+            );
+        }
     }
 }

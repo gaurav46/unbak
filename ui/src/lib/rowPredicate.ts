@@ -2,13 +2,22 @@
  * Safe recursive-descent RowPredicate validator matching `crates/unbak-policy/src/predicate.rs`.
  *
  * Supports `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`,
- * `IS NOT NULL`, `IN (...)`, `NOT IN (...)`, and `RLIKE 'regex'` over column identifiers
- * and scalar literals (single-quoted strings, numbers, TRUE/FALSE).
+ * `IS NOT NULL`, `IN (...)`, `NOT IN (...)`, and `RLIKE 'regex'` over unquoted or
+ * double-quoted column identifiers and scalar literals (single-quoted strings, i64/f64 numbers,
+ * TRUE/FALSE).
+ *
+ * Note on `RLIKE`: server-side evaluation uses Rust's finite-automaton `regex` crate (ReDoS-safe,
+ * no look-around or backreferences, supports inline flags such as `(?i)`). Client-side validation
+ * rejects unsupported look-around/backreference constructs and normalizes Rust inline flags before
+ * syntax-checking with `RegExp`; final regex compilation and size-limit enforcement remain
+ * authoritative on the server.
  */
 
 const MAX_PREDICATE_BYTES = 64 * 1024;
 const MAX_PREDICATE_TOKENS = 1024;
 const MAX_PREDICATE_DEPTH = 64;
+const I64_MIN = -9223372036854775808n;
+const I64_MAX = 9223372036854775807n;
 
 type TokenKind =
   | 'ident'
@@ -47,6 +56,112 @@ const KEYWORDS: Readonly<Record<string, TokenKind>> = {
   FALSE: 'bool',
 };
 
+function isAsciiWhitespace(ch: string): boolean {
+  return ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r' || ch === '\f';
+}
+
+function isAsciiDigit(ch: string): boolean {
+  return ch >= '0' && ch <= '9';
+}
+
+function readQuoted(
+  input: string,
+  start: number,
+  quote: "'" | '"',
+): { ok: true; value: string; nextIndex: number } | { ok: false; error: string } {
+  const len = input.length;
+  let i = start + 1;
+  let val = '';
+  while (i < len) {
+    if (input[i] === quote) {
+      if (input[i + 1] === quote) {
+        val += quote;
+        i += 2;
+        continue;
+      }
+      return { ok: true, value: val, nextIndex: i + 1 };
+    }
+    val += input[i]!;
+    i += 1;
+  }
+  return {
+    ok: false,
+    error: quote === "'" ? 'Unterminated string literal.' : 'Unterminated quoted identifier.',
+  };
+}
+
+function validateRlikePattern(pattern: string): string | null {
+  // Scan outside character classes for JS-only constructs rejected by Rust's `regex` crate
+  // (look-around assertions and numeric backreferences), while translating Rust inline flag
+  // directives like `(?i)` / `(?i:...)` so `new RegExp` can validate the remaining syntax.
+  let inCharClass = false;
+  let normalized = '';
+  let i = 0;
+
+  while (i < pattern.length) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      if (next === undefined) {
+        return `Invalid RLIKE regular expression "${pattern}".`;
+      }
+      if (!inCharClass && next >= '1' && next <= '9') {
+        return 'RLIKE regular expressions do not support backreferences.';
+      }
+      normalized += ch + next;
+      i += 2;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') {
+        inCharClass = false;
+      }
+      normalized += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      normalized += ch;
+      i += 1;
+      continue;
+    }
+
+    if (ch === '(' && pattern[i + 1] === '?') {
+      const rest = pattern.slice(i + 2);
+      if (
+        rest.startsWith('=') ||
+        rest.startsWith('!') ||
+        rest.startsWith('<=') ||
+        rest.startsWith('<!')
+      ) {
+        return 'RLIKE regular expressions do not support look-around assertions.';
+      }
+      const flagMatch = /^([imsuxR-]+)([:)])/.exec(rest);
+      if (flagMatch) {
+        const closing = flagMatch[2];
+        i += 2 + flagMatch[0].length;
+        if (closing === ':') {
+          normalized += '(?:';
+        }
+        continue;
+      }
+    }
+
+    normalized += ch;
+    i += 1;
+  }
+
+  try {
+    new RegExp(normalized);
+  } catch {
+    return `Invalid RLIKE regular expression "${pattern}".`;
+  }
+  return null;
+}
+
 function tokenize(input: string): { ok: true; tokens: Token[] } | { ok: false; error: string } {
   if (new TextEncoder().encode(input).byteLength > MAX_PREDICATE_BYTES) {
     return { ok: false, error: 'Predicate exceeds maximum length (64 KiB).' };
@@ -58,7 +173,7 @@ function tokenize(input: string): { ok: true; tokens: Token[] } | { ok: false; e
 
   while (i < len) {
     const ch = input[i]!;
-    if (/\s/.test(ch)) {
+    if (isAsciiWhitespace(ch)) {
       i += 1;
       continue;
     }
@@ -98,40 +213,62 @@ function tokenize(input: string): { ok: true; tokens: Token[] } | { ok: false; e
 
     // Single-quoted string literal (supports '' escaping).
     if (ch === "'") {
-      i += 1;
-      let val = '';
-      let closed = false;
-      while (i < len) {
-        if (input[i] === "'") {
-          if (input[i + 1] === "'") {
-            val += "'";
-            i += 2;
-            continue;
-          }
-          i += 1;
-          closed = true;
-          break;
-        }
-        val += input[i]!;
-        i += 1;
-      }
-      if (!closed) {
-        return { ok: false, error: 'Unterminated string literal.' };
-      }
-      tokens.push({ kind: 'string', value: val });
+      const quoted = readQuoted(input, i, "'");
+      if (!quoted.ok) return quoted;
+      tokens.push({ kind: 'string', value: quoted.value });
+      i = quoted.nextIndex;
       continue;
     }
 
-    // Signed or unsigned numeric literal.
-    if (/[0-9]/.test(ch) || (ch === '-' && i + 1 < len && /[0-9]/.test(input[i + 1]!))) {
+    // Double-quoted column identifier (supports "" escaping).
+    if (ch === '"') {
+      const quoted = readQuoted(input, i, '"');
+      if (!quoted.ok) return quoted;
+      if (quoted.value.length === 0) {
+        return { ok: false, error: 'Empty quoted column identifier.' };
+      }
+      tokens.push({ kind: 'ident', value: quoted.value });
+      i = quoted.nextIndex;
+      continue;
+    }
+
+    // Signed or unsigned numeric literal (i64 or finite f64).
+    if (ch === '-' || isAsciiDigit(ch)) {
       const start = i;
       if (ch === '-') i += 1;
-      while (i < len && /[0-9]/.test(input[i]!)) i += 1;
-      if (i < len && input[i] === '.' && i + 1 < len && /[0-9]/.test(input[i + 1]!)) {
-        i += 1;
-        while (i < len && /[0-9]/.test(input[i]!)) i += 1;
+      const digitsStart = i;
+      while (i < len && isAsciiDigit(input[i]!)) i += 1;
+      if (i === digitsStart) {
+        return { ok: false, error: `Expected digits after "-" at position ${start + 1}.` };
       }
-      tokens.push({ kind: 'number', value: input.slice(start, i) });
+      let isFloat = false;
+      if (i < len && input[i] === '.') {
+        isFloat = true;
+        i += 1;
+        const fracStart = i;
+        while (i < len && isAsciiDigit(input[i]!)) i += 1;
+        if (i === fracStart) {
+          return {
+            ok: false,
+            error: `Expected fractional digits after "." at position ${start + 1}.`,
+          };
+        }
+      }
+      const rawNum = input.slice(start, i);
+      if (isFloat) {
+        if (!Number.isFinite(Number(rawNum))) {
+          return { ok: false, error: `Invalid floating-point literal "${rawNum}".` };
+        }
+      } else {
+        const parsed = BigInt(rawNum);
+        if (parsed < I64_MIN || parsed > I64_MAX) {
+          return {
+            ok: false,
+            error: `Integer literal "${rawNum}" exceeds 64-bit signed integer range.`,
+          };
+        }
+      }
+      tokens.push({ kind: 'number', value: rawNum });
       continue;
     }
 
@@ -158,7 +295,6 @@ function tokenize(input: string): { ok: true; tokens: Token[] } | { ok: false; e
 
 class PredicateParser {
   private pos = 0;
-  private depth = 0;
   readonly columns = new Set<string>();
 
   constructor(private readonly tokens: readonly Token[]) {}
@@ -173,11 +309,18 @@ class PredicateParser {
     return tok;
   }
 
+  private static checkDepth(depth: number): string | null {
+    if (depth > MAX_PREDICATE_DEPTH) {
+      return `Predicate nesting exceeds maximum depth (${MAX_PREDICATE_DEPTH}).`;
+    }
+    return null;
+  }
+
   parse(): string | null {
     if (this.tokens.length === 0) {
       return 'Predicate must not be empty.';
     }
-    const err = this.parseOr();
+    const err = this.parseOr(0);
     if (err) return err;
     const leftover = this.peek();
     if (leftover) {
@@ -186,60 +329,57 @@ class PredicateParser {
     return null;
   }
 
-  private parseOr(): string | null {
-    const err = this.parseAnd();
+  private parseOr(depth: number): string | null {
+    const depthErr = PredicateParser.checkDepth(depth);
+    if (depthErr) return depthErr;
+    const err = this.parseAnd(depth + 1);
     if (err) return err;
     while (this.peek()?.kind === 'or') {
       this.next();
-      const rhsErr = this.parseAnd();
+      const rhsErr = this.parseAnd(depth + 1);
       if (rhsErr) return rhsErr;
     }
     return null;
   }
 
-  private parseAnd(): string | null {
-    const err = this.parseNot();
+  private parseAnd(depth: number): string | null {
+    const depthErr = PredicateParser.checkDepth(depth);
+    if (depthErr) return depthErr;
+    const err = this.parseNot(depth + 1);
     if (err) return err;
     while (this.peek()?.kind === 'and') {
       this.next();
-      const rhsErr = this.parseNot();
+      const rhsErr = this.parseNot(depth + 1);
       if (rhsErr) return rhsErr;
     }
     return null;
   }
 
-  private parseNot(): string | null {
+  private parseNot(depth: number): string | null {
+    const depthErr = PredicateParser.checkDepth(depth);
+    if (depthErr) return depthErr;
     if (this.peek()?.kind === 'not') {
-      this.depth += 1;
-      if (this.depth > MAX_PREDICATE_DEPTH) {
-        return 'Predicate nesting exceeds maximum depth.';
-      }
       this.next();
-      const err = this.parseNot();
-      this.depth -= 1;
-      return err;
+      return this.parseNot(depth + 1);
     }
-    return this.parsePrimary();
+    return this.parsePrimary(depth + 1);
   }
 
-  private parsePrimary(): string | null {
+  private parsePrimary(depth: number): string | null {
+    const depthErr = PredicateParser.checkDepth(depth);
+    if (depthErr) return depthErr;
     const tok = this.peek();
     if (!tok) {
       return 'Unexpected end of predicate.';
     }
     if (tok.kind === 'lparen') {
-      this.depth += 1;
-      if (this.depth > MAX_PREDICATE_DEPTH) {
-        return 'Predicate nesting exceeds maximum depth.';
-      }
       this.next();
-      const err = this.parseOr();
+      const err = this.parseOr(depth + 1);
       if (err) return err;
       if (this.peek()?.kind !== 'rparen') {
         return 'Missing closing parenthesis ")".';
       }
       this.next();
-      this.depth -= 1;
       return null;
     }
     return this.parseComparison();
@@ -289,12 +429,7 @@ class PredicateParser {
       if (!pat || pat.kind !== 'string') {
         return `RLIKE on "${colTok.value}" requires a single-quoted regex string literal.`;
       }
-      try {
-        new RegExp(pat.value);
-      } catch {
-        return `Invalid RLIKE regular expression "${pat.value}".`;
-      }
-      return null;
+      return validateRlikePattern(pat.value);
     }
 
     if (nextTok.kind === 'op') {
@@ -342,14 +477,12 @@ export function validateRowPredicate(
   availableColumns?: readonly string[] | ReadonlySet<string>,
   tableName?: string,
 ): RowPredicateValidationResult {
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: false, error: 'Predicate must not be empty.' };
-  }
-
-  const tokenized = tokenize(trimmed);
+  const tokenized = tokenize(raw);
   if (!tokenized.ok) {
     return tokenized;
+  }
+  if (tokenized.tokens.length === 0) {
+    return { ok: false, error: 'Predicate must not be empty.' };
   }
 
   const parser = new PredicateParser(tokenized.tokens);

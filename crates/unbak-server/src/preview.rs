@@ -524,7 +524,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
 /// by `req.row_rule_index` or having no `column_overrides`), and `table_rule.entity_key_column`.
 ///
 /// # Errors
-/// Returns [`ServerError::Validation`] if `req.row_filter` is non-empty and fails to parse.
+/// Returns [`ServerError::Validation`] if `req.row_filter` or `req.table_rule.where_filter` is
+/// non-empty and fails to parse.
 pub(crate) fn collect_preview_accessed_columns(
     req: &PolicyPreviewRequest,
 ) -> Result<BTreeSet<String>> {
@@ -556,8 +557,10 @@ pub(crate) fn collect_preview_accessed_columns(
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        && let Ok(pred) = RowPredicate::parse(wf)
     {
+        let pred = RowPredicate::parse(wf).map_err(|err| {
+            ServerError::Validation(format!("invalid where_filter predicate: {err}"))
+        })?;
         columns.extend(pred.referenced_columns());
     }
 
@@ -884,15 +887,24 @@ fn execute_row_aligned_preview(
     let mut per_row_overrides: Vec<BTreeMap<String, RowColumnOverride>> =
         vec![BTreeMap::new(); matched_rows];
 
+    let parsed_where_filter = if let Some(wf) = table_rule
+        .where_filter
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(RowPredicate::parse(wf).map_err(|err| {
+            ServerError::Validation(format!("invalid where_filter predicate: {err}"))
+        })?)
+    } else {
+        None
+    };
+
     if let Some(ref batch) = filtered_batch {
-        if let Some(wf) = table_rule
-            .where_filter
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && let Ok(pred) = RowPredicate::parse(wf)
-            && let Ok(mask) = pred.evaluate_mask(batch)
-        {
+        if let Some(ref pred) = parsed_where_filter {
+            let mask = pred.evaluate_mask(batch).map_err(|err| {
+                ServerError::Validation(format!("where_filter evaluation failed: {err}"))
+            })?;
             for (r, flag) in excluded_flags.iter_mut().enumerate() {
                 if mask.is_null(r) || !mask.value(r) {
                     *flag = true;
@@ -12214,6 +12226,56 @@ mod tests {
                 .warnings
                 .iter()
                 .any(|w| w.contains("on_element_error: fail_run"))
+        );
+    }
+
+    #[test]
+    fn preview_rejects_invalid_where_filter_with_validation_error() {
+        let ctx = sample_context(PolicyEnvironment::ProdAnalytics);
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "status".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: Vec::new(),
+                where_filter: Some("status === 'active'".to_owned()),
+            },
+            column: Some("status".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let col_err = collect_preview_accessed_columns(&req)
+            .expect_err("invalid where_filter must fail column collection");
+        assert!(
+            matches!(col_err, ServerError::Validation(ref msg) if msg.contains("invalid where_filter predicate")),
+            "unexpected error: {col_err:?}"
+        );
+
+        let exec_err = execute_policy_preview(&req, &ctx)
+            .expect_err("invalid where_filter must fail preview execution");
+        assert!(
+            matches!(exec_err, ServerError::Validation(ref msg) if msg.contains("invalid where_filter predicate")),
+            "unexpected error: {exec_err:?}"
         );
     }
 }

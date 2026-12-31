@@ -96,4 +96,35 @@ describe('TableFilterPanel', () => {
     expect(screen.getByLabelText(/SQL WHERE predicate for public\.patients/i)).toHaveValue('');
     expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
   });
+
+  it('normalizes whitespace-only input to undefined and trims surrounding whitespace on blur', () => {
+    const changes: Array<string | undefined> = [];
+    function SpyHarness() {
+      const [value, setValue] = useState<string | undefined>(undefined);
+      return (
+        <TableFilterPanel
+          tableName="public.patients"
+          value={value}
+          catalogColumnNames={['status']}
+          sourceConnection={PG_SOURCE}
+          editable
+          onChange={(next) => {
+            changes.push(next);
+            setValue(next);
+          }}
+        />
+      );
+    }
+
+    render(<SpyHarness />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+
+    fireEvent.change(input, { target: { value: '   ' } });
+    expect(changes.at(-1)).toBeUndefined();
+    expect(input).toHaveValue('');
+
+    fireEvent.change(input, { target: { value: "  status = 'active'  " } });
+    fireEvent.blur(input);
+    expect(changes.at(-1)).toBe("status = 'active'");
+  });
 });

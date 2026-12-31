@@ -41,4 +41,36 @@ describe('validateRowPredicate', () => {
     expect(validateRowPredicate('status = (SELECT max(status) FROM orders)').ok).toBe(false);
     expect(validateRowPredicate('status IN ()').ok).toBe(false);
   });
+
+  it('matches Rust RowPredicate parity for quoted identifiers, i64 bounds, ASCII whitespace, depth, and RLIKE dialect', () => {
+    // Double-quoted identifiers with escaped quotes.
+    expect(
+      validateRowPredicate('"order status" = \'open\' AND "a""b" > 0', ['order status', 'a"b']),
+    ).toEqual({ ok: true, referencedColumns: ['order status', 'a"b'] });
+    expect(validateRowPredicate('"" = 1').ok).toBe(false);
+    expect(validateRowPredicate('"unterminated = 1').ok).toBe(false);
+
+    // i64 bounds and malformed numbers.
+    expect(validateRowPredicate('id = 9223372036854775807').ok).toBe(true);
+    expect(validateRowPredicate('id = -9223372036854775808').ok).toBe(true);
+    expect(validateRowPredicate('id = 9223372036854775808').ok).toBe(false);
+    expect(validateRowPredicate('id = -9223372036854775809').ok).toBe(false);
+    expect(validateRowPredicate('amount = 1.').ok).toBe(false);
+    expect(validateRowPredicate('amount = -').ok).toBe(false);
+
+    // Non-ASCII whitespace (e.g. NBSP) is rejected like Rust's is_ascii_whitespace.
+    expect(validateRowPredicate("status\u00A0=\u00A0'active'").ok).toBe(false);
+
+    // Depth accounting matches Rust's parse_or -> parse_and -> parse_not -> parse_primary (+4 per paren).
+    const okParens = `${'('.repeat(15)}status = 'a'${')'.repeat(15)}`;
+    const tooDeepParens = `${'('.repeat(16)}status = 'a'${')'.repeat(16)}`;
+    expect(validateRowPredicate(okParens).ok).toBe(true);
+    expect(validateRowPredicate(tooDeepParens).ok).toBe(false);
+
+    // RLIKE supports Rust inline flags and rejects look-around / backreferences.
+    expect(validateRowPredicate("tag RLIKE '(?i)^abc$'").ok).toBe(true);
+    expect(validateRowPredicate("tag RLIKE '(?i:abc)def'").ok).toBe(true);
+    expect(validateRowPredicate("tag RLIKE '(?=foo)bar'").ok).toBe(false);
+    expect(validateRowPredicate("tag RLIKE '(a)\\1'").ok).toBe(false);
+  });
 });

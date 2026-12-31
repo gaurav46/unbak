@@ -5249,11 +5249,19 @@ pub fn normalize_policy_column_output_name(
         .map(str::to_owned)
 }
 
-/// Normalize `output_name` on every column in `definition` in place before persisting:
+/// Normalize `output_name` on every column and `where_filter` on every table in `definition` in
+/// place before persisting:
 /// - clears `output_name` on `Drop` columns (which are never emitted);
-/// - trims whitespace and collapses blank or source-identical aliases to `None` on emitted columns.
+/// - trims whitespace and collapses blank or source-identical aliases to `None` on emitted columns;
+/// - trims `where_filter` and collapses blank/whitespace-only filters to `None`.
 pub fn normalize_policy_definition_output_names(definition: &mut PolicyDefinition) {
     for table in &mut definition.tables {
+        table.where_filter = table
+            .where_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         for col in &mut table.columns {
             if col.action == ColumnAction::Drop {
                 col.output_name = None;
@@ -15345,6 +15353,21 @@ mod tests {
         .expect_err("subquery in where_filter must fail")
         .to_string();
         assert!(err.contains("invalid `where_filter`"), "{err}");
+
+        // Normalization trims non-empty filters and collapses whitespace-only filters to None.
+        let mut blank_def = make_def(crate::models::TableMode::Truncate, Some("   \t  "));
+        normalize_policy_definition_output_names(&mut blank_def);
+        assert_eq!(blank_def.tables[0].where_filter, None);
+
+        let mut padded_def = make_def(
+            crate::models::TableMode::DeIdentify,
+            Some("  status = 'active'  "),
+        );
+        normalize_policy_definition_output_names(&mut padded_def);
+        assert_eq!(
+            padded_def.tables[0].where_filter.as_deref(),
+            Some("status = 'active'")
+        );
     }
 
     #[test]

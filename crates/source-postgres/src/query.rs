@@ -668,26 +668,6 @@ fn try_parse_exclude_or_combined(
     trimmed: &str,
     table_name: &str,
 ) -> PgResult<Option<ParsedPredicate>> {
-    if starts_with_ignore_ascii_case(trimmed, "NOT COALESCE(") {
-        let parts = split_top_level_and(trimmed);
-        let mut excludes = Vec::with_capacity(parts.len());
-        for part in parts {
-            let clause = part.trim();
-            let inner = unwrap_not_coalesce_false(clause).ok_or_else(|| {
-                PgSourceError::InvalidPredicate {
-                    table: table_name.to_owned(),
-                    reason: "malformed NOT COALESCE((...), FALSE) exclusion predicate".to_owned(),
-                }
-            })?;
-            let pred = RowPredicate::parse(inner).map_err(|_| PgSourceError::InvalidPredicate {
-                table: table_name.to_owned(),
-                reason: "inner exclusion predicate failed safe AST parser validation".to_owned(),
-            })?;
-            excludes.push(pred);
-        }
-        return Ok(Some(ParsedPredicate::ExcludeConjunction(excludes)));
-    }
-
     if !contains_not_coalesce_outside_strings(trimmed) {
         return Ok(None);
     }
@@ -1423,7 +1403,7 @@ mod tests {
         );
 
         for bad_excl in [
-            "NOT COALESCE((patient_id = 1), FALSE) AND patient_id = 2",
+            "NOT COALESCE((patient_id = 1), FALSE) OR patient_id = 2",
             "NOT COALESCE((patient_id = 1), TRUE)",
             "NOT COALESCE((), FALSE)",
             "NOT COALESCE((patient_id = 1))",
@@ -1723,6 +1703,7 @@ mod tests {
 
         for hostile in [
             "zip_code = '10001' OR NOT COALESCE((notes = 'drop'), FALSE)",
+            "NOT COALESCE((notes = 'drop'), FALSE) OR zip_code = '10001'",
             "(zip_code = '10001'; DROP TABLE patients) AND NOT COALESCE((notes = 'drop'), FALSE)",
             "(zip_code = '10001') AND NOT COALESCE((notes = 'drop'), TRUE)",
         ] {
@@ -1731,5 +1712,22 @@ mod tests {
                 "expected hostile combined predicate to fail: {hostile}"
             );
         }
+
+        // Mixed expression starting with NOT COALESCE(...) parses cleanly as Combined.
+        let leading_exclude =
+            "NOT COALESCE((notes = 'drop'), FALSE) AND (zip_code = '10001') AND (patient_id > 1)";
+        let parsed_leading = ParsedPredicate::parse(leading_exclude, &table)
+            .expect("mixed predicate starting with NOT COALESCE must parse as Combined");
+        assert!(matches!(
+            parsed_leading,
+            ParsedPredicate::Combined { ref includes, ref excludes }
+                if includes.len() == 2 && excludes.len() == 1
+        ));
+        assert_eq!(
+            parsed_leading
+                .evaluate_mask(&batch, &table.id)
+                .expect("eval leading"),
+            expected
+        );
     }
 }

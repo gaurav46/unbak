@@ -598,6 +598,12 @@ impl PolicyCompiler {
             (None, None)
         };
 
+        let normalized_where_filter = table_policy
+            .where_filter
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
         // For Truncate and PreserveDestination modes, reject `where_filter` and skip
         // row-rule/FK helper columns: the worker does not read source rows (Truncate emits an
         // empty table; PreserveDestination skips both source reads and sink writes).
@@ -605,7 +611,7 @@ impl PolicyCompiler {
             table_policy.mode,
             TableMode::Truncate | TableMode::PreserveDestination
         ) {
-            if table_policy.where_filter.is_some() {
+            if normalized_where_filter.is_some() {
                 return Err(PolicyError::InvalidPredicate {
                     reason: format!(
                         "`where_filter` is only valid on row-emitting table modes (`de_identify` or `incremental`), not `{}` on table `{table_name}`",
@@ -673,7 +679,7 @@ impl PolicyCompiler {
         }
 
         // Parse and validate optional per-table `where_filter` inclusion predicate.
-        let where_filter = if let Some(raw_filter) = table_policy.where_filter.as_deref() {
+        let where_filter = if let Some(raw_filter) = normalized_where_filter {
             let pred = RowPredicate::parse(raw_filter)?;
             for col in pred.referenced_columns() {
                 if !catalog_cols.contains_key(col.as_str()) {
@@ -8538,5 +8544,19 @@ mod semi_structured_tests {
             PolicyCompiler::compile(&p_syntax, &meta, &cls),
             Err(PolicyError::InvalidPredicate { .. })
         ));
+
+        // 6. Whitespace-only where_filter is normalized to None on both row-emitting and
+        // non-row-emitting modes.
+        for mode in [
+            TableMode::DeIdentify,
+            TableMode::Truncate,
+            TableMode::PreserveDestination,
+        ] {
+            let p_blank = make_policy(mode, Some("   \t\n "), vec![], None);
+            let compiled = PolicyCompiler::compile(&p_blank, &meta, &cls)
+                .expect("whitespace-only where_filter must normalize to None");
+            assert!(compiled.where_filter.is_none());
+            assert!(compiled.selection.row_predicate.is_none());
+        }
     }
 }
