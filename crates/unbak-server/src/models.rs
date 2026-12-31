@@ -6932,6 +6932,9 @@ pub struct Pipeline {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7032,6 +7035,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7147,6 +7153,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-partition data-plane progress stall timeout in seconds (`30..=86400`; `null` clears to worker default/disabled; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub stall_timeout_secs: Option<Option<u32>>,
     /// Optional updated per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted leaves unchanged).
     #[serde(
         default,
@@ -7311,6 +7324,9 @@ pub struct PipelineExportConfig {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`, `None` = worker default or disabled).
+    #[serde(default)]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
     #[serde(default)]
     pub memory_limit_bytes: Option<u64>,
@@ -7495,6 +7511,13 @@ pub struct UpdatePipelineScheduleRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional per-partition data-plane progress stall timeout in seconds (`30..=86400`; `null` clears to worker default/disabled; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub stall_timeout_secs: Option<Option<u32>>,
     /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted preserves existing).
     #[serde(
         default,
@@ -8027,6 +8050,9 @@ pub struct RunPartition {
     /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_limit_bytes: Option<u64>,
+    /// Optional per-partition data-plane progress stall timeout in seconds propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_timeout_secs: Option<u32>,
     /// Optional dead-letter capture policy snapshotted from the run and propagated on partition lease.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dead_letter_policy: Option<DeadLetterPolicy>,

@@ -64,6 +64,7 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         wave_index: None,
         attempt_history: Vec::new(),
         memory_limit_bytes: None,
+        stall_timeout_secs: None,
         rows_rejected: 0,
         rejection_reasons: std::collections::BTreeMap::new(),
         dead_letter_artifacts: Vec::new(),
@@ -89,6 +90,15 @@ enum HeartbeatBehavior {
     DelayThenReturn(Duration, WorkerResult<()>),
 }
 
+struct RecordedFailure {
+    partition_row_id: Uuid,
+    error_kind: String,
+    error_detail: String,
+    retryable: bool,
+    failure_origin: Option<String>,
+    error_category: Option<String>,
+}
+
 struct ScriptedLeaseClient {
     partitions: Mutex<VecDeque<RunPartition>>,
     heartbeats: Mutex<VecDeque<HeartbeatBehavior>>,
@@ -97,6 +107,7 @@ struct ScriptedLeaseClient {
     fail_calls: AtomicUsize,
     completed_ids: Mutex<Vec<Uuid>>,
     failed_ids: Mutex<Vec<Uuid>>,
+    recorded_failures: Mutex<Vec<RecordedFailure>>,
     pushed_logs: Mutex<Vec<(Uuid, Vec<PushPartitionLogItem>)>>,
     on_heartbeat: Arc<Notify>,
 }
@@ -111,6 +122,7 @@ impl ScriptedLeaseClient {
             fail_calls: AtomicUsize::new(0),
             completed_ids: Mutex::new(Vec::new()),
             failed_ids: Mutex::new(Vec::new()),
+            recorded_failures: Mutex::new(Vec::new()),
             pushed_logs: Mutex::new(Vec::new()),
             on_heartbeat: Arc::new(Notify::new()),
         }
@@ -179,13 +191,54 @@ impl PartitionLeaseClient for ScriptedLeaseClient {
         &self,
         partition_row_id: Uuid,
         _worker_id: &str,
-        _error_kind: &str,
-        _error_detail: &str,
-        _retryable: bool,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
         _log_entries: Vec<PushPartitionLogItem>,
     ) -> WorkerResult<RunPartition> {
         self.fail_calls.fetch_add(1, Ordering::SeqCst);
         self.failed_ids.lock().expect("lock").push(partition_row_id);
+        self.recorded_failures
+            .lock()
+            .expect("lock")
+            .push(RecordedFailure {
+                partition_row_id,
+                error_kind: error_kind.to_owned(),
+                error_detail: error_detail.to_owned(),
+                retryable,
+                failure_origin: None,
+                error_category: None,
+            });
+        let mut part = mk_run_partition("failed");
+        part.id = partition_row_id;
+        part.status = PartitionStatus::Failed;
+        Ok(part)
+    }
+
+    async fn fail_with_classification(
+        &self,
+        partition_row_id: Uuid,
+        _worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        failure_origin: Option<&str>,
+        error_category: Option<&str>,
+        _log_entries: Vec<PushPartitionLogItem>,
+    ) -> WorkerResult<RunPartition> {
+        self.fail_calls.fetch_add(1, Ordering::SeqCst);
+        self.failed_ids.lock().expect("lock").push(partition_row_id);
+        self.recorded_failures
+            .lock()
+            .expect("lock")
+            .push(RecordedFailure {
+                partition_row_id,
+                error_kind: error_kind.to_owned(),
+                error_detail: error_detail.to_owned(),
+                retryable,
+                failure_origin: failure_origin.map(str::to_owned),
+                error_category: error_category.map(str::to_owned),
+            });
         let mut part = mk_run_partition("failed");
         part.id = partition_row_id;
         part.status = PartitionStatus::Failed;
@@ -1073,6 +1126,7 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 worker_zone: None,
             },
@@ -1220,4 +1274,246 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
     assert!(refreshed_run.partitions[0].write_manifest.is_none());
 
     server_task.abort();
+}
+
+#[tokio::test]
+async fn stall_timeout_cancels_stalled_source_read_and_reports_retryable_source_failure() {
+    let part = mk_run_partition("part-stall-source");
+    let row_id = part.id;
+    let client = ScriptedLeaseClient::new(vec![part], vec![]);
+
+    let mut cfg = WorkerConfig::new("worker-stall-source");
+    cfg.heartbeat_interval = Some(Duration::from_millis(25));
+    cfg.stall_timeout = Some(Duration::from_millis(80));
+    cfg.poll_interval = Duration::from_millis(10);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let saw_cancel_exec = Arc::clone(&saw_cancel);
+    let cancel = CancellationToken::new();
+
+    let completed = runner
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |_leased, part_cancel, _tracker, _budget| {
+                let saw_cancel = Arc::clone(&saw_cancel_exec);
+                async move {
+                    part_cancel.cancelled().await;
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    Err(WorkerError::Core(Error::Cancelled))
+                }
+            },
+        )
+        .await
+        .expect("loop should report stall failure cleanly");
+
+    assert_eq!(completed, 0);
+    assert!(saw_cancel.load(Ordering::SeqCst));
+    assert_eq!(client.complete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(client.fail_calls.load(Ordering::SeqCst), 1);
+
+    let failures = client.recorded_failures.lock().expect("lock");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].partition_row_id, row_id);
+    assert!(failures[0].retryable);
+    assert_eq!(failures[0].error_kind, "transient");
+    assert_eq!(failures[0].failure_origin.as_deref(), Some("source"));
+    assert_eq!(failures[0].error_category.as_deref(), Some("transient"));
+    assert!(failures[0].error_detail.contains("source read"));
+}
+
+#[tokio::test]
+async fn stall_timeout_cancels_stalled_sink_write_and_reports_retryable_sink_failure() {
+    let part = mk_run_partition("part-stall-sink");
+    let row_id = part.id;
+    let client = ScriptedLeaseClient::new(vec![part], vec![]);
+
+    let mut cfg = WorkerConfig::new("worker-stall-sink");
+    cfg.heartbeat_interval = Some(Duration::from_millis(25));
+    cfg.stall_timeout = Some(Duration::from_millis(80));
+    cfg.poll_interval = Duration::from_millis(10);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let saw_cancel = Arc::new(AtomicBool::new(false));
+    let saw_cancel_exec = Arc::clone(&saw_cancel);
+    let cancel = CancellationToken::new();
+
+    let completed = runner
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |_leased, part_cancel, tracker, _budget| {
+                let saw_cancel = Arc::clone(&saw_cancel_exec);
+                async move {
+                    // Simulate source batch read and forward to sink, then sink stalls before flush.
+                    tracker.record_source_batch_read(42, 2048);
+                    tracker.commit_source_batch_to_sink(42);
+                    part_cancel.cancelled().await;
+                    saw_cancel.store(true, Ordering::SeqCst);
+                    Err(WorkerError::Core(Error::Cancelled))
+                }
+            },
+        )
+        .await
+        .expect("loop should report sink stall failure cleanly");
+
+    assert_eq!(completed, 0);
+    assert!(saw_cancel.load(Ordering::SeqCst));
+    assert_eq!(client.complete_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(client.fail_calls.load(Ordering::SeqCst), 1);
+
+    let failures = client.recorded_failures.lock().expect("lock");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].partition_row_id, row_id);
+    assert!(failures[0].retryable);
+    assert_eq!(failures[0].error_kind, "transient");
+    assert_eq!(failures[0].failure_origin.as_deref(), Some("sink"));
+    assert_eq!(failures[0].error_category.as_deref(), Some("transient"));
+    assert!(failures[0].error_detail.contains("sink write"));
+}
+
+#[tokio::test]
+async fn stall_timeout_resets_on_steady_data_plane_progress_and_completes() {
+    let part = mk_run_partition("part-steady-progress");
+    let client = ScriptedLeaseClient::new(vec![part], vec![]);
+
+    let mut cfg = WorkerConfig::new("worker-steady");
+    cfg.heartbeat_interval = Some(Duration::from_millis(25));
+    cfg.stall_timeout = Some(Duration::from_millis(90));
+    cfg.poll_interval = Duration::from_millis(10);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let cancel = CancellationToken::new();
+    let completed = runner
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |leased, part_cancel, tracker, _budget| async move {
+                // Total duration (~210ms) exceeds the 90ms stall timeout, but steady progress
+                // resets the stall timer on each heartbeat tick.
+                for idx in 0..6u64 {
+                    tokio::select! {
+                        () = part_cancel.cancelled() => {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        () = tokio::time::sleep(Duration::from_millis(35)) => {
+                            tracker.record_source_batch_read(10, 512);
+                            tracker.commit_source_batch_to_sink(10);
+                            tracker.record_sink_flush(10, 256, format!("art-{idx}"));
+                        }
+                    }
+                }
+                Ok((mk_manifest(leased.partition_id), Vec::new()))
+            },
+        )
+        .await
+        .expect("steady progress partition should complete");
+
+    assert_eq!(completed, 1);
+    assert_eq!(client.complete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.fail_calls.load(Ordering::SeqCst), 0);
+    assert!(client.heartbeat_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn stall_timeout_disabled_does_not_cancel_idle_partition() {
+    let part = mk_run_partition("part-stall-disabled");
+    let client = ScriptedLeaseClient::new(vec![part], vec![]);
+
+    let mut cfg = WorkerConfig::new("worker-stall-disabled");
+    cfg.heartbeat_interval = Some(Duration::from_millis(25));
+    cfg.stall_timeout = None;
+    cfg.poll_interval = Duration::from_millis(10);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let cancel = CancellationToken::new();
+    let completed = runner
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |leased, part_cancel, _tracker, _budget| async move {
+                tokio::select! {
+                    () = part_cancel.cancelled() => {
+                        Err(WorkerError::Core(Error::Cancelled))
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(140)) => {
+                        Ok((mk_manifest(leased.partition_id), Vec::new()))
+                    }
+                }
+            },
+        )
+        .await
+        .expect("disabled stall timeout must not cancel idle partition");
+
+    assert_eq!(completed, 1);
+    assert_eq!(client.complete_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(client.fail_calls.load(Ordering::SeqCst), 0);
+    assert!(client.heartbeat_calls.load(Ordering::SeqCst) >= 2);
+}
+
+#[tokio::test]
+async fn stall_timeout_drops_unresponsive_executor_and_still_reports_retryable_failure() {
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let part = mk_run_partition("part-stall-unresponsive");
+    let row_id = part.id;
+    let client = ScriptedLeaseClient::new(vec![part], vec![]);
+
+    let mut cfg = WorkerConfig::new("worker-stall-unresponsive");
+    cfg.heartbeat_interval = Some(Duration::from_millis(25));
+    cfg.stall_timeout = Some(Duration::from_millis(70));
+    cfg.cancel_grace_period = Duration::from_millis(50);
+    cfg.poll_interval = Duration::from_millis(10);
+    let runner = WorkerRunner::new(cfg).expect("runner");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let dropped_exec = Arc::clone(&dropped);
+    let cancel = CancellationToken::new();
+
+    let completed = runner
+        .run_lease_loop_with_checkpoints(
+            &client,
+            None,
+            &cancel,
+            Some(1),
+            move |_leased, _part_cancel, _tracker, _budget| {
+                let _guard = DropFlag(Arc::clone(&dropped_exec));
+                async move {
+                    let _keep = _guard;
+                    std::future::pending::<
+                        WorkerResult<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>,
+                    >()
+                    .await
+                }
+            },
+        )
+        .await
+        .expect("loop should drop unresponsive executor and report stall failure");
+
+    assert_eq!(completed, 0);
+    assert!(
+        dropped.load(Ordering::SeqCst),
+        "stalled future must be dropped after grace period"
+    );
+    assert_eq!(client.fail_calls.load(Ordering::SeqCst), 1);
+
+    let failures = client.recorded_failures.lock().expect("lock");
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].partition_row_id, row_id);
+    assert!(failures[0].retryable);
+    assert_eq!(failures[0].failure_origin.as_deref(), Some("source"));
 }

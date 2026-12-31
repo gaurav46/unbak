@@ -27,6 +27,12 @@ const UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES_ENV: &str = "UNBAK_WORKER_MAX_MEMORY_L
 /// Environment variable fallback for `--zone`.
 const UNBAK_WORKER_ZONE_ENV: &str = "UNBAK_WORKER_ZONE";
 
+/// Minimum allowed `--stall-timeout-secs` CLI value in seconds.
+const MIN_STALL_TIMEOUT_SECS: u32 = 30;
+
+/// Maximum allowed `--stall-timeout-secs` CLI value in seconds.
+const MAX_STALL_TIMEOUT_SECS: u32 = 86_400;
+
 #[derive(Debug, Parser)]
 #[command(
     name = "unbak-worker",
@@ -83,6 +89,11 @@ struct WorkerArgs {
     /// Optional partition lease heartbeat interval in milliseconds (must be > 0 and at most half the lease TTL).
     #[arg(long)]
     heartbeat_interval_ms: Option<u64>,
+
+    /// Optional default data-plane progress stall timeout in seconds (`30..=86400`) applied when a
+    /// leased partition does not configure its own `stall_timeout_secs`.
+    #[arg(long)]
+    stall_timeout_secs: Option<u32>,
 
     /// Allowed root directory for local `mssql-bak` backup files (fails closed if omitted).
     #[arg(long)]
@@ -335,6 +346,14 @@ async fn run_worker_with_options(
     cfg.max_byte_budget_bytes = max_byte_budget_bytes;
     cfg.poll_interval = Duration::from_millis(args.poll_interval_ms);
     cfg.heartbeat_interval = args.heartbeat_interval_ms.map(Duration::from_millis);
+    if let Some(secs) = args.stall_timeout_secs {
+        if !(MIN_STALL_TIMEOUT_SECS..=MAX_STALL_TIMEOUT_SECS).contains(&secs) {
+            anyhow::bail!(
+                "--stall-timeout-secs must be between {MIN_STALL_TIMEOUT_SECS} and {MAX_STALL_TIMEOUT_SECS}"
+            );
+        }
+        cfg.stall_timeout = Some(Duration::from_secs(u64::from(secs)));
+    }
     cfg.allowed_backup_dir = args.allowed_backup_dir;
     cfg.kek_provider =
         resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
@@ -569,6 +588,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -742,6 +762,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -1104,6 +1125,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: Some(cap_512_mib as u64),
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -1269,6 +1291,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),

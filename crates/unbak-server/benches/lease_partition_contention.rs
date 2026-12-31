@@ -182,6 +182,7 @@ fn create_pipeline_req(
         max_concurrent_partitions,
         run_timeout_secs: None,
         partition_timeout_secs: None,
+        stall_timeout_secs: None,
         destination_namespace_mode: None,
         destination_namespace_format: None,
         destination_table_prefix: None,

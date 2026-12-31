@@ -1437,6 +1437,8 @@ const MIN_RUN_TIMEOUT_SECS: u32 = 60;
 const MAX_RUN_TIMEOUT_SECS: u32 = 604_800;
 const MIN_PARTITION_TIMEOUT_SECS: u32 = 30;
 const MAX_PARTITION_TIMEOUT_SECS: u32 = 86_400;
+const MIN_STALL_TIMEOUT_SECS: u32 = 30;
+const MAX_STALL_TIMEOUT_SECS: u32 = 86_400;
 const MIN_MEMORY_LIMIT_BYTES: u64 = 1_048_576;
 const MAX_MEMORY_LIMIT_BYTES: u64 = unbak_core::MAX_BUDGET_CAPACITY as u64;
 
@@ -1445,6 +1447,7 @@ struct ResolvedExecutionLimits {
     max_concurrent_partitions: Option<u32>,
     run_timeout_secs: Option<u32>,
     partition_timeout_secs: Option<u32>,
+    stall_timeout_secs: Option<u32>,
     memory_limit_bytes: Option<u64>,
 }
 
@@ -1452,6 +1455,7 @@ fn resolve_execution_limits(
     max_concurrent_partitions: Option<Option<u32>>,
     run_timeout_secs: Option<Option<u32>>,
     partition_timeout_secs: Option<Option<u32>>,
+    stall_timeout_secs: Option<Option<u32>>,
     memory_limit_bytes: Option<Option<u64>>,
     existing: Option<&Pipeline>,
 ) -> Result<ResolvedExecutionLimits> {
@@ -1468,6 +1472,10 @@ fn resolve_execution_limits(
             Some(v) => v,
             None => existing.and_then(|p| p.partition_timeout_secs),
         },
+        stall_timeout_secs: match stall_timeout_secs {
+            Some(v) => v,
+            None => existing.and_then(|p| p.stall_timeout_secs),
+        },
         memory_limit_bytes: match memory_limit_bytes {
             Some(v) => v,
             None => existing.and_then(|p| p.memory_limit_bytes),
@@ -1477,6 +1485,7 @@ fn resolve_execution_limits(
         resolved.max_concurrent_partitions,
         resolved.run_timeout_secs,
         resolved.partition_timeout_secs,
+        resolved.stall_timeout_secs,
         resolved.memory_limit_bytes,
     )?;
     Ok(resolved)
@@ -1486,6 +1495,7 @@ fn validate_execution_limits(
     max_concurrent_partitions: Option<u32>,
     run_timeout_secs: Option<u32>,
     partition_timeout_secs: Option<u32>,
+    stall_timeout_secs: Option<u32>,
     memory_limit_bytes: Option<u64>,
 ) -> Result<()> {
     if let Some(cap) = max_concurrent_partitions
@@ -1514,6 +1524,27 @@ fn validate_execution_limits(
     {
         return Err(ServerError::Validation(
             "partition_timeout_secs must not exceed run_timeout_secs".to_owned(),
+        ));
+    }
+    if let Some(stall_timeout) = stall_timeout_secs
+        && !(MIN_STALL_TIMEOUT_SECS..=MAX_STALL_TIMEOUT_SECS).contains(&stall_timeout)
+    {
+        return Err(ServerError::Validation(format!(
+            "stall_timeout_secs must be between {MIN_STALL_TIMEOUT_SECS} and {MAX_STALL_TIMEOUT_SECS}"
+        )));
+    }
+    if let (Some(stall_timeout), Some(part_timeout)) = (stall_timeout_secs, partition_timeout_secs)
+        && stall_timeout > part_timeout
+    {
+        return Err(ServerError::Validation(
+            "stall_timeout_secs must not exceed partition_timeout_secs".to_owned(),
+        ));
+    }
+    if let (Some(stall_timeout), Some(run_timeout)) = (stall_timeout_secs, run_timeout_secs)
+        && stall_timeout > run_timeout
+    {
+        return Err(ServerError::Validation(
+            "stall_timeout_secs must not exceed run_timeout_secs".to_owned(),
         ));
     }
     if let Some(memory_limit) = memory_limit_bytes
@@ -1866,6 +1897,7 @@ struct PipelineSchedulePolicyOverrides {
     max_concurrent_partitions: Option<Option<u32>>,
     run_timeout_secs: Option<Option<u32>>,
     partition_timeout_secs: Option<Option<u32>>,
+    stall_timeout_secs: Option<Option<u32>>,
     memory_limit_bytes: Option<Option<u64>>,
 }
 
@@ -1941,6 +1973,7 @@ fn validate_pipeline_schedule_policies(
         overrides.max_concurrent_partitions,
         overrides.run_timeout_secs,
         overrides.partition_timeout_secs,
+        overrides.stall_timeout_secs,
         overrides.memory_limit_bytes,
         Some(pipeline),
     )?;
@@ -8135,6 +8168,7 @@ impl StoreInner {
             wave_index,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             dead_letter_policy: None,
             rows_rejected: 0,
             rejection_reasons: BTreeMap::new(),
@@ -10088,12 +10122,15 @@ impl StoreInner {
             self.set_run_status(leased.run_id, RunStatus::Running);
         }
 
-        leased.memory_limit_bytes = self
+        let leased_pipeline = self
             .runs
             .get(&leased.run_id)
             .and_then(|run| run.pipeline_id)
-            .and_then(|pid| self.pipelines.get(&pid))
-            .and_then(|pipeline| pipeline.memory_limit_bytes);
+            .and_then(|pid| self.pipelines.get(&pid));
+        leased.memory_limit_bytes =
+            leased_pipeline.and_then(|pipeline| pipeline.memory_limit_bytes);
+        leased.stall_timeout_secs =
+            leased_pipeline.and_then(|pipeline| pipeline.stall_timeout_secs);
         leased.dead_letter_policy = self
             .runs
             .get(&leased.run_id)
@@ -13419,6 +13456,7 @@ impl InMemoryStore {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 worker_zone: None,
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
@@ -26232,6 +26270,7 @@ impl MetadataStore for InMemoryStore {
             Some(req.max_concurrent_partitions),
             Some(req.run_timeout_secs),
             Some(req.partition_timeout_secs),
+            Some(req.stall_timeout_secs),
             Some(req.memory_limit_bytes),
             None,
         )?;
@@ -26459,6 +26498,7 @@ impl MetadataStore for InMemoryStore {
                             max_concurrent_partitions: execution_limits.max_concurrent_partitions,
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            stall_timeout_secs: execution_limits.stall_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
                             worker_zone: pipeline_worker_zone_ref.clone(),
                             destination_namespace_mode: naming.namespace_mode,
@@ -26504,6 +26544,7 @@ impl MetadataStore for InMemoryStore {
                                 "max_concurrent_partitions": pipeline.max_concurrent_partitions,
                                 "run_timeout_secs": pipeline.run_timeout_secs,
                                 "partition_timeout_secs": pipeline.partition_timeout_secs,
+                                "stall_timeout_secs": pipeline.stall_timeout_secs,
                                 "memory_limit_bytes": pipeline.memory_limit_bytes,
                                 "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                                 "destination_namespace_format": pipeline.destination_namespace_format,
@@ -26872,6 +26913,7 @@ impl MetadataStore for InMemoryStore {
                         max_concurrent_partitions: source.max_concurrent_partitions,
                         run_timeout_secs: source.run_timeout_secs,
                         partition_timeout_secs: source.partition_timeout_secs,
+                        stall_timeout_secs: source.stall_timeout_secs,
                         memory_limit_bytes: source.memory_limit_bytes,
                         worker_zone: source.worker_zone.clone(),
                         destination_namespace_mode: naming.namespace_mode,
@@ -26965,6 +27007,7 @@ impl MetadataStore for InMemoryStore {
         let req_max_concurrent_partitions = req.max_concurrent_partitions;
         let req_run_timeout_secs = req.run_timeout_secs;
         let req_partition_timeout_secs = req.partition_timeout_secs;
+        let req_stall_timeout_secs = req.stall_timeout_secs;
         let req_memory_limit_bytes = req.memory_limit_bytes;
         let next_worker_zone_patch = match req.worker_zone {
             Some(opt) => Some(
@@ -27086,6 +27129,7 @@ impl MetadataStore for InMemoryStore {
                         req_max_concurrent_partitions,
                         req_run_timeout_secs,
                         req_partition_timeout_secs,
+                        req_stall_timeout_secs,
                         req_memory_limit_bytes,
                         Some(existing),
                     )?;
@@ -27257,6 +27301,7 @@ impl MetadataStore for InMemoryStore {
                             req_max_concurrent_partitions,
                             req_run_timeout_secs,
                             req_partition_timeout_secs,
+                            req_stall_timeout_secs,
                             req_memory_limit_bytes,
                             Some(&existing),
                         )?;
@@ -27439,6 +27484,7 @@ impl MetadataStore for InMemoryStore {
                             max_concurrent_partitions: execution_limits.max_concurrent_partitions,
                             run_timeout_secs: execution_limits.run_timeout_secs,
                             partition_timeout_secs: execution_limits.partition_timeout_secs,
+                            stall_timeout_secs: execution_limits.stall_timeout_secs,
                             memory_limit_bytes: execution_limits.memory_limit_bytes,
                             worker_zone: match next_worker_zone_patch_ref {
                                 Some(zone) => zone.clone(),
@@ -27495,6 +27541,7 @@ impl MetadataStore for InMemoryStore {
                                 "max_concurrent_partitions": updated.max_concurrent_partitions,
                                 "run_timeout_secs": updated.run_timeout_secs,
                                 "partition_timeout_secs": updated.partition_timeout_secs,
+                                "stall_timeout_secs": updated.stall_timeout_secs,
                                 "memory_limit_bytes": updated.memory_limit_bytes,
                                 "include_destination_metadata_columns": updated.include_destination_metadata_columns,
                                 "post_job_script_count": updated.post_job_scripts.len(),
@@ -27597,6 +27644,7 @@ impl MetadataStore for InMemoryStore {
                 max_concurrent_partitions: pipeline.max_concurrent_partitions,
                 run_timeout_secs: pipeline.run_timeout_secs,
                 partition_timeout_secs: pipeline.partition_timeout_secs,
+                stall_timeout_secs: pipeline.stall_timeout_secs,
                 memory_limit_bytes: pipeline.memory_limit_bytes,
                 worker_zone: pipeline.worker_zone.clone(),
                 destination_namespace_mode: pipeline.destination_namespace_mode,
@@ -27706,6 +27754,7 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.max_concurrent_partitions),
             Some(cfg.run_timeout_secs),
             Some(cfg.partition_timeout_secs),
+            Some(cfg.stall_timeout_secs),
             Some(cfg.memory_limit_bytes),
             None,
         )?;
@@ -28058,6 +28107,7 @@ impl MetadataStore for InMemoryStore {
                                         .max_concurrent_partitions,
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    stall_timeout_secs: execution_limits.stall_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
                                     worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
@@ -28124,6 +28174,7 @@ impl MetadataStore for InMemoryStore {
                                         .max_concurrent_partitions,
                                     run_timeout_secs: execution_limits.run_timeout_secs,
                                     partition_timeout_secs: execution_limits.partition_timeout_secs,
+                                    stall_timeout_secs: execution_limits.stall_timeout_secs,
                                     memory_limit_bytes: execution_limits.memory_limit_bytes,
                                     worker_zone: next_worker_zone_ref.clone(),
                                     destination_namespace_mode: naming.namespace_mode,
@@ -28297,6 +28348,7 @@ impl MetadataStore for InMemoryStore {
             max_concurrent_partitions: req.max_concurrent_partitions,
             run_timeout_secs: req.run_timeout_secs,
             partition_timeout_secs: req.partition_timeout_secs,
+            stall_timeout_secs: req.stall_timeout_secs,
             memory_limit_bytes: req.memory_limit_bytes,
         };
         let incoming_schedules_ref = &incoming_schedules;
@@ -28420,6 +28472,8 @@ impl MetadataStore for InMemoryStore {
                             pipeline.run_timeout_secs = policies.execution_limits.run_timeout_secs;
                             pipeline.partition_timeout_secs =
                                 policies.execution_limits.partition_timeout_secs;
+                            pipeline.stall_timeout_secs =
+                                policies.execution_limits.stall_timeout_secs;
                             pipeline.memory_limit_bytes =
                                 policies.execution_limits.memory_limit_bytes;
 
@@ -28461,6 +28515,7 @@ impl MetadataStore for InMemoryStore {
                             "max_concurrent_partitions": updated.max_concurrent_partitions,
                             "run_timeout_secs": updated.run_timeout_secs,
                             "partition_timeout_secs": updated.partition_timeout_secs,
+                            "stall_timeout_secs": updated.stall_timeout_secs,
                             "memory_limit_bytes": updated.memory_limit_bytes,
                         }),
                         ..Default::default()
@@ -40264,6 +40319,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -42715,6 +42771,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -42803,6 +42860,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -43952,6 +44010,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -45240,6 +45299,7 @@ mod tests {
                             wave_index: None,
                             attempt_history: Vec::new(),
                             memory_limit_bytes: None,
+                            stall_timeout_secs: None,
                             rows_rejected: 0,
                             rejection_reasons: std::collections::BTreeMap::new(),
                             dead_letter_artifacts: Vec::new(),
@@ -46662,6 +46722,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -46887,6 +46948,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -49864,6 +49926,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -53535,6 +53598,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -54784,6 +54848,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61552,6 +61617,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61600,6 +61666,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61706,6 +61773,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -61931,6 +61999,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -61978,6 +62047,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -62112,6 +62182,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                 },
             )
@@ -62303,6 +62374,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                     },
                 )
@@ -62967,6 +63039,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -63102,6 +63175,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63331,6 +63405,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63367,6 +63442,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -63870,6 +63946,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -63966,6 +64043,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -64708,6 +64786,7 @@ mod tests {
                 wave_index: None,
                 attempt_history: Vec::new(),
                 memory_limit_bytes: None,
+                stall_timeout_secs: None,
                 rows_rejected: 0,
                 rejection_reasons: std::collections::BTreeMap::new(),
                 dead_letter_artifacts: Vec::new(),
@@ -65344,6 +65423,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -65462,6 +65542,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -65831,6 +65912,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66019,6 +66101,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66232,6 +66315,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66413,6 +66497,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66659,6 +66744,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -66957,6 +67043,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -67217,6 +67304,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -68358,6 +68446,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68427,6 +68516,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68691,6 +68781,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: Some(60),
                     partition_timeout_secs: Some(30),
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -68949,6 +69040,7 @@ mod tests {
             max_concurrent_partitions: None,
             run_timeout_secs: None,
             partition_timeout_secs: None,
+            stall_timeout_secs: None,
             memory_limit_bytes: None,
             worker_zone: None,
         };
@@ -69243,6 +69335,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -69683,6 +69776,7 @@ mod tests {
                                 wave_index: None,
                                 attempt_history: Vec::new(),
                                 memory_limit_bytes: None,
+                                stall_timeout_secs: None,
                                 rows_rejected: 0,
                                 rejection_reasons: BTreeMap::new(),
                                 dead_letter_artifacts: Vec::new(),
@@ -69828,6 +69922,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -69860,6 +69955,7 @@ mod tests {
                     wave_index: None,
                     attempt_history: Vec::new(),
                     memory_limit_bytes: None,
+                    stall_timeout_secs: None,
                     rows_rejected: 0,
                     rejection_reasons: std::collections::BTreeMap::new(),
                     dead_letter_artifacts: Vec::new(),
@@ -71381,6 +71477,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -72211,6 +72308,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -72669,6 +72767,7 @@ mod tests {
             wave_index: None,
             attempt_history: Vec::new(),
             memory_limit_bytes: None,
+            stall_timeout_secs: None,
             rows_rejected: 0,
             rejection_reasons: std::collections::BTreeMap::new(),
             dead_letter_artifacts: Vec::new(),
@@ -73155,6 +73254,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -73371,6 +73471,7 @@ mod tests {
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                stall_timeout_secs: None,
                 memory_limit_bytes: None,
                 worker_zone: None,
             }
@@ -73528,6 +73629,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -74883,6 +74985,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -75593,6 +75696,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -76545,6 +76649,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -76701,6 +76806,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -77086,6 +77192,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 }
@@ -77443,6 +77550,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -77714,6 +77822,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -77877,6 +77986,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -79397,6 +79507,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79455,6 +79566,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79689,6 +79801,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79725,6 +79838,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79771,6 +79885,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79886,6 +80001,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79922,6 +80038,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -79991,6 +80108,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         worker_zone: None,
                     },
@@ -80122,6 +80240,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80158,6 +80277,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80243,6 +80363,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -80409,6 +80530,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -80446,6 +80568,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
@@ -80567,6 +80690,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -80962,6 +81086,7 @@ mod tests {
                         max_concurrent_partitions: None,
                         run_timeout_secs: None,
                         partition_timeout_secs: None,
+                        stall_timeout_secs: None,
                         memory_limit_bytes: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
@@ -82944,6 +83069,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    stall_timeout_secs: None,
                     memory_limit_bytes: None,
                     worker_zone: None,
                 },
@@ -83381,6 +83507,7 @@ mod tests {
                         wave_index: None,
                         attempt_history: Vec::new(),
                         memory_limit_bytes: None,
+                        stall_timeout_secs: None,
                         rows_rejected: 0,
                         rejection_reasons: std::collections::BTreeMap::new(),
                         dead_letter_artifacts: Vec::new(),
@@ -84154,6 +84281,7 @@ mod tests {
                     error_kind: None,
                 }],
                 memory_limit_bytes: None,
+                stall_timeout_secs: None,
                 dead_letter_policy: None,
                 rows_rejected: 0,
                 rejection_reasons: BTreeMap::new(),
@@ -84454,6 +84582,144 @@ mod tests {
             "pqc signatures invalid: {:?}",
             verify.error
         );
+    }
+
+    #[tokio::test]
+    async fn stall_timeout_secs_validation_and_lease_propagation() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-stall", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-stall", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "stall").await;
+
+        // Below minimum (30s) fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(Some(29)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs < 30 must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Above maximum (86400s) fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(Some(86_401)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > 86400 must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Exceeding partition_timeout_secs fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    partition_timeout_secs: Some(Some(60)),
+                    stall_timeout_secs: Some(Some(90)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > partition_timeout_secs must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Exceeding run_timeout_secs fails validation.
+        let err = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    run_timeout_secs: Some(Some(120)),
+                    stall_timeout_secs: Some(Some(180)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("stall_timeout_secs > run_timeout_secs must fail");
+        assert!(matches!(err, ServerError::Validation(_)));
+
+        // Valid configuration persists and propagates onto leased RunPartition.
+        let updated = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    run_timeout_secs: Some(Some(300)),
+                    partition_timeout_secs: Some(Some(120)),
+                    stall_timeout_secs: Some(Some(45)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("valid stall_timeout_secs");
+        assert_eq!(updated.stall_timeout_secs, Some(45));
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start_run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-stall-test".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease_next_partition")
+            .expect("leased partition");
+        assert_eq!(leased.stall_timeout_secs, Some(45));
+
+        // Abort run so pipeline can be updated to clear stall_timeout_secs.
+        store
+            .abort_run(
+                &op,
+                run.id,
+                AbortRunRequest {
+                    reason: "cleanup test run".to_owned(),
+                },
+            )
+            .await
+            .expect("abort_run");
+
+        let cleared = store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    stall_timeout_secs: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clear stall_timeout_secs");
+        assert_eq!(cleared.stall_timeout_secs, None);
     }
 }
 
