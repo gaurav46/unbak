@@ -7992,6 +7992,7 @@ mod tests {
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
                 incremental: None,
+                where_filter: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),

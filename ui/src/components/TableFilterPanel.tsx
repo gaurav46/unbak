@@ -85,16 +85,12 @@ export function TableFilterPanel({
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
-        <div
-          className={`flex flex-1 min-w-60 items-center overflow-hidden rounded-lg border bg-white focus-within:ring-2 ${
-            activeValidation.status === 'invalid'
-              ? 'border-rose-400 focus-within:border-rose-500 focus-within:ring-rose-200'
-              : 'border-outline focus-within:border-indigo-500 focus-within:ring-indigo-200'
-          }`}
-        >
+        <div className="flex flex-1 min-w-60 items-stretch">
           <span
             aria-hidden="true"
-            className="select-none border-r border-slate-200 bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-600"
+            className={`flex items-center select-none rounded-l-lg border border-r-0 bg-slate-100 px-2.5 py-1.5 font-mono text-[11px] font-semibold text-slate-600 ${
+              activeValidation.status === 'invalid' ? 'border-rose-400' : 'border-outline'
+            }`}
           >
             WHERE
           </span>
@@ -117,7 +113,11 @@ export function TableFilterPanel({
                 handleValidate();
               }
             }}
-            className="w-full border-0 bg-white px-2.5 py-1.5 font-mono text-xs text-on-surface placeholder:text-placeholder placeholder:opacity-100 focus:outline-hidden focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
+            className={`w-full rounded-r-lg border bg-white px-2.5 py-1.5 font-mono text-xs text-on-surface placeholder:text-placeholder placeholder:opacity-100 focus:outline-hidden focus:ring-2 disabled:bg-slate-50 disabled:text-slate-500 ${
+              activeValidation.status === 'invalid'
+                ? 'border-rose-400 focus:border-rose-500 focus:ring-rose-200'
+                : 'border-outline focus:border-indigo-500 focus:ring-indigo-200'
+            }`}
           />
         </div>
 

@@ -5292,6 +5292,7 @@ mod tests {
                 table_name: "patients".to_owned(),
                 mode: TableMode::DeIdentify,
                 incremental: None,
+                where_filter: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![
