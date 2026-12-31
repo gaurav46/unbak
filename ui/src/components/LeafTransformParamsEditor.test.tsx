@@ -2033,7 +2033,7 @@ describe('LeafTransformParamsEditor', () => {
 
       const minInput = screen.getByLabelText(/minimum value/i);
       const maxInput = screen.getByLabelText(/maximum value/i);
-      expect(minInput).toHaveAttribute('placeholder', 'Column min');
+      expect(minInput).toHaveAttribute('placeholder', '1 (default)');
       expect(maxInput).toHaveAttribute('placeholder', 'Column max');
       expect(
         screen.getByText(/bijective feistel fpe guarantees unique integers within bounds/i),
@@ -2090,6 +2090,40 @@ describe('LeafTransformParamsEditor', () => {
       );
       expect(minInput).toHaveAttribute('aria-invalid', 'true');
       expect(onChange).not.toHaveBeenCalledWith({ min_int: 900, max_int: 500 });
+    });
+
+    it('rejects non-safe integers beyond Number.MAX_SAFE_INTEGER', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="integer_key"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="int-key-unsafe"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="patient_id"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const maxInput = screen.getByLabelText(/maximum value/i);
+      await user.click(maxInput);
+      await user.paste('9007199254740993');
+
+      expect(screen.getByRole('alert')).toHaveTextContent(/maximum value must be a whole integer/i);
+      expect(maxInput).toHaveAttribute('aria-invalid', 'true');
+      expect(onChange).not.toHaveBeenCalled();
     });
   });
 });

@@ -749,7 +749,21 @@ pub fn compute_policy_privacy_summary(
     }
 }
 
-fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
+fn integer_key_native_max_from_logical_type(logical_type: &str) -> Option<i64> {
+    match logical_type.trim().to_ascii_lowercase().as_str() {
+        "int8" | "tinyint" => Some(i64::from(i8::MAX)),
+        "int16" | "smallint" => Some(i64::from(i16::MAX)),
+        "int32" | "int" | "integer" => Some(i64::from(i32::MAX)),
+        "int64" | "bigint" => Some(i64::MAX),
+        "uint8" => Some(i64::from(u8::MAX)),
+        _ => None,
+    }
+}
+
+fn policy_column_rule_state(
+    rule: &PolicyColumnRule,
+    logical_type: Option<&str>,
+) -> FkColumnRuleState {
     match rule.action {
         ColumnAction::Keep => FkColumnRuleState::Keep,
         ColumnAction::Drop => FkColumnRuleState::Drop,
@@ -761,10 +775,21 @@ fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
                 .unwrap_or(false),
         )),
         ColumnAction::IntegerKey => {
+            let eff_min = Some(
+                rule.transform_params
+                    .as_ref()
+                    .and_then(|p| p.min_int)
+                    .unwrap_or(1),
+            );
+            let eff_max = rule
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.max_int)
+                .or_else(|| logical_type.and_then(integer_key_native_max_from_logical_type));
             FkColumnRuleState::Propagatable(PropagatableGenerator::integer_key(
                 rule.key_name.as_deref(),
-                rule.transform_params.as_ref().and_then(|p| p.min_int),
-                rule.transform_params.as_ref().and_then(|p| p.max_int),
+                eff_min,
+                eff_max,
             ))
         }
         ColumnAction::CharacterScramble => rule
@@ -803,6 +828,21 @@ fn resolve_policy_fk_inheritance(
     definition: &PolicyDefinition,
     catalog_tables: &[CatalogTableDto],
 ) -> BTreeMap<(TableId, String), ColumnFkInheritanceDto> {
+    let catalog_col_types: HashMap<(&str, &str, &str), &str> = catalog_tables
+        .iter()
+        .flat_map(|table| {
+            table.columns.iter().map(move |col| {
+                (
+                    (
+                        table.schema_name.as_str(),
+                        table.table_name.as_str(),
+                        col.name.as_str(),
+                    ),
+                    col.logical_type.as_str(),
+                )
+            })
+        })
+        .collect();
     let mut source_params: BTreeMap<(&str, &str, &str), Option<&TransformParams>> = BTreeMap::new();
     let tables = definition
         .tables
@@ -826,10 +866,19 @@ fn resolve_policy_fk_inheritance(
                 columns: table
                     .columns
                     .iter()
-                    .map(|col| FkPropagationColumn {
-                        name: col.column.clone(),
-                        rule: policy_column_rule_state(col),
-                        fk_override: col.fk_override,
+                    .map(|col| {
+                        let logical_type = catalog_col_types
+                            .get(&(
+                                table.schema_name.as_str(),
+                                table.table_name.as_str(),
+                                col.column.as_str(),
+                            ))
+                            .copied();
+                        FkPropagationColumn {
+                            name: col.column.clone(),
+                            rule: policy_column_rule_state(col, logical_type),
+                            fk_override: col.fk_override,
+                        }
                     })
                     .collect(),
             }

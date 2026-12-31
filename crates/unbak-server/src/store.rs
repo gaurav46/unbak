@@ -7673,6 +7673,15 @@ fn map_semi_structured_validation_error(
                 outer_format.rule_label()
             )
         }
+        SemiStructuredValidationError::NestedIntegerKeyForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `integer_key` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
         SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
             label,
             action: leaf_action,

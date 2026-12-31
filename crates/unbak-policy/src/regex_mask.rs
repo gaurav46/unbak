@@ -482,6 +482,13 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "array_map",
             })
         }
+        SemiStructuredLeafAction::IntegerKey => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "integer_key",
+            })
+        }
         _ => Ok(()),
     }
 }
@@ -1096,5 +1103,17 @@ mod tests {
                 "expected lower-env to forbid find_and_replace on {label:?}"
             );
         }
+    }
+
+    #[test]
+    fn regex_group_leaf_rejects_integer_key() {
+        assert_eq!(
+            validate_regex_group_leaf_action(0, 1, SemiStructuredLeafAction::IntegerKey),
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index: 0,
+                group_index: 1,
+                nested_action: "integer_key",
+            })
+        );
     }
 }

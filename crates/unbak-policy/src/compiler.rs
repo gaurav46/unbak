@@ -1202,6 +1202,13 @@ fn map_semi_structured_error(
                 reason: format!("`array_map` is forbidden at path_rules[{index}]"),
             }
         }
+        SemiStructuredValidationError::NestedIntegerKeyForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`integer_key` is forbidden at path_rules[{index}]"),
+            }
+        }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. }
         | SemiStructuredValidationError::LowerEnvDefaultRuleForbidden { label, .. } => {
@@ -3911,33 +3918,12 @@ fn validate_composite_leaf_rule(
                 );
             }
         }
-        ColumnRule::IntegerKey { key_ref, min, max } => {
-            require_key_ref(
-                table_name,
-                col_name,
-                "integer_key",
-                key_ref,
-                required_key_refs,
-            )?;
-            let eff_min = min.unwrap_or(1);
-            let eff_max = max.unwrap_or(i64::MAX);
-            if eff_min > eff_max {
-                return Err(PolicyError::InvalidRule {
-                    table: table_name.to_owned(),
-                    column: col_name.to_owned(),
-                    reason: format!(
-                        "`integer_key` at {location} requires `min` ({eff_min}) <= `max` ({eff_max})"
-                    ),
-                });
-            }
-            if resolved_entity.is_none() {
-                *resolved_entity = Some(
-                    entity_override
-                        .cloned()
-                        .or_else(|| default_entity.cloned())
-                        .unwrap_or(EntityType::Patient),
-                );
-            }
+        ColumnRule::IntegerKey { .. } => {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`integer_key` is forbidden as a leaf sub-rule at {location}"),
+            });
         }
         ColumnRule::Fake {
             key_ref,

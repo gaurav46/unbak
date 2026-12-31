@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use unbak_core::{TableId, TableMeta};
+use unbak_types::LogicalType;
 
 use crate::error::{PolicyError, Result};
 use crate::model::{ColumnRule, TableMode, TablePolicy, VirtualForeignKey};
@@ -629,6 +630,44 @@ fn materialize_diagnostics(state: &PropagationState<'_>) -> FkPropagationDiagnos
     }
 }
 
+/// Resolve the native inclusive integer maximum for a [`LogicalType`] supported by
+/// [`ColumnRule::IntegerKey`].
+#[must_use]
+fn integer_key_native_max(logical_type: &LogicalType) -> Option<i64> {
+    match logical_type {
+        LogicalType::Int8 => Some(i64::from(i8::MAX)),
+        LogicalType::Int16 => Some(i64::from(i16::MAX)),
+        LogicalType::Int32 => Some(i64::from(i32::MAX)),
+        LogicalType::Int64 => Some(i64::MAX),
+        LogicalType::UInt8 => Some(i64::from(u8::MAX)),
+        _ => None,
+    }
+}
+
+/// Classify a [`ColumnRule`] into its propagation rule state, materializing effective
+/// `[min, max]` bounds for [`ColumnRule::IntegerKey`] from the catalog column's native integer
+/// width so cross-width FKs (e.g. `Int32` PK with omitted `max` -> `Int64` FK) either inherit
+/// the parent's explicit upper bound or report a conflict instead of silently diverging at runtime.
+fn column_rule_state_with_catalog(
+    rule: &ColumnRule,
+    catalog_table: Option<&TableMeta>,
+    column_name: &str,
+) -> FkColumnRuleState {
+    if let ColumnRule::IntegerKey { key_ref, min, max } = rule {
+        let type_max = catalog_table
+            .and_then(|meta| meta.columns.iter().find(|c| c.name == column_name))
+            .and_then(|col| integer_key_native_max(&col.logical_type));
+        let eff_min = Some(min.unwrap_or(1));
+        let eff_max = max.or(type_max);
+        return FkColumnRuleState::Propagatable(PropagatableGenerator::integer_key(
+            Some(key_ref.as_str()),
+            eff_min,
+            eff_max,
+        ));
+    }
+    FkColumnRuleState::from_column_rule(rule)
+}
+
 /// Propagate deterministic primary-key generators across all active row-emitting tables
 /// ([`TableMode::DeIdentify`] and [`TableMode::Incremental`]).
 ///
@@ -644,18 +683,21 @@ pub(crate) fn propagate_fk_rules(
 ) -> Result<FkPropagationResult> {
     let tables = policy_tables
         .iter()
-        .map(|(table_id, tp)| FkPropagationTable {
-            table: table_id.clone(),
-            mode: tp.mode,
-            columns: tp
-                .columns
-                .iter()
-                .map(|col| FkPropagationColumn {
-                    name: col.name.clone(),
-                    rule: FkColumnRuleState::from_column_rule(&col.rule),
-                    fk_override: col.fk_override,
-                })
-                .collect(),
+        .map(|(table_id, tp)| {
+            let catalog_table = catalog_map.get(table_id).copied();
+            FkPropagationTable {
+                table: table_id.clone(),
+                mode: tp.mode,
+                columns: tp
+                    .columns
+                    .iter()
+                    .map(|col| FkPropagationColumn {
+                        name: col.name.clone(),
+                        rule: column_rule_state_with_catalog(&col.rule, catalog_table, &col.name),
+                        fk_override: col.fk_override,
+                    })
+                    .collect(),
+            }
         })
         .collect();
 
@@ -1680,6 +1722,118 @@ mod tests {
                 child_rule_label: "integer_key".to_owned(),
                 parent_rule_label: "integer_key".to_owned(),
             })
+        );
+    }
+
+    #[test]
+    fn integer_key_cross_width_fk_materializes_parent_bounds_and_catches_mismatch() {
+        use unbak_core::{ColumnMeta, ForeignKeyMeta};
+        use unbak_types::NativeType;
+
+        use crate::model::ColumnPolicy;
+
+        let patients = TableId::new("public", "patients");
+        let orders = TableId::new("public", "orders");
+        let make_tp = |table: &TableId, col_name: &str, rule: ColumnRule| TablePolicy {
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+            columns: vec![ColumnPolicy {
+                name: col_name.to_owned(),
+                output_name: None,
+                rule,
+                fk_override: false,
+                entity_override: None,
+                comment: None,
+            }],
+            row_rules: vec![],
+        };
+        let parent_meta = TableMeta {
+            id: patients.clone(),
+            columns: vec![ColumnMeta {
+                name: "id".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("int4"),
+                logical_type: LogicalType::Int32,
+                nullable: false,
+                is_primary_key: true,
+            }],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let child_meta = TableMeta {
+            id: orders.clone(),
+            columns: vec![ColumnMeta {
+                name: "patient_id".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("int8"),
+                logical_type: LogicalType::Int64,
+                nullable: false,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "fk_orders_patient".to_owned(),
+                columns: vec!["patient_id".to_owned()],
+                referenced_table: patients.clone(),
+                referenced_columns: vec!["id".to_owned()],
+            }],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let catalog_map = BTreeMap::from([
+            (patients.clone(), &parent_meta),
+            (orders.clone(), &child_meta),
+        ]);
+        let parent_tp = make_tp(
+            &patients,
+            "id",
+            ColumnRule::IntegerKey {
+                key_ref: "k1".to_owned(),
+                min: None,
+                max: None,
+            },
+        );
+        let run = |child_rule| {
+            let child_tp = make_tp(&orders, "patient_id", child_rule);
+            let policy_tables =
+                BTreeMap::from([(patients.clone(), &parent_tp), (orders.clone(), &child_tp)]);
+            propagate_fk_rules(&policy_tables, &catalog_map, &[], &BTreeSet::new())
+        };
+
+        // 1. Int32 PK (max: None) -> Int64 FK (Keep): inherits materialized max = i32::MAX.
+        let res = run(ColumnRule::Keep).expect("cross-width Keep inheritance succeeds");
+        assert_eq!(
+            res.effective_tables[&orders].columns[0].rule,
+            ColumnRule::IntegerKey {
+                key_ref: "k1".to_owned(),
+                min: Some(1),
+                max: Some(i64::from(i32::MAX)),
+            }
+        );
+
+        // 2. Int32 PK (max: None) -> Int64 FK (explicit max: None): effective max differs -> conflict.
+        assert!(matches!(
+            run(ColumnRule::IntegerKey {
+                key_ref: "k1".to_owned(),
+                min: None,
+                max: None,
+            }),
+            Err(PolicyError::ForeignKeyRuleConflict { .. })
+        ));
+
+        // 3. Int32 PK (max: None) -> Int64 FK (explicit min: 1, max: i32::MAX): matching bounds pass.
+        assert!(
+            run(ColumnRule::IntegerKey {
+                key_ref: "k1".to_owned(),
+                min: Some(1),
+                max: Some(i64::from(i32::MAX)),
+            })
+            .is_ok()
         );
     }
 }
