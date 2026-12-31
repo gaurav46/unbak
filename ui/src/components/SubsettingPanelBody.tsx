@@ -665,7 +665,6 @@ function CascadePreviewBody({
     height: 320,
   });
 
-  const cycleViewHintId = useId();
   const hasCycle = !preview.valid && Boolean(preview.cycle && preview.cycle.length > 0);
   const activeViewMode: CascadeViewMode = hasCycle ? 'graph' : viewMode;
   const hasEstimateError = Boolean(isEstimateError || estimateError);
@@ -1027,7 +1026,7 @@ function CascadePreviewBody({
               </span>
             )}
             {hasCycle && (
-              <span id={cycleViewHintId} className="text-[11px] text-slate-600">
+              <span className="text-[11px] text-slate-600">
                 Resolve cycle to view waves and table
               </span>
             )}
@@ -1060,7 +1059,6 @@ function CascadePreviewBody({
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
                 }
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
                 aria-pressed={activeViewMode === 'waves'}
                 onClick={() => setViewMode('waves')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
@@ -1081,7 +1079,6 @@ function CascadePreviewBody({
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
                 }
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
                 aria-pressed={activeViewMode === 'table'}
                 onClick={() => setViewMode('table')}
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${

@@ -2615,10 +2615,10 @@ describe('SubsettingPanel', () => {
     expect(tableBtn).not.toBeDisabled();
     expect(tableBtn).toHaveAttribute('aria-disabled', 'true');
     expect(wavesBtn).toHaveAccessibleDescription(
-      'Resolve cycle to view waves and table Resolve the foreign-key cycle to view execution waves and table estimates.',
+      'Resolve the foreign-key cycle to view execution waves and table estimates.',
     );
     expect(tableBtn).toHaveAccessibleDescription(
-      'Resolve cycle to view waves and table Resolve the foreign-key cycle to view execution waves and table estimates.',
+      'Resolve the foreign-key cycle to view execution waves and table estimates.',
     );
 
     // Focus opens the portaled tooltip, Escape closes it without moving focus, and activation is blocked.

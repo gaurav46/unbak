@@ -132,9 +132,11 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       within(dialog).getByText(/morgan\.approver submitted lower-env clinical de-id v4/i),
     ).toBeInTheDocument();
     expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
-    expect(
-      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
-    ).toBeDisabled();
+    const markAllReadBtn = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+    expect(markAllReadBtn).not.toBeDisabled();
+    expect(markAllReadBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Clearing the activity feed empties the list cleanly.
     await user.click(within(dialog).getByRole('button', { name: /clear live activity/i }));
