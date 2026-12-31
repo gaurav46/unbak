@@ -12952,6 +12952,8 @@ export const handlers: HttpHandler[] = [
         run_timeout_secs: source.run_timeout_secs ?? null,
         partition_timeout_secs: source.partition_timeout_secs ?? null,
         memory_limit_bytes: source.memory_limit_bytes ?? null,
+        dead_letter_policy: body.dead_letter_policy ??
+          source.dead_letter_policy ?? { mode: 'fail_partition' },
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
