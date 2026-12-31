@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   CircleCheck,
   KeyRound,
@@ -224,7 +224,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     );
   };
 
-  const handleSubmitEditor = async (event: FormEvent) => {
+  const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (isEditorPending) return;
     setFormError(null);
@@ -305,7 +305,7 @@ export function ApplicationsTab({ callerPermissions, permissions }: Applications
     }
   };
 
-  const handleConfirmRotate = async (event: FormEvent) => {
+  const handleConfirmRotate = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!rotatingApp || rotateSecret.isPending) return;
     setRotateError(null);

@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type SubmitEvent } from 'react';
 import { KeyRound, LinkHorizontal, Plus, RefreshCw, ShieldCheck, Trash, Users } from 'lucide-react';
 import { errorMessage } from '../../api/client';
 import {
@@ -94,7 +94,7 @@ export function ScimProvisioningTab() {
     }
   };
 
-  const handleCreateToken = (e: React.FormEvent) => {
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     const trimmed = tokenName.trim();
     if (!trimmed) {
