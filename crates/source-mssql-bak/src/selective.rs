@@ -5,9 +5,10 @@
 //! Managing Extent Allocations and Free Space: GAM, SGAM, IAM, PFS) and clean-room binary
 //! verification against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`).
 
+use std::cmp::Ordering;
 #[cfg(any(test, feature = "test-support"))]
-use std::collections::{BTreeMap, BTreeSet};
-use std::collections::{HashMap, HashSet};
+use std::collections::BTreeSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -428,10 +429,16 @@ impl PfsMap {
         if pid.page_id < 0 {
             return false;
         }
-        let interval = pid.page_id / PFS_INTERVAL_PAGES;
+        self.allocation(pid).unwrap_or(true)
+    }
+
+    /// Whether the covering [`PfsPage`] marks `pid` as allocated, or `None` if none covers it.
+    #[must_use]
+    pub fn allocation(&self, pid: PageId) -> Option<bool> {
+        let interval = pid.page_id.checked_div(PFS_INTERVAL_PAGES)?;
         self.intervals
             .get(&(pid.file_id, interval))
-            .is_none_or(|pfs| pfs.is_allocated(pid.page_id).unwrap_or(false))
+            .map(|pfs| pfs.is_allocated(pid.page_id).unwrap_or(false))
     }
 
     /// Check whether at least one of the 8 pages in uniform extent `extent_id` of `file_id` is
@@ -655,23 +662,139 @@ impl PageSet {
     }
 }
 
-/// Sort `(PageId, u64)` entries stably by [`PageId`] and deduplicate in place while preserving
-/// last-writer-wins semantics for duplicate [`PageId`] entries.
-fn sort_and_dedup_last_writer_wins(entries: &mut Vec<(PageId, u64)>) {
-    entries.sort_by_key(|&(pid, _)| pid);
-    if entries.len() <= 1 {
+/// Run of consecutive database pages stored back to back in the MTF stream that share an owner.
+///
+/// Backups store pages in page order, so runs keep the index proportional to extents rather than
+/// to pages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PageRun {
+    /// First page in the run.
+    start: PageId,
+    /// Number of pages in the run (`>= 1`).
+    pages: u32,
+    /// Observation order, used to resolve overlaps with last-writer-wins semantics.
+    seq: u32,
+    /// MTF byte offset of `start`.
+    mtf_offset: u64,
+    /// Owning allocation unit, or `None` for pages that hold neither row data nor LOB data.
+    data_or_lob_au: Option<u64>,
+}
+
+impl PageRun {
+    /// First page id after the run (`i64` so runs ending at `i32::MAX` cannot overflow).
+    fn end_page_id(&self) -> i64 {
+        i64::from(self.start.page_id) + i64::from(self.pages)
+    }
+
+    /// Whether `pid` at `mtf_offset` directly continues this run.
+    fn is_continued_by(&self, pid: PageId, mtf_offset: u64, au: Option<u64>) -> bool {
+        self.start.file_id == pid.file_id
+            && self.end_page_id() == i64::from(pid.page_id)
+            && self.data_or_lob_au == au
+            && self.pages < u32::MAX
+            && u64::from(self.pages)
+                .checked_mul(PAGE_SIZE as u64)
+                .and_then(|len| self.mtf_offset.checked_add(len))
+                == Some(mtf_offset)
+    }
+
+    /// Restrict the run to page ids in `lower..upper`, or `None` if nothing remains.
+    fn clamp(&self, lower: i64, upper: i64) -> Option<Self> {
+        let first = i64::from(self.start.page_id);
+        let from = first.max(lower);
+        let to = self.end_page_id().min(upper);
+        let pages = u32::try_from(to.checked_sub(from)?)
+            .ok()
+            .filter(|&n| n > 0)?;
+        let skipped = u64::try_from(from - first).ok()?;
+        Some(Self {
+            start: PageId::new(self.start.file_id, i32::try_from(from).ok()?),
+            pages,
+            mtf_offset: self.mtf_offset + skipped * PAGE_SIZE as u64,
+            ..*self
+        })
+    }
+
+    /// Iterate over every `(PageId, mtf_offset)` in the run.
+    fn iter(self) -> impl Iterator<Item = (PageId, u64)> {
+        (0..self.pages).map_while(move |delta| {
+            let page_id = i32::try_from(i64::from(self.start.page_id) + i64::from(delta)).ok()?;
+            Some((
+                PageId::new(self.start.file_id, page_id),
+                self.mtf_offset + u64::from(delta) * PAGE_SIZE as u64,
+            ))
+        })
+    }
+}
+
+/// Sort `runs` by page and resolve pages observed more than once with last-writer-wins semantics.
+///
+/// Backups copy the start of each file a second time, so overlaps are normal but few. Only
+/// overlapping runs are resolved through a temporary map; the rest are sorted in place.
+fn sort_and_dedup_runs_last_writer_wins(runs: &mut Vec<PageRun>) {
+    runs.sort_unstable_by_key(|run| (run.start, run.seq));
+    let mut resolved: Vec<PageRun> = Vec::new();
+    let mut kept = 0usize;
+    let mut group_start = 0usize;
+    while group_start < runs.len() {
+        let first = runs[group_start];
+        let mut covered_to = first.end_page_id();
+        let mut group_end = group_start + 1;
+        while let Some(next) = runs.get(group_end)
+            && next.start.file_id == first.start.file_id
+            && i64::from(next.start.page_id) < covered_to
+        {
+            covered_to = covered_to.max(next.end_page_id());
+            group_end += 1;
+        }
+        if group_end - group_start == 1 {
+            runs[kept] = first;
+            kept += 1;
+        } else {
+            resolved.extend(resolve_overlapping_runs(&mut runs[group_start..group_end]));
+        }
+        group_start = group_end;
+    }
+    if resolved.is_empty() {
         return;
     }
-    let mut write = 0usize;
-    let len = entries.len();
-    for read in 0..len {
-        let is_last_of_group = read + 1 == len || entries[read].0 != entries[read + 1].0;
-        if is_last_of_group {
-            entries[write] = entries[read];
-            write += 1;
+    runs.truncate(kept);
+    runs.append(&mut resolved);
+    runs.sort_unstable_by_key(|run| run.start);
+}
+
+/// Resolve one group of overlapping `runs` so the most recently observed copy of each page wins.
+fn resolve_overlapping_runs(runs: &mut [PageRun]) -> impl Iterator<Item = PageRun> + use<> {
+    runs.sort_unstable_by_key(|run| run.seq);
+    let mut resolved: BTreeMap<PageId, PageRun> = BTreeMap::new();
+    for run in runs.iter().copied() {
+        let start = i64::from(run.start.page_id);
+        let end = run.end_page_id();
+        let mut covered: Vec<PageRun> = resolved
+            .range(..run.start)
+            .next_back()
+            .map(|(_, prev)| *prev)
+            .filter(|prev| prev.end_page_id() > start)
+            .into_iter()
+            .collect();
+        covered.extend(
+            resolved
+                .range(run.start..)
+                .map(|(_, next)| *next)
+                .take_while(|next| i64::from(next.start.page_id) < end),
+        );
+        for old in covered {
+            resolved.remove(&old.start);
+            for part in [old.clamp(i64::MIN, start), old.clamp(end, i64::MAX)]
+                .into_iter()
+                .flatten()
+            {
+                resolved.insert(part.start, part);
+            }
         }
+        resolved.insert(run.start, run);
     }
-    entries.truncate(write);
+    resolved.into_values()
 }
 
 /// Reserve additional capacity for `vec` against an optional [`ByteBudget`], recording acquired
@@ -744,23 +867,20 @@ pub struct AllocationIndex {
     iam_pages: Vec<IamPage>,
     /// All parsed `PFS` pages (`m_type == 11`).
     pub pfs_map: PfsMap,
-    /// Sorted, deduplicated mapping from `(file_id, page_id)` to its byte offset inside the
-    /// uncompressed MTF stream.
-    page_mtf_offsets: Vec<(PageId, u64)>,
+    /// Sorted, non-overlapping page runs mapping `(file_id, page_id)` to its byte offset inside
+    /// the uncompressed MTF stream.
+    page_runs: Vec<PageRun>,
 }
 
 /// Streaming builder for [`AllocationIndex`] that parses `IAM`/`PFS` pages on the fly and
-/// records compact `(PageId, mtf_offset)` entries under optional [`ByteBudget`] accounting
+/// records compact runs of consecutive pages under optional [`ByteBudget`] accounting
 /// without retaining raw 8 KiB page buffers in memory.
 #[derive(Debug, Default)]
 pub struct AllocationIndexBuilder {
     iam_pages: Vec<IamPage>,
     pfs_map: PfsMap,
-    page_offsets: Vec<(PageId, u64)>,
-    data_or_lob_aus: Vec<u64>,
-    is_data_or_lob_bits: Vec<u8>,
-    page_offsets_budgeted_bytes: usize,
-    aux_budgeted_bytes: usize,
+    page_runs: Vec<PageRun>,
+    page_runs_budgeted_bytes: usize,
     budget: Option<Arc<ByteBudget>>,
     // Declared last so all owned vectors drop before the permit releases bytes to `ByteBudget`.
     permit: Option<BudgetPermit>,
@@ -796,21 +916,11 @@ impl AllocationIndexBuilder {
         if self.budget.is_none() || additional_pages == 0 {
             return 0;
         }
-        let target_pages = self.page_offsets.len().saturating_add(additional_pages);
-        let offsets_add = target_pages.saturating_sub(self.page_offsets.capacity());
-        let aus_add = self
-            .data_or_lob_aus
-            .len()
-            .saturating_add(additional_pages)
-            .saturating_sub(self.data_or_lob_aus.capacity());
-        let bits_add = target_pages
-            .div_ceil(8)
-            .saturating_sub(self.is_data_or_lob_bits.capacity());
-
-        offsets_add
-            .saturating_mul(std::mem::size_of::<(PageId, u64)>())
-            .saturating_add(aus_add.saturating_mul(std::mem::size_of::<u64>()))
-            .saturating_add(bits_add)
+        // Worst case: no page continues the previous run.
+        let target_runs = self.page_runs.len().saturating_add(additional_pages);
+        target_runs
+            .saturating_sub(self.page_runs.capacity())
+            .saturating_mul(std::mem::size_of::<PageRun>())
     }
 
     /// Pre-reserve internal buffer capacity for up to `additional_pages` upcoming observations
@@ -821,42 +931,28 @@ impl AllocationIndexBuilder {
         additional_pages: usize,
         permit: BudgetPermit,
     ) -> BakResult<()> {
-        let target_pages = self.page_offsets.len().saturating_add(additional_pages);
-        let offsets_add = target_pages.saturating_sub(self.page_offsets.capacity());
-        let aus_add = self
-            .data_or_lob_aus
-            .len()
-            .saturating_add(additional_pages)
-            .saturating_sub(self.data_or_lob_aus.capacity());
-        let bits_add = target_pages
-            .div_ceil(8)
-            .saturating_sub(self.is_data_or_lob_bits.capacity());
-
-        let offsets_bytes = offsets_add.saturating_mul(std::mem::size_of::<(PageId, u64)>());
-        let aux_bytes = aus_add
-            .saturating_mul(std::mem::size_of::<u64>())
-            .saturating_add(bits_add);
+        let target_runs = self.page_runs.len().saturating_add(additional_pages);
+        let runs_add = target_runs.saturating_sub(self.page_runs.capacity());
+        let runs_bytes = runs_add.saturating_mul(std::mem::size_of::<PageRun>());
 
         if let Some(active) = self.permit.as_mut() {
             active.merge(permit).map_err(BakError::Core)?;
         } else {
             self.permit = Some(permit);
         }
-        self.page_offsets_budgeted_bytes = self
-            .page_offsets_budgeted_bytes
-            .saturating_add(offsets_bytes);
-        self.aux_budgeted_bytes = self.aux_budgeted_bytes.saturating_add(aux_bytes);
-
-        if offsets_add > 0 {
-            self.page_offsets.reserve_exact(offsets_add);
-        }
-        if aus_add > 0 {
-            self.data_or_lob_aus.reserve_exact(aus_add);
-        }
-        if bits_add > 0 {
-            self.is_data_or_lob_bits.reserve_exact(bits_add);
+        self.page_runs_budgeted_bytes = self.page_runs_budgeted_bytes.saturating_add(runs_bytes);
+        if runs_add > 0 {
+            // `reserve_exact` counts from `len`, so this grows capacity by exactly `runs_add`.
+            self.page_runs.reserve_exact(additional_pages);
         }
         Ok(())
+    }
+
+    /// Whether an already observed `PFS` page marks `pid` as allocated, or `None` if no observed
+    /// `PFS` page covers it.
+    #[must_use]
+    pub(crate) fn pfs_allocation(&self, pid: PageId) -> Option<bool> {
+        self.pfs_map.allocation(pid)
     }
 
     /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`] at logical MTF offset `mtf_off`.
@@ -868,50 +964,34 @@ impl AllocationIndexBuilder {
     pub fn observe_page(&mut self, mtf_off: u64, page: &Page<'_>) -> BakResult<()> {
         let hdr = page.header();
         if hdr.file_id > 0 && hdr.page_id >= 0 {
-            let is_data_or_lob = matches!(
+            let au = matches!(
                 hdr.page_type,
                 PageType::Data | PageType::TextMix | PageType::TextTree
-            );
-            let idx = self.page_offsets.len();
-            let byte_idx = idx / 8;
-            let bit_idx = idx % 8;
-            let needs_bit_byte = byte_idx == self.is_data_or_lob_bits.len();
-
-            // Reserve all required capacities before mutating any vector so a budget failure
-            // leaves internal buffers consistent and allocates no unbudgeted memory.
-            let budget_ref = self.budget.as_deref();
-            reserve_budgeted(
-                &mut self.page_offsets,
-                budget_ref,
-                &mut self.permit,
-                &mut self.page_offsets_budgeted_bytes,
-            )?;
-            if needs_bit_byte {
+            )
+            .then(|| hdr.allocation_unit_id());
+            let pid = PageId::new(hdr.file_id, hdr.page_id);
+            if let Some(last) = self.page_runs.last_mut()
+                && last.is_continued_by(pid, mtf_off, au)
+            {
+                last.pages += 1;
+            } else {
+                let seq = u32::try_from(self.page_runs.len()).map_err(|_| BakError::Overflow {
+                    context: "alloc_index_run_count",
+                })?;
                 reserve_budgeted(
-                    &mut self.is_data_or_lob_bits,
-                    budget_ref,
+                    &mut self.page_runs,
+                    self.budget.as_deref(),
                     &mut self.permit,
-                    &mut self.aux_budgeted_bytes,
+                    &mut self.page_runs_budgeted_bytes,
                 )?;
+                self.page_runs.push(PageRun {
+                    start: pid,
+                    pages: 1,
+                    seq,
+                    mtf_offset: mtf_off,
+                    data_or_lob_au: au,
+                });
             }
-            if is_data_or_lob {
-                reserve_budgeted(
-                    &mut self.data_or_lob_aus,
-                    budget_ref,
-                    &mut self.permit,
-                    &mut self.aux_budgeted_bytes,
-                )?;
-            }
-
-            if needs_bit_byte {
-                self.is_data_or_lob_bits.push(0);
-            }
-            if is_data_or_lob {
-                self.is_data_or_lob_bits[byte_idx] |= 1u8 << bit_idx;
-                self.data_or_lob_aus.push(hdr.allocation_unit_id());
-            }
-            self.page_offsets
-                .push((PageId::new(hdr.file_id, hdr.page_id), mtf_off));
         }
         match hdr.page_type {
             PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
@@ -925,55 +1005,34 @@ impl AllocationIndexBuilder {
         Ok(())
     }
 
-    /// Consume this builder and produce the final [`AllocationIndex`], retaining `page_mtf_offsets`
+    /// Consume this builder and produce the final [`AllocationIndex`], retaining page offsets
     /// only for `Data`/`TextMix`/`TextTree` pages whose allocation unit belongs to `relevant_aus`
     /// (or all valid pages when `relevant_aus` is `None`).
     ///
     /// Duplicate [`PageId`] entries are deduplicated with last-writer-wins semantics.
     #[must_use]
     pub fn finish(mut self, relevant_aus: Option<&HashSet<u64>>) -> AllocationIndex {
-        if let Some(aus) = relevant_aus {
-            let mut write = 0usize;
-            let mut au_cursor = 0usize;
-            let len = self.page_offsets.len();
-            for read in 0..len {
-                let is_data_or_lob =
-                    (self.is_data_or_lob_bits[read / 8] & (1u8 << (read % 8))) != 0;
-                let keep = if is_data_or_lob {
-                    let au = self.data_or_lob_aus[au_cursor];
-                    au_cursor += 1;
-                    aus.contains(&au)
-                } else {
-                    false
-                };
-                if keep {
-                    self.page_offsets[write] = self.page_offsets[read];
-                    write += 1;
-                }
-            }
-            self.page_offsets.truncate(write);
-        }
+        sort_and_dedup_runs_last_writer_wins(&mut self.page_runs);
+        // `IAM` pages can be freed or copied twice like any other page: keep the latest live copy.
+        let pfs_map = &self.pfs_map;
+        self.iam_pages
+            .retain(|iam| pfs_map.is_allocated(iam.iam_page_id));
+        self.iam_pages.sort_by_key(|iam| iam.iam_page_id);
+        self.iam_pages.reverse();
+        self.iam_pages.dedup_by_key(|iam| iam.iam_page_id);
+        self.iam_pages
+            .sort_by_key(|iam| (iam.allocation_unit_id, iam.iam_page_id));
 
-        // Release auxiliary AU metadata buffers before sorting to minimize peak heap usage.
-        self.data_or_lob_aus = Vec::new();
-        self.is_data_or_lob_bits = Vec::new();
-        if let Some(active) = self.permit.as_mut()
-            && self.aux_budgeted_bytes > 0
-        {
-            let release = self.aux_budgeted_bytes.min(active.bytes());
-            let _ = active.release(release);
-            self.aux_budgeted_bytes = 0;
-        }
-
-        sort_and_dedup_last_writer_wins(&mut self.page_offsets);
-        self.page_offsets.shrink_to_fit();
-        self.iam_pages.sort_by_key(|iam| iam.allocation_unit_id);
-
-        AllocationIndex {
+        let mut index = AllocationIndex {
             iam_pages: self.iam_pages,
             pfs_map: self.pfs_map,
-            page_mtf_offsets: self.page_offsets,
+            page_runs: self.page_runs,
+        };
+        if let Some(aus) = relevant_aus {
+            index.retain_page_offsets_for_aus(aus);
         }
+        index.page_runs.shrink_to_fit();
+        index
     }
 }
 
@@ -1018,14 +1077,30 @@ impl AllocationIndex {
     pub fn from_parts(
         mut iam_pages: Vec<IamPage>,
         pfs_map: PfsMap,
-        mut page_mtf_offsets: Vec<(PageId, u64)>,
+        page_mtf_offsets: Vec<(PageId, u64)>,
     ) -> Self {
-        iam_pages.sort_by_key(|iam| iam.allocation_unit_id);
-        sort_and_dedup_last_writer_wins(&mut page_mtf_offsets);
+        iam_pages.sort_by_key(|iam| (iam.allocation_unit_id, iam.iam_page_id));
+        let mut page_runs: Vec<PageRun> = Vec::new();
+        for (pid, mtf_offset) in page_mtf_offsets {
+            if let Some(last) = page_runs.last_mut()
+                && last.is_continued_by(pid, mtf_offset, None)
+            {
+                last.pages += 1;
+                continue;
+            }
+            page_runs.push(PageRun {
+                start: pid,
+                pages: 1,
+                seq: u32::try_from(page_runs.len()).unwrap_or(u32::MAX),
+                mtf_offset,
+                data_or_lob_au: None,
+            });
+        }
+        sort_and_dedup_runs_last_writer_wins(&mut page_runs);
         Self {
             iam_pages,
             pfs_map,
-            page_mtf_offsets,
+            page_runs,
         }
     }
 
@@ -1055,30 +1130,102 @@ impl AllocationIndex {
             .is_ok()
     }
 
+    /// Drop page offsets of pages that do not hold rows or LOB data of `relevant_aus`.
+    pub(crate) fn retain_page_offsets_for_aus(&mut self, relevant_aus: &HashSet<u64>) {
+        self.page_runs.retain(|run| {
+            run.data_or_lob_au
+                .is_some_and(|au| relevant_aus.contains(&au))
+        });
+        self.page_runs.shrink_to_fit();
+    }
+
+    /// Whether the copy of `pid` at `mtf_offset` holds current data of `allocation_unit_id`.
+    ///
+    /// Backups also contain pages that were freed and pages that are copied again later. Their
+    /// headers still name the old owner, so decoding them would bring back deleted rows or repeat
+    /// live ones. A page is live if it is the last copy in the stream, `PFS` marks it as allocated,
+    /// and an `IAM` page of the allocation unit owns it. Freeing a whole extent only updates the
+    /// `IAM` page, so `PFS` alone is not enough.
+    ///
+    /// Allocation units without any `IAM` page skip the ownership check, matching the `PFS`
+    /// fallback in [`PfsMap::is_allocated`].
+    #[must_use]
+    pub(crate) fn is_live_page(
+        &self,
+        allocation_unit_id: u64,
+        pid: PageId,
+        mtf_offset: u64,
+    ) -> bool {
+        if self.page_mtf_offset(pid) != Some(mtf_offset) || !self.pfs_map.is_allocated(pid) {
+            return false;
+        }
+        let iam_pages = self.iam_pages_for_au(allocation_unit_id);
+        iam_pages.is_empty()
+            || iam_pages.iter().any(|iam| {
+                iam.single_page_slots.contains(&pid)
+                    || (iam.start_page.file_id == pid.file_id
+                        && pid
+                            .extent_id()
+                            .is_some_and(|ext| iam.allocated_extents.binary_search(&ext).is_ok()))
+            })
+    }
+
     /// Look up the uncompressed MTF byte offset for `pid` via binary search.
     #[must_use]
     pub fn page_mtf_offset(&self, pid: PageId) -> Option<u64> {
-        self.page_mtf_offsets
-            .binary_search_by_key(&pid, |&(p, _)| p)
-            .ok()
-            .map(|idx| self.page_mtf_offsets[idx].1)
+        let idx = self
+            .page_runs
+            .partition_point(|run| run.start <= pid)
+            .checked_sub(1)?;
+        let run = self.page_runs.get(idx)?;
+        if run.start.file_id != pid.file_id {
+            return None;
+        }
+        let page_id = i64::from(pid.page_id);
+        run.clamp(page_id, page_id + 1).map(|page| page.mtf_offset)
     }
 
-    /// Return the sorted slice of `(PageId, mtf_offset)` entries with `lower <= pid < upper`.
-    #[must_use]
-    pub fn page_mtf_offsets_in_range(&self, lower: PageId, upper: PageId) -> &[(PageId, u64)] {
-        if lower >= upper {
-            return &[];
-        }
-        let start = self.page_mtf_offsets.partition_point(|&(p, _)| p < lower);
-        let end = start + self.page_mtf_offsets[start..].partition_point(|&(p, _)| p < upper);
-        &self.page_mtf_offsets[start..end]
+    /// Iterate over `(PageId, mtf_offset)` entries with `lower <= pid < upper` in page order.
+    pub fn page_mtf_offsets_in_range(
+        &self,
+        lower: PageId,
+        upper: PageId,
+    ) -> impl Iterator<Item = (PageId, u64)> + '_ {
+        // The run before the first one starting at or after `lower` may still cover it.
+        let first = self
+            .page_runs
+            .partition_point(|run| run.start < lower)
+            .saturating_sub(1);
+        self.page_runs
+            .get(first..)
+            .unwrap_or(&[])
+            .iter()
+            .take_while(move |run| run.start < upper)
+            .filter_map(move |run| {
+                let from = match run.start.file_id.cmp(&lower.file_id) {
+                    Ordering::Less => return None,
+                    Ordering::Equal => i64::from(lower.page_id),
+                    Ordering::Greater => i64::MIN,
+                };
+                let to = if run.start.file_id == upper.file_id {
+                    i64::from(upper.page_id)
+                } else {
+                    i64::MAX
+                };
+                run.clamp(from, to)
+            })
+            .flat_map(PageRun::iter)
     }
 
     /// Return all indexed `(PageId, mtf_offset)` pairs in ascending [`PageId`] order.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
-    pub fn page_mtf_offsets(&self) -> &[(PageId, u64)] {
-        &self.page_mtf_offsets
+    pub fn page_mtf_offsets(&self) -> Vec<(PageId, u64)> {
+        self.page_runs
+            .iter()
+            .copied()
+            .flat_map(PageRun::iter)
+            .collect()
     }
 
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
@@ -1267,13 +1414,12 @@ impl AllocationIndex {
 
         let lower = PageId::new(fid_i16, start_pid);
         let upper = PageId::new(fid_i16, end_pid);
-        let slice = self.page_mtf_offsets_in_range(lower, upper);
 
         let mut chunks: Vec<usize> = Vec::new();
         let mut is_sorted_and_unique = true;
         let mut last_chunk_idx: Option<usize> = None;
 
-        for &(pid, mtf_off) in slice {
+        for (pid, mtf_off) in self.page_mtf_offsets_in_range(lower, upper) {
             if cancel.is_some_and(CancellationToken::is_cancelled) {
                 return Err(CoreError::Cancelled);
             }
@@ -2902,7 +3048,7 @@ mod tests {
                     .iter()
                     .map(|iam| iam.iam_page_id)
                     .collect::<Vec<_>>(),
-                vec![PageId::new(1, 20), PageId::new(2, 21), PageId::new(1, 22)]
+                vec![PageId::new(1, 20), PageId::new(1, 22), PageId::new(2, 21)]
             );
             assert_eq!(
                 index
@@ -3079,12 +3225,16 @@ mod tests {
         assert_eq!(idx_all.page_mtf_offset(PageId::new(1, 20)), Some(512));
         assert_eq!(idx_all.page_mtf_offset(PageId::new(1, 99)), None);
         assert_eq!(
-            idx_all.page_mtf_offsets_in_range(PageId::new(1, 10), PageId::new(1, 25)),
+            idx_all
+                .page_mtf_offsets_in_range(PageId::new(1, 10), PageId::new(1, 25))
+                .collect::<Vec<_>>(),
             &[(PageId::new(1, 10), 24_576), (PageId::new(1, 20), 512)]
         );
         assert_eq!(
-            idx_all.page_mtf_offsets_in_range(PageId::new(1, 25), PageId::new(1, 10)),
-            &[]
+            idx_all
+                .page_mtf_offsets_in_range(PageId::new(1, 25), PageId::new(1, 10))
+                .count(),
+            0
         );
 
         // Filtered by relevant_aus: page 30 (AU 501) is dropped, last-writer-wins still holds.
@@ -3107,16 +3257,79 @@ mod tests {
     }
 
     #[test]
+    fn page_runs_match_per_page_map_with_overlaps_and_file_boundaries() {
+        let page = PAGE_SIZE as u64;
+        // (file, first page, page count, mtf offset): later entries overwrite earlier ones in the
+        // middle, at the start, at the end, exactly, and across several runs.
+        let writes: &[(i16, i32, i32, u64)] = &[
+            (1, 100, 50, 0),
+            (2, 100, 10, 1_000 * page),
+            (1, 110, 5, 2_000 * page),
+            (1, 95, 10, 3_000 * page),
+            (1, 145, 10, 4_000 * page),
+            (2, 100, 10, 5_000 * page),
+            (1, 108, 40, 6_000 * page),
+            (1, 200, 1, 7_000 * page),
+        ];
+        let mut builder = AllocationIndexBuilder::new();
+        let mut expected = BTreeMap::new();
+        for &(file_id, first, count, base) in writes {
+            for delta in 0..count {
+                let raw = craft_data_page(file_id, first + delta, 500, 1);
+                let off = base + u64::try_from(delta).expect("u64") * page;
+                builder
+                    .observe_page(off, &Page::parse(&raw).expect("page"))
+                    .expect("observe");
+                expected.insert(PageId::new(file_id, first + delta), off);
+            }
+        }
+        assert_eq!(builder.page_runs.len(), writes.len());
+
+        let index = builder.finish(None);
+        assert_eq!(
+            index.page_mtf_offsets(),
+            expected.iter().map(|(&p, &o)| (p, o)).collect::<Vec<_>>()
+        );
+        for file_id in 0..4i16 {
+            for page_id in 90..205 {
+                let pid = PageId::new(file_id, page_id);
+                assert_eq!(index.page_mtf_offset(pid), expected.get(&pid).copied());
+            }
+        }
+        for (lower, upper) in [
+            (PageId::new(1, 90), PageId::new(1, 101)),
+            (PageId::new(1, 109), PageId::new(1, 149)),
+            (PageId::new(1, 150), PageId::new(2, 105)),
+            (PageId::new(0, 0), PageId::new(3, 0)),
+            (PageId::new(1, 160), PageId::new(1, 190)),
+            (PageId::new(2, 5), PageId::new(1, 5)),
+        ] {
+            let want: Vec<_> = expected
+                .iter()
+                .filter(|&(&pid, _)| pid >= lower && pid < upper)
+                .map(|(&p, &o)| (p, o))
+                .collect();
+            assert_eq!(
+                index
+                    .page_mtf_offsets_in_range(lower, upper)
+                    .collect::<Vec<_>>(),
+                want,
+                "range {lower:?}..{upper:?}"
+            );
+        }
+    }
+
+    #[test]
     fn allocation_index_builder_enforces_byte_budget_and_releases_permits() {
-        // 200 bytes allows a handful of 25-byte page entries (16B offset + 8B AU + 1B bit),
-        // then must fail with BudgetExceeded and release all permits on drop.
+        // Every second page id is skipped so each page starts its own run. 200 bytes allows a few
+        // run entries, then must fail with BudgetExceeded and release all permits on drop.
         let budget = Arc::new(ByteBudget::new(200).expect("200B budget"));
         let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
 
         let mut observed = 0usize;
         let mut hit_budget_exceeded = false;
         for i in 0..64i32 {
-            let raw = craft_data_page(1, i, 500, 1);
+            let raw = craft_data_page(1, i * 2, 500, 1);
             let page = Page::parse(&raw).expect("page");
             match builder.observe_page(u64::try_from(i).expect("u64") * PAGE_SIZE as u64, &page) {
                 Ok(()) => {

@@ -53,7 +53,10 @@ pub mod zstd_codec;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use catalog::discover_catalog;
-pub use catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
+pub use catalog::{
+    AddedColumnDefault, CatalogAccumulator, DiscoveredBackup, PhysicalColumn, SkippedColumn,
+    SkippedColumnReason, TablePhysicalLayout,
+};
 pub use columnstore::{
     ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreEncoding, ColumnstoreRowgroup,
     ColumnstoreSegment, ColumnstoreSegmentHeader, MAX_DICTIONARY_BYTES, MAX_DICTIONARY_ENTRIES,

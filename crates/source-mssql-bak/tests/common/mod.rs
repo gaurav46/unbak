@@ -163,6 +163,10 @@ pub fn build_boot_page(
     page
 }
 
+/// Pages below this id hold system tables and `IAM` chains in these fixtures. Real backups always
+/// mark such pages as allocated.
+const FIRST_USER_PAGE: usize = 48;
+
 /// Build an 8 KiB PFS page (`m_type == 11`, page 1) marking `allocated_pages` as allocated.
 pub fn build_pfs_page(allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
@@ -173,6 +177,7 @@ pub fn build_pfs_page(allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
     page[36..38].copy_from_slice(&1i16.to_le_bytes());
     page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
     page[98..100].copy_from_slice(&8092u16.to_le_bytes());
+    page[100..100 + FIRST_USER_PAGE].fill(PFS_FLAG_ALLOCATED);
     for &p in allocated_pages {
         page[100 + p] = PFS_FLAG_ALLOCATED;
     }

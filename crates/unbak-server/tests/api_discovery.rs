@@ -293,6 +293,32 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         "losing worker must not leave orphaned snapshots"
     );
 
+    // A wide catalog is larger than Axum's 2 MiB default, so this must reach the lease check.
+    let mut wide_req = losing_req;
+    wide_req.database_name = Some("x".repeat(3 * 1024 * 1024));
+    let wide_body = serde_json::to_value(&wide_req).expect("serialize");
+    let complete_uri = format!("/api/worker/discovery/{}/complete", job.id);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &complete_uri,
+        Some(&operator_tok),
+        Some(wide_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The permission is checked before the body, which is not even valid here.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &complete_uri,
+        Some(&viewer_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Second lease while active returns null.
     let (status, empty_lease_val) = send_json(
         &app,

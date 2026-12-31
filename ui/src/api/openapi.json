@@ -35258,6 +35258,9 @@
             },
             "description": "State or uniqueness conflict"
           },
+          "413": {
+            "description": "Payload Too Large (discovery result exceeds 64 MiB limit)"
+          },
           "422": {
             "content": {
               "application/json": {

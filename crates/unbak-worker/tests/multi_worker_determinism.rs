@@ -564,6 +564,7 @@ fn build_synthetic_multi_partition_lob_bak() -> Vec<u8> {
     let make_rc = |cid: i32, off: i16, nb: u16| {
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+        rc[8..12].copy_from_slice(&cid.to_le_bytes());
         rc[12..16].copy_from_slice(&cid.to_le_bytes());
         rc[40..42].copy_from_slice(&off.to_le_bytes());
         rc[44..46].copy_from_slice(&nb.to_le_bytes());
@@ -578,6 +579,7 @@ fn build_synthetic_multi_partition_lob_bak() -> Vec<u8> {
     pfs[36..38].copy_from_slice(&1i16.to_le_bytes());
     pfs[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
     pfs[98..100].copy_from_slice(&8092u16.to_le_bytes());
+    pfs[100..=100 + 50].fill(PFS_FLAG_ALLOCATED); // catalog and IAM pages
     for ext in [16usize, 18, 20, 22] {
         pfs[100 + ext * 8] = PFS_FLAG_ALLOCATED;
     }

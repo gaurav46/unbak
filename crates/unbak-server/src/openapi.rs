@@ -2547,9 +2547,30 @@ fn build_paths() -> Value {
         "/api/worker/discovery/{job_id}/heartbeat",
         json!({ "post": op("heartbeatDiscoveryJob", "worker", "Renew an active discovery job lease (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("HeartbeatDiscoveryJobRequest")), "200", ref_schema("DiscoveryJob")) }),
     );
+    let mut complete_discovery_op = op(
+        "completeDiscoveryJob",
+        "worker",
+        "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (worker:execute)",
+        true,
+        json!([job_id_param.clone()]),
+        Some(req_body("CompleteDiscoveryJobRequest")),
+        "200",
+        ref_schema("CompleteDiscoveryJobResponse"),
+    );
+    if let Some(responses) = complete_discovery_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (discovery result exceeds 64 MiB limit)"
+            }),
+        );
+    }
     add(
         "/api/worker/discovery/{job_id}/complete",
-        json!({ "post": op("completeDiscoveryJob", "worker", "Complete a leased discovery job with discovered catalog metadata and masked classification suggestions (worker:execute)", true, json!([job_id_param.clone()]), Some(req_body("CompleteDiscoveryJobRequest")), "200", ref_schema("CompleteDiscoveryJobResponse")) }),
+        json!({ "post": complete_discovery_op }),
     );
     add(
         "/api/worker/discovery/{job_id}/fail",

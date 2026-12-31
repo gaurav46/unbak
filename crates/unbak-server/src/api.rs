@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, MatchedPath, Request, State};
+use axum::extract::{
+    ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, MatchedPath, Request, State,
+};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -400,6 +402,12 @@ pub const PIPELINE_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON request body size accepted by `POST /api/transform-presets/import` (1 MiB).
 pub const TRANSFORM_PRESET_IMPORT_MAX_BODY_BYTES: usize = 1024 * 1024;
+
+/// Maximum JSON request body size accepted by `POST /api/worker/discovery/{job_id}/complete` (64 MiB).
+///
+/// The request lists every table and column of the source. A database with 10,000 tables and 95,000
+/// columns takes about 26 MiB, far above Axum's 2 MiB default.
+pub const DISCOVERY_COMPLETE_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 /// Maximum JSON nesting depth accepted by `POST /api/transform-presets/import`.
 const MAX_TRANSFORM_PRESET_IMPORT_JSON_DEPTH: usize = 32;
@@ -1565,7 +1573,8 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/worker/discovery/{job_id}/complete",
-            post(complete_discovery_job),
+            post(complete_discovery_job)
+                .layer(DefaultBodyLimit::max(DISCOVERY_COMPLETE_MAX_BODY_BYTES)),
         )
         .route(
             "/api/worker/discovery/{job_id}/fail",
@@ -8868,9 +8877,12 @@ async fn complete_discovery_job(
     user: AuthUser,
     State(state): State<AppState>,
     ApiPath(job_id): ApiPath<Uuid>,
-    ApiJson(req): ApiJson<CompleteDiscoveryJobRequest>,
-) -> Result<Json<CompleteDiscoveryJobResponse>> {
+    request: Request,
+) -> axum::response::Result<Json<CompleteDiscoveryJobResponse>> {
+    // Checked before the body is read, because this route accepts much larger bodies than others.
     user.require_permission(Permission::WorkerExecute)?;
+    let ApiJson(req) =
+        ApiJson::<CompleteDiscoveryJobRequest>::from_request(request, &state).await?;
     let completed = state
         .store
         .complete_discovery_job(&user, job_id, req)

@@ -18,9 +18,9 @@ use source_mssql_bak::error::BakError;
 use source_mssql_bak::fuzzy::measure_fuzzy_backup;
 use source_mssql_bak::lob::{
     BLOB_FRAGMENT_HEADER_SIZE, COMPLEX_PTR_IN_ROW_ROOT, COMPLEX_PTR_ROW_OVERFLOW, COMPLEX_PTR_TEXT,
-    DEFAULT_MAX_LOB_BYTES, LOB_CHILD_LINK_SIZE, LobAddress, LobPageStore, MAX_LOB_CHAIN_NODES,
-    MAX_LOB_TREE_DEPTH, ParsedComplexPointer, ROW_OVERFLOW_POINTER_SIZE, TEXT_POINTER_SIZE,
-    parse_complex_pointer, parse_row_overflow_pointer,
+    DEFAULT_MAX_LOB_BYTES, LOB_CHILD_LINK_SIZE, LOB_INTERNAL_LINK_SIZE, LobAddress, LobPageStore,
+    MAX_LOB_CHAIN_NODES, MAX_LOB_TREE_DEPTH, ParsedComplexPointer, ROW_OVERFLOW_POINTER_SIZE,
+    TEXT_POINTER_SIZE, parse_complex_pointer, parse_row_overflow_pointer,
 };
 use source_mssql_bak::page::{PAGE_SIZE, Page, PageLsn};
 use source_mssql_bak::selective::{
@@ -66,6 +66,15 @@ fn encode_child_link(size: u32, addr: LobAddress) -> [u8; LOB_CHILD_LINK_SIZE] {
     b
 }
 
+fn encode_internal_link(size: u64, addr: LobAddress) -> [u8; LOB_INTERNAL_LINK_SIZE] {
+    let mut b = [0u8; LOB_INTERNAL_LINK_SIZE];
+    b[0..8].copy_from_slice(&size.to_le_bytes());
+    b[8..12].copy_from_slice(&addr.page_id.to_le_bytes());
+    b[12..14].copy_from_slice(&addr.file_id.to_le_bytes());
+    b[14..16].copy_from_slice(&addr.slot.to_le_bytes());
+    b
+}
+
 #[test]
 fn lob_complex_pointers_internal_trees_and_bomb_caps() {
     assert!(matches!(
@@ -92,13 +101,8 @@ fn lob_complex_pointers_internal_trees_and_bomb_caps() {
         Err(BakError::InvalidLob { .. })
     ));
 
-    let mut bomb_inrow = [0u8; 12];
+    let mut bomb_inrow = vec![0u8; 12 + (MAX_LOB_CHAIN_NODES + 1) * LOB_CHILD_LINK_SIZE];
     bomb_inrow[0] = COMPLEX_PTR_IN_ROW_ROOT;
-    bomb_inrow[8..10].copy_from_slice(
-        &u16::try_from(MAX_LOB_CHAIN_NODES + 1)
-            .expect("u16")
-            .to_le_bytes(),
-    );
     assert!(matches!(
         parse_complex_pointer(&bomb_inrow),
         Err(BakError::DecompressionBomb { .. })
@@ -132,13 +136,19 @@ fn lob_complex_pointers_internal_trees_and_bomb_caps() {
         page_id: 100,
         slot: 1,
     };
-    let leaf_page = make_lob_page(1, 100, 3, &[(3, b"hello "), (0, b"world!")]);
+    let leaf_page = make_lob_page(
+        1,
+        100,
+        3,
+        &[(3, b"hello "), (0, b"\x06\0\0\0\0\0world!padding")],
+    );
 
     let mut internal_body = Vec::new();
+    internal_body.extend_from_slice(&501u16.to_le_bytes());
     internal_body.extend_from_slice(&2u16.to_le_bytes());
     internal_body.extend_from_slice(&1u16.to_le_bytes());
-    internal_body.extend_from_slice(&encode_child_link(6, leaf1_addr));
-    internal_body.extend_from_slice(&encode_child_link(12, leaf2_addr));
+    internal_body.extend_from_slice(&encode_internal_link(6, leaf1_addr));
+    internal_body.extend_from_slice(&encode_internal_link(12, leaf2_addr));
     let internal_page = make_lob_page(1, 101, 4, &[(2, &internal_body)]);
 
     let mut store = LobPageStore::new();
@@ -197,7 +207,7 @@ fn lob_complex_pointers_internal_trees_and_bomb_caps() {
 
     // Internal node errors: short header, bomb cur_links, truncated links, unknown blob_type, bad frag_len
     let bad_internal_short = make_lob_page(1, 200, 3, &[(2, &[1, 2])]);
-    let mut bad_internal_bomb_body = Vec::new();
+    let mut bad_internal_bomb_body = 501u16.to_le_bytes().to_vec();
     bad_internal_bomb_body.extend_from_slice(
         &u16::try_from(MAX_LOB_CHAIN_NODES + 1)
             .expect("u16")
@@ -205,12 +215,12 @@ fn lob_complex_pointers_internal_trees_and_bomb_caps() {
     );
     bad_internal_bomb_body.extend_from_slice(&1u16.to_le_bytes());
     let bad_internal_bomb = make_lob_page(1, 201, 3, &[(2, &bad_internal_bomb_body)]);
-    let bad_internal_trunc = make_lob_page(1, 202, 3, &[(2, &[1, 0, 1, 0, 0, 0])]);
+    let bad_internal_trunc = make_lob_page(1, 202, 3, &[(2, &[1, 0, 1, 0, 0, 0, 0, 0])]);
     let bad_blob_type = make_lob_page(1, 203, 3, &[(99, b"x")]);
     let mut bad_frag_len = make_lob_page(1, 204, 3, &[(3, b"x")]);
     bad_frag_len[98..100].copy_from_slice(&4u16.to_le_bytes());
 
-    let mut bad_lroot_body = [0u8; 8];
+    let mut bad_lroot_body = [0u8; 10];
     bad_lroot_body[2..4].copy_from_slice(
         &u16::try_from(MAX_LOB_CHAIN_NODES + 1)
             .expect("u16")
@@ -270,10 +280,10 @@ fn lob_complex_pointers_internal_trees_and_bomb_caps() {
             page_id: pid + 1,
             slot: 0,
         };
-        let mut body = Vec::new();
+        let mut body = 501u16.to_le_bytes().to_vec();
         body.extend_from_slice(&1u16.to_le_bytes());
         body.extend_from_slice(&1u16.to_le_bytes());
-        body.extend_from_slice(&encode_child_link(1, next_addr));
+        body.extend_from_slice(&encode_internal_link(1, next_addr));
         depth_pages.push(make_lob_page(1, pid, 4, &[(2, &body)]));
     }
     for p in &depth_pages {
@@ -567,9 +577,11 @@ fn fuzzy_backup_lob_au_and_zero_page_edge_cases() {
             allocation_unit_ids: vec![1001],
             lob_allocation_unit_ids: vec![auid],
             columns: Vec::new(),
+            data_compressed: false,
         },
     );
     let discovered = DiscoveredBackup {
+        skipped_columns: Vec::new(),
         catalog: Catalog::default(),
         layouts,
         checkpoint_lsn: Some(lsn_base),

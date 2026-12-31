@@ -13,7 +13,7 @@
 //! - Cooperative cancellation via [`tokio_util::sync::CancellationToken`].
 
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::ops::{ControlFlow, Range};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,7 +31,10 @@ use unbak_core::{
 };
 
 use crate::arrow_builder::ProjectedBatchBuilder;
-use crate::catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
+use crate::catalog::{
+    CatalogAccumulator, DiscoveredBackup, PhysicalColumn, SkippedColumn, SkippedColumnReason,
+    TablePhysicalLayout,
+};
 use crate::container::{
     BakContainer, ChunkKind, CompressedChunkDesc, ContainerFormat,
     DEFAULT_COALESCED_CHUNK_SPAN_BYTES, MAX_TOTAL_UNCOMPRESSED_BYTES,
@@ -44,7 +47,7 @@ use crate::lob::{
     LobStoreRef,
 };
 use crate::mtf::{MTF_CARRY_BUFFER_BYTES, MtfStreamParser};
-use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::page::{PAGE_SIZE, Page, PageType, has_formatted_header, is_zeroed_page};
 use crate::page_compression::{PageCompressionInfoRef, is_page_compressed};
 use crate::reader::{
     BakReadAt, BakReader, ReadRange, max_coalesced_span_len_by, next_coalesced_span_by,
@@ -389,9 +392,16 @@ impl MssqlBakSource {
             .await?;
         let reader_for_hdr = Arc::clone(&reader);
         let cancel_for_hdr = ctx.cancel().clone();
-        let container = tokio::task::spawn_blocking(move || -> BakResult<BakContainer> {
+        let budget_for_hdr = Arc::clone(ctx.budget());
+        let rt_for_hdr = tokio::runtime::Handle::current();
+        let (container, chunk_permit) = tokio::task::spawn_blocking(move || {
             let _permit = header_permit;
-            BakContainer::parse_from_reader(reader_for_hdr.as_ref(), Some(&cancel_for_hdr))
+            BakContainer::parse_from_reader_budgeted(
+                reader_for_hdr.as_ref(),
+                &cancel_for_hdr,
+                &budget_for_hdr,
+                &rt_for_hdr,
+            )
         })
         .await
         .map_err(|_| CoreError::transient("source_mssql_bak", "container parse task aborted"))?
@@ -412,6 +422,9 @@ impl MssqlBakSource {
             }
 
             let mut scan_state = Box::new(MetadataScanState::new(Arc::clone(&budget)));
+            if let Some(permit) = chunk_permit {
+                scan_state.acc.merge_permit(permit)?;
+            }
             let rt = MetadataScanRuntime {
                 budget: budget.as_ref(),
                 rt_handle: &rt_handle,
@@ -471,6 +484,7 @@ impl MssqlBakSource {
 
     /// Stream projected Arrow [`RecordBatch`]es through a bounded `tokio::sync::mpsc` channel
     /// with per-batch [`BudgetPermit`] handoff and true end-to-end backpressure (G3).
+    #[expect(clippy::too_many_lines)]
     async fn stream_table_batches(
         &self,
         ctx: &Ctx,
@@ -506,6 +520,17 @@ impl MssqlBakSource {
         let projected_schema = table_meta.projected_arrow_schema(&selection.projection)?;
         let projected_cols =
             resolve_projected_columns(layout, &selection.projection).map_err(CoreError::from)?;
+        if layout.data_compressed {
+            // A sample may be empty, so one such table does not stop the rest from being profiled.
+            if max_rows.is_some() {
+                tracing::warn!(
+                    object_id = layout.object_id,
+                    "table is compressed and cannot be decoded; returning an empty sample"
+                );
+                return Ok(Box::pin(stream::empty()));
+            }
+            return Err(compressed_table_error());
+        }
 
         let channel_cap = self.config.channel_capacity.max(1);
         let max_lob_bytes = self.config.max_lob_bytes;
@@ -552,6 +577,7 @@ impl MssqlBakSource {
                     compute_effective_batch_bytes(target_batch_bytes, &budget, 0, channel_cap)
                 };
                 let mut decode_ctx = DecodeContext {
+                    meta: Some(Arc::clone(&meta)),
                     target_aus,
                     cd_bit_mask,
                     max_lob_bytes,
@@ -1514,9 +1540,8 @@ fn collect_selective_target_pages(
     }
     Ok(alloc_index
         .page_mtf_offsets_in_range(lower, upper)
-        .iter()
-        .take_while(|&&(pid, _)| pid.file_id == fid_i16)
-        .map(|&(_, mtf_off)| mtf_off)
+        .take_while(|&(pid, _)| pid.file_id == fid_i16)
+        .map(|(_, mtf_off)| mtf_off)
         .collect())
 }
 
@@ -1532,6 +1557,8 @@ enum PageDecodeOutcome {
 
 /// Shared decode parameters and mutable accumulation state across all SQL Server backup decoders.
 struct DecodeContext {
+    /// Decides which page copies are live, or `None` in tests that decode hand-built pages.
+    meta: Option<Arc<CachedBackupMetadata>>,
     target_aus: HashSet<u64>,
     cd_bit_mask: Vec<bool>,
     max_lob_bytes: usize,
@@ -1573,8 +1600,10 @@ impl DecodeContext {
     }
 
     /// Filter a single 8 KiB raw page slice and decode its live slots into the batch builder.
+    #[expect(clippy::too_many_arguments)]
     fn process_page(
         &mut self,
+        mtf_offset: u64,
         raw_page: &[u8],
         lob_store: Option<&mut LobStoreRef<'_>>,
         effective_batch_bytes: usize,
@@ -1591,12 +1620,26 @@ impl DecodeContext {
         if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
             return Ok(PageDecodeOutcome::Done);
         }
+        // The metadata scan already failed if any allocated page lacks a formatted header, so the
+        // ones left here are unused and hold no rows.
+        if !has_formatted_header(raw_page) {
+            return Ok(PageDecodeOutcome::Done);
+        }
         let page = Page::parse(raw_page)?;
         let hdr = page.header();
         if hdr.page_type != PageType::Data || hdr.level != 0 {
             return Ok(PageDecodeOutcome::Done);
         }
-        if !self.target_aus.contains(&hdr.allocation_unit_id()) {
+        let au_id = hdr.allocation_unit_id();
+        if !self.target_aus.contains(&au_id) {
+            return Ok(PageDecodeOutcome::Done);
+        }
+        let pid = PageId::new(hdr.file_id, hdr.page_id);
+        if self
+            .meta
+            .as_ref()
+            .is_some_and(|meta| !meta.alloc_index.is_live_page(au_id, pid, mtf_offset))
+        {
             return Ok(PageDecodeOutcome::Done);
         }
         self.decode_page_slots(
@@ -1697,6 +1740,16 @@ impl DecodeContext {
             } else {
                 let rec = parse_record(rec_slice, hdr.file_id, hdr.page_id, slot)?;
                 if !rec.record_type().is_live_data() {
+                    continue;
+                }
+                // A sample need not hold every row, so one huge value does not make it fail.
+                if self.max_rows.is_some()
+                    && self.builder.exceeds_lob_limit(&rec, self.max_lob_bytes)?
+                {
+                    tracing::warn!(
+                        max_lob_bytes = self.max_lob_bytes,
+                        "left a row out of the sample because one of its values is too large"
+                    );
                     continue;
                 }
                 self.builder.append_record_with_lob_reserve(
@@ -2285,8 +2338,8 @@ struct WindowDecodeParams<'a> {
 
 enum WindowPage<'a> {
     /// Page slice borrowed from an already-materialized window buffer, decompressed run,
-    /// or reusable coalesced span buffer.
-    Borrowed(&'a [u8]),
+    /// or reusable coalesced span buffer, with its MTF byte offset.
+    Borrowed(u64, &'a [u8]),
     /// Page offset is unavailable in the current window; advance `*page_idx` and continue.
     Skip,
     /// No more pages remain in this window.
@@ -2342,7 +2395,10 @@ impl WindowPageProvider for CoalescedSpanPageProvider<'_> {
             self.context,
         )?;
         *self.pages_read = self.pages_read.saturating_add(1);
-        Ok(WindowPage::Borrowed(raw_page))
+        let mtf_offset = *self.target_pages.get(idx).ok_or(BakError::Overflow {
+            context: "coalesced_page_offset_index",
+        })?;
+        Ok(WindowPage::Borrowed(mtf_offset, raw_page))
     }
 }
 
@@ -2381,8 +2437,8 @@ fn decode_page_window<P: WindowPageProvider>(
         if ctx.reached_max_rows() {
             return Ok(WindowLoopOutcome::MaxRowsReached);
         }
-        let raw_page: &[u8] = match provider.next_page(*page_idx)? {
-            WindowPage::Borrowed(page) => page,
+        let (mtf_offset, raw_page) = match provider.next_page(*page_idx)? {
+            WindowPage::Borrowed(mtf_offset, page) => (mtf_offset, page),
             WindowPage::Skip => {
                 *page_idx += 1;
                 *resume_slot = None;
@@ -2391,6 +2447,7 @@ fn decode_page_window<P: WindowPageProvider>(
             WindowPage::End => return Ok(WindowLoopOutcome::Finished),
         };
         match ctx.process_page(
+            mtf_offset,
             raw_page,
             params.lob_ref.as_mut(),
             params.effective_batch_bytes,
@@ -3201,7 +3258,7 @@ impl<'a> V2WindowDecodeCore<'a> {
                         return Ok(WindowPage::End);
                     };
                     Ok(match slice_page_from_runs(&runs, mtf_off) {
-                        Some(raw_page) => WindowPage::Borrowed(raw_page),
+                        Some(raw_page) => WindowPage::Borrowed(mtf_off, raw_page),
                         None => WindowPage::Skip,
                     })
                 }),
@@ -4071,7 +4128,7 @@ fn try_collect_selective_continuation_pages(
         if lower >= upper {
             continue;
         }
-        for &(pid, mtf_off) in meta.alloc_index.page_mtf_offsets_in_range(lower, upper) {
+        for (pid, mtf_off) in meta.alloc_index.page_mtf_offsets_in_range(lower, upper) {
             if pid.file_id != fid_i16 {
                 break;
             }
@@ -5577,7 +5634,7 @@ impl PageWindowSource for StreamingV2Source<'_> {
                     };
                     Ok(
                         match slice_window_page(window_buf, buf_base_off, page_mtf_offset)? {
-                            Some(raw_page) => WindowPage::Borrowed(raw_page),
+                            Some(raw_page) => WindowPage::Borrowed(page_mtf_offset, raw_page),
                             None => WindowPage::Skip,
                         },
                     )
@@ -6046,10 +6103,17 @@ impl PageWindowSource for StreamingUncompressedSource<'_> {
             &mut page_i,
             &mut self.resume_slot,
             FnPageProvider::new(|idx| {
-                Ok(match pages.get(idx) {
-                    Some(raw_page_arr) => WindowPage::Borrowed(raw_page_arr.as_slice()),
-                    None => WindowPage::End,
-                })
+                let Some(raw_page_arr) = pages.get(idx) else {
+                    return Ok(WindowPage::End);
+                };
+                let mtf_offset = u64::try_from(idx)
+                    .ok()
+                    .and_then(|i| i.checked_mul(PAGE_SIZE as u64))
+                    .and_then(|delta| cur_off.checked_add(delta))
+                    .ok_or(BakError::Overflow {
+                        context: "streaming_page_offset",
+                    })?;
+                Ok(WindowPage::Borrowed(mtf_offset, raw_page_arr.as_slice()))
             }),
         );
         match decode_result {
@@ -6271,6 +6335,10 @@ struct MetadataScanAccumulator {
     sample_used_bytes: usize,
     sample_budgeted_bytes: usize,
     lob_budgeted_bytes: usize,
+    /// Unused pages skipped because they were never formatted.
+    unformatted_pages: u64,
+    /// MTF offset and address of the last formatted page.
+    last_page: Option<(u64, PageId)>,
     budget: Arc<ByteBudget>,
     // Declared last so all owned collections drop before releasing permits to `ByteBudget`.
     permit: Option<BudgetPermit>,
@@ -6293,6 +6361,8 @@ impl MetadataScanAccumulator {
             sample_used_bytes: 0,
             sample_budgeted_bytes: 0,
             lob_budgeted_bytes: 0,
+            unformatted_pages: 0,
+            last_page: None,
             budget,
             permit: None,
         }
@@ -6373,7 +6443,8 @@ impl MetadataScanAccumulator {
 
         self.merge_permit(permit)?;
         if lob_add > 0 {
-            self.lob_page_locations.reserve_exact(lob_add);
+            // `reserve_exact` counts from `len`, so this grows capacity by exactly `lob_add`.
+            self.lob_page_locations.reserve_exact(additional_pages);
             self.lob_budgeted_bytes = self.lob_budgeted_bytes.saturating_add(lob_bytes);
         }
         if sample_bytes > 0 {
@@ -6491,6 +6562,42 @@ impl MetadataScanAccumulator {
         Ok(())
     }
 
+    /// Skip a page that was never formatted, but only if its `PFS` page marks it as unused.
+    ///
+    /// Such a page holds leftover disk content, so its address comes from its position in the
+    /// extent instead of its header. `PFS` pages precede the pages they cover, so the answer is
+    /// known by now. Anything else is treated as corruption rather than silently losing rows.
+    fn observe_unformatted_page(&mut self, off: u64) -> BakResult<ControlFlow<()>> {
+        let pid = self.page_id_from_extent_neighbour(off);
+        if pid.is_some_and(|pid| self.alloc_index.pfs_allocation(pid) == Some(false)) {
+            self.unformatted_pages = self.unformatted_pages.saturating_add(1);
+            return Ok(ControlFlow::Continue(()));
+        }
+        let pid = pid.unwrap_or(PageId::new(0, 0));
+        Err(BakError::InvalidPage {
+            file_id: pid.file_id,
+            page_id: pid.page_id,
+            detail: "unrecognized header version on a page not known to be unused",
+        })
+    }
+
+    /// Derive the address of the page at `off` from the last formatted page of the same extent.
+    ///
+    /// Backups copy whole extents, so the pages of one extent are stored back to back.
+    fn page_id_from_extent_neighbour(&self, off: u64) -> Option<PageId> {
+        let (last_off, last_pid) = self.last_page?;
+        let &(span_start, _) = self.mqda_spans.last()?;
+        if last_off < span_start {
+            return None;
+        }
+        let pages_after = off.checked_sub(last_off)? / PAGE_SIZE as u64;
+        let page_id = last_pid
+            .page_id
+            .checked_add(i32::try_from(pages_after).ok()?)?;
+        let pid = PageId::new(last_pid.file_id, page_id);
+        (pid.extent_id()? == last_pid.extent_id()?).then_some(pid)
+    }
+
     fn observe_page(&mut self, off: u64, raw_page: &[u8]) -> BakResult<ControlFlow<()>> {
         let page_end = off.saturating_add(PAGE_SIZE as u64);
         if let Some((_, last_end)) = self.mqda_spans.last_mut()
@@ -6504,13 +6611,17 @@ impl MetadataScanAccumulator {
         if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
             return Ok(ControlFlow::Continue(()));
         }
+        if !has_formatted_header(raw_page) {
+            return self.observe_unformatted_page(off);
+        }
 
         let page = Page::parse(raw_page)?;
-        self.catalog.observe_page(&page)?;
+        self.catalog.observe_page(off, &page)?;
         if let Some(cp) = self.catalog.checkpoint_lsn() {
             self.fuzzy.set_checkpoint_lsn(cp);
         }
         let hdr = page.header();
+        self.last_page = Some((off, PageId::new(hdr.file_id, hdr.page_id)));
         self.fuzzy.observe_page(hdr);
         self.alloc_index.observe_page(off, &page)?;
 
@@ -6534,7 +6645,15 @@ impl MetadataScanAccumulator {
     }
 
     fn finish(mut self, container: BakContainer) -> BakResult<CachedBackupMetadata> {
-        let discovered = self.catalog.finish()?;
+        let mut alloc_index = self.alloc_index.finish(None);
+        let discovered = self.catalog.finish(&alloc_index)?;
+        if self.unformatted_pages > 0 {
+            tracing::debug!(
+                pages = self.unformatted_pages,
+                "skipped unused pages that were never formatted"
+            );
+        }
+        log_skipped_columns(&discovered.skipped_columns);
         let fuzzy_report = self.fuzzy.finish(&discovered, None);
 
         let mut relevant_aus = HashSet::new();
@@ -6559,7 +6678,7 @@ impl MetadataScanAccumulator {
         sort_and_dedup_lob_locations_last_writer_wins(&mut self.lob_page_locations);
         self.lob_page_locations.shrink_to_fit();
 
-        let alloc_index = self.alloc_index.finish(Some(&relevant_aus));
+        alloc_index.retain_page_offsets_for_aus(&relevant_aus);
 
         let (v2_max_comp_payload, v2_max_chunk_uncomp, v2_total_compressed_bytes) =
             match container.format {
@@ -6594,6 +6713,30 @@ impl MetadataScanAccumulator {
             v2_total_compressed_bytes,
             fuzzy_report,
         })
+    }
+}
+
+/// The `CD` and `CI` decoders have only been tested with hand-built pages, whose layout differs from
+/// what SQL Server writes, so real compressed rows could decode to wrong values.
+fn compressed_table_error() -> CoreError {
+    CoreError::from(BakError::UnsupportedFeature {
+        detail: "tables with ROW, PAGE or columnstore compression cannot be decoded yet",
+    })
+}
+
+/// Warn once per `(reason, SQL type)` about columns left out of the catalog.
+fn log_skipped_columns(skipped: &[SkippedColumn]) {
+    let mut counts: BTreeMap<(SkippedColumnReason, &'static str), usize> = BTreeMap::new();
+    for column in skipped {
+        *counts.entry((column.reason, column.sql_type)).or_default() += 1;
+    }
+    for ((reason, sql_type), columns) in counts {
+        tracing::warn!(
+            reason = reason.as_str(),
+            sql_type,
+            columns,
+            "left columns out of the discovered catalog because they cannot be decoded"
+        );
     }
 }
 
@@ -7126,6 +7269,9 @@ impl Source for MssqlBakSource {
 
             // Validate projection against discovered schema (deny-by-default, ADR 0006).
             let resolved_projection = sel_owned.projection.resolve(table_meta)?;
+            if layout.data_compressed {
+                return Err(compressed_table_error());
+            }
             let resolved_sel = Selection {
                 table: sel_owned.table.clone(),
                 projection: resolved_projection,
@@ -7908,7 +8054,8 @@ mod tests {
         let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
             let mut rc = vec![0u8; 50];
             rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-            rc[12..16].copy_from_slice(&colid.to_le_bytes());
+            rc[8..12].copy_from_slice(&colid.to_le_bytes()); // rscolid
+            rc[12..16].copy_from_slice(&colid.to_le_bytes()); // hbcolid
             rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
             rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
             test_make_sys_record(&rc, None)
@@ -7990,6 +8137,8 @@ mod tests {
         p_pfs[36..38].copy_from_slice(&1i16.to_le_bytes());
         p_pfs[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
         p_pfs[98..100].copy_from_slice(&8092u16.to_le_bytes());
+        // Pages below 48 hold system tables and `IAM` chains, which are always allocated.
+        p_pfs[100..148].fill(PFS_FLAG_ALLOCATED);
         for p in [48usize, 49usize, 200usize] {
             p_pfs[100 + p] = PFS_FLAG_ALLOCATED;
         }
@@ -8439,6 +8588,8 @@ mod tests {
         p_pfs[36..38].copy_from_slice(&1i16.to_le_bytes());
         p_pfs[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
         p_pfs[98..100].copy_from_slice(&8092u16.to_le_bytes());
+        // Pages below 48 hold system tables and `IAM` chains, which are always allocated.
+        p_pfs[100..148].fill(PFS_FLAG_ALLOCATED);
         for idx in 0..data_page_count {
             p_pfs[100 + 48 + idx] = PFS_FLAG_ALLOCATED;
         }
@@ -8851,6 +9002,7 @@ mod tests {
 
         let v2_task = tokio::task::spawn_blocking(move || {
             let mut ctx = DecodeContext {
+                meta: None,
                 target_aus,
                 cd_bit_mask,
                 max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
@@ -8957,6 +9109,7 @@ mod tests {
 
         let mtf_task = tokio::task::spawn_blocking(move || {
             let mut ctx = DecodeContext {
+                meta: None,
                 target_aus,
                 cd_bit_mask,
                 max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
@@ -9179,6 +9332,7 @@ mod tests {
         tokio::task::spawn_blocking(move || {
             let cancel = CancellationToken::new();
             let mut ctx = DecodeContext {
+                meta: None,
                 target_aus,
                 cd_bit_mask,
                 max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
@@ -9317,6 +9471,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn selective_uncompressed_persists_caches_across_continue_and_releases_permits() {
         let fixture = build_spaced_lob_fixture(6, 2, 0, 128);
         let reader_inner = Arc::new(CountingBakReader::new(fixture.mtf.clone()));
@@ -9362,6 +9517,7 @@ mod tests {
         // Cap first window at 2 rows (1 page of 6 contiguous pages in the coalesced span) so
         // `decode_next_window` returns `Continue` while 5 prefetched pages remain in `span_buf`.
         let mut ctx = DecodeContext {
+            meta: None,
             target_aus: layout.allocation_unit_ids.iter().copied().collect(),
             cd_bit_mask: layout.cd_bit_column_mask(),
             max_lob_bytes: 1024 * 1024,
@@ -10018,6 +10174,7 @@ mod tests {
         let allowed_lob_aus: Arc<HashSet<u64>> =
             Arc::new(layout.lob_allocation_unit_ids.iter().copied().collect());
         let decode_ctx = DecodeContext {
+            meta: None,
             target_aus,
             cd_bit_mask: layout.cd_bit_column_mask(),
             max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
@@ -10416,6 +10573,8 @@ mod tests {
         p_pfs[36..38].copy_from_slice(&1i16.to_le_bytes());
         p_pfs[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
         p_pfs[98..100].copy_from_slice(&8092u16.to_le_bytes());
+        // Pages below 48 hold system tables and `IAM` chains, which are always allocated.
+        p_pfs[100..148].fill(PFS_FLAG_ALLOCATED);
         for pid in alloc_pages {
             p_pfs[100 + pid] = PFS_FLAG_ALLOCATED;
         }
@@ -13044,6 +13203,7 @@ mod tests {
                 total_uncompressed_bytes,
             },
             discovered: DiscoveredBackup {
+                skipped_columns: Vec::new(),
                 catalog: unbak_core::Catalog {
                     source_kind: "mssql_bak".to_owned(),
                     database_name: Some("synthetic".to_owned()),
@@ -13597,6 +13757,7 @@ mod tests {
         let budget = Arc::new(ByteBudget::new(budget_capacity).expect("budget"));
         let (tx, _rx) = mpsc::channel(4);
         DecodeContext {
+            meta: None,
             target_aus: HashSet::new(),
             cd_bit_mask: Vec::new(),
             max_lob_bytes: DEFAULT_MAX_LOB_BYTES,

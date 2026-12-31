@@ -11,10 +11,15 @@
 //! - `sys.syscolpars` (`m_objId = 41, m_indexId = 1`) -> logical column definitions
 //! - `sys.sysrscols` (`m_objId = 3, m_indexId = 0`) -> physical `leaf_offset`, `leaf_null_bit`,
 //!   `leaf_bit_position`, and clustered key ordinals
+//! - `sys.sysseobjvalues` (`m_objId = 9, m_indexId = 1`) -> values of columns that were added with
+//!   a default without rewriting the existing rows
+//!
+//! Rows on freed pages, or on pages copied again later in the stream, are ignored.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
-use unbak_core::{Catalog, ColumnMeta, TableId, TableMeta};
+use unbak_core::{Catalog, ColumnMeta, Sensitive, TableId, TableMeta};
 use unbak_types::{LogicalType, MssqlTypeMapper, NativeType, TypeMapper};
 
 use crate::error::{BakError, BakResult};
@@ -23,12 +28,14 @@ use crate::le::{read_i16_le, read_i32_le, read_i64_le, read_u16_le, read_u32_le,
 use crate::page::is_zeroed_page;
 use crate::page::{PAGE_SIZE, Page, PageLsn, PageType};
 use crate::record::parse_record;
+use crate::selective::{AllocationIndex, PageId};
 use crate::values::decode_utf16le_into;
 
 /// Fixed allocation-unit `(m_objId, m_indexId)` keys for SQL Server internal system base tables.
 const SYS_RSCOLS_AU: (i32, u16) = (3, 0);
 const SYS_ROWSETS_AU: (i32, u16) = (5, 0);
 const SYS_ALLOCUNITS_AU: (i32, u16) = (7, 0);
+const SYS_SEOBJVALUES_AU: (i32, u16) = (9, 1);
 const SYS_OWNERS_AU: (i32, u16) = (27, 1);
 const SYS_SCHOBJS_AU: (i32, u16) = (34, 1);
 const SYS_COLPARS_AU: (i32, u16) = (41, 1);
@@ -47,6 +54,9 @@ const ALLOC_TYPE_LOB_DATA: u8 = 2;
 
 /// Allocation unit type `3` is `ROW_OVERFLOW_DATA`.
 const ALLOC_TYPE_ROW_OVERFLOW_DATA: u8 = 3;
+
+/// `sys.sysseobjvalues.valclass` of a default for rows written before the column was added.
+const VALCLASS_ADDED_COLUMN_DEFAULT: u8 = 1;
 
 /// Boot page `(file_id = 1, page_id = 9)` offset of `dbi_dbname` relative to slot 0 (`128` UTF-16LE chars).
 const BOOT_DBNAME_OFFSET: usize = 52;
@@ -85,7 +95,33 @@ pub struct PhysicalColumn {
     pub leaf_bit_position: u8,
     /// Zero-based column ordinal inside SQL Server `ROW`-compressed (`CD`) records.
     pub cd_ordinal: usize,
+    /// Value of this column in rows written before the column was added.
+    pub added_default: AddedColumnDefault,
 }
+
+/// Value that rows written before an `ALTER TABLE ... ADD` report for the added column.
+#[derive(Debug, Clone, Default)]
+pub enum AddedColumnDefault {
+    /// The backup records no default: older rows are `NULL`.
+    #[default]
+    NotRecorded,
+    /// Default in the column's own uncompressed record encoding.
+    Value(Arc<Sensitive<Vec<u8>>>),
+    /// A default is recorded in an encoding this connector cannot decode.
+    Unsupported,
+}
+
+impl PartialEq for AddedColumnDefault {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::NotRecorded, Self::NotRecorded) | (Self::Unsupported, Self::Unsupported) => true,
+            (Self::Value(a), Self::Value(b)) => a.expose_secret() == b.expose_secret(),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for AddedColumnDefault {}
 
 /// Complete physical storage layout of a discovered user table needed to route data pages and
 /// decode projected columns.
@@ -101,6 +137,8 @@ pub struct TablePhysicalLayout {
     pub lob_allocation_unit_ids: Vec<u64>,
     /// Columns in source ordinal (`column_id`) order.
     pub columns: Vec<PhysicalColumn>,
+    /// Whether any partition of the table uses `ROW`, `PAGE` or columnstore compression.
+    pub data_compressed: bool,
 }
 
 impl TablePhysicalLayout {
@@ -126,6 +164,42 @@ impl TablePhysicalLayout {
     }
 }
 
+/// Why a source column was left out of the discovered catalog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum SkippedColumnReason {
+    /// The SQL Server type cannot be decoded by this connector.
+    UnsupportedType,
+    /// The column is computed and not persisted, so the backup holds no stored value for it.
+    NonPersistedComputed,
+}
+
+impl SkippedColumnReason {
+    /// Stable value-free label for logs.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UnsupportedType => "unsupported_type",
+            Self::NonPersistedComputed => "non_persisted_computed",
+        }
+    }
+}
+
+/// Source column omitted from [`DiscoveredBackup::catalog`] because it cannot be decoded.
+///
+/// Omitted columns have no [`PhysicalColumn`], so they can never be projected, decoded, or
+/// emitted (ADR 0006).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedColumn {
+    /// Table that declares the column.
+    pub table_id: TableId,
+    /// Column name.
+    pub name: String,
+    /// Canonical lowercase SQL Server type name (`"unknown"` if unrecognized).
+    pub sql_type: &'static str,
+    /// Why the column was omitted.
+    pub reason: SkippedColumnReason,
+}
+
 /// Result of automatic catalog discovery from a SQL Server `.bak` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredBackup {
@@ -135,6 +209,29 @@ pub struct DiscoveredBackup {
     pub layouts: BTreeMap<TableId, TablePhysicalLayout>,
     /// Checkpoint LSN extracted from the database boot page `(1:9)` (`dbi_checkptLSN`), if present.
     pub checkpoint_lsn: Option<PageLsn>,
+    /// Columns omitted from `catalog` and `layouts`, in table then ordinal order.
+    pub skipped_columns: Vec<SkippedColumn>,
+}
+
+/// Copy of a system base table page that catalog rows were read from.
+struct CatalogPage {
+    allocation_unit_id: u64,
+    page_id: PageId,
+    mtf_offset: u64,
+}
+
+/// System base table row and the index of its page in [`CatalogAccumulator::pages`].
+///
+/// Whether a page is live is only known once the whole backup was scanned, so rows are kept with
+/// their origin and filtered in [`CatalogAccumulator::finish`].
+struct FromPage<T> {
+    page: usize,
+    row: T,
+}
+
+struct SysOwnerRow {
+    id: i32,
+    name: String,
 }
 
 struct SysObjectRow {
@@ -148,6 +245,7 @@ struct SysRowsetRow {
     object_id: i32,
     index_id: i32,
     row_count: i64,
+    data_compressed: bool,
 }
 
 struct SysAllocUnitRow {
@@ -158,6 +256,7 @@ struct SysAllocUnitRow {
 }
 
 struct SysColParRow {
+    object_id: i32,
     col_id: i32,
     name: String,
     xtype: u8,
@@ -165,14 +264,29 @@ struct SysColParRow {
     precision: u8,
     scale: u8,
     nullable: bool,
+    computed: bool,
 }
 
 #[derive(Clone, Copy)]
 struct SysRsColRow {
+    rowset_id: u64,
+    /// Table column id (`rscolid`), which matches `syscolpars.colid`.
+    column_id: i32,
+    /// Storage column id (`hbcolid`).
+    storage_column_id: i32,
     ordkey: u16,
     leaf_offset: i16,
     leaf_null_bit: u16,
     leaf_bit_position: u8,
+}
+
+struct SysSeObjValueRow {
+    rowset_id: u64,
+    /// Storage column id (`hbcolid`), which differs from the table column id after some
+    /// `ALTER TABLE` changes.
+    storage_column_id: i32,
+    /// `sql_variant` bytes, or `None` if they are stored off-row.
+    variant: Option<Sensitive<Vec<u8>>>,
 }
 
 /// Streaming accumulator for automatic SQL Server system catalog discovery fed one parsed
@@ -181,12 +295,14 @@ struct SysRsColRow {
 pub struct CatalogAccumulator {
     database_name: Option<String>,
     checkpoint_lsn: Option<PageLsn>,
-    owners: HashMap<i32, String>,
-    objects: Vec<SysObjectRow>,
-    rowsets: Vec<SysRowsetRow>,
-    alloc_units: Vec<SysAllocUnitRow>,
-    colpars: HashMap<i32, Vec<SysColParRow>>,
-    rscols: HashMap<u64, HashMap<i32, SysRsColRow>>,
+    pages: Vec<CatalogPage>,
+    owners: Vec<FromPage<SysOwnerRow>>,
+    objects: Vec<FromPage<SysObjectRow>>,
+    rowsets: Vec<FromPage<SysRowsetRow>>,
+    alloc_units: Vec<FromPage<SysAllocUnitRow>>,
+    colpars: Vec<FromPage<SysColParRow>>,
+    rscols: Vec<FromPage<SysRsColRow>>,
+    added_defaults: Vec<FromPage<SysSeObjValueRow>>,
     scratch: String,
 }
 
@@ -216,11 +332,11 @@ impl CatalogAccumulator {
         self.checkpoint_lsn
     }
 
-    /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`].
+    /// Observe a single parsed non-zero 8 KiB SQL Server [`Page`] at logical MTF offset `mtf_offset`.
     ///
     /// # Errors
     /// Returns [`BakError`] if a boot page or system base table page is malformed.
-    pub fn observe_page(&mut self, page: &Page<'_>) -> BakResult<()> {
+    pub fn observe_page(&mut self, mtf_offset: u64, page: &Page<'_>) -> BakResult<()> {
         let hdr = page.header();
 
         // Boot page (1:9) carries the database name (`dbi_dbname`) and checkpoint LSN.
@@ -238,37 +354,81 @@ impl CatalogAccumulator {
             return Ok(());
         }
 
-        let key = (hdr.obj_id, hdr.index_id);
-        match key {
-            SYS_OWNERS_AU => parse_sysowners_page(page, &mut self.owners, &mut self.scratch)?,
-            SYS_SCHOBJS_AU => parse_sysschobjs_page(page, &mut self.objects, &mut self.scratch)?,
-            SYS_ROWSETS_AU => parse_sysrowsets_page(page, &mut self.rowsets)?,
-            SYS_ALLOCUNITS_AU => parse_sysallocunits_page(page, &mut self.alloc_units)?,
-            SYS_COLPARS_AU => parse_syscolpars_page(page, &mut self.colpars, &mut self.scratch)?,
-            SYS_RSCOLS_AU => parse_sysrscols_page(page, &mut self.rscols)?,
-            _ => {}
+        let from = self.pages.len();
+        match (hdr.obj_id, hdr.index_id) {
+            SYS_OWNERS_AU => {
+                parse_sysowners_page(page, from, &mut self.owners, &mut self.scratch)?;
+            }
+            SYS_SCHOBJS_AU => {
+                parse_sysschobjs_page(page, from, &mut self.objects, &mut self.scratch)?;
+            }
+            SYS_ROWSETS_AU => parse_sysrowsets_page(page, from, &mut self.rowsets)?,
+            SYS_ALLOCUNITS_AU => parse_sysallocunits_page(page, from, &mut self.alloc_units)?,
+            SYS_COLPARS_AU => {
+                parse_syscolpars_page(page, from, &mut self.colpars, &mut self.scratch)?;
+            }
+            SYS_RSCOLS_AU => parse_sysrscols_page(page, from, &mut self.rscols)?,
+            SYS_SEOBJVALUES_AU => {
+                parse_sysseobjvalues_page(page, from, &mut self.added_defaults)?;
+            }
+            _ => return Ok(()),
         }
+        self.pages.push(CatalogPage {
+            allocation_unit_id: hdr.allocation_unit_id(),
+            page_id: PageId::new(hdr.file_id, hdr.page_id),
+            mtf_offset,
+        });
         Ok(())
     }
 
-    /// Finalize catalog discovery and build the deterministic [`DiscoveredBackup`].
+    /// Finalize catalog discovery and build the deterministic [`DiscoveredBackup`] from rows on
+    /// pages that `alloc_index` (covering every observed page) reports as live.
     ///
     /// # Errors
-    /// Returns [`BakError`] if system catalog metadata is inconsistent or a discovered column type
-    /// is unsupported by [`MssqlTypeMapper`].
+    /// Returns [`BakError`] if system catalog metadata is inconsistent. Columns this connector
+    /// cannot decode are reported in [`DiscoveredBackup::skipped_columns`] instead of failing.
     #[expect(clippy::too_many_lines)]
-    pub fn finish(self) -> BakResult<DiscoveredBackup> {
+    pub fn finish(self, alloc_index: &AllocationIndex) -> BakResult<DiscoveredBackup> {
         let Self {
             database_name,
             checkpoint_lsn,
+            pages,
             owners,
             objects,
             rowsets,
             alloc_units,
             colpars,
             rscols,
+            added_defaults,
             scratch: _,
         } = self;
+
+        let live_pages: Vec<bool> = pages
+            .iter()
+            .map(|p| alloc_index.is_live_page(p.allocation_unit_id, p.page_id, p.mtf_offset))
+            .collect();
+        let owners: HashMap<i32, String> = live_rows(owners, &live_pages)
+            .map(|owner| (owner.id, owner.name))
+            .collect();
+        let objects: Vec<SysObjectRow> = live_rows(objects, &live_pages).collect();
+        let rowsets: Vec<SysRowsetRow> = live_rows(rowsets, &live_pages).collect();
+        let alloc_units: Vec<SysAllocUnitRow> = live_rows(alloc_units, &live_pages).collect();
+        let mut colpars_by_obj: HashMap<i32, Vec<SysColParRow>> = HashMap::new();
+        for col in live_rows(colpars, &live_pages) {
+            colpars_by_obj.entry(col.object_id).or_default().push(col);
+        }
+        let mut rscols_by_rowset: HashMap<u64, HashMap<i32, SysRsColRow>> = HashMap::new();
+        for rscol in live_rows(rscols, &live_pages) {
+            rscols_by_rowset
+                .entry(rscol.rowset_id)
+                .or_default()
+                .insert(rscol.column_id, rscol);
+        }
+
+        let added_defaults: HashMap<(u64, i32), Option<Sensitive<Vec<u8>>>> =
+            live_rows(added_defaults, &live_pages)
+                .map(|d| ((d.rowset_id, d.storage_column_id), d.variant))
+                .collect();
 
         // Index IN_ROW_DATA allocation units by owner hobt_id.
         let mut aunits_by_hobt: HashMap<u64, Vec<&SysAllocUnitRow>> = HashMap::new();
@@ -287,6 +447,7 @@ impl CatalogAccumulator {
         let mapper = MssqlTypeMapper;
         let mut table_metas: Vec<TableMeta> = Vec::new();
         let mut layouts: BTreeMap<TableId, TablePhysicalLayout> = BTreeMap::new();
+        let mut skipped_columns: Vec<SkippedColumn> = Vec::new();
 
         for obj in &objects {
             let schema_name = owners
@@ -304,9 +465,11 @@ impl CatalogAccumulator {
             let mut total_rows: u64 = 0;
             let mut total_data_pages: u64 = 0;
             let mut primary_hobt: Option<u64> = None;
+            let mut data_compressed = false;
 
             for rs in obj_rowsets {
                 primary_hobt.get_or_insert(rs.hobt_id);
+                data_compressed |= rs.data_compressed;
                 if let Ok(r) = u64::try_from(rs.row_count) {
                     total_rows = total_rows.saturating_add(r);
                 }
@@ -333,10 +496,10 @@ impl CatalogAccumulator {
             let Some(hobt_id) = primary_hobt else {
                 continue;
             };
-            let Some(raw_cols) = colpars.get(&obj.object_id) else {
+            let Some(raw_cols) = colpars_by_obj.get(&obj.object_id) else {
                 continue;
             };
-            let rscol_map = rscols.get(&hobt_id);
+            let rscol_map = rscols_by_rowset.get(&hobt_id);
 
             let mut sorted_cols: Vec<&SysColParRow> = raw_cols.iter().collect();
             sorted_cols.sort_by_key(|c| c.col_id);
@@ -345,21 +508,38 @@ impl CatalogAccumulator {
             let mut meta_cols = Vec::with_capacity(sorted_cols.len());
             let mut pk_entries: Vec<(u16, String)> = Vec::new();
             let mut bit_counts_by_offset: HashMap<i16, u8> = HashMap::new();
+            let mut key_has_skipped_column = false;
 
             for (ordinal_idx, col) in sorted_cols.iter().enumerate() {
-                let sql_type = sql_type_name_from_xtype(col.xtype).ok_or(BakError::Catalog {
-                    detail: "unrecognized SQL Server system_type_id in syscolpars",
-                })?;
+                let sql_type = sql_type_name_from_xtype(col.xtype).unwrap_or("unknown");
+                let rscol = rscol_map.and_then(|m| m.get(&col.col_id).copied());
+                let mut skip = |reason| {
+                    skipped_columns.push(SkippedColumn {
+                        table_id: table_id.clone(),
+                        name: col.name.clone(),
+                        sql_type,
+                        reason,
+                    });
+                };
+
+                let Some(rscol) = rscol else {
+                    if col.computed {
+                        skip(SkippedColumnReason::NonPersistedComputed);
+                        continue;
+                    }
+                    return Err(BakError::Catalog {
+                        detail: "missing sysrscols physical column layout entry",
+                    });
+                };
+                if !is_decodable_sql_type(sql_type) {
+                    key_has_skipped_column |= rscol.ordkey > 0;
+                    skip(SkippedColumnReason::UnsupportedType);
+                    continue;
+                }
                 let native = build_native_type(sql_type, col.max_length, col.precision, col.scale)?;
                 let logical_type = mapper
                     .to_logical(&native)
                     .map_err(|e| BakError::Core(e.into()))?;
-
-                let rscol = rscol_map.and_then(|m| m.get(&col.col_id).copied()).ok_or(
-                    BakError::Catalog {
-                        detail: "missing sysrscols physical column layout entry",
-                    },
-                )?;
 
                 let mut bit_pos = rscol.leaf_bit_position;
                 if col.xtype == 104 {
@@ -395,6 +575,19 @@ impl CatalogAccumulator {
                     ordinal_idx
                 };
 
+                // Rebuilding one partition drops only that partition's entry.
+                let added_default = obj_rowsets
+                    .iter()
+                    .find_map(|rs| added_defaults.get(&(rs.hobt_id, rscol.storage_column_id)))
+                    .map_or(AddedColumnDefault::NotRecorded, |variant| {
+                        variant
+                            .as_ref()
+                            .and_then(|v| default_record_bytes(v.expose_secret(), col, bit_pos))
+                            .map_or(AddedColumnDefault::Unsupported, |bytes| {
+                                AddedColumnDefault::Value(Arc::new(Sensitive::new(bytes)))
+                            })
+                    });
+
                 physical_cols.push(PhysicalColumn {
                     name: col.name.clone(),
                     column_id: col.col_id,
@@ -409,9 +602,22 @@ impl CatalogAccumulator {
                     leaf_null_bit: rscol.leaf_null_bit,
                     leaf_bit_position: bit_pos,
                     cd_ordinal,
+                    added_default,
                 });
             }
 
+            // A table with no decodable column has nothing to select or emit.
+            if meta_cols.is_empty() {
+                continue;
+            }
+
+            // A partial key would treat distinct rows as duplicates, so report no key instead.
+            if key_has_skipped_column {
+                pk_entries.clear();
+                for col in &mut meta_cols {
+                    col.is_primary_key = false;
+                }
+            }
             pk_entries.sort_by_key(|(ord, _)| *ord);
             let primary_key: Vec<String> = pk_entries.into_iter().map(|(_, name)| name).collect();
             let estimated_bytes = total_data_pages.saturating_mul(PAGE_SIZE as u64);
@@ -433,12 +639,14 @@ impl CatalogAccumulator {
                     allocation_unit_ids: au_ids,
                     lob_allocation_unit_ids: lob_au_ids,
                     columns: physical_cols,
+                    data_compressed,
                 },
             );
         }
 
         // Deterministic ordering independent of page scan order.
         table_metas.sort_by(|a, b| a.id.cmp(&b.id));
+        skipped_columns.sort_by(|a, b| a.table_id.cmp(&b.table_id));
 
         let catalog = Catalog {
             source_kind: "mssql-bak".to_owned(),
@@ -451,6 +659,7 @@ impl CatalogAccumulator {
             catalog,
             layouts,
             checkpoint_lsn,
+            skipped_columns,
         })
     }
 }
@@ -459,19 +668,27 @@ impl CatalogAccumulator {
 /// from the 8 KiB SQL Server pages extracted out of a `.bak` MTF stream.
 ///
 /// # Errors
-/// Returns [`BakError`] if system catalog pages are corrupt or a discovered column type is
-/// unsupported by [`MssqlTypeMapper`].
+/// Returns [`BakError`] if system catalog pages are corrupt.
 #[cfg(any(test, feature = "test-support"))]
 pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
     let mut acc = CatalogAccumulator::new();
-    for &raw_page in pages {
+    let mut alloc_index = crate::selective::AllocationIndexBuilder::new();
+    for (&raw_page, mtf_offset) in pages.iter().zip((0u64..).step_by(PAGE_SIZE)) {
         if raw_page.len() != PAGE_SIZE || is_zeroed_page(raw_page) {
             continue;
         }
         let page = Page::parse(raw_page)?;
-        acc.observe_page(&page)?;
+        acc.observe_page(mtf_offset, &page)?;
+        alloc_index.observe_page(mtf_offset, &page)?;
     }
-    acc.finish()
+    acc.finish(&alloc_index.finish(None))
+}
+
+/// Drop rows read from pages that are not live.
+fn live_rows<T>(rows: Vec<FromPage<T>>, live_pages: &[bool]) -> impl Iterator<Item = T> {
+    rows.into_iter()
+        .filter(|r| live_pages.get(r.page).copied().unwrap_or(false))
+        .map(|r| r.row)
 }
 
 /// Extract `dbi_checkptLSN` (10-byte LSN at slot 0 offset `348`) from SQL Server boot page `(1:9)`.
@@ -537,7 +754,8 @@ fn parse_boot_database_name(page: &Page<'_>, scratch: &mut String) -> BakResult<
 
 fn parse_sysowners_page(
     page: &Page<'_>,
-    owners: &mut HashMap<i32, String>,
+    from: usize,
+    owners: &mut Vec<FromPage<SysOwnerRow>>,
     scratch: &mut String,
 ) -> BakResult<()> {
     let hdr = page.header();
@@ -558,7 +776,13 @@ fn parse_sysowners_page(
         let name_var = rec.var_slice(0)?;
         if !name_var.is_complex && !name_var.bytes.is_empty() {
             let name = decode_utf16le_into(name_var.bytes, scratch, "sysowners.name", "nvarchar")?;
-            owners.insert(id, name.to_owned());
+            owners.push(FromPage {
+                page: from,
+                row: SysOwnerRow {
+                    id,
+                    name: name.to_owned(),
+                },
+            });
         }
     }
     Ok(())
@@ -566,7 +790,8 @@ fn parse_sysowners_page(
 
 fn parse_sysschobjs_page(
     page: &Page<'_>,
-    objects: &mut Vec<SysObjectRow>,
+    from: usize,
+    objects: &mut Vec<FromPage<SysObjectRow>>,
     scratch: &mut String,
 ) -> BakResult<()> {
     let hdr = page.header();
@@ -606,16 +831,100 @@ fn parse_sysschobjs_page(
             continue;
         }
         let name = decode_utf16le_into(name_var.bytes, scratch, "sysschobjs.name", "nvarchar")?;
-        objects.push(SysObjectRow {
-            object_id,
-            schema_id,
-            name: name.to_owned(),
+        objects.push(FromPage {
+            page: from,
+            row: SysObjectRow {
+                object_id,
+                schema_id,
+                name: name.to_owned(),
+            },
         });
     }
     Ok(())
 }
 
-fn parse_sysrowsets_page(page: &Page<'_>, rowsets: &mut Vec<SysRowsetRow>) -> BakResult<()> {
+fn parse_sysseobjvalues_page(
+    page: &Page<'_>,
+    from: usize,
+    added_defaults: &mut Vec<FromPage<SysSeObjValueRow>>,
+) -> BakResult<()> {
+    let hdr = page.header();
+    for slot in 0..hdr.slot_count {
+        let Some(raw) = page.record_slice(slot)? else {
+            continue;
+        };
+        let rec = parse_record(raw, hdr.file_id, hdr.page_id, slot)?;
+        if !rec.record_type().is_live_data() || rec.fixed_len() < 25 {
+            continue;
+        }
+        let fixed_err = || BakError::InvalidRecord {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            slot,
+            detail: "fixed column slice out of record bounds",
+        };
+        let value_class = rec.fixed_slice(4, 1)?[0];
+        let value_num = read_i32_le(rec.fixed_slice(21, 4)?, 0).ok_or_else(fixed_err)?;
+        if value_class != VALCLASS_ADDED_COLUMN_DEFAULT || value_num != 0 {
+            continue;
+        }
+        let rowset_id = read_u64_le(rec.fixed_slice(5, 8)?, 0).ok_or_else(fixed_err)?;
+        let sub_id = read_u64_le(rec.fixed_slice(13, 8)?, 0).ok_or_else(fixed_err)?;
+        let Ok(storage_column_id) = i32::try_from(sub_id) else {
+            continue;
+        };
+        let value = rec.var_slice(0)?;
+        added_defaults.push(FromPage {
+            page: from,
+            row: SysSeObjValueRow {
+                rowset_id,
+                storage_column_id,
+                variant: (!value.is_complex).then(|| Sensitive::new(value.bytes.to_vec())),
+            },
+        });
+    }
+    Ok(())
+}
+
+/// Convert a `sql_variant` default (`base type, version, type properties, value`) to the bytes an
+/// uncompressed record would hold for `col`, or `None` if the encoding is not recognized.
+fn default_record_bytes(variant: &[u8], col: &SysColParRow, bit_position: u8) -> Option<Vec<u8>> {
+    let (&[base_type, version], rest) = variant.split_first_chunk::<2>()?;
+    if base_type != col.xtype || version != 1 {
+        return None;
+    }
+    let fixed_len = usize::try_from(col.max_length).ok();
+    match sql_type_name_from_xtype(base_type)? {
+        // A record packs up to 8 `bit` columns in one byte.
+        "bit" => match *rest {
+            [value] => Some(vec![
+                u8::from(value != 0).checked_shl(u32::from(bit_position))?,
+            ]),
+            _ => None,
+        },
+        "tinyint" | "smallint" | "int" | "bigint" | "real" | "float" | "money" | "smallmoney"
+        | "date" | "datetime" | "smalldatetime" | "uniqueidentifier" => {
+            (Some(rest.len()) == fixed_len).then(|| rest.to_vec())
+        }
+        "decimal" | "numeric" => {
+            let (&[precision, scale], value) = rest.split_first_chunk::<2>()?;
+            (precision <= col.precision && scale == col.scale).then(|| value.to_vec())
+        }
+        "time" | "datetime2" => {
+            let (&[scale], value) = rest.split_first_chunk::<1>()?;
+            (scale == col.scale && Some(value.len()) == fixed_len).then(|| value.to_vec())
+        }
+        // Maximum length (2 bytes) and collation (4 bytes) come before the text.
+        "char" | "varchar" | "nchar" | "nvarchar" => Some(rest.get(6..)?.to_vec()),
+        _ => None,
+    }
+}
+
+fn parse_sysrowsets_page(
+    page: &Page<'_>,
+    from: usize,
+    rowsets: &mut Vec<FromPage<SysRowsetRow>>,
+) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
         let Some(raw) = page.record_slice(slot)? else {
@@ -635,11 +944,17 @@ fn parse_sysrowsets_page(page: &Page<'_>, rowsets: &mut Vec<SysRowsetRow>) -> Ba
         let object_id = read_i32_le(rec.fixed_slice(13, 4)?, 0).ok_or_else(fixed_err)?;
         let index_id = read_i32_le(rec.fixed_slice(17, 4)?, 0).ok_or_else(fixed_err)?;
         let row_count = read_i64_le(rec.fixed_slice(31, 8)?, 0).ok_or_else(fixed_err)?;
-        rowsets.push(SysRowsetRow {
-            hobt_id,
-            object_id,
-            index_id,
-            row_count,
+        // `cmprlevel`: 0 = none, 1 = row, 2 = page, 3 and above = columnstore.
+        let data_compressed = rec.fixed_len() > 39 && rec.fixed_slice(39, 1)?[0] != 0;
+        rowsets.push(FromPage {
+            page: from,
+            row: SysRowsetRow {
+                hobt_id,
+                object_id,
+                index_id,
+                row_count,
+                data_compressed,
+            },
         });
     }
     Ok(())
@@ -647,7 +962,8 @@ fn parse_sysrowsets_page(page: &Page<'_>, rowsets: &mut Vec<SysRowsetRow>) -> Ba
 
 fn parse_sysallocunits_page(
     page: &Page<'_>,
-    alloc_units: &mut Vec<SysAllocUnitRow>,
+    from: usize,
+    alloc_units: &mut Vec<FromPage<SysAllocUnitRow>>,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -674,11 +990,14 @@ fn parse_sysallocunits_page(
         let auid = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
         let owner_hobt_id = read_u64_le(rec.fixed_slice(13, 8)?, 0).ok_or_else(fixed_err)?;
         let data_pages = read_i64_le(rec.fixed_slice(53, 8)?, 0).ok_or_else(fixed_err)?;
-        alloc_units.push(SysAllocUnitRow {
-            auid,
-            alloc_type,
-            owner_hobt_id,
-            data_pages,
+        alloc_units.push(FromPage {
+            page: from,
+            row: SysAllocUnitRow {
+                auid,
+                alloc_type,
+                owner_hobt_id,
+                data_pages,
+            },
         });
     }
     Ok(())
@@ -686,7 +1005,8 @@ fn parse_sysallocunits_page(
 
 fn parse_syscolpars_page(
     page: &Page<'_>,
-    colpars: &mut HashMap<i32, Vec<SysColParRow>>,
+    from: usize,
+    colpars: &mut Vec<FromPage<SysColParRow>>,
     scratch: &mut String,
 ) -> BakResult<()> {
     let hdr = page.header();
@@ -718,20 +1038,27 @@ fn parse_syscolpars_page(
         let status = read_u32_le(rec.fixed_slice(27, 4)?, 0).ok_or_else(fixed_err)?;
         // Bit 0 (`0x01`) of `syscolpars.status` is NOT NULL.
         let nullable = (status & 0x01) == 0;
+        // Bit 4 (`0x10`) marks a computed column; only persisted ones have a stored value.
+        let computed = (status & 0x10) != 0;
 
         let name_var = rec.var_slice(0)?;
         if name_var.is_complex || name_var.bytes.is_empty() {
             continue;
         }
         let name = decode_utf16le_into(name_var.bytes, scratch, "syscolpars.name", "nvarchar")?;
-        colpars.entry(object_id).or_default().push(SysColParRow {
-            col_id,
-            name: name.to_owned(),
-            xtype,
-            max_length,
-            precision,
-            scale,
-            nullable,
+        colpars.push(FromPage {
+            page: from,
+            row: SysColParRow {
+                object_id,
+                col_id,
+                name: name.to_owned(),
+                xtype,
+                max_length,
+                precision,
+                scale,
+                nullable,
+                computed,
+            },
         });
     }
     Ok(())
@@ -739,7 +1066,8 @@ fn parse_syscolpars_page(
 
 fn parse_sysrscols_page(
     page: &Page<'_>,
-    rscols: &mut HashMap<u64, HashMap<i32, SysRsColRow>>,
+    from: usize,
+    rscols: &mut Vec<FromPage<SysRsColRow>>,
 ) -> BakResult<()> {
     let hdr = page.header();
     for slot in 0..hdr.slot_count {
@@ -756,8 +1084,11 @@ fn parse_sysrscols_page(
             slot,
             detail: "fixed column slice out of record bounds",
         };
-        let hobt_id = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
-        let hbcolid = read_i32_le(rec.fixed_slice(16, 4)?, 0).ok_or_else(fixed_err)?;
+        let rowset_id = read_u64_le(rec.fixed_slice(4, 8)?, 0).ok_or_else(fixed_err)?;
+        // `rscolid`, not `hbcolid` (`+16`): the latter is a storage id that no longer matches the
+        // table column id once columns or the clustered key changed.
+        let column_id = read_i32_le(rec.fixed_slice(12, 4)?, 0).ok_or_else(fixed_err)?;
+        let storage_column_id = read_i32_le(rec.fixed_slice(16, 4)?, 0).ok_or_else(fixed_err)?;
         let ordkey = read_u16_le(rec.fixed_slice(36, 2)?, 0).ok_or_else(fixed_err)?;
         let leaf_offset = read_i16_le(rec.fixed_slice(44, 2)?, 0).ok_or_else(fixed_err)?;
         let leaf_null_bit = read_u16_le(rec.fixed_slice(48, 2)?, 0).ok_or_else(fixed_err)?;
@@ -765,15 +1096,18 @@ fn parse_sysrscols_page(
             u8::try_from(read_u16_le(rec.fixed_slice(52, 2)?, 0).ok_or_else(fixed_err)?)
                 .unwrap_or(0);
 
-        rscols.entry(hobt_id).or_default().insert(
-            hbcolid,
-            SysRsColRow {
+        rscols.push(FromPage {
+            page: from,
+            row: SysRsColRow {
+                rowset_id,
+                column_id,
+                storage_column_id,
                 ordkey,
                 leaf_offset,
                 leaf_null_bit,
                 leaf_bit_position,
             },
-        );
+        });
     }
     Ok(())
 }
@@ -810,8 +1144,29 @@ pub fn sql_type_name_from_xtype(xtype: u8) -> Option<&'static str> {
         34 => Some("image"),
         35 => Some("text"),
         99 => Some("ntext"),
+        98 => Some("sql_variant"),
+        189 => Some("timestamp"),
+        240 => Some("clr_udt"),
         _ => None,
     }
+}
+
+/// Whether stored values of `sql_type` can be decoded into Arrow by this connector.
+///
+/// `xml` is excluded because SQL Server stores it as binary XML, not text.
+fn is_decodable_sql_type(sql_type: &str) -> bool {
+    !matches!(
+        sql_type,
+        "unknown"
+            | "xml"
+            | "text"
+            | "ntext"
+            | "image"
+            | "datetimeoffset"
+            | "sql_variant"
+            | "timestamp"
+            | "clr_udt"
+    )
 }
 
 fn build_native_type(

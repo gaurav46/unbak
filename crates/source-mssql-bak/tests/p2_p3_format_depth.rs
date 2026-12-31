@@ -114,6 +114,7 @@ fn build_catalog_for_table(
 
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
+        rc[8..12].copy_from_slice(&c.col_id.to_le_bytes());
         rc[12..16].copy_from_slice(&c.col_id.to_le_bytes());
         rc[32..34].copy_from_slice(&c.ordkey.to_le_bytes());
         rc[40..42].copy_from_slice(&c.leaf_offset.to_le_bytes());

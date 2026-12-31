@@ -17,8 +17,10 @@ implementations (avoiding N×M source-to-sink type mappers).
 - Decimal precision is bounded to `1..=38` with `0 <= scale <= precision`.
 - List nesting depth is bounded to `MAX_LIST_DEPTH = 1` (1D arrays/lists only across sources,
   transforms, and sinks; nested lists are rejected).
+- SQL Server `varchar(max)` and `nvarchar(max)` map to `LogicalType::Utf8`, and `varbinary(max)` to
+  `LogicalType::Binary`.
 - SQL Server `xml` maps to `LogicalType::Utf8` in `MssqlTypeMapper::to_logical`. Unsupported native
-  types (including SQL Server `(max)`, `text`, `ntext`, `image`, `datetimeoffset`, `hierarchyid`,
+  types (including SQL Server `text`, `ntext`, `image`, `datetimeoffset`, `hierarchyid`,
   `geometry`, and `geography` in P0) fail explicitly with `TypeError::Unsupported` rather than
   silently coercing.
 - Error messages include only type names and metadata bounds — never row data values.
