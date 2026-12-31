@@ -8345,5 +8345,101 @@ describe('TransformPresetDrawer', () => {
       expect(warning).toHaveAttribute('role', 'alert');
       expect(warning).toHaveTextContent(/column type utf8 is not supported by integer_key/i);
     });
+
+    it('blocks Apply Override and Create Preset when character_substitution or integer_key has a blank key_name and unblocks once selected', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const columnRule: PolicyColumnRule = {
+        column: 'mrn',
+        action: 'character_substitution',
+        classification: 'phi.direct',
+        key_name: null,
+        transform_params: null,
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        entity_type: 'patient',
+        entity_key_column: 'patient_id',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'mrn', dataType: 'Utf8' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'status = 1',
+                  override: {
+                    action: 'character_substitution',
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      const keySelect = await within(drawer).findByLabelText(/Key name\*\s*\(required\)/i);
+      expect(keySelect).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        within(drawer).getByText(/Select a tokenization key for Character Substitution\./i),
+      ).toBeInTheDocument();
+
+      const applyBtn = within(drawer).getByTestId('apply-override-button');
+      expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+
+      // Preset creation is also blocked while key_name is blank.
+      await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+      const saveForm = within(drawer).getByTestId('preset-save-form');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+
+      // Selecting a key clears the inline error and unblocks both Apply Override and Create Preset.
+      await waitFor(() => {
+        expect(within(keySelect).getAllByRole('option').length).toBeGreaterThan(1);
+      });
+      const firstKeyOption = within(keySelect)
+        .getAllByRole('option')
+        .find((opt) => (opt as HTMLOptionElement).value !== '') as HTMLOptionElement;
+      await user.selectOptions(keySelect, firstKeyOption.value);
+
+      expect(keySelect).not.toHaveAttribute('aria-invalid');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(applyBtn).not.toHaveAttribute('aria-disabled', 'true');
+
+      await user.click(applyBtn);
+      expect(onApply).toHaveBeenCalledWith(
+        'status = 1',
+        expect.objectContaining({
+          action: 'character_substitution',
+          key_name: firstKeyOption.value,
+        }),
+      );
+    });
   });
 });

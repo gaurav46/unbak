@@ -7862,4 +7862,55 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(screen.getByRole('button', { name: 'dbo.Patients' })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'dbo.Encounters' })).not.toBeInTheDocument();
   });
+
+  it('blocks saving drafts when character_substitution or integer_key has a blank key_name and allows repairing once a key is chosen', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Switch to All Columns mode so the inline Key name column is visible.
+    await user.click(screen.getByRole('button', { name: 'All Columns' }));
+    await screen.findByTestId('policy-all-columns-grid');
+
+    const tableFilterInput = screen.getByLabelText('Filter by table name');
+    await user.type(tableFilterInput, 'Patients');
+    const colFilterInput = screen.getByLabelText('Filter columns');
+    await user.type(colFilterInput, 'mrn');
+
+    const actionSelect = screen.getByRole('combobox', {
+      name: /action for dbo\.patients\.mrn/i,
+    });
+    await user.selectOptions(actionSelect, 'character_substitution');
+
+    // Clear the key name if pre-populated, then verify the key control is invalid and Save is blocked.
+    const keyControl = screen.getByLabelText<HTMLSelectElement | HTMLInputElement>(
+      'Key name for dbo.Patients.mrn',
+    );
+    if (keyControl.tagName === 'SELECT') {
+      await user.selectOptions(keyControl, '');
+    } else {
+      await user.clear(keyControl);
+    }
+
+    expect(keyControl).toHaveAttribute('aria-invalid', 'true');
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Selecting or typing a key clears aria-invalid and re-enables Save as draft.
+    if (keyControl.tagName === 'SELECT') {
+      await waitFor(() => {
+        expect(within(keyControl).getAllByRole('option').length).toBeGreaterThan(1);
+      });
+      const firstKey = within(keyControl)
+        .getAllByRole('option')
+        .find((opt) => (opt as HTMLOptionElement).value !== '') as HTMLOptionElement;
+      await user.selectOptions(keyControl, firstKey.value);
+    } else {
+      await user.type(keyControl, 'patient-token-key');
+    }
+
+    expect(keyControl).not.toHaveAttribute('aria-invalid');
+    expect(saveBtn).not.toHaveAttribute('aria-disabled', 'true');
+  });
 });

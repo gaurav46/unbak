@@ -12295,7 +12295,18 @@ export const handlers: HttpHandler[] = [
         if (overridesByCol.has(key)) {
           throw validation(`duplicate column override for \`${key}\``);
         }
-        overridesByCol.set(key, ov);
+        if (
+          (ov.action === 'character_substitution' || ov.action === 'integer_key') &&
+          !ov.key_name?.trim()
+        ) {
+          throw validation(
+            `column \`${key}\` action \`${ov.action}\` requires a non-empty \`key_name\``,
+          );
+        }
+        overridesByCol.set(key, {
+          ...ov,
+          key_name: ov.key_name?.trim() || undefined,
+        });
       }
 
       const resolveMockDefaultAction = (

@@ -84,6 +84,7 @@ import { validateTemplateExpression } from '../lib/templateParser';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
+  actionRequiresKeyName,
   actionSupportsConsistentWith,
   actionSupportsKeyName,
   applyPresetTransformParams,
@@ -1219,12 +1220,19 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           : null))
       : null);
   const hasInvalidIntegerKey = integerKeyValidationError !== null;
+  const isKeyNameRequired = actionRequiresKeyName(effectiveRule.action);
+  const missingRequiredKeyError =
+    isKeyNameRequired && !effectiveRule.key_name?.trim()
+      ? `Select a tokenization key for ${effectiveRule.action === 'integer_key' ? 'Integer Key' : 'Character Substitution'}.`
+      : null;
+  const hasMissingRequiredKey = missingRequiredKeyError !== null;
   const activeOverrideError =
     hasActiveLinkGroupError ||
     hasInvalidCsvMask ||
     hasInvalidFindAndReplace ||
     hasInvalidContinuous ||
-    hasInvalidIntegerKey
+    hasInvalidIntegerKey ||
+    hasMissingRequiredKey
       ? overrideError
       : null;
 
@@ -1390,6 +1398,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasInvalidCsvMask ||
     hasInvalidContinuous ||
     hasInvalidIntegerKey ||
+    hasMissingRequiredKey ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1432,6 +1441,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidIntegerKey) {
       setPredicateError(null);
       setOverrideError(integerKeyValidationError);
+      return;
+    }
+    if (hasMissingRequiredKey) {
+      setPredicateError(null);
+      setOverrideError(missingRequiredKeyError);
+      focusFieldById(keyInputId);
       return;
     }
     if (
@@ -1523,6 +1538,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidIntegerKey) {
       setPresetNameError(null);
       setPresetError(integerKeyValidationError);
+      return;
+    }
+    if (hasMissingRequiredKey) {
+      setPresetNameError(null);
+      setPresetError(missingRequiredKeyError);
+      focusFieldById(keyInputId);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2422,6 +2443,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     type="button"
                     data-testid="apply-override-button"
                     disabled={isApplyOverrideDisabled}
+                    disabledReason={missingRequiredKeyError ?? undefined}
                     onClick={handleApplyOverride}
                   >
                     Apply Override
@@ -2733,8 +2755,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasInvalidFindAndReplace ||
                   hasInvalidCsvMask ||
                   hasInvalidContinuous ||
-                  hasInvalidIntegerKey
+                  hasInvalidIntegerKey ||
+                  hasMissingRequiredKey
                 }
+                disabledReason={missingRequiredKeyError ?? undefined}
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending
@@ -2780,6 +2804,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           canReadKeys={canReadKeys}
           keysQueryStatus={keysQueryStatus}
           editable={editable}
+          required={isKeyNameRequired}
+          error={editable ? missingRequiredKeyError : null}
           onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
       )}
