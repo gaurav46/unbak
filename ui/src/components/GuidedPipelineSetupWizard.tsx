@@ -1545,11 +1545,6 @@ export function GuidedPipelineSetupWizard({
       );
       return;
     }
-    if (!workerZoneValidation.ok) {
-      setPipelineCreateError(workerZoneValidation.error);
-      document.getElementById('wizard-pipeline-worker-zone-custom')?.focus();
-      return;
-    }
 
     const serializedSchedules = serializeScheduleRows(rowEvaluations);
     const primarySchedule =

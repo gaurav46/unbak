@@ -11918,7 +11918,7 @@ describe('PipelinesRunsScreen', () => {
     expect(await within(createForm2).findByText('sink: unavailable')).toBeInTheDocument();
 
     failSinks = false;
-    await user.click(within(createForm2).getByRole('button', { name: /^retry$/i }));
+    await user.click(within(createForm2).getAllByRole('button', { name: /^retry$/i })[0]!);
     expect(await within(createForm2).findByText('Iceberg target')).toBeInTheDocument();
     expect(
       within(createForm2).getByRole('radio', { name: 'Mirror source schema' }),
@@ -17647,9 +17647,10 @@ describe('PipelinesRunsScreen', () => {
       within(createForm).queryByTestId('create-pipeline-worker-zone-mismatch-warning'),
     ).not.toBeInTheDocument();
 
-    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    const createBtn = within(createForm).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(createBtn);
     expect(createPayloads).toHaveLength(0);
-    expect(createCustomInput).toHaveFocus();
     expect(createCustomInput).toHaveValue('-bad_zone');
 
     // Fix to AP-South-1 -> clears error and submits normalized ap-south-1.
@@ -17664,7 +17665,7 @@ describe('PipelinesRunsScreen', () => {
     expect(createPayloads[0]?.worker_zone).toBe('ap-south-1');
 
     // 2. EditPipelineForm: invalid custom zone marks form dirty, disables Save & continue in dirty guard,
-    // blocks Save Changes, and focuses the custom input.
+    // and blocks Save Changes.
     await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
     const editForm = await screen.findByRole('form', {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
@@ -17686,9 +17687,10 @@ describe('PipelinesRunsScreen', () => {
       ),
     ).not.toBeInTheDocument();
 
-    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    const saveChangesBtn = within(editForm).getByRole('button', { name: /save changes/i });
+    expect(saveChangesBtn).toHaveAttribute('aria-disabled', 'true');
+    await user.click(saveChangesBtn);
     expect(patchPayloads).toHaveLength(0);
-    expect(editCustomInput).toHaveFocus();
 
     // Attempting to navigate away triggers the dirty guard with Save & continue disabled.
     await user.click(screen.getByRole('button', { name: /connections/i }));
