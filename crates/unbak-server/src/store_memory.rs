@@ -21275,6 +21275,11 @@ impl MetadataStore for InMemoryStore {
                 StoredSecretMaterial::Envelope(Box::new(Sensitive::new(wrapped)))
             } else if let (Some(ct_hex), Some(dek_hex)) = (req.ciphertext_hex, req.wrapped_dek_hex)
             {
+                if is_server_generated_secret_purpose(&purpose) {
+                    return Err(ServerError::Validation(format!(
+                        "secret purpose `{purpose}` is server-generated and does not accept uploaded secret values; omit payload fields to generate a random key",
+                    )));
+                }
                 let ciphertext =
                     Zeroizing::new(hex::decode(ct_hex).map_err(|_| {
                         ServerError::Validation("invalid hex ciphertext".to_owned())
@@ -44533,6 +44538,28 @@ mod tests {
         assert!(
             matches!(upload_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
             "expected Validation mentioning server-generated, got {upload_err:?}"
+        );
+
+        // Server-generated purposes must also reject pre-wrapped ciphertext_hex + wrapped_dek_hex payloads.
+        let prewrapped_err = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
+                    name: "bad-tok-prewrapped".to_owned(),
+                    purpose: "tokenization".to_owned(),
+                    kek_id: None,
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect_err("server-generated purpose must reject pre-wrapped payload");
+        assert!(
+            matches!(prewrapped_err, ServerError::Validation(ref msg) if msg.contains("server-generated")),
+            "expected Validation mentioning server-generated for pre-wrapped payload, got {prewrapped_err:?}"
         );
     }
 

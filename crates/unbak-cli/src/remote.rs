@@ -603,23 +603,41 @@ fn read_password(args: &AuthLoginArgs) -> anyhow::Result<Sensitive<String>> {
     Ok(Sensitive::new(trimmed))
 }
 
-fn read_secret_bytes(args: &KeyCreateArgs) -> anyhow::Result<SecretBytes> {
-    let raw = if let Some(path) = &args.secret_file {
-        std::fs::read(path)
-            .with_context(|| format!("failed to read secret file `{}`", path.display()))?
-    } else if args.secret_stdin {
-        let mut buf = Vec::new();
-        std::io::stdin()
-            .read_to_end(&mut buf)
-            .context("failed to read secret from stdin")?;
-        buf
-    } else {
-        bail!("provide either `--secret-file <path>` or `--secret-stdin`");
-    };
-    if raw.is_empty() {
+/// Maximum credential input size accepted by `--secret-file` / `--secret-stdin` (64 KiB).
+const MAX_SECRET_INPUT_BYTES: u64 = 64 * 1024;
+
+fn read_secret_bytes_from_reader<R: Read>(
+    reader: R,
+    source_label: &str,
+) -> anyhow::Result<SecretBytes> {
+    let mut raw = Vec::new();
+    let read_limit = MAX_SECRET_INPUT_BYTES.saturating_add(1);
+    reader
+        .take(read_limit)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("failed to read secret from {source_label}"))?;
+    let secret = SecretBytes::new(raw);
+    if u64::try_from(secret.expose_secret().len()).unwrap_or(u64::MAX) > MAX_SECRET_INPUT_BYTES {
+        bail!(
+            "secret input from {source_label} exceeds maximum size ({MAX_SECRET_INPUT_BYTES} bytes)"
+        );
+    }
+    if secret.expose_secret().is_empty() {
         bail!("secret input must not be empty");
     }
-    Ok(SecretBytes::new(raw))
+    Ok(secret)
+}
+
+fn read_secret_bytes(args: &KeyCreateArgs) -> anyhow::Result<SecretBytes> {
+    if let Some(path) = &args.secret_file {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to open secret file `{}`", path.display()))?;
+        read_secret_bytes_from_reader(file, &format!("file `{}`", path.display()))
+    } else if args.secret_stdin {
+        read_secret_bytes_from_reader(std::io::stdin().lock(), "stdin")
+    } else {
+        bail!("provide either `--secret-file <path>` or `--secret-stdin`");
+    }
 }
 
 fn parse_env(raw: &str) -> anyhow::Result<PolicyEnvironment> {
@@ -1443,5 +1461,57 @@ pub async fn run_system(
                 human,
             ))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn read_secret_bytes_enforces_size_cap_and_non_empty() {
+        // Empty input is rejected.
+        let empty_err =
+            read_secret_bytes_from_reader(std::io::Cursor::new(Vec::<u8>::new()), "stdin")
+                .expect_err("empty secret must be rejected");
+        assert!(
+            format!("{empty_err:#}").contains("must not be empty"),
+            "unexpected empty error: {empty_err:#}"
+        );
+
+        // Input at the exact cap succeeds and preserves bytes.
+        let max_len = usize::try_from(MAX_SECRET_INPUT_BYTES).expect("fits usize");
+        let exact = vec![b'a'; max_len];
+        let secret = read_secret_bytes_from_reader(std::io::Cursor::new(exact.clone()), "stdin")
+            .expect("exact-cap secret should succeed");
+        assert_eq!(secret.expose_secret(), exact.as_slice());
+
+        // Oversized stream (including an infinite stream) fails fast after reading MAX + 1 bytes.
+        let huge_err = read_secret_bytes_from_reader(std::io::repeat(b'x'), "stdin")
+            .expect_err("oversized secret stream must fail fast");
+        assert!(
+            format!("{huge_err:#}").contains("exceeds maximum size"),
+            "unexpected oversized error: {huge_err:#}"
+        );
+
+        // Oversized file is rejected via read_secret_bytes.
+        let path =
+            std::env::temp_dir().join(format!("unbak-oversized-secret-{}.bin", Uuid::new_v4()));
+        std::fs::write(&path, vec![b'z'; max_len + 1]).expect("write oversized secret file");
+        let file_err = read_secret_bytes(&KeyCreateArgs {
+            name: "oversized".to_owned(),
+            purpose: "connection_credential".to_owned(),
+            kek_id: None,
+            storage_backend: "internal_envelope".to_owned(),
+            external_ref: None,
+            secret_file: Some(path.clone()),
+            secret_stdin: false,
+        })
+        .expect_err("oversized secret file must be rejected");
+        let _ = std::fs::remove_file(&path);
+        assert!(
+            format!("{file_err:#}").contains("exceeds maximum size"),
+            "unexpected oversized file error: {file_err:#}"
+        );
     }
 }
