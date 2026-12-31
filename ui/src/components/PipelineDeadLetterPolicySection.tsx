@@ -1,8 +1,9 @@
-import { useId, useMemo, useState, type KeyboardEvent, type Ref } from 'react';
+import { useId, useMemo, useRef, useState, type KeyboardEvent, type Ref } from 'react';
 import { X } from 'lucide-react';
 import { useKeyMetadata, useKeys } from '../api/hooks';
 import type { DeadLetterMode, DeadLetterPolicy } from '../api/types';
 import { useSession } from '../context/SessionContext';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { FieldError, FormField, Select, TextInput, mergeDescribedBy } from './FormControls';
 
 const DEFAULT_MAX_REJECTED_ROWS_PER_PARTITION = 500;
@@ -408,6 +409,9 @@ export function PipelineDeadLetterPolicySection({
   const keyMetadataQuery = useKeyMetadata(canReadKeyMetadata && isQuarantine);
 
   const [useManualKeyInput, setUseManualKeyInput] = useState(false);
+  const encryptionKeySelectRef = useRef<HTMLSelectElement | null>(null);
+  const encryptionKeyInputRef = useRef<HTMLInputElement | null>(null);
+  const allowedColumnsInputRef = useRef<HTMLInputElement | null>(null);
 
   const sectionHeadingId = `${idPrefix}-dead-letter-heading`;
   const uriPrefixId = `${idPrefix}-dlq-uri-prefix`;
@@ -454,6 +458,27 @@ export function PipelineDeadLetterPolicySection({
 
   const showKeySelect =
     !useManualKeyInput && canReadKeyMetadata && keyOptions.length > 0 && hasCurrentKeyInOptions;
+  const showChooseFromListButton = !showKeySelect && canReadKeyMetadata && keyOptions.length > 0;
+
+  const { armRemovalFocus: armAllowedColumnRemovalFocus, getItemRef: getAllowedColumnRemoveRef } =
+    useListRemovalFocus({
+      itemCount: draft.allowedColumns.length,
+      fallbackRef: allowedColumnsInputRef,
+      fallbackToMainContent: false,
+    });
+
+  const armChooseFromListFocusRestore = useDismissFocusRestore({
+    isVisible: showChooseFromListButton,
+    returnFocusRef: encryptionKeySelectRef,
+    fallbackRef: encryptionKeyInputRef,
+    fallbackToMainContent: false,
+  });
+
+  const armManualKeyFocusRestore = useDismissFocusRestore({
+    isVisible: showKeySelect,
+    returnFocusRef: encryptionKeyInputRef,
+    fallbackToMainContent: false,
+  });
 
   const commitAllowedColumnInput = (rawText: string) => {
     const tokens = splitPendingAllowedColumns(rawText);
@@ -503,7 +528,8 @@ export function PipelineDeadLetterPolicySection({
     }
   };
 
-  const handleRemoveAllowedColumn = (colToRemove: string) => {
+  const handleRemoveAllowedColumn = (colToRemove: string, index: number) => {
+    armAllowedColumnRemovalFocus(index);
     onChange({
       allowedColumns: draft.allowedColumns.filter((col) => col !== colToRemove),
     });
@@ -625,11 +651,13 @@ export function PipelineDeadLetterPolicySection({
                     {showKeySelect ? (
                       <Select
                         {...fieldProps}
+                        ref={encryptionKeySelectRef}
                         required
                         disabled={disabled}
                         value={draft.encryptionKeyIdInput.trim()}
                         onChange={(e) => {
                           if (e.target.value === CUSTOM_KEY_SENTINEL) {
+                            armManualKeyFocusRestore();
                             setUseManualKeyInput(true);
                             return;
                           }
@@ -648,6 +676,7 @@ export function PipelineDeadLetterPolicySection({
                     ) : (
                       <TextInput
                         {...fieldProps}
+                        ref={encryptionKeyInputRef}
                         type="text"
                         required
                         placeholder="e.g. dlq-kek"
@@ -672,11 +701,19 @@ export function PipelineDeadLetterPolicySection({
                                 ? 'Some key metadata could not be loaded; verify or enter a KEK ID directly.'
                                 : 'Required to encrypt quarantined records.'}
                       </span>
-                      {!showKeySelect && canReadKeyMetadata && keyOptions.length > 0 && (
+                      {showChooseFromListButton && (
                         <button
                           type="button"
                           disabled={disabled}
-                          onClick={() => setUseManualKeyInput(false)}
+                          onClick={() => {
+                            if (!hasCurrentKeyInOptions) {
+                              setUseManualKeyInput(false);
+                              encryptionKeyInputRef.current?.focus();
+                              return;
+                            }
+                            armChooseFromListFocusRestore();
+                            setUseManualKeyInput(false);
+                          }}
                           className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
                         >
                           Choose from list
@@ -750,30 +787,32 @@ export function PipelineDeadLetterPolicySection({
                 Allowed columns (optional)
               </label>
               <div
-                className={`min-h-[34px] w-full rounded-md border bg-white px-2 py-1 flex flex-wrap items-center gap-1.5 focus-within:ring-2 ${
+                className={`min-h-[34px] w-full rounded-md border bg-white px-2 py-1 flex flex-wrap items-center gap-1.5 focus-within:outline-2 focus-within:outline-offset-2 ${
                   validation.allowedColumnsError
-                    ? 'border-rose-600 ring-2 ring-rose-600/20 focus-within:border-rose-600'
-                    : 'border-outline focus-within:border-indigo-600 focus-within:ring-indigo-600/20'
+                    ? 'border-rose-600 focus-within:border-rose-600 focus-within:outline-rose-600'
+                    : 'border-outline focus-within:border-indigo-600 focus-within:outline-indigo-600'
                 }`}
               >
-                {draft.allowedColumns.map((col) => (
+                {draft.allowedColumns.map((col, index) => (
                   <span
                     key={col}
-                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 font-mono text-[11px] text-slate-800"
+                    className="inline-flex items-center gap-1 rounded border border-slate-200 bg-slate-50 py-0 pl-2 pr-0.5 font-mono text-[11px] text-slate-800"
                   >
                     {col}
                     <button
+                      ref={getAllowedColumnRemoveRef(index)}
                       type="button"
                       disabled={disabled}
                       aria-label={`Remove ${col}`}
-                      onClick={() => handleRemoveAllowedColumn(col)}
-                      className="inline-flex items-center text-slate-500 hover:text-slate-900 cursor-pointer disabled:opacity-50"
+                      onClick={() => handleRemoveAllowedColumn(col, index)}
+                      className="inline-flex min-h-6 min-w-6 items-center justify-center rounded text-slate-500 hover:text-slate-900 focus-ring-visible cursor-pointer disabled:opacity-50"
                     >
                       <X className="h-3 w-3" aria-hidden="true" />
                     </button>
                   </span>
                 ))}
                 <input
+                  ref={allowedColumnsInputRef}
                   id={allowedColumnsId}
                   type="text"
                   disabled={disabled}
