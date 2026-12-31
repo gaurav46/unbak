@@ -3027,6 +3027,7 @@ fn insert_pipeline_core_properties(props: &mut serde_json::Map<String, Value>) {
                 "pre_run_freshness_limit_secs",
                 json!({ "type": "integer", "minimum": 60, "maximum": 86400 }),
             ),
+            ("backfill_new_columns", json!({ "type": "boolean" })),
             (
                 "destination_namespace_mode",
                 ref_schema("DestinationNamespaceMode"),
@@ -5336,7 +5337,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "character_substitution", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_boolean", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo", "array_map"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "integer_key", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "character_substitution", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "random_boolean", "random_timestamp", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps", "geo", "array_map"] }),
     );
     add(
         "GeoRole",
@@ -5644,6 +5645,14 @@ fn build_schemas() -> Value {
         .get_mut("properties")
         .and_then(Value::as_object_mut)
     {
+        props.insert(
+            "min_int".to_owned(),
+            json!({ "type": ["integer", "null"], "format": "int64" }),
+        );
+        props.insert(
+            "max_int".to_owned(),
+            json!({ "type": ["integer", "null"], "format": "int64" }),
+        );
         props.insert(
             "percent_true".to_owned(),
             json!({ "type": ["number", "null"], "minimum": 0, "maximum": 100 }),
@@ -9112,7 +9121,8 @@ fn build_schemas() -> Value {
                 "rows_out": { "type": "integer", "minimum": 0 },
                 "bytes_written": { "type": "integer", "minimum": 0 },
                 "error_kind": { "type": ["string", "null"] },
-                "latest_run_id": { "type": "string", "format": "uuid" }
+                "latest_run_id": { "type": "string", "format": "uuid" },
+                "backfill_queued": { "type": "boolean" }
             }
         }),
     );

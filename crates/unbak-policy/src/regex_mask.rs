@@ -482,6 +482,13 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "array_map",
             })
         }
+        SemiStructuredLeafAction::IntegerKey => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "integer_key",
+            })
+        }
         _ => Ok(()),
     }
 }

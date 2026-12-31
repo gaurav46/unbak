@@ -762,6 +762,13 @@ fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
                 .and_then(|p| p.format_preserving)
                 .unwrap_or(false),
         )),
+        ColumnAction::IntegerKey => {
+            FkColumnRuleState::Propagatable(PropagatableGenerator::integer_key(
+                rule.key_name.as_deref(),
+                rule.transform_params.as_ref().and_then(|p| p.min_int),
+                rule.transform_params.as_ref().and_then(|p| p.max_int),
+            ))
+        }
         ColumnAction::CharacterScramble => rule
             .transform_params
             .as_ref()
@@ -906,6 +913,7 @@ fn resolve_policy_fk_inheritance(
             let source_table_ref = outcome.source_table.to_string();
             let inherited_action = match &outcome.generator {
                 PropagatableGenerator::Tokenize { .. } => ColumnAction::Tokenize,
+                PropagatableGenerator::IntegerKey { .. } => ColumnAction::IntegerKey,
                 PropagatableGenerator::CharacterScramble { .. } => ColumnAction::CharacterScramble,
                 PropagatableGenerator::CharacterSubstitution { .. } => {
                     ColumnAction::CharacterSubstitution
@@ -2105,6 +2113,7 @@ fn evaluate_column_privacy_rank_inner(
             4,
             "Keyed monoalphabetic substitution preserving frequency and substrings",
         ),
+        ColumnAction::IntegerKey => rank_eval(3, "Deterministic format-preserving integer key FPE"),
         ColumnAction::Tokenize => {
             if params.is_some_and(|p| p.format_preserving == Some(true)) {
                 rank_eval(3, "Deterministic format-preserving tokenization")
@@ -2173,7 +2182,7 @@ fn evaluate_column_privacy_rank_inner(
 /// Evaluate the deterministic 1-to-6 privacy protection strength rank for any [`ColumnAction`] and
 /// its optional [`TransformParams`].
 ///
-/// Covers all 32 [`ColumnAction`] variants exhaustively without inspecting raw cell values:
+/// Covers all 33 [`ColumnAction`] variants exhaustively without inspecting raw cell values:
 /// - **Rank 1 (strongest)**: dropped, nulled, constant, or differential-privacy transforms
 /// - **Rank 2**: data-free non-consistent synthetic generators and full-field redaction
 /// - **Rank 3**: consistent full-column synthetic, tokenized, or derived generators

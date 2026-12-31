@@ -561,9 +561,11 @@ async fn verify_pipeline_export_import_worker_zone(
     assert_eq!(exported["pipeline"]["worker_zone"], "us-east-vpc");
 
     // Create-mode import preserves worker_zone and isolates runs from unzoned workers.
+    let mut create_export = exported.clone();
+    create_export["pipeline"]["destination_table_prefix"] = json!("imported_");
     let create_req = json!({
         "mode": "create",
-        "export": exported,
+        "export": create_export,
         "overrides": { "name": "us-east-pipeline-imported" }
     });
     let (st, imported) = send_json(
@@ -618,6 +620,7 @@ async fn verify_pipeline_export_import_worker_zone(
     // Update-mode import updates worker_zone on an idle pipeline.
     let mut eu_export = exported;
     eu_export["pipeline"]["worker_zone"] = json!("EU-Central");
+    eu_export["pipeline"]["destination_table_prefix"] = json!("eu_imported_");
     let eu_create = json!({
         "mode": "create",
         "export": eu_export,

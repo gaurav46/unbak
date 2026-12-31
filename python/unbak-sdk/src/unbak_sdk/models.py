@@ -321,6 +321,7 @@ class Pipeline(_ResponseModel):
     destination_namespace_format: str | None = None
     destination_table_prefix: str | None = None
     include_destination_metadata_columns: bool = False
+    backfill_new_columns: bool = False
     pending_freshness_discovery_job_id: UUID | None = None
     pending_freshness_scheduled_for: datetime | None = None
     pending_freshness_snapshot_at: datetime | None = None

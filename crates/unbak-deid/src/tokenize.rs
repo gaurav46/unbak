@@ -24,7 +24,9 @@ use unbak_types::LogicalType;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::downcast;
-use crate::entity::{DOMAIN_FPE, DOMAIN_TOKENIZE, FramedHmacPrefix, write_hex_lower};
+use crate::entity::{
+    DOMAIN_FPE, DOMAIN_INTEGER_KEY, DOMAIN_TOKENIZE, FramedHmacPrefix, write_hex_lower,
+};
 use crate::error::{DeidError, Result};
 
 /// Number of Feistel rounds used for format-preserving mixed-radix permutations.
@@ -72,6 +74,269 @@ impl CompiledTokenizePlan {
             fpe_prefix,
         }
     }
+}
+
+/// Precompiled HMAC-SHA256 round prefixes and Feistel geometry for a single
+/// `ColumnRule::IntegerKey` rule.
+///
+/// Built once per column/conditional rule in `DeidTransform::from_plan` and reused across all
+/// streaming Arrow batches. Underlying HMAC states zeroize on drop via `hmac/zeroize`, and `Debug`
+/// is redacted.
+pub(crate) struct CompiledIntegerKeyPlan {
+    eff_min: i64,
+    eff_max: i64,
+    span: u128,
+    left_bits: u32,
+    right_bits: u32,
+    round_prefixes: [FramedHmacPrefix; FEISTEL_ROUNDS as usize],
+}
+
+impl fmt::Debug for CompiledIntegerKeyPlan {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CompiledIntegerKeyPlan")
+            .field("eff_min", &self.eff_min)
+            .field("eff_max", &self.eff_max)
+            .field("span", &self.span)
+            .field("left_bits", &self.left_bits)
+            .field("right_bits", &self.right_bits)
+            .field("round_prefixes", &self.round_prefixes)
+            .finish()
+    }
+}
+
+fn native_integer_bounds(logical_type: &LogicalType) -> Option<(i64, i64)> {
+    match logical_type {
+        LogicalType::Int8 => Some((i64::from(i8::MIN), i64::from(i8::MAX))),
+        LogicalType::Int16 => Some((i64::from(i16::MIN), i64::from(i16::MAX))),
+        LogicalType::Int32 => Some((i64::from(i32::MIN), i64::from(i32::MAX))),
+        LogicalType::Int64 => Some((i64::MIN, i64::MAX)),
+        LogicalType::UInt8 => Some((i64::from(u8::MIN), i64::from(u8::MAX))),
+        _ => None,
+    }
+}
+
+impl CompiledIntegerKeyPlan {
+    /// Precompute the effective inclusive `[min, max]` domain, balanced Feistel bit widths, and
+    /// 8-round `FramedHmacPrefix` states for `ColumnRule::IntegerKey`.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::UnsupportedType`] if `logical_type` is not a supported integer type,
+    /// or [`DeidError::InvalidParameter`] if `min`/`max` are inverted or outside the native type
+    /// range.
+    pub(crate) fn compile(
+        column: &str,
+        entity_type: &EntityType,
+        key: &SecretBytes,
+        logical_type: &LogicalType,
+        min: Option<i64>,
+        max: Option<i64>,
+    ) -> Result<Self> {
+        let Some((type_min, type_max)) = native_integer_bounds(logical_type) else {
+            return Err(DeidError::UnsupportedType {
+                column: column.to_owned(),
+                operation: "integer_key",
+                data_type: logical_type.to_string(),
+            });
+        };
+        let eff_min = min.unwrap_or(1);
+        let eff_max = max.unwrap_or(type_max);
+        if eff_min < type_min || eff_min > type_max || eff_max < type_min || eff_max > type_max {
+            return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: format!(
+                    "`integer_key` bounds [{eff_min}, {eff_max}] are outside native `{logical_type}` range [{type_min}, {type_max}]"
+                ),
+            }));
+        }
+        if eff_min > eff_max {
+            return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: format!("`integer_key` requires min ({eff_min}) <= max ({eff_max})"),
+            }));
+        }
+
+        // Use i128/u128 arithmetic so full i64::MIN..=i64::MAX (span = 2^64) never overflows.
+        let diff = i128::from(eff_max) - i128::from(eff_min);
+        let span = u128::try_from(diff).unwrap_or(0).saturating_add(1);
+
+        let (left_bits, right_bits) = if span <= 1 {
+            (0, 0)
+        } else {
+            let bits = ((span - 1).ilog2() + 1).max(2);
+            let left = bits / 2;
+            let right = bits - left;
+            (left, right)
+        };
+
+        let entity_tag = entity_type.domain_tag().as_bytes();
+        let min_bytes = eff_min.to_be_bytes();
+        let max_bytes = eff_max.to_be_bytes();
+        let base_prefix = FramedHmacPrefix::new(key, DOMAIN_INTEGER_KEY)
+            .with_part(entity_tag)
+            .with_part(&min_bytes)
+            .with_part(&max_bytes);
+        let round_prefixes = std::array::from_fn(|round| {
+            let round_byte = [u8::try_from(round).unwrap_or(0)];
+            base_prefix.with_part(&round_byte)
+        });
+
+        Ok(Self {
+            eff_min,
+            eff_max,
+            span,
+            left_bits,
+            right_bits,
+            round_prefixes,
+        })
+    }
+
+    /// Permute a single integer within `[eff_min, eff_max]` using cycle-walking 8-round Feistel
+    /// FPE.
+    fn permute_i64(&self, column: &str, value: i64) -> Result<i64> {
+        if value < self.eff_min || value > self.eff_max {
+            return Err(DeidError::ValueOutOfRange {
+                column: column.to_owned(),
+                operation: "integer_key",
+                min: self.eff_min,
+                max: self.eff_max,
+            });
+        }
+        if self.span <= 1 {
+            return Ok(self.eff_min);
+        }
+
+        let offset_i128 = i128::from(value) - i128::from(self.eff_min);
+        let mut offset = u64::try_from(offset_i128).map_err(|_| DeidError::IntegerOverflow {
+            column: column.to_owned(),
+            operation: "integer_key",
+        })?;
+
+        loop {
+            offset = self.feistel_permute(offset);
+            if u128::from(offset) < self.span {
+                break;
+            }
+        }
+
+        let mapped_i128 = i128::from(self.eff_min) + i128::from(offset);
+        i64::try_from(mapped_i128).map_err(|_| DeidError::IntegerOverflow {
+            column: column.to_owned(),
+            operation: "integer_key",
+        })
+    }
+
+    #[inline]
+    fn feistel_permute(&self, input: u64) -> u64 {
+        let a_bits = self.left_bits;
+        let b_bits = self.right_bits;
+        let a_mask = (1u64 << a_bits) - 1;
+        let b_mask = (1u64 << b_bits) - 1;
+
+        let mut left = (input >> b_bits) & a_mask;
+        let mut right = input & b_mask;
+
+        for (round, prefix) in self.round_prefixes.iter().enumerate() {
+            let left_mask = if round % 2 == 0 { a_mask } else { b_mask };
+            let r_bytes = right.to_be_bytes();
+            let digest = prefix.finalize_with(&[&r_bytes]);
+            let prf = u64::from_be_bytes(digest.as_chunks::<8>().0[0]);
+            let next_left = right;
+            let next_right = left ^ (prf & left_mask);
+            left = next_left;
+            right = next_right;
+        }
+
+        (left << b_bits) | right
+    }
+}
+
+/// Deterministically permute an integer Arrow array using bijective cycle-walking Feistel FPE
+/// over the inclusive domain `[min, max]` (defaulting to `[1, type_max]` when omitted).
+///
+/// Preserves `NULL` entries and returns [`DeidError::ValueOutOfRange`] if any non-null source
+/// value falls outside `[min, max]`.
+///
+/// # Errors
+/// Returns [`DeidError::UnsupportedType`], [`DeidError::Policy`],
+/// [`DeidError::ValueOutOfRange`], or [`DeidError::Arrow`].
+pub fn integer_key_array(
+    column: &str,
+    array: &dyn Array,
+    logical_type: &LogicalType,
+    entity_type: &EntityType,
+    key: &SecretBytes,
+    min: Option<i64>,
+    max: Option<i64>,
+) -> Result<ArrayRef> {
+    let plan = CompiledIntegerKeyPlan::compile(column, entity_type, key, logical_type, min, max)?;
+    integer_key_array_compiled(column, array, &plan)
+}
+
+/// Execute bijective integer key FPE over an Arrow array using a precompiled
+/// [`CompiledIntegerKeyPlan`].
+pub(crate) fn integer_key_array_compiled(
+    column: &str,
+    array: &dyn Array,
+    plan: &CompiledIntegerKeyPlan,
+) -> Result<ArrayRef> {
+    match array.data_type() {
+        DataType::Int8 => {
+            integer_key_primitive_array::<Int8Type>(column, array, plan, i64::from, |v| {
+                i8::try_from(v).ok()
+            })
+        }
+        DataType::Int16 => {
+            integer_key_primitive_array::<Int16Type>(column, array, plan, i64::from, |v| {
+                i16::try_from(v).ok()
+            })
+        }
+        DataType::Int32 => {
+            integer_key_primitive_array::<Int32Type>(column, array, plan, i64::from, |v| {
+                i32::try_from(v).ok()
+            })
+        }
+        DataType::Int64 => {
+            integer_key_primitive_array::<Int64Type>(column, array, plan, |v| v, Some)
+        }
+        DataType::UInt8 => {
+            integer_key_primitive_array::<UInt8Type>(column, array, plan, i64::from, |v| {
+                u8::try_from(v).ok()
+            })
+        }
+        other => Err(DeidError::UnsupportedType {
+            column: column.to_owned(),
+            operation: "integer_key",
+            data_type: format!("{other:?}"),
+        }),
+    }
+}
+
+fn integer_key_primitive_array<T: ArrowPrimitiveType>(
+    column: &str,
+    array: &dyn Array,
+    plan: &CompiledIntegerKeyPlan,
+    to_i64: fn(T::Native) -> i64,
+    from_i64: fn(i64) -> Option<T::Native>,
+) -> Result<ArrayRef> {
+    let n = array.len();
+    let typed = downcast::<PrimitiveArray<T>>(array, column, "integer_key")?;
+    let mut builder = PrimitiveBuilder::<T>::with_capacity(n);
+    for i in 0..n {
+        if typed.is_null(i) {
+            builder.append_null();
+        } else {
+            let src = Sensitive::new(to_i64(typed.value(i)));
+            let mapped = plan.permute_i64(column, *src.expose_secret())?;
+            let native = from_i64(mapped).ok_or_else(|| DeidError::IntegerOverflow {
+                column: column.to_owned(),
+                operation: "integer_key",
+            })?;
+            builder.append_value(native);
+        }
+    }
+    Ok(Arc::new(builder.finish()))
 }
 
 /// Zeroizing map key wrapping an FPE format skeleton string with zero-allocation `&str` lookup.
@@ -949,5 +1214,203 @@ mod tests {
         let plan = CompiledTokenizePlan::compile(&EntityType::Patient, &key, true);
         let rendered = format!("{plan:?}");
         assert!(rendered.contains("FramedHmacPrefix(<redacted>)"));
+    }
+
+    #[test]
+    fn integer_key_is_bijective_and_deterministic_across_all_integer_types() {
+        use std::collections::HashSet;
+
+        let key = derived_test_key(0xA5);
+
+        // Int8 exhaustive over [-10, 10]
+        let i8_vals: Vec<Option<i8>> = (-10_i8..=10)
+            .map(Some)
+            .chain(std::iter::once(None))
+            .collect();
+        let i8_arr = Int8Array::from(i8_vals);
+        let out1 = integer_key_array(
+            "k8",
+            &i8_arr,
+            &LogicalType::Int8,
+            &EntityType::Patient,
+            &key,
+            Some(-10),
+            Some(10),
+        )
+        .expect("Int8 integer_key");
+        let out2 = integer_key_array(
+            "k8",
+            &i8_arr,
+            &LogicalType::Int8,
+            &EntityType::Patient,
+            &key,
+            Some(-10),
+            Some(10),
+        )
+        .expect("Int8 integer_key repeat");
+        let out1_i8 = out1.as_any().downcast_ref::<Int8Array>().unwrap();
+        let out2_i8 = out2.as_any().downcast_ref::<Int8Array>().unwrap();
+        assert_eq!(out1_i8, out2_i8);
+        assert!(out1_i8.is_null(21));
+        let seen: HashSet<i8> = (0..21).map(|i| out1_i8.value(i)).collect();
+        assert_eq!(seen.len(), 21);
+        assert!(seen.iter().all(|&v| (-10..=10).contains(&v)));
+
+        // UInt8 exhaustive over default [1, 255]
+        let u8_arr = UInt8Array::from((1_u8..=255).collect::<Vec<_>>());
+        let out_u8 = integer_key_array(
+            "ku8",
+            &u8_arr,
+            &LogicalType::UInt8,
+            &EntityType::Patient,
+            &key,
+            None,
+            None,
+        )
+        .expect("UInt8 integer_key");
+        let out_u8 = out_u8.as_any().downcast_ref::<UInt8Array>().unwrap();
+        let seen_u8: HashSet<u8> = (0..out_u8.len()).map(|i| out_u8.value(i)).collect();
+        assert_eq!(seen_u8.len(), 255);
+        assert!(seen_u8.iter().all(|&v| v >= 1));
+
+        // Int16, Int32, Int64 with custom bounds
+        let i16_arr = Int16Array::from((100_i16..=150).collect::<Vec<_>>());
+        let out_i16 = integer_key_array(
+            "k16",
+            &i16_arr,
+            &LogicalType::Int16,
+            &EntityType::Patient,
+            &key,
+            Some(100),
+            Some(150),
+        )
+        .expect("Int16 integer_key");
+        let out_i16 = out_i16.as_any().downcast_ref::<Int16Array>().unwrap();
+        let seen_i16: HashSet<i16> = (0..out_i16.len()).map(|i| out_i16.value(i)).collect();
+        assert_eq!(seen_i16.len(), 51);
+        assert!(seen_i16.iter().all(|&v| (100..=150).contains(&v)));
+
+        let i32_arr = Int32Array::from((100_000_i32..100_050).collect::<Vec<_>>());
+        let out_i32 = integer_key_array(
+            "k32",
+            &i32_arr,
+            &LogicalType::Int32,
+            &EntityType::Patient,
+            &key,
+            Some(100_000),
+            Some(999_999),
+        )
+        .expect("Int32 integer_key");
+        let out_i32 = out_i32.as_any().downcast_ref::<Int32Array>().unwrap();
+        let seen_i32: HashSet<i32> = (0..out_i32.len()).map(|i| out_i32.value(i)).collect();
+        assert_eq!(seen_i32.len(), 50);
+        assert!(seen_i32.iter().all(|&v| (100_000..=999_999).contains(&v)));
+    }
+
+    #[test]
+    fn integer_key_supports_full_int64_range() {
+        use std::collections::HashSet;
+
+        let key = derived_test_key(0xA5);
+        // Full Int64 range [i64::MIN, i64::MAX] must not overflow span calculation.
+        let i64_arr = Int64Array::from(vec![
+            Some(i64::MIN),
+            Some(-1),
+            Some(0),
+            Some(1),
+            Some(i64::MAX),
+            None,
+        ]);
+        let out_i64 = integer_key_array(
+            "k64",
+            &i64_arr,
+            &LogicalType::Int64,
+            &EntityType::Patient,
+            &key,
+            Some(i64::MIN),
+            Some(i64::MAX),
+        )
+        .expect("Int64 full-range integer_key");
+        let out_i64 = out_i64.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert!(out_i64.is_null(5));
+        let seen_i64: HashSet<i64> = (0..5).map(|i| out_i64.value(i)).collect();
+        assert_eq!(seen_i64.len(), 5);
+    }
+
+    #[test]
+    fn integer_key_handles_singleton_domain_and_rejects_out_of_range() {
+        let key = derived_test_key(0x5A);
+
+        // Singleton domain [42, 42]
+        let single_arr = Int64Array::from(vec![Some(42), None, Some(42)]);
+        let out = integer_key_array(
+            "singleton",
+            &single_arr,
+            &LogicalType::Int64,
+            &EntityType::Patient,
+            &key,
+            Some(42),
+            Some(42),
+        )
+        .expect("singleton integer_key");
+        let out = out.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(out.value(0), 42);
+        assert!(out.is_null(1));
+        assert_eq!(out.value(2), 42);
+
+        // Out-of-range value must return DeidError::ValueOutOfRange without clamping.
+        let bad_arr = Int64Array::from(vec![Some(100), Some(99)]);
+        let err = integer_key_array(
+            "patient_id",
+            &bad_arr,
+            &LogicalType::Int64,
+            &EntityType::Patient,
+            &key,
+            Some(100),
+            Some(999),
+        )
+        .expect_err("out-of-range must fail");
+        assert!(matches!(
+            err,
+            DeidError::ValueOutOfRange {
+                ref column,
+                operation: "integer_key",
+                min: 100,
+                max: 999,
+            } if column == "patient_id"
+        ));
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_integer_key_bijective_and_terminates_for_arbitrary_small_domains(
+            min in -200_i64..=200_i64,
+            width in 0_i64..=64_i64,
+            seed in proptest::prelude::any::<u8>(),
+        ) {
+            use std::collections::HashSet;
+
+            let max = min + width;
+            let key = derived_test_key(seed);
+            let plan = CompiledIntegerKeyPlan::compile(
+                "prop_col",
+                &EntityType::Patient,
+                &key,
+                &LogicalType::Int64,
+                Some(min),
+                Some(max),
+            )
+            .expect("valid plan");
+
+            let mut outputs = HashSet::with_capacity(usize::try_from(width + 1).unwrap());
+            for v in min..=max {
+                let y1 = plan.permute_i64("prop_col", v).expect("permute 1");
+                let y2 = plan.permute_i64("prop_col", v).expect("permute 2");
+                proptest::prop_assert_eq!(y1, y2);
+                proptest::prop_assert!(y1 >= min && y1 <= max);
+                proptest::prop_assert!(outputs.insert(y1), "collision detected in [{min}, {max}]");
+            }
+            proptest::prop_assert_eq!(outputs.len(), usize::try_from(width + 1).unwrap());
+        }
     }
 }
