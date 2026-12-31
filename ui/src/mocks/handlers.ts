@@ -1564,6 +1564,11 @@ function validateRolesList(roleNames: readonly string[]): string[] {
 function validateOverrides(overrides: readonly PermissionOverride[]): PermissionOverride[] {
   const seen = new Set<Permission>();
   for (const ov of overrides) {
+    if (ov.permission === 'worker:execute') {
+      throw validation(
+        'platform-scoped permission `worker:execute` cannot be assigned via permission overrides',
+      );
+    }
     if (seen.has(ov.permission)) {
       throw validation(`duplicate permission override for \`${ov.permission}\``);
     }
@@ -4296,8 +4301,14 @@ export const handlers: HttpHandler[] = [
       if (scopes.length === 0) {
         throw validation('application must request at least one permission scope');
       }
-      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
-        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      if (
+        scopes.includes('users:manage') ||
+        scopes.includes('roles:manage') ||
+        scopes.includes('worker:execute')
+      ) {
+        throw validation(
+          'OAuth2 applications cannot hold users:manage, roles:manage, or worker:execute scopes',
+        );
       }
       const ttl = body.token_ttl_minutes ?? 15;
       if (ttl < 5 || ttl > 60) {
@@ -4401,8 +4412,14 @@ export const handlers: HttpHandler[] = [
       if (scopes.length === 0) {
         throw validation('application must request at least one permission scope');
       }
-      if (scopes.includes('users:manage') || scopes.includes('roles:manage')) {
-        throw validation('OAuth2 applications cannot hold users:manage or roles:manage scopes');
+      if (
+        scopes.includes('users:manage') ||
+        scopes.includes('roles:manage') ||
+        scopes.includes('worker:execute')
+      ) {
+        throw validation(
+          'OAuth2 applications cannot hold users:manage, roles:manage, or worker:execute scopes',
+        );
       }
       app.scopes = scopes;
     }
@@ -5817,6 +5834,9 @@ export const handlers: HttpHandler[] = [
       if (!displayName) throw validation('role display_name must be non-empty');
       const perms = [...new Set(body.permissions ?? [])];
       if (perms.length === 0) throw validation('role must grant at least one permission');
+      if (perms.includes('worker:execute')) {
+        throw validation('platform-scoped permission `worker:execute` cannot be assigned to roles');
+      }
       if (state.roles.some((r) => r.name === slug)) {
         throw conflict(`role \`${slug}\` already exists`);
       }
@@ -5864,6 +5884,9 @@ export const handlers: HttpHandler[] = [
     if (body.permissions !== undefined && body.permissions !== null) {
       const nextPerms = [...new Set(body.permissions)];
       if (nextPerms.length === 0) throw validation('role must retain at least one permission');
+      if (nextPerms.includes('worker:execute')) {
+        throw validation('platform-scoped permission `worker:execute` cannot be assigned to roles');
+      }
       if (role.name === 'admin' && !hasFullAdminPermissions(nextPerms)) {
         throw validation(
           'built-in admin role must retain users:manage and roles:manage permissions',

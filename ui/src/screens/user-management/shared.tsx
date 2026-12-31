@@ -29,6 +29,8 @@ export const HIGH_RISK_PERMISSIONS = new Set<Permission>([
   'roles:manage',
 ]);
 
+export const PLATFORM_ONLY_PERMISSIONS = new Set<Permission>(['worker:execute']);
+
 export const DELEGABLE_APPROVER_PERMISSIONS = new Set<Permission>([
   'samples:unmask',
   'policies:approve',
@@ -43,6 +45,7 @@ function canGrantPermission(
   perm: Permission,
   isSelf: boolean,
 ): boolean {
+  if (PLATFORM_ONLY_PERMISSIONS.has(perm)) return false;
   if (callerPermissions.includes(perm)) return true;
   return (
     !isSelf &&
@@ -57,6 +60,7 @@ export function canApplyOverrideDraft(
   effect: PermissionEffect,
   isSelf: boolean,
 ): boolean {
+  if (PLATFORM_ONLY_PERMISSIONS.has(permission)) return false;
   return effect === 'deny' || canGrantPermission(callerPermissions, permission, isSelf);
 }
 
@@ -229,6 +233,10 @@ export function PermissionOverridesEditor({
     fallbackRef: permissionSelectRef,
   });
 
+  const assignablePermissions = permissions.filter(
+    (p) => !PLATFORM_ONLY_PERMISSIONS.has(p.permission),
+  );
+
   const canApplyOverride =
     !disabled &&
     canApplyOverrideDraft(callerPermissions, activeDraft.permission, activeDraft.effect, isSelf);
@@ -268,7 +276,7 @@ export function PermissionOverridesEditor({
           onChange={(e) => activeDraft.setPermission(e.target.value as Permission)}
           className="sm:col-span-4 rounded-lg px-2.5 py-1.5 text-xs disabled:cursor-not-allowed"
         >
-          {permissions.map((p) => {
+          {assignablePermissions.map((p) => {
             const permDisabled =
               activeDraft.effect === 'grant' &&
               !canGrantPermission(callerPermissions, p.permission, isSelf);

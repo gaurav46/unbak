@@ -38,6 +38,7 @@ import {
   HIGH_RISK_PERMISSIONS,
   HighRiskConfirmationBanner,
   InlineErrorAlert,
+  PLATFORM_ONLY_PERMISSIONS,
   PermissionMatrixGrid,
   groupPermissions,
   type FeedbackMessage,
@@ -347,7 +348,10 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
   const [error, setError] = useState<string | null>(null);
   const matrixRef = useRef<HTMLDivElement | null>(null);
 
-  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
+  const grouped = useMemo(
+    () => groupPermissions(permissions.filter((p) => !PLATFORM_ONLY_PERMISSIONS.has(p.permission))),
+    [permissions],
+  );
   const selectedHighRisk = selected.filter((p) => HIGH_RISK_PERMISSIONS.has(p));
 
   const togglePerm = (perm: Permission) => {
@@ -569,7 +573,10 @@ function RolePermissionEditor({
     restoreOnUnmount: true,
   });
 
-  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
+  const grouped = useMemo(
+    () => groupPermissions(permissions.filter((p) => !PLATFORM_ONLY_PERMISSIONS.has(p.permission))),
+    [permissions],
+  );
   const lockedPermissions: Permission[] =
     role.name === 'admin' ? ['users:manage', 'roles:manage'] : [];
 

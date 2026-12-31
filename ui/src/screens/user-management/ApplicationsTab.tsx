@@ -66,6 +66,7 @@ const FORBIDDEN_OAUTH_SCOPES = new Set<Permission>([
   'users:manage',
   'roles:manage',
   'samples:unmask',
+  'worker:execute',
 ]);
 const MIN_TTL_MINUTES = 5;
 const MAX_TTL_MINUTES = 60;

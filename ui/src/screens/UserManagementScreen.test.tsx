@@ -3902,4 +3902,59 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       }
     }
   });
+
+  it('excludes platform-only worker:execute from RolesTab matrices and UsersTab permission override selector', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const currentUsers: UserProfile[] = initialState.users.map((u) => toProfile(u, initialState));
+    const adminUser = currentUsers.find((u) => u.username === 'casey.admin')!;
+
+    server.use(
+      http.get(`${API_BASE}/roles`, () => HttpResponse.json(initialState.roles)),
+      http.get(`${API_BASE}/users`, () => HttpResponse.json(currentUsers)),
+      http.get(`${API_BASE}/users/invitations`, () =>
+        HttpResponse.json({ invitations: [], smtp_configured: false }),
+      ),
+    );
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { unmount } = render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <RolesTab permissions={PERMISSION_CATALOG} />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /operator/i }));
+    const editForm = screen.getByRole('form', { name: /edit role operator/i });
+    expect(within(editForm).queryByText('worker:execute')).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /new custom role/i }));
+    const createRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    expect(within(createRoleForm).queryByText('worker:execute')).not.toBeInTheDocument();
+    unmount();
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <main id="main-content" tabIndex={-1}>
+            <UsersTab
+              currentUserId={adminUser.id}
+              callerPermissions={adminUser.permissions}
+              permissions={PERMISSION_CATALOG}
+            />
+          </main>
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    await user.click(await screen.findByRole('button', { name: /create manually/i }));
+    const overrideSelect = screen.getByRole('combobox', { name: /override permission/i });
+    const optionValues = Array.from(overrideSelect.querySelectorAll('option')).map((o) => o.value);
+    expect(optionValues).not.toContain('worker:execute');
+    expect(optionValues).toContain('runs:execute');
+  });
 });

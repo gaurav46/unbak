@@ -5174,3 +5174,121 @@ async fn worker_execute_permission_blocks_workspace_operators_and_routes_events_
         "scoped catalog:read PAT should get 403: {body}"
     );
 }
+
+#[tokio::test]
+async fn worker_execute_permission_override_rejected_on_create_invite_and_update_user() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let app = build_router(state);
+
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    store
+        .create_user(NewUser {
+            username: "platform-admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("admin");
+    let admin_tok = login(&app, "platform-admin", &admin_pw).await;
+
+    // 1. POST /api/users with worker:execute grant or deny override is rejected (422)
+    for effect in ["grant", "deny"] {
+        let pw = format!("Override!{}", Uuid::new_v4());
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/users",
+            Some(&admin_tok),
+            None,
+            Some(json!({
+                "username": format!("ov_{effect}_{}", Uuid::new_v4().simple()),
+                "display_name": "Override Attempt",
+                "password": pw,
+                "roles": ["operator"],
+                "permission_overrides": [{
+                    "permission": "worker:execute",
+                    "effect": effect,
+                    "reason": "should be rejected"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "create_user with worker:execute ({effect}) override must be rejected: {body}"
+        );
+    }
+
+    // 2. POST /api/users/invitations with worker:execute grant or deny override is rejected (422)
+    for effect in ["grant", "deny"] {
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            "/api/users/invitations",
+            Some(&admin_tok),
+            None,
+            Some(json!({
+                "email": format!("invite_{effect}_{}@example.test", Uuid::new_v4().simple()),
+                "username": format!("inv_{effect}_{}", Uuid::new_v4().simple()),
+                "display_name": "Invite Override Attempt",
+                "roles": ["operator"],
+                "permission_overrides": [{
+                    "permission": "worker:execute",
+                    "effect": effect,
+                    "reason": "should be rejected"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invite_user with worker:execute ({effect}) override must be rejected: {body}"
+        );
+    }
+
+    // 3. PATCH /api/users/{id} with worker:execute grant or deny override is rejected (422)
+    let target_pw = format!("Target!{}", Uuid::new_v4());
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/users",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "username": format!("target_op_{}", Uuid::new_v4().simple()),
+            "display_name": "Target Operator",
+            "password": target_pw,
+            "roles": ["operator"]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create target user: {created}");
+    let target_id = created["id"].as_str().expect("target user id");
+
+    for effect in ["grant", "deny"] {
+        let (st, body) = send_json(
+            &app,
+            Method::PATCH,
+            &format!("/api/users/{target_id}"),
+            Some(&admin_tok),
+            None,
+            Some(json!({
+                "permission_overrides": [{
+                    "permission": "worker:execute",
+                    "effect": effect,
+                    "reason": "should be rejected"
+                }]
+            })),
+        )
+        .await;
+        assert_eq!(
+            st,
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "update_user with worker:execute ({effect}) override must be rejected: {body}"
+        );
+    }
+}
