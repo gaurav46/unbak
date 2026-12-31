@@ -121,7 +121,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { normalizeWorkerZoneOrNull } from '../lib/workerZone';
+import { normalizeWorkerZoneOrNull, validateWorkerZone } from '../lib/workerZone';
 import { AsyncSection } from './AsyncSection';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -129,6 +129,7 @@ import {
   ActionButton,
   Checkbox,
   CheckboxGroup,
+  focusFieldById,
   FormErrorSummary,
   FormField,
   Heading,
@@ -843,6 +844,10 @@ export function GuidedPipelineSetupWizard({
   const [workerZoneInput, setWorkerZoneInput] = useState<string | null>(null);
   const [workerZoneTouched, setWorkerZoneTouched] = useState(false);
   const resolvedWorkerZone = workerZoneTouched ? workerZoneInput : sharedEndpointWorkerZone;
+  const workerZoneValidation = useMemo(
+    () => validateWorkerZone(resolvedWorkerZone ?? ''),
+    [resolvedWorkerZone],
+  );
   const step5KnownZones = useMemo(
     () => [selectedConnection?.worker_zone, selectedSink?.worker_zone],
     [selectedConnection?.worker_zone, selectedSink?.worker_zone],
@@ -1487,6 +1492,10 @@ export function GuidedPipelineSetupWizard({
       setPipelineCreateError('Pipeline name is required.');
       return;
     }
+    if (!workerZoneValidation.ok) {
+      focusFieldById('wizard-pipeline-worker-zone-custom');
+      return;
+    }
     if (hasInvalidSchedule) {
       setPipelineCreateError('Fix invalid cron schedule expressions before creating the pipeline.');
       return;
@@ -1527,7 +1536,7 @@ export function GuidedPipelineSetupWizard({
           effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
         destination_table_prefix: namingDraft.tablePrefix.trim() || null,
         include_destination_metadata_columns: includeMetadataColumns,
-        ...(resolvedWorkerZone ? { worker_zone: resolvedWorkerZone } : {}),
+        ...(workerZoneValidation.value ? { worker_zone: workerZoneValidation.value } : {}),
       },
       {
         onSuccess: (created) => {
@@ -1857,7 +1866,11 @@ export function GuidedPipelineSetupWizard({
                   <ConnectionStructuredFields
                     idPrefix="wizard-source"
                     value={sourceForm}
-                    onChange={setSourceForm}
+                    onChange={(next) => {
+                      setSourceForm(next);
+                      setSourceFieldErrors({});
+                      setSourceFormError(null);
+                    }}
                     fieldErrors={sourceFieldErrors}
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
@@ -2132,7 +2145,11 @@ export function GuidedPipelineSetupWizard({
                   <SinkStructuredFields
                     idPrefix="wizard-sink"
                     value={sinkForm}
-                    onChange={setSinkForm}
+                    onChange={(next) => {
+                      setSinkForm(next);
+                      setSinkFieldErrors({});
+                      setSinkFormError(null);
+                    }}
                     fieldErrors={sinkFieldErrors}
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}

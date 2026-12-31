@@ -4103,4 +4103,160 @@ describe('GuidedPipelineSetupWizard', () => {
       within(wizard).queryByTestId('wizard-pipeline-worker-zone-zero-online-warning'),
     ).not.toBeInTheDocument();
   });
+
+  it('blocks Step 5 pipeline creation and focuses the custom worker zone input when the resolved worker zone is invalid', async () => {
+    const user = userEvent.setup();
+    const capturedPipelineCreates: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'Invalid Zone Source',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic/clinical/' },
+            secret_id: null,
+            worker_zone: 'invalid_zone!',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'Invalid Zone Sink',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.internal:8443', database: 'analytics' },
+            secret_id: null,
+            worker_zone: 'invalid_zone!',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedPipelineCreates.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8005-000000000953',
+            name: body.name,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            connection_id: body.connection_id,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            schedules: body.schedules ?? [],
+            schedule_cron: body.schedule_cron ?? null,
+            schedule_timezone: body.schedule_timezone ?? null,
+            worker_zone: body.worker_zone ?? null,
+            tags: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-30T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+
+    const zoneSelect = within(wizard).getByTestId('wizard-pipeline-worker-zone-select');
+    await waitFor(() => {
+      expect(zoneSelect).toHaveValue('invalid_zone!');
+    });
+
+    // Switch to Custom zone so the custom input is rendered with the invalid value
+    await user.selectOptions(zoneSelect, '__custom__');
+    const customInput = within(wizard).getByTestId('wizard-pipeline-worker-zone-custom-input');
+    expect(customInput).toHaveAttribute('id', 'wizard-pipeline-worker-zone-custom');
+
+    const createBtn = within(wizard).getByRole('button', { name: /^create pipeline$/i });
+    await waitFor(() => {
+      expect(createBtn).toBeEnabled();
+    });
+    await user.click(createBtn);
+
+    expect(capturedPipelineCreates).toHaveLength(0);
+    expect(document.activeElement).toBe(customInput);
+
+    // Fix the custom zone to a valid uppercase tag and submit: normalized lowercase value is sent
+    await user.clear(customInput);
+    await user.type(customInput, 'US-EAST-VPC');
+    await user.click(createBtn);
+
+    await waitFor(() => {
+      expect(capturedPipelineCreates).toHaveLength(1);
+    });
+    expect(capturedPipelineCreates[0]?.worker_zone).toBe('us-east-vpc');
+  });
+
+  it('clears stale Step 1 and Step 2 inline field errors immediately on edit', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'Clinical Primary',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic/clinical/' },
+            secret_id: null,
+            worker_zone: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+    );
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    const { unmount } = renderAppAs('casey.admin', 'pipelines');
+
+    const wizardStep1 = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizardStep1).getByRole('button', { name: /register new source/i }));
+
+    const sourceNameInput = await within(wizardStep1).findByLabelText(/connection name/i);
+    await user.click(within(wizardStep1).getByRole('button', { name: /^register source$/i }));
+    expect(sourceNameInput).toHaveAttribute('aria-invalid', 'true');
+
+    // Editing the inline source form clears stale field errors immediately
+    await user.type(sourceNameInput, 'vpc-source');
+    expect(sourceNameInput).not.toHaveAttribute('aria-invalid', 'true');
+    unmount();
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizardStep2 = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizardStep2).getByRole('button', { name: /register new sink/i }));
+
+    const sinkNameInput = await within(wizardStep2).findByLabelText(/sink name/i);
+    await user.click(within(wizardStep2).getByRole('button', { name: /^register sink$/i }));
+    expect(sinkNameInput).toHaveAttribute('aria-invalid', 'true');
+
+    // Editing the inline sink form clears stale field errors immediately
+    await user.type(sinkNameInput, 'vpc-sink');
+    expect(sinkNameInput).not.toHaveAttribute('aria-invalid', 'true');
+  });
 });
