@@ -87,7 +87,6 @@ export function WorkspaceSwitcher({
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={open ? menuId : undefined}
-        aria-label={`${displayName} ${isSwitchingWorkspace ? 'Switching…' : primaryRoleLabel}, switch workspace`}
         disabled={isSwitchingWorkspace}
         onClick={() => {
           setSwitchError(null);
@@ -98,10 +97,11 @@ export function WorkspaceSwitcher({
         <div className="min-w-0 flex-1">
           <p className="truncate text-[13px] font-semibold leading-tight text-slate-900">
             {displayName}
-          </p>
+          </p>{' '}
           <p className="mt-0.5 truncate text-[11px] font-medium leading-tight text-slate-500">
             {isSwitchingWorkspace ? 'Switching…' : primaryRoleLabel}
           </p>
+          <span className="sr-only">, switch workspace</span>
         </div>
         <ChevronsUpDown className="h-3.5 w-3.5 shrink-0 text-slate-400" aria-hidden="true" />
       </button>
