@@ -1,6 +1,6 @@
 //! Partition-aware worker execution engine (`WorkerRunner`) and multi-worker pool coordinator.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::path::PathBuf;
 use std::pin::Pin;
@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
-use arrow_array::RecordBatch;
+use arrow_array::{Array, RecordBatch};
 use arrow_select::concat::concat_batches;
 use futures::{Stream, StreamExt};
 use jiff::Timestamp;
@@ -221,6 +221,26 @@ async fn send_error_cancellable(
     }
 }
 
+fn collect_batch_new_buffer_bytes(batch: &RecordBatch, seen: &mut HashSet<usize>) -> usize {
+    let mut total = 0usize;
+    let mut stack: Vec<_> = batch.columns().iter().map(|col| col.to_data()).collect();
+    while let Some(data) = stack.pop() {
+        if let Some(nulls) = data.nulls() {
+            let buf = nulls.buffer();
+            if buf.capacity() > 0 && seen.insert(buf.data_ptr().as_ptr() as usize) {
+                total = total.saturating_add(buf.capacity());
+            }
+        }
+        for buf in data.buffers() {
+            if buf.capacity() > 0 && seen.insert(buf.data_ptr().as_ptr() as usize) {
+                total = total.saturating_add(buf.capacity());
+            }
+        }
+        stack.extend(data.child_data().iter().cloned());
+    }
+    total
+}
+
 #[expect(clippy::too_many_arguments)]
 fn run_blocking_transform_worker(
     handle: &tokio::runtime::Handle,
@@ -270,7 +290,7 @@ fn run_blocking_transform_worker(
             None
         };
         let mut current = Some(raw_batch);
-        let mut batch_data_err = false;
+        let mut batch_data_err: Option<(&'static str, Error)> = None;
         for transform in transforms.iter() {
             if worker_cancel.is_cancelled() {
                 drop(raw_for_quarantine);
@@ -284,7 +304,7 @@ fn run_blocking_transform_worker(
             match transform.apply(batch_in) {
                 Ok(transformed) => current = Some(transformed),
                 Err(err) if err.kind() == unbak_core::ErrorKind::Data && dlq.is_some() => {
-                    batch_data_err = true;
+                    batch_data_err = Some((transform.name(), err));
                     break;
                 }
                 Err(err) => {
@@ -300,7 +320,7 @@ fn run_blocking_transform_worker(
             }
         }
 
-        let current = if batch_data_err {
+        let current = if let Some((initial_stage, initial_err)) = batch_data_err {
             let Some(raw_batch) = raw_for_quarantine else {
                 drop(raw_permit);
                 return Err(WorkerError::stage(
@@ -308,112 +328,157 @@ fn run_blocking_transform_worker(
                     Error::bug("missing raw batch during dead-letter quarantine"),
                 ));
             };
-            let mut valid_rows: Vec<RecordBatch> = Vec::new();
-            let mut valid_row_permits: Vec<BudgetPermit> = Vec::new();
-            for row_idx in 0..raw_batch.num_rows() {
+            let total_rows = raw_batch.num_rows();
+            if total_rows == 0 {
+                drop(raw_batch);
+                drop(raw_permit);
+                continue;
+            }
+            if total_rows == 1 {
+                if let Some(acc) = dlq.as_mut()
+                    && let Err(dlq_err) =
+                        acc.record_rejected_batch(handle, &raw_batch, initial_stage, &initial_err)
+                {
+                    drop(raw_batch);
+                    drop(raw_permit);
+                    handle.block_on(send_error_cancellable(
+                        tx,
+                        Error::data("dead_letter_threshold", dlq_err.to_string()),
+                        parent_cancel,
+                    ));
+                    return Err(dlq_err);
+                }
+                drop(raw_batch);
+                drop(raw_permit);
+                continue;
+            }
+
+            // Seed with all buffers owned by raw_batch, already covered by raw_permit until
+            // drop(raw_permit), so zero-copy pass-through slices are not double-charged.
+            let mut seen_buffers = HashSet::new();
+            let _ = collect_batch_new_buffer_bytes(&raw_batch, &mut seen_buffers);
+
+            let mut valid_slices: Vec<RecordBatch> = Vec::new();
+            let mut valid_slice_permits: Vec<BudgetPermit> = Vec::new();
+            let mid = total_rows / 2;
+            let mut pending: Vec<(usize, usize)> = vec![(mid, total_rows - mid), (0, mid)];
+
+            while let Some((offset, len)) = pending.pop() {
                 if worker_cancel.is_cancelled() {
-                    drop(valid_rows);
-                    drop(valid_row_permits);
+                    drop(valid_slices);
+                    drop(valid_slice_permits);
                     drop(raw_batch);
                     drop(raw_permit);
                     let _ = tx.try_send(Err(Error::Cancelled));
                     return Err(WorkerError::Core(Error::Cancelled));
                 }
-                let raw_row = raw_batch.slice(row_idx, 1);
-                let mut row_current = Some(raw_row.clone());
-                let mut row_rejected = false;
+                let raw_slice = raw_batch.slice(offset, len);
+                let mut slice_current = Some(raw_slice.clone());
+                let mut slice_failed = false;
                 for transform in transforms.iter() {
-                    let Some(row_in) = row_current.take() else {
+                    let Some(slice_in) = slice_current.take() else {
                         break;
                     };
-                    match transform.apply(row_in) {
-                        Ok(transformed) => row_current = Some(transformed),
-                        Err(row_err) if row_err.kind() == unbak_core::ErrorKind::Data => {
-                            if let Some(acc) = dlq.as_mut()
-                                && let Err(dlq_err) = acc.record_rejected_batch(
-                                    handle,
-                                    &raw_row,
-                                    transform.name(),
-                                    &row_err,
-                                )
-                            {
-                                drop(valid_rows);
-                                drop(valid_row_permits);
-                                drop(raw_batch);
-                                drop(raw_permit);
-                                handle.block_on(send_error_cancellable(
-                                    tx,
-                                    Error::data("dead_letter_threshold", dlq_err.to_string()),
-                                    parent_cancel,
-                                ));
-                                return Err(dlq_err);
+                    match transform.apply(slice_in) {
+                        Ok(transformed) => slice_current = Some(transformed),
+                        Err(slice_err) if slice_err.kind() == unbak_core::ErrorKind::Data => {
+                            if len == 1 {
+                                if let Some(acc) = dlq.as_mut()
+                                    && let Err(dlq_err) = acc.record_rejected_batch(
+                                        handle,
+                                        &raw_slice,
+                                        transform.name(),
+                                        &slice_err,
+                                    )
+                                {
+                                    drop(valid_slices);
+                                    drop(valid_slice_permits);
+                                    drop(raw_batch);
+                                    drop(raw_permit);
+                                    handle.block_on(send_error_cancellable(
+                                        tx,
+                                        Error::data("dead_letter_threshold", dlq_err.to_string()),
+                                        parent_cancel,
+                                    ));
+                                    return Err(dlq_err);
+                                }
+                            } else {
+                                let half = len / 2;
+                                // Push right half before left half so valid slices and rejected
+                                // rows preserve exact ascending row order.
+                                pending.push((offset + half, len - half));
+                                pending.push((offset, half));
                             }
-                            row_rejected = true;
+                            slice_failed = true;
                             break;
                         }
-                        Err(row_err) => {
-                            drop(valid_rows);
-                            drop(valid_row_permits);
+                        Err(slice_err) => {
+                            drop(valid_slices);
+                            drop(valid_slice_permits);
                             drop(raw_batch);
                             drop(raw_permit);
                             handle.block_on(send_error_cancellable(
                                 tx,
-                                Error::data("worker_transform", row_err.to_string()),
+                                Error::data("worker_transform", slice_err.to_string()),
                                 parent_cancel,
                             ));
-                            return Err(WorkerError::stage(FailureOrigin::Policy, row_err));
+                            return Err(WorkerError::stage(FailureOrigin::Policy, slice_err));
                         }
                     }
                 }
-                if !row_rejected
-                    && let Some(valid_row) = row_current
-                    && valid_row.num_rows() > 0
+                if !slice_failed
+                    && let Some(valid_slice) = slice_current
+                    && valid_slice.num_rows() > 0
                 {
-                    let row_bytes = valid_row.get_array_memory_size().max(1);
-                    let row_permit = match budget.try_acquire(row_bytes) {
-                        Ok(Some(p)) => p,
-                        Ok(None) => {
-                            drop(valid_rows);
-                            drop(valid_row_permits);
-                            drop(raw_batch);
-                            drop(raw_permit);
-                            let err = Error::BudgetExceeded {
-                                requested: row_bytes,
-                                capacity: budget.capacity(),
-                            };
-                            handle.block_on(send_error_cancellable(
-                                tx,
-                                Error::data("worker_transform", err.to_string()),
-                                parent_cancel,
-                            ));
-                            return Err(WorkerError::Core(err));
-                        }
-                        Err(err) => {
-                            drop(valid_rows);
-                            drop(valid_row_permits);
-                            drop(raw_batch);
-                            drop(raw_permit);
-                            let _ = tx.try_send(Err(Error::Cancelled));
-                            return Err(WorkerError::Core(err));
-                        }
-                    };
-                    valid_rows.push(valid_row);
-                    valid_row_permits.push(row_permit);
+                    let new_bytes = collect_batch_new_buffer_bytes(&valid_slice, &mut seen_buffers);
+                    if new_bytes > 0 {
+                        let slice_permit = match budget.try_acquire(new_bytes) {
+                            Ok(Some(p)) => p,
+                            Ok(None) => {
+                                drop(valid_slices);
+                                drop(valid_slice_permits);
+                                drop(raw_batch);
+                                drop(raw_permit);
+                                let err = Error::BudgetExceeded {
+                                    requested: new_bytes,
+                                    capacity: budget.capacity(),
+                                };
+                                handle.block_on(send_error_cancellable(
+                                    tx,
+                                    Error::data("worker_transform", err.to_string()),
+                                    parent_cancel,
+                                ));
+                                return Err(WorkerError::Core(err));
+                            }
+                            Err(err) => {
+                                drop(valid_slices);
+                                drop(valid_slice_permits);
+                                drop(raw_batch);
+                                drop(raw_permit);
+                                let _ = tx.try_send(Err(Error::Cancelled));
+                                return Err(WorkerError::Core(err));
+                            }
+                        };
+                        valid_slice_permits.push(slice_permit);
+                    }
+                    valid_slices.push(valid_slice);
                 }
             }
             drop(raw_batch);
 
-            if valid_rows.is_empty() {
-                drop(valid_row_permits);
+            if valid_slices.is_empty() {
+                drop(valid_slice_permits);
                 drop(raw_permit);
                 continue;
             }
-            let valid_schema = valid_rows[0].schema();
-            let combined_valid = match concat_batches(&valid_schema, &valid_rows) {
+            let valid_schema = valid_slices[0].schema();
+            // Compact via concat_batches even when a single slice survives so output batches
+            // release unreferenced parent buffers before downstream ByteBudget accounting.
+            let combined_valid = match concat_batches(&valid_schema, &valid_slices) {
                 Ok(batch) => batch,
                 Err(err) => {
-                    drop(valid_rows);
-                    drop(valid_row_permits);
+                    drop(valid_slices);
+                    drop(valid_slice_permits);
                     drop(raw_permit);
                     let core_err = Error::data("worker_transform", err.to_string());
                     handle.block_on(send_error_cancellable(
@@ -424,8 +489,8 @@ fn run_blocking_transform_worker(
                     return Err(WorkerError::stage(FailureOrigin::Policy, core_err));
                 }
             };
-            drop(valid_rows);
-            drop(valid_row_permits);
+            drop(valid_slices);
+            drop(valid_slice_permits);
             combined_valid
         } else {
             drop(raw_for_quarantine);

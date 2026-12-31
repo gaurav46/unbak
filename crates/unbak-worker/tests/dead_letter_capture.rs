@@ -869,3 +869,523 @@ fn compiled_policy_populates_excluded_columns_when_allowed_columns_non_empty() {
     assert!(excluded.contains("entity_helper"));
     assert!(excluded.contains("dropped_col"));
 }
+
+struct CountingEmailValidationTransform {
+    calls: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Transform for CountingEmailValidationTransform {
+    fn name(&self) -> &'static str {
+        "validate_email"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        Ok(Arc::clone(input))
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        self.calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let emails = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("email column");
+        for idx in 0..emails.len() {
+            let val = emails.value(idx);
+            if !val.contains('@') {
+                return Err(Error::data(
+                    "validate_email",
+                    format!("invalid email format for value '{val}'"),
+                ));
+            }
+        }
+        Ok(batch)
+    }
+}
+
+/// Transform that allocates a new `StringArray` for the `email` column (lowercased) so tests
+/// exercise newly allocated Arrow buffer accounting alongside zero-copy pass-through columns.
+struct AllocatingEmailNormalizeTransform;
+
+impl Transform for AllocatingEmailNormalizeTransform {
+    fn name(&self) -> &'static str {
+        "normalize_email"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        Ok(Arc::clone(input))
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        let emails = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("email column");
+        let normalized: Vec<String> = (0..emails.len())
+            .map(|idx| emails.value(idx).to_ascii_lowercase())
+            .collect();
+        RecordBatch::try_new(
+            batch.schema(),
+            vec![
+                Arc::clone(batch.column(0)),
+                Arc::new(StringArray::from(normalized)),
+            ],
+        )
+        .map_err(|err| Error::data("normalize_email", err.to_string()))
+    }
+}
+
+/// Transform that filters out all rows with `id < min_id`, which can produce 0-row batches on
+/// valid bisected slices.
+struct MinIdFilterTransform {
+    min_id: i64,
+}
+
+impl Transform for MinIdFilterTransform {
+    fn name(&self) -> &'static str {
+        "filter_min_id"
+    }
+
+    fn output_schema(&self, input: &SchemaRef) -> unbak_core::Result<SchemaRef> {
+        Ok(Arc::clone(input))
+    }
+
+    fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id column");
+        let mask = arrow_array::BooleanArray::from_iter(
+            (0..ids.len()).map(|i| Some(ids.value(i) >= self.min_id)),
+        );
+        arrow_select::filter::filter_record_batch(&batch, &mask)
+            .map_err(|err| Error::data("filter_min_id", err.to_string()))
+    }
+}
+
+fn synthetic_patient_batch(num_rows: usize, bad_indices: &[usize]) -> RecordBatch {
+    let bad_set: std::collections::BTreeSet<usize> = bad_indices.iter().copied().collect();
+    let ids: Vec<i64> = (0..num_rows)
+        .map(|i| i64::try_from(i).expect("i64"))
+        .collect();
+    let emails: Vec<String> = (0..num_rows)
+        .map(|i| {
+            if bad_set.contains(&i) {
+                format!("malformed-row-{i:05}")
+            } else {
+                format!("User{i:05}@example.org")
+            }
+        })
+        .collect();
+    RecordBatch::try_new(
+        patient_schema(),
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(emails)),
+        ],
+    )
+    .expect("valid synthetic patient batch")
+}
+
+fn make_dlq_ctx(
+    store: Arc<InMemoryDeadLetterStore>,
+    kek: Arc<dyn KekProvider>,
+    run_id: &str,
+    partition_id: &str,
+    max_rejected: u64,
+    allowed_columns: Vec<String>,
+) -> DeadLetterContext {
+    DeadLetterContext {
+        policy: DeadLetterPolicy {
+            mode: DeadLetterMode::QuarantineContinue,
+            max_rejected_rows_per_partition: Some(max_rejected),
+            uri_prefix: Some("s3://clinical-dlq-prod/unbak/dlq".to_owned()),
+            encryption_key_id: Some("dlq-kek".to_owned()),
+            encryption_key_version: Some(1),
+            allowed_columns,
+        },
+        store,
+        kek_provider: Some(kek),
+        run_id: run_id.to_owned(),
+        partition_id: partition_id.to_owned(),
+        attempt: 1,
+        excluded_columns: std::collections::BTreeSet::new(),
+    }
+}
+
+#[tokio::test]
+async fn quarantine_bisects_single_bad_row_in_large_batch_in_logarithmic_calls() {
+    let num_rows = 4_096usize;
+    let bad_idx = 2_777usize;
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-bisect-1")).expect("runner");
+    let source = TestSource {
+        batches: vec![synthetic_patient_batch(num_rows, &[bad_idx])],
+    };
+    let sink = RecordingSink::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(CountingEmailValidationTransform {
+        calls: Arc::clone(&calls),
+    })];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x11; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-bisect-1",
+        "part-01",
+        100,
+        vec!["id".to_owned()],
+    );
+
+    let ctx = test_ctx();
+    let report = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect("bisection should complete partition");
+
+    assert_eq!(report.stats.rows_in, num_rows as u64);
+    assert_eq!(report.stats.rows_out, (num_rows - 1) as u64);
+    assert_eq!(report.stats.rows_rejected, 1);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+
+    // Exact ascending row order must be preserved.
+    let expected_ids: Vec<i64> = (0..num_rows)
+        .filter(|&i| i != bad_idx)
+        .map(|i| i64::try_from(i).expect("i64"))
+        .collect();
+    assert_eq!(sink.ids(), expected_ids);
+
+    // 1 initial call + 2 * log2(4096) = 25 calls; fails if row-by-row fallback (4,097 calls) returns.
+    let total_calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        total_calls <= 32,
+        "expected O(log N) transform calls for 1 bad row in {num_rows}-row batch, got {total_calls}"
+    );
+}
+
+#[tokio::test]
+async fn quarantine_skips_retransform_on_single_row_failing_batch() {
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-single-row")).expect("runner");
+    let source = TestSource {
+        batches: vec![patient_batch(&[(99, "bad-single-row")])],
+    };
+    let sink = RecordingSink::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(CountingEmailValidationTransform {
+        calls: Arc::clone(&calls),
+    })];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x12; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-single-row",
+        "part-01",
+        10,
+        vec!["id".to_owned()],
+    );
+
+    let ctx = test_ctx();
+    let report = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect("single-row failing batch should quarantine cleanly");
+
+    assert!(sink.ids().is_empty());
+    assert_eq!(report.stats.rows_in, 1);
+    assert_eq!(report.stats.rows_out, 0);
+    assert_eq!(report.stats.rows_rejected, 1);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::Relaxed),
+        1,
+        "1-row failing batch must not re-run transforms during quarantine"
+    );
+}
+
+#[tokio::test]
+async fn quarantine_bisects_multiple_bad_rows_preserving_order_and_logarithmic_calls() {
+    let num_rows = 4_096usize;
+    let bad_indices = [0usize, 1, 1_024, 2_047, 4_095];
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-bisect-multi")).expect("runner");
+    let source = TestSource {
+        batches: vec![synthetic_patient_batch(num_rows, &bad_indices)],
+    };
+    let sink = RecordingSink::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(CountingEmailValidationTransform {
+        calls: Arc::clone(&calls),
+    })];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x13; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-bisect-multi",
+        "part-02",
+        100,
+        vec!["id".to_owned()],
+    );
+
+    let ctx = test_ctx();
+    let report = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect("multi-bad-row bisection should succeed");
+
+    assert_eq!(report.stats.rows_in, num_rows as u64);
+    assert_eq!(report.stats.rows_out, (num_rows - bad_indices.len()) as u64);
+    assert_eq!(report.stats.rows_rejected, bad_indices.len() as u64);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+
+    let bad_set: std::collections::BTreeSet<usize> = bad_indices.iter().copied().collect();
+    let expected_valid: Vec<i64> = (0..num_rows)
+        .filter(|i| !bad_set.contains(i))
+        .map(|i| i64::try_from(i).expect("i64"))
+        .collect();
+    assert_eq!(sink.ids(), expected_valid);
+
+    // Verify rejected rows were quarantined in exact ascending order.
+    let artifact = &report.stats.dead_letter_artifacts[0];
+    let encrypted = dlq_store.get(&artifact.uri).expect("dlq artifact");
+    let plaintext = decrypt_dead_letter_artifact(kek, &encrypted)
+        .await
+        .expect("decrypt");
+    let reader =
+        ParquetRecordBatchReaderBuilder::try_new(Bytes::copy_from_slice(plaintext.expose_secret()))
+            .expect("parquet")
+            .build()
+            .expect("reader");
+    let mut quarantined_ids = Vec::new();
+    for batch in reader {
+        let batch = batch.expect("batch");
+        let id_col = batch
+            .column(batch.schema().index_of("id").expect("id col"))
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("id array");
+        for idx in 0..id_col.len() {
+            quarantined_ids.push(id_col.value(idx));
+        }
+    }
+    let expected_rejected: Vec<i64> = bad_indices
+        .iter()
+        .map(|&i| i64::try_from(i).expect("i64"))
+        .collect();
+    assert_eq!(quarantined_ids, expected_rejected);
+
+    let total_calls = calls.load(std::sync::atomic::Ordering::Relaxed);
+    assert!(
+        total_calls <= 130,
+        "expected O(K log N) transform calls for K={} in {num_rows}-row batch, got {total_calls}",
+        bad_indices.len()
+    );
+}
+
+#[tokio::test]
+async fn quarantine_deduplicates_shared_buffers_under_tight_byte_budget() {
+    let num_rows = 4_096usize;
+    let batch = synthetic_patient_batch(num_rows, &[1_234, 3_456]);
+    let batch_bytes = batch.get_array_memory_size();
+    // Tight budget (~3x the single batch size): would fail with Error::BudgetExceeded after ~2
+    // rows if zero-copy pass-through slices double-counted parent Arrow buffer capacities.
+    let tight_budget_bytes = batch_bytes * 3;
+    let budget = Arc::new(ByteBudget::new(tight_budget_bytes).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("run-tight-budget"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-tight")).expect("runner");
+    let source = TestSource {
+        batches: vec![batch],
+    };
+    let sink = RecordingSink::new();
+    let transforms: Vec<Arc<dyn Transform>> = vec![
+        Arc::new(EmailValidationTransform),
+        Arc::new(AllocatingEmailNormalizeTransform),
+    ];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x14; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-tight-budget",
+        "part-03",
+        100,
+        Vec::new(),
+    );
+
+    let report = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect("tight ByteBudget must succeed with deduplicated Arrow buffer accounting");
+
+    assert_eq!(report.stats.rows_out, (num_rows - 2) as u64);
+    assert_eq!(report.stats.rows_rejected, 2);
+    assert_eq!(budget.stats().in_use, 0);
+    assert!(budget.stats().peak_in_use > 0);
+    assert!(budget.stats().peak_in_use <= tight_budget_bytes);
+}
+
+#[tokio::test]
+async fn quarantine_bisection_aborts_immediately_on_rejection_threshold() {
+    let num_rows = 1_024usize;
+    let bad_indices = [10usize, 200, 400, 600, 800];
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-thresh")).expect("runner");
+    let source = TestSource {
+        batches: vec![synthetic_patient_batch(num_rows, &bad_indices)],
+    };
+    let sink = RecordingSink::new();
+    let transforms: Vec<Arc<dyn Transform>> = vec![Arc::new(EmailValidationTransform)];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x15; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-bisect-thresh",
+        "part-04",
+        3,
+        Vec::new(),
+    );
+
+    let ctx = test_ctx();
+    let err = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect_err("exceeding max_rejected_rows_per_partition during bisection must abort");
+
+    match err {
+        WorkerError::DeadLetterThresholdExceeded(info) => {
+            assert_eq!(info.rows_rejected, 4);
+            assert_eq!(info.max_rejected_rows, 3);
+        }
+        other => panic!("expected DeadLetterThresholdExceeded, got {other:?}"),
+    }
+    assert!(sink.ids().is_empty());
+    assert!(*sink.aborted_on_error.lock().expect("lock"));
+    assert_eq!(ctx.budget().stats().in_use, 0);
+}
+
+#[tokio::test]
+async fn quarantine_bisection_skips_empty_filtered_slices() {
+    let num_rows = 256usize;
+    let bad_idx = 200usize;
+    let runner = WorkerRunner::new(WorkerConfig::new("worker-dlq-filter")).expect("runner");
+    let source = TestSource {
+        batches: vec![synthetic_patient_batch(num_rows, &[bad_idx])],
+    };
+    let sink = RecordingSink::new();
+    // Filter removes the entire left half [0..128) so its valid bisected slice has 0 rows.
+    let transforms: Vec<Arc<dyn Transform>> = vec![
+        Arc::new(EmailValidationTransform),
+        Arc::new(MinIdFilterTransform { min_id: 128 }),
+    ];
+    let dlq_store = Arc::new(InMemoryDeadLetterStore::new());
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticTestKekProvider {
+        kek_id: "dlq-kek".to_owned(),
+        key: [0x16; 32],
+    });
+    let dlq_ctx = make_dlq_ctx(
+        Arc::clone(&dlq_store),
+        Arc::clone(&kek),
+        "run-bisect-filter",
+        "part-05",
+        10,
+        Vec::new(),
+    );
+
+    let ctx = test_ctx();
+    let report = runner
+        .execute_partition_with_dead_letter(
+            &ctx,
+            &source,
+            &transforms,
+            &sink,
+            &test_stage(),
+            &test_partition(),
+            None,
+            None,
+            Some(dlq_ctx),
+        )
+        .await
+        .expect("empty filtered slices during bisection must be skipped cleanly");
+
+    let expected_ids: Vec<i64> = (128..num_rows)
+        .filter(|&i| i != bad_idx)
+        .map(|i| i64::try_from(i).expect("i64"))
+        .collect();
+    assert_eq!(sink.ids(), expected_ids);
+    assert_eq!(report.stats.rows_out, expected_ids.len() as u64);
+    assert_eq!(report.stats.rows_rejected, 1);
+    assert_eq!(ctx.budget().stats().in_use, 0);
+}

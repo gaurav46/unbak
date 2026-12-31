@@ -125,28 +125,29 @@ use crate::models::{
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
     RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
     SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    ScimActivityEntry, ScimGroupMemberRef, ScimGroupMutationResult, ScimGroupPatchInput,
-    ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput, ScimTokenAuth,
-    ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult, ScimUserPatchInput,
-    ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse, SetGroupRolesRequest,
-    SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, SyncPolicyWithParentRequest,
-    SyncPolicyWithParentResponse, TableMode, TableSyncStatus, TableUsageRollup, TableWatermark,
-    TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome, TransformParams,
-    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateGroupRequest,
-    UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageExportRow,
-    UsageSummaryResponse, UserGroupRecord, UserGroupSummary, UserInvitation, UserProfile,
-    ValidateExternalSecretRefRequest, ValidateExternalSecretRefResponse,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus,
-    WorkerMemoryTelemetry, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
-    WorkspaceSignupSettings, WorkspaceSmtpSettings, normalize_optional_worker_zone,
+    ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
+    ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput,
+    ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult,
+    ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SetGroupRolesRequest, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
+    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
+    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateGroupRequest, UpdateNotificationChannelRequest, UpdateOAuthApplicationRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateScimGroupMappingRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSignupSettingsRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest,
+    UsageExportResult, UsageExportRow, UsageSummaryResponse, UserGroupRecord, UserGroupSummary,
+    UserInvitation, UserProfile, ValidateExternalSecretRefRequest,
+    ValidateExternalSecretRefResponse, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition,
+    WorkerHealthStatus, WorkerMemoryTelemetry, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings, WorkspaceSmtpSettings,
+    normalize_optional_worker_zone,
 };
 use crate::notifications::ResolvedEventScope;
 use crate::policy_inheritance::{
@@ -4570,6 +4571,43 @@ fn classify_pipeline_health_in_state(
     PipelineHealthStatus::Healthy
 }
 
+fn scim_match_str(candidate: Option<&str>, clause: &ScimFilterClause) -> bool {
+    let Some(cand) = candidate else {
+        return false;
+    };
+    match clause.op {
+        ScimFilterOp::Eq => cand.eq_ignore_ascii_case(&clause.value),
+        ScimFilterOp::Co => cand
+            .to_ascii_lowercase()
+            .contains(&clause.value.to_ascii_lowercase()),
+        ScimFilterOp::Sw => cand
+            .to_ascii_lowercase()
+            .starts_with(&clause.value.to_ascii_lowercase()),
+    }
+}
+
+fn scim_match_user(user: &StoredUser, clause: &ScimFilterClause) -> bool {
+    match clause.attr.as_str() {
+        "username" => scim_match_str(Some(user.username.as_str()), clause),
+        "externalid" => scim_match_str(user.scim_external_id.as_deref(), clause),
+        "displayname" => scim_match_str(Some(user.display_name.as_str()), clause),
+        "emails.value" => scim_match_str(user.email.as_deref(), clause),
+        "active" => {
+            let expected = clause.value.eq_ignore_ascii_case("true");
+            user.active == expected
+        }
+        _ => false,
+    }
+}
+
+fn scim_match_group(group: &StoredScimGroup, clause: &ScimFilterClause) -> bool {
+    match clause.attr.as_str() {
+        "displayname" => scim_match_str(Some(group.display_name.as_str()), clause),
+        "externalid" => scim_match_str(group.external_id.as_deref(), clause),
+        _ => false,
+    }
+}
+
 struct StoreInner {
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
@@ -4580,6 +4618,9 @@ struct StoreInner {
     users: BTreeMap<Uuid, StoredUser>,
     users_by_role: HashMap<String, HashSet<Uuid>>,
     users_by_oidc_subject: HashMap<(String, String), Uuid>,
+    users_by_username_lower: HashMap<String, BTreeSet<Uuid>>,
+    users_by_email_lower: HashMap<String, BTreeSet<Uuid>>,
+    users_by_scim_external_id_lower: HashMap<String, BTreeSet<Uuid>>,
     user_invitations: BTreeMap<Uuid, StoredUserInvitation>,
     password_resets: BTreeMap<Uuid, StoredPasswordReset>,
     tokens_by_hash: HashMap<TokenHashKey, StoredToken>,
@@ -4592,6 +4633,9 @@ struct StoreInner {
     scim_tokens: BTreeMap<Uuid, StoredScimToken>,
     scim_token_ids_by_hash: HashMap<TokenHashKey, Uuid>,
     scim_groups: BTreeMap<Uuid, StoredScimGroup>,
+    scim_group_ids_by_user: HashMap<Uuid, BTreeSet<Uuid>>,
+    scim_groups_by_display_name_lower: HashMap<String, BTreeSet<Uuid>>,
+    scim_groups_by_external_id_lower: HashMap<String, BTreeSet<Uuid>>,
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
@@ -5078,6 +5122,9 @@ impl StoreInner {
             users: BTreeMap::new(),
             users_by_role: HashMap::new(),
             users_by_oidc_subject: HashMap::new(),
+            users_by_username_lower: HashMap::new(),
+            users_by_email_lower: HashMap::new(),
+            users_by_scim_external_id_lower: HashMap::new(),
             user_invitations: BTreeMap::new(),
             password_resets: BTreeMap::new(),
             tokens_by_hash: HashMap::new(),
@@ -5090,6 +5137,9 @@ impl StoreInner {
             scim_tokens: BTreeMap::new(),
             scim_token_ids_by_hash: HashMap::new(),
             scim_groups: BTreeMap::new(),
+            scim_group_ids_by_user: HashMap::new(),
+            scim_groups_by_display_name_lower: HashMap::new(),
+            scim_groups_by_external_id_lower: HashMap::new(),
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
@@ -5483,11 +5533,226 @@ impl StoreInner {
         }
     }
 
+    fn insert_lower_uuid_index(map: &mut HashMap<String, BTreeSet<Uuid>>, raw_key: &str, id: Uuid) {
+        map.entry(raw_key.to_ascii_lowercase())
+            .or_default()
+            .insert(id);
+    }
+
+    fn remove_lower_uuid_index(map: &mut HashMap<String, BTreeSet<Uuid>>, raw_key: &str, id: Uuid) {
+        let key = raw_key.to_ascii_lowercase();
+        if let Some(set) = map.get_mut(&key) {
+            set.remove(&id);
+            if set.is_empty() {
+                map.remove(&key);
+            }
+        }
+    }
+
+    fn index_user_scim_fields(&mut self, user: &StoredUser) {
+        self.index_user_scim_fields_parts(
+            user.id,
+            &user.username,
+            user.email.as_deref(),
+            user.scim_external_id.as_deref(),
+        );
+    }
+
+    fn index_user_scim_fields_parts(
+        &mut self,
+        user_id: Uuid,
+        username: &str,
+        email: Option<&str>,
+        scim_external_id: Option<&str>,
+    ) {
+        Self::insert_lower_uuid_index(&mut self.users_by_username_lower, username, user_id);
+        if let Some(em) = email {
+            Self::insert_lower_uuid_index(&mut self.users_by_email_lower, em, user_id);
+        }
+        if let Some(ext) = scim_external_id {
+            Self::insert_lower_uuid_index(&mut self.users_by_scim_external_id_lower, ext, user_id);
+        }
+    }
+
+    fn unindex_user_scim_fields(
+        &mut self,
+        user_id: Uuid,
+        username: &str,
+        email: Option<&str>,
+        scim_external_id: Option<&str>,
+    ) {
+        Self::remove_lower_uuid_index(&mut self.users_by_username_lower, username, user_id);
+        if let Some(em) = email {
+            Self::remove_lower_uuid_index(&mut self.users_by_email_lower, em, user_id);
+        }
+        if let Some(ext) = scim_external_id {
+            Self::remove_lower_uuid_index(&mut self.users_by_scim_external_id_lower, ext, user_id);
+        }
+    }
+
+    fn update_user_email_index(
+        &mut self,
+        user_id: Uuid,
+        old_email: Option<&str>,
+        new_email: Option<&str>,
+    ) {
+        if let Some(old) = old_email {
+            Self::remove_lower_uuid_index(&mut self.users_by_email_lower, old, user_id);
+        }
+        if let Some(new) = new_email {
+            Self::insert_lower_uuid_index(&mut self.users_by_email_lower, new, user_id);
+        }
+    }
+
+    fn index_scim_group(&mut self, group: &StoredScimGroup) {
+        self.index_scim_group_parts(
+            group.id,
+            &group.display_name,
+            group.external_id.as_deref(),
+            &group.member_ids,
+        );
+    }
+
+    fn index_scim_group_parts(
+        &mut self,
+        group_id: Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        member_ids: &BTreeSet<Uuid>,
+    ) {
+        Self::insert_lower_uuid_index(
+            &mut self.scim_groups_by_display_name_lower,
+            display_name,
+            group_id,
+        );
+        if let Some(ext) = external_id {
+            Self::insert_lower_uuid_index(
+                &mut self.scim_groups_by_external_id_lower,
+                ext,
+                group_id,
+            );
+        }
+        for &uid in member_ids {
+            self.scim_group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group_id);
+        }
+    }
+
+    fn unindex_scim_group(
+        &mut self,
+        group_id: Uuid,
+        display_name: &str,
+        external_id: Option<&str>,
+        member_ids: &BTreeSet<Uuid>,
+    ) {
+        Self::remove_lower_uuid_index(
+            &mut self.scim_groups_by_display_name_lower,
+            display_name,
+            group_id,
+        );
+        if let Some(ext) = external_id {
+            Self::remove_lower_uuid_index(
+                &mut self.scim_groups_by_external_id_lower,
+                ext,
+                group_id,
+            );
+        }
+        for &uid in member_ids {
+            if let Some(set) = self.scim_group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.scim_group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+    }
+
+    fn insert_scim_group(&mut self, group: StoredScimGroup) {
+        self.index_scim_group(&group);
+        self.scim_groups.insert(group.id, group);
+    }
+
+    fn remove_scim_group(&mut self, group_id: Uuid) -> Option<StoredScimGroup> {
+        let removed = self.scim_groups.remove(&group_id)?;
+        self.unindex_scim_group(
+            group_id,
+            &removed.display_name,
+            removed.external_id.as_deref(),
+            &removed.member_ids,
+        );
+        Some(removed)
+    }
+
+    fn update_scim_group_fields(
+        &mut self,
+        group_id: Uuid,
+        display_name: String,
+        external_id: Option<String>,
+        member_ids: BTreeSet<Uuid>,
+        updated_at: Timestamp,
+    ) -> Result<()> {
+        let Some(group) = self.scim_groups.get_mut(&group_id) else {
+            return Err(ServerError::Internal(
+                "SCIM group vanished during update".to_owned(),
+            ));
+        };
+        if group.display_name != display_name {
+            Self::remove_lower_uuid_index(
+                &mut self.scim_groups_by_display_name_lower,
+                &group.display_name,
+                group_id,
+            );
+            Self::insert_lower_uuid_index(
+                &mut self.scim_groups_by_display_name_lower,
+                &display_name,
+                group_id,
+            );
+            group.display_name = display_name;
+        }
+        if group.external_id != external_id {
+            if let Some(old_ext) = group.external_id.as_deref() {
+                Self::remove_lower_uuid_index(
+                    &mut self.scim_groups_by_external_id_lower,
+                    old_ext,
+                    group_id,
+                );
+            }
+            if let Some(new_ext) = external_id.as_deref() {
+                Self::insert_lower_uuid_index(
+                    &mut self.scim_groups_by_external_id_lower,
+                    new_ext,
+                    group_id,
+                );
+            }
+            group.external_id = external_id;
+        }
+        for &uid in group.member_ids.difference(&member_ids) {
+            if let Some(set) = self.scim_group_ids_by_user.get_mut(&uid) {
+                set.remove(&group_id);
+                if set.is_empty() {
+                    self.scim_group_ids_by_user.remove(&uid);
+                }
+            }
+        }
+        for &uid in member_ids.difference(&group.member_ids) {
+            self.scim_group_ids_by_user
+                .entry(uid)
+                .or_default()
+                .insert(group_id);
+        }
+        group.member_ids = member_ids;
+        group.updated_at = updated_at;
+        Ok(())
+    }
+
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
         if let Some(ref key) = user.oidc_subject {
             self.users_by_oidc_subject.insert(key.clone(), user.id);
         }
+        self.index_user_scim_fields(&user);
         self.users.insert(user.id, user);
     }
 
@@ -5497,10 +5762,23 @@ impl StoreInner {
         if let Some(ref key) = removed.oidc_subject {
             self.users_by_oidc_subject.remove(key);
         }
+        self.unindex_user_scim_fields(
+            user_id,
+            &removed.username,
+            removed.email.as_deref(),
+            removed.scim_external_id.as_deref(),
+        );
         if let Some(group_ids) = self.group_ids_by_user.remove(&user_id) {
             for gid in group_ids {
                 if let Some(group) = self.groups.get_mut(&gid) {
                     group.members.remove(&user_id);
+                }
+            }
+        }
+        if let Some(scim_group_ids) = self.scim_group_ids_by_user.remove(&user_id) {
+            for gid in scim_group_ids {
+                if let Some(group) = self.scim_groups.get_mut(&gid) {
+                    group.member_ids.remove(&user_id);
                 }
             }
         }
@@ -5979,16 +6257,28 @@ impl StoreInner {
 
     fn scim_user_record(&self, user: &StoredUser) -> ScimUserRecord {
         let groups: Vec<ScimGroupRef> = self
-            .scim_groups
-            .values()
-            .filter(|g| g.member_ids.contains(&user.id))
-            .map(|g| ScimGroupRef {
-                id: g.id,
-                display_name: g.display_name.clone(),
+            .scim_group_ids_by_user
+            .get(&user.id)
+            .map(|group_ids| {
+                group_ids
+                    .iter()
+                    .filter_map(|gid| {
+                        self.scim_groups.get(gid).map(|g| ScimGroupRef {
+                            id: g.id,
+                            display_name: g.display_name.clone(),
+                        })
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         ScimUserRecord {
-            profile: self.user_profile(user),
+            id: user.id,
+            username: user.username.clone(),
+            display_name: user.display_name.clone(),
+            email: user.email.clone(),
+            active: user.active,
+            scim_external_id: user.scim_external_id.clone(),
+            created_at: user.created_at,
             groups,
         }
     }
@@ -6047,12 +6337,14 @@ impl StoreInner {
             .collect();
 
         let mut desired_scim_roles: BTreeSet<String> = BTreeSet::new();
-        for group in self.scim_groups.values() {
-            if group.member_ids.contains(&user.id)
-                && let Some(ref role_slug) = group.mapped_role
-                && self.role_ids_by_name.contains_key(role_slug)
-            {
-                desired_scim_roles.insert(role_slug.clone());
+        if let Some(group_ids) = self.scim_group_ids_by_user.get(&user.id) {
+            for gid in group_ids {
+                if let Some(group) = self.scim_groups.get(gid)
+                    && let Some(ref role_slug) = group.mapped_role
+                    && self.role_ids_by_name.contains_key(role_slug)
+                {
+                    desired_scim_roles.insert(role_slug.clone());
+                }
             }
         }
 
@@ -6081,6 +6373,8 @@ impl StoreInner {
 
         // First pass: validate service-account and last-admin invariants before mutating any user.
         let mut planned: Vec<(Uuid, Vec<String>, BTreeSet<String>)> = Vec::new();
+        let mut initial_admins: Option<usize> = None;
+        let mut remaining_admins: usize = 0;
         for &uid in &unique_ids {
             let Some(user) = self.users.get(&uid) else {
                 continue;
@@ -6092,23 +6386,45 @@ impl StoreInner {
             }
             let (next_roles, next_scim_managed) = self.compute_scim_roles_for_user(user);
             if next_roles != user.roles || next_scim_managed != user.scim_managed_roles {
-                let current_admins = self.count_active_full_admins(None, None, None);
-                if current_admins > 0 {
-                    let overrides = user.permission_overrides.clone();
-                    let remaining = self.count_active_full_admins(
-                        None,
-                        Some((uid, user.active, &next_roles, &overrides)),
-                        None,
-                    );
-                    if remaining == 0 {
-                        return Err(ServerError::Conflict(
-                            "last-admin protection: cannot remove the last active administrator via SCIM group sync"
-                                .to_owned(),
-                        ));
+                if user.active && next_roles != user.roles {
+                    let current = *initial_admins.get_or_insert_with(|| {
+                        let count = self.count_active_full_admins(None, None, None);
+                        remaining_admins = count;
+                        count
+                    });
+                    if current > 0 {
+                        let before_perms = self.effective_permissions_for_user(
+                            Some(uid),
+                            &user.roles,
+                            &user.permission_overrides,
+                            None,
+                            None,
+                        );
+                        let after_perms = self.effective_permissions_for_user(
+                            Some(uid),
+                            &next_roles,
+                            &user.permission_overrides,
+                            None,
+                            None,
+                        );
+                        match (
+                            has_full_admin_permissions(&before_perms),
+                            has_full_admin_permissions(&after_perms),
+                        ) {
+                            (true, false) => remaining_admins = remaining_admins.saturating_sub(1),
+                            (false, true) => remaining_admins = remaining_admins.saturating_add(1),
+                            _ => {}
+                        }
                     }
                 }
                 planned.push((uid, next_roles, next_scim_managed));
             }
+        }
+        if initial_admins.is_some_and(|n| n > 0) && remaining_admins == 0 {
+            return Err(ServerError::Conflict(
+                "last-admin protection: cannot remove the last active administrator via SCIM group sync"
+                    .to_owned(),
+            ));
         }
 
         let mut changed = Vec::new();
@@ -11713,6 +12029,8 @@ pub struct InMemoryStore {
     #[cfg(test)]
     clone_policy_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
+    sync_policy_with_parent_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
     approve_policy_version_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     run_planning_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
@@ -11868,6 +12186,56 @@ impl InMemoryStore {
         Ok(())
     }
 
+    /// Deterministically backdate a SCIM token's expiry timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn expire_scim_token_for_test(&self, token_id: Uuid) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
+            tok.expires_at = Some(
+                Timestamp::now()
+                    .checked_sub(SignedDuration::from_secs(60))
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
+            );
+        }
+        Ok(())
+    }
+
+    /// Deterministically backdate a SCIM token's `last_used_at` timestamp for offline tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn backdate_scim_token_last_used_for_test(
+        &self,
+        token_id: Uuid,
+        secs_ago: i64,
+    ) -> Result<()> {
+        let mut guard = self.write()?;
+        if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
+            tok.last_used_at = Some(
+                Timestamp::now()
+                    .checked_sub(SignedDuration::from_secs(secs_ago))
+                    .unwrap_or(Timestamp::UNIX_EPOCH),
+            );
+        }
+        Ok(())
+    }
+
+    /// Acquire and hold the global `StoreInner` read lock for concurrency tests.
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Internal`] if the store lock is poisoned.
+    #[cfg(any(test, feature = "test-support"))]
+    #[doc(hidden)]
+    pub fn hold_read_lock_for_test(&self) -> Result<impl Drop + '_> {
+        self.read()
+    }
+
     /// Create a fresh empty store resolving the ADR 0008 [`KekProvider`] from `UNBAK_KEK_FILE`
     /// and any explicitly configured external secret store backends from environment variables.
     ///
@@ -11982,6 +12350,8 @@ impl InMemoryStore {
             apply_schema_changes_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             clone_policy_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            sync_policy_with_parent_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             approve_policy_version_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
@@ -12413,6 +12783,16 @@ impl InMemoryStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn set_sync_policy_with_parent_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.sync_policy_with_parent_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn set_approve_policy_version_blocking_gate_for_test(
         &self,
         gate: Option<AuditVerifyBlockingGate>,
@@ -12552,8 +12932,8 @@ impl InMemoryStore {
         self.token_auth_count.load(Ordering::Relaxed)
     }
 
-    /// Return the number of throttled `last_used_at` writes persisted for personal API tokens on
-    /// this store instance (shared across clones).
+    /// Return the number of throttled `last_used_at` writes persisted for personal API, session,
+    /// and SCIM tokens on this store instance (shared across clones).
     #[cfg(any(test, feature = "test-support"))]
     pub fn token_last_used_write_count(&self) -> usize {
         self.token_last_used_write_count.load(Ordering::Relaxed)
@@ -17603,6 +17983,591 @@ impl InMemoryStore {
         .await
     }
 
+    async fn sync_policy_with_parent_inner<F, Fut>(
+        &self,
+        actor: &AuthUser,
+        policy_id: Uuid,
+        req: SyncPolicyWithParentRequest,
+        after_precompute_hook: F,
+    ) -> Result<SyncPolicyWithParentResponse>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        #[derive(Clone)]
+        struct SyncPolicyWithParentFingerprint {
+            child_connection_id: Uuid,
+            child_environment: PolicyEnvironment,
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            child_latest_version: u32,
+            child_latest_approved_version: Option<u32>,
+            parent_latest_approved_version: Option<u32>,
+            target_parent_pv: LatestPolicyVersionFingerprint,
+            prev_parent_pv: Option<LatestPolicyVersionFingerprint>,
+            latest_child_pv: Option<LatestPolicyVersionFingerprint>,
+            patch_base_version: Option<u32>,
+            patch_base_pv: Option<LatestPolicyVersionFingerprint>,
+        }
+
+        enum SyncPatchSource {
+            Empty,
+            StoredPatch(PolicyOverridePatch),
+            ComputeLenient {
+                custom_base_def: Option<PolicyDefinition>,
+                child_def: PolicyDefinition,
+            },
+        }
+
+        struct SyncPolicyWithParentSnapshot {
+            child_connection_id: Uuid,
+            child_environment: PolicyEnvironment,
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            target_parent_ver: u32,
+            target_parent_def: PolicyDefinition,
+            prev_parent_def: Option<PolicyDefinition>,
+            patch_source: SyncPatchSource,
+            lower_env_classifications: LowerEnvClassificationSnapshot,
+            fingerprint: SyncPolicyWithParentFingerprint,
+        }
+
+        struct PrecomputedSyncPolicyWithParent {
+            parent_id: Uuid,
+            from_parent_version: Option<u32>,
+            target_parent_ver: u32,
+            definition: PolicyDefinition,
+            response_definition: PolicyDefinition,
+            definition_hash: String,
+            target_index: PolicyTargetIndex,
+            cleaned_patch: PolicyOverridePatch,
+            added_parent_rules: usize,
+            updated_parent_rules: usize,
+            kept_overrides: usize,
+            conflicts: Vec<crate::models::PolicyInheritanceConflict>,
+        }
+
+        fn pv_fingerprint(pv: &PolicyVersion) -> LatestPolicyVersionFingerprint {
+            LatestPolicyVersionFingerprint {
+                id: pv.id,
+                version: pv.version,
+                state: pv.state,
+                definition_hash: pv.definition_hash.clone(),
+            }
+        }
+
+        fn version_fp_matches(
+            actual: Option<&PolicyVersion>,
+            expected: Option<&LatestPolicyVersionFingerprint>,
+        ) -> bool {
+            match (actual, expected) {
+                (Some(pv), Some(fp)) => {
+                    pv.id == fp.id
+                        && pv.version == fp.version
+                        && pv.state == fp.state
+                        && pv.definition_hash == fp.definition_hash
+                }
+                (None, None) => true,
+                _ => false,
+            }
+        }
+
+        fn capture_sync_policy_with_parent_snapshot(
+            guard: &StoreInner,
+            policy_id: Uuid,
+            req: &SyncPolicyWithParentRequest,
+        ) -> Result<SyncPolicyWithParentSnapshot> {
+            let child = guard
+                .policies
+                .get(&policy_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+            if child.archived_at.is_some() {
+                return Err(ServerError::Conflict(format!(
+                    "archived policy `{}` cannot be synced with parent",
+                    child.name
+                )));
+            }
+            let parent_id = child.parent_policy_id.ok_or_else(|| {
+                ServerError::Validation(format!(
+                    "policy `{}` is not linked to a parent policy",
+                    child.name
+                ))
+            })?;
+            let parent = guard
+                .policies
+                .get(&parent_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: parent_id.to_string(),
+                })?;
+
+            let target_parent_ver = match req.parent_version {
+                Some(v) => v,
+                None => guard
+                    .policy_versions
+                    .range((parent_id, 0)..=(parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v)
+                    .ok_or_else(|| {
+                        ServerError::Validation(format!(
+                            "parent policy `{}` has no approved version to sync",
+                            parent.name
+                        ))
+                    })?,
+            };
+            let target_parent_pv = guard
+                .policy_versions
+                .get(&(parent_id, target_parent_ver))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy_version",
+                    id: format!("{parent_id}:v{target_parent_ver}"),
+                })?;
+            if target_parent_pv.state != PolicyVersionState::Approved {
+                return Err(ServerError::Validation(format!(
+                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
+                    target_parent_pv.state
+                )));
+            }
+
+            let from_parent_version = child.inherited_parent_version;
+            let prev_parent_pv =
+                from_parent_version.and_then(|v| guard.policy_versions.get(&(parent_id, v)));
+            let prev_parent_def = prev_parent_pv.map(|pv| pv.definition.clone());
+
+            let latest_child_pv = if child.latest_version > 0 {
+                guard
+                    .policy_versions
+                    .get(&(policy_id, child.latest_version))
+            } else {
+                None
+            };
+
+            let mut patch_base_version = None;
+            let mut patch_base_pv_fp = None;
+            let patch_source = match latest_child_pv {
+                Some(pv) if pv.override_patch.is_some() => {
+                    SyncPatchSource::StoredPatch(pv.override_patch.clone().unwrap_or_default())
+                }
+                Some(pv) => {
+                    let custom_base_def = if let Some(base_ver) = pv.inherited_parent_version {
+                        if Some(base_ver) == from_parent_version && prev_parent_def.is_some() {
+                            None
+                        } else {
+                            patch_base_version = Some(base_ver);
+                            let base_pv = guard.policy_versions.get(&(parent_id, base_ver));
+                            patch_base_pv_fp = base_pv.map(pv_fingerprint);
+                            base_pv.map(|p| p.definition.clone())
+                        }
+                    } else {
+                        None
+                    };
+                    SyncPatchSource::ComputeLenient {
+                        custom_base_def,
+                        child_def: pv.definition.clone(),
+                    }
+                }
+                None => SyncPatchSource::Empty,
+            };
+
+            let mut lower_env_classifications = capture_lower_env_classifications_for_definition(
+                guard,
+                child.connection_id,
+                child.environment,
+                &target_parent_pv.definition,
+            );
+            if child.environment == PolicyEnvironment::LowerEnv
+                && let Some(pv) = latest_child_pv
+            {
+                let mut canonical_tables: BTreeMap<(String, String), (&str, &str)> =
+                    target_parent_pv
+                        .definition
+                        .tables
+                        .iter()
+                        .map(|t| {
+                            (
+                                (
+                                    t.schema_name.to_ascii_lowercase(),
+                                    t.table_name.to_ascii_lowercase(),
+                                ),
+                                (t.schema_name.as_str(), t.table_name.as_str()),
+                            )
+                        })
+                        .collect();
+                if let Some(ref patch) = pv.override_patch {
+                    for t_ov in &patch.table_overrides {
+                        if !t_ov.excluded {
+                            canonical_tables
+                                .entry((
+                                    t_ov.schema_name.to_ascii_lowercase(),
+                                    t_ov.table_name.to_ascii_lowercase(),
+                                ))
+                                .or_insert((t_ov.schema_name.as_str(), t_ov.table_name.as_str()));
+                        }
+                    }
+                }
+                for table in &pv.definition.tables {
+                    let key = (
+                        table.schema_name.to_ascii_lowercase(),
+                        table.table_name.to_ascii_lowercase(),
+                    );
+                    let canonical = canonical_tables.get(&key).copied();
+                    for col in &table.columns {
+                        record_lower_env_classification_entry(
+                            &mut lower_env_classifications,
+                            guard,
+                            child.connection_id,
+                            &table.schema_name,
+                            &table.table_name,
+                            &col.column,
+                        );
+                        if let Some((c_schema, c_table)) = canonical
+                            && (c_schema != table.schema_name || c_table != table.table_name)
+                        {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                c_schema,
+                                c_table,
+                                &col.column,
+                            );
+                        }
+                    }
+                }
+                if let Some(ref patch) = pv.override_patch {
+                    for c_ov in &patch.column_overrides {
+                        record_lower_env_classification_entry(
+                            &mut lower_env_classifications,
+                            guard,
+                            child.connection_id,
+                            &c_ov.schema_name,
+                            &c_ov.table_name,
+                            &c_ov.column,
+                        );
+                        if let Some(ref rule) = c_ov.rule {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                &c_ov.schema_name,
+                                &c_ov.table_name,
+                                &rule.column,
+                            );
+                        }
+                        let key = (
+                            c_ov.schema_name.to_ascii_lowercase(),
+                            c_ov.table_name.to_ascii_lowercase(),
+                        );
+                        if let Some(&(c_schema, c_table)) = canonical_tables.get(&key) {
+                            record_lower_env_classification_entry(
+                                &mut lower_env_classifications,
+                                guard,
+                                child.connection_id,
+                                c_schema,
+                                c_table,
+                                &c_ov.column,
+                            );
+                            if let Some(ref rule) = c_ov.rule {
+                                record_lower_env_classification_entry(
+                                    &mut lower_env_classifications,
+                                    guard,
+                                    child.connection_id,
+                                    c_schema,
+                                    c_table,
+                                    &rule.column,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            let fingerprint = SyncPolicyWithParentFingerprint {
+                child_connection_id: child.connection_id,
+                child_environment: child.environment,
+                parent_id,
+                from_parent_version,
+                child_latest_version: child.latest_version,
+                child_latest_approved_version: child.latest_approved_version,
+                parent_latest_approved_version: parent.latest_approved_version,
+                target_parent_pv: pv_fingerprint(target_parent_pv),
+                prev_parent_pv: prev_parent_pv.map(pv_fingerprint),
+                latest_child_pv: latest_child_pv.map(pv_fingerprint),
+                patch_base_version,
+                patch_base_pv: patch_base_pv_fp,
+            };
+
+            Ok(SyncPolicyWithParentSnapshot {
+                child_connection_id: child.connection_id,
+                child_environment: child.environment,
+                parent_id,
+                from_parent_version,
+                target_parent_ver,
+                target_parent_def: target_parent_pv.definition.clone(),
+                prev_parent_def,
+                patch_source,
+                lower_env_classifications,
+                fingerprint,
+            })
+        }
+
+        fn precompute_sync_policy_with_parent(
+            snapshot: SyncPolicyWithParentSnapshot,
+        ) -> Result<PrecomputedSyncPolicyWithParent> {
+            let (current_patch, pre_conflicts) = match snapshot.patch_source {
+                SyncPatchSource::Empty => (PolicyOverridePatch::default(), Vec::new()),
+                SyncPatchSource::StoredPatch(patch) => (patch, Vec::new()),
+                SyncPatchSource::ComputeLenient {
+                    custom_base_def,
+                    child_def,
+                } => match custom_base_def
+                    .as_ref()
+                    .or(snapshot.prev_parent_def.as_ref())
+                {
+                    Some(base_def) => compute_override_patch_lenient(base_def, &child_def),
+                    None => (PolicyOverridePatch::default(), Vec::new()),
+                },
+            };
+
+            let mut merged = resolve_child_definition(
+                &snapshot.target_parent_def,
+                &current_patch,
+                snapshot.prev_parent_def.as_ref(),
+                snapshot.child_environment,
+            );
+            if !pre_conflicts.is_empty() {
+                let mut combined_conflicts = pre_conflicts;
+                combined_conflicts.append(&mut merged.conflicts);
+                merged.conflicts = combined_conflicts;
+            }
+
+            // Enforce all policy and lower-env guardrails on the effective merged child definition.
+            validate_policy_definition_with_lookup(
+                snapshot.child_environment,
+                &merged.definition,
+                |schema, table, column| {
+                    lookup_lower_env_classification(
+                        &snapshot.lower_env_classifications,
+                        snapshot.child_connection_id,
+                        schema,
+                        table,
+                        column,
+                    )
+                },
+            )?;
+            normalize_policy_definition_output_names(&mut merged.definition);
+            let definition_hash = hash_policy_definition(&merged.definition)?;
+            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
+            let response_definition = merged.definition.clone();
+
+            Ok(PrecomputedSyncPolicyWithParent {
+                parent_id: snapshot.parent_id,
+                from_parent_version: snapshot.from_parent_version,
+                target_parent_ver: snapshot.target_parent_ver,
+                definition: merged.definition,
+                response_definition,
+                definition_hash,
+                target_index,
+                cleaned_patch: merged.cleaned_patch,
+                added_parent_rules: merged.added_parent_rules,
+                updated_parent_rules: merged.updated_parent_rules,
+                kept_overrides: merged.kept_overrides,
+                conflicts: merged.conflicts,
+            })
+        }
+
+        fn sync_policy_with_parent_snapshot_is_fresh(
+            guard: &StoreInner,
+            policy_id: Uuid,
+            req_parent_version: Option<u32>,
+            fp: &SyncPolicyWithParentFingerprint,
+            lower_env_classifications: &LowerEnvClassificationSnapshot,
+        ) -> bool {
+            let Some(child) = guard.policies.get(&policy_id) else {
+                return false;
+            };
+            if child.archived_at.is_some()
+                || child.connection_id != fp.child_connection_id
+                || child.environment != fp.child_environment
+                || child.parent_policy_id != Some(fp.parent_id)
+                || child.inherited_parent_version != fp.from_parent_version
+                || child.latest_version != fp.child_latest_version
+                || child.latest_approved_version != fp.child_latest_approved_version
+            {
+                return false;
+            }
+            let Some(parent) = guard.policies.get(&fp.parent_id) else {
+                return false;
+            };
+            if parent.latest_approved_version != fp.parent_latest_approved_version {
+                return false;
+            }
+            if req_parent_version.is_none() {
+                let current_latest_approved = guard
+                    .policy_versions
+                    .range((fp.parent_id, 0)..=(fp.parent_id, u32::MAX))
+                    .rev()
+                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
+                    .map(|((_, v), _)| *v);
+                if current_latest_approved != Some(fp.target_parent_pv.version) {
+                    return false;
+                }
+            }
+            if !version_fp_matches(
+                guard
+                    .policy_versions
+                    .get(&(fp.parent_id, fp.target_parent_pv.version)),
+                Some(&fp.target_parent_pv),
+            ) {
+                return false;
+            }
+            if let Some(prev_ver) = fp.from_parent_version
+                && !version_fp_matches(
+                    guard.policy_versions.get(&(fp.parent_id, prev_ver)),
+                    fp.prev_parent_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            if fp.child_latest_version > 0
+                && !version_fp_matches(
+                    guard
+                        .policy_versions
+                        .get(&(policy_id, fp.child_latest_version)),
+                    fp.latest_child_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            if let Some(base_ver) = fp.patch_base_version
+                && !version_fp_matches(
+                    guard.policy_versions.get(&(fp.parent_id, base_ver)),
+                    fp.patch_base_pv.as_ref(),
+                )
+            {
+                return false;
+            }
+            lower_env_classifications_are_fresh(guard, lower_env_classifications)
+        }
+
+        fn commit_sync_policy_with_parent(
+            guard: &mut StoreInner,
+            actor: &AuthUser,
+            policy_id: Uuid,
+            ready: PrecomputedSyncPolicyWithParent,
+        ) -> Result<(SyncPolicyWithParentResponse, AuditEvent)> {
+            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
+                policy_id,
+                actor.id(),
+                ready.definition,
+                ready.response_definition,
+                ready.definition_hash,
+                ready.target_index,
+                Some(ready.target_parent_ver),
+                Some(ready.cleaned_patch),
+            )?;
+
+            guard.sync_policy_preset_index(policy_id);
+            let updated_policy = guard
+                .policies
+                .get(&policy_id)
+                .map(|p| guard.enrich_policy(p))
+                .ok_or(ServerError::NotFound {
+                    resource: "policy",
+                    id: policy_id.to_string(),
+                })?;
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "policy.sync_parent".to_owned(),
+                resource_kind: "policy".to_owned(),
+                resource_id: policy_id.to_string(),
+                metadata: json!({
+                    "name": updated_policy.name,
+                    "parent_policy_id": ready.parent_id,
+                    "from_parent_version": ready.from_parent_version,
+                    "to_parent_version": ready.target_parent_ver,
+                    "new_child_version": enriched_pv.version,
+                    "added_parent_rules": ready.added_parent_rules,
+                    "updated_parent_rules": ready.updated_parent_rules,
+                    "kept_overrides": ready.kept_overrides,
+                    "conflict_count": ready.conflicts.len(),
+                }),
+                ..Default::default()
+            };
+
+            Ok((
+                SyncPolicyWithParentResponse {
+                    policy: updated_policy,
+                    version: enriched_pv,
+                    from_parent_version: ready.from_parent_version,
+                    to_parent_version: ready.target_parent_ver,
+                    added_parent_rules: ready.added_parent_rules,
+                    updated_parent_rules: ready.updated_parent_rules,
+                    kept_overrides: ready.kept_overrides,
+                    conflicts: ready.conflicts,
+                },
+                audit_event,
+            ))
+        }
+
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "sync_policy_with_parent precompute",
+            #[cfg(test)]
+            &self.sync_policy_with_parent_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Validate child/parent preconditions, resolve target parent version,
+                // clone inputs, and capture fingerprints and LowerEnv classifications under a
+                // short read lock.
+                let snapshot = capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, snapshot))
+            },
+            // Phase 2: Run override-patch extraction, inheritance merge, guardrail validation,
+            // output-name normalization, SHA-256 hashing, and PolicyTargetIndex construction
+            // off-lock in `spawn_blocking`.
+            precompute_sync_policy_with_parent,
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Revalidate captured fingerprints under the write lock and commit
+                // atomically, retrying or falling back synchronously if concurrent writes raced.
+                let is_fresh = sync_policy_with_parent_snapshot_is_fresh(
+                    guard,
+                    policy_id,
+                    req.parent_version,
+                    &fingerprint,
+                    &lower_env_classifications,
+                );
+
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
+                    }
+                    let fresh_snapshot =
+                        capture_sync_policy_with_parent_snapshot(guard, policy_id, &req)?;
+                    let fresh_ready = precompute_sync_policy_with_parent(fresh_snapshot)?;
+                    let (resp, audit_event) =
+                        commit_sync_policy_with_parent(guard, actor, policy_id, fresh_ready)?;
+                    return Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)));
+                }
+
+                let (resp, audit_event) =
+                    commit_sync_policy_with_parent(guard, actor, policy_id, ready)?;
+                Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)))
+            },
+        )
+        .await
+    }
+
     async fn approve_policy_version_inner<F, Fut>(
         &self,
         actor: &AuthUser,
@@ -18679,7 +19644,7 @@ impl MetadataStore for InMemoryStore {
 
         let user_id = if let Some(&existing_id) = guard.users_by_oidc_subject.get(&key) {
             let prev_perms = guard.user_with_effective_permissions(existing_id)?.1;
-            let old_roles = {
+            let (old_roles, email_change) = {
                 let existing = guard.users.get_mut(&existing_id).ok_or_else(|| {
                     ServerError::Internal("OIDC user index out of sync with user table".to_owned())
                 })?;
@@ -18693,11 +19658,22 @@ impl MetadataStore for InMemoryStore {
                 if !input.display_name.trim().is_empty() {
                     existing.display_name = input.display_name.trim().to_owned();
                 }
-                if let Some(ref email) = input.email {
-                    existing.email = Some(email.trim().to_owned());
-                }
-                prev
+                let email_change = if let Some(ref email) = input.email {
+                    let next_email = Some(email.trim().to_owned());
+                    let prev_email = std::mem::replace(&mut existing.email, next_email.clone());
+                    Some((prev_email, next_email))
+                } else {
+                    None
+                };
+                (prev, email_change)
             };
+            if let Some((old_email, new_email)) = email_change {
+                guard.update_user_email_index(
+                    existing_id,
+                    old_email.as_deref(),
+                    new_email.as_deref(),
+                );
+            }
             guard.reindex_user_roles(existing_id, &old_roles);
             guard.reconcile_oidc_group_memberships(existing_id, &matched_group_ids);
             let next_perms = guard.user_with_effective_permissions(existing_id)?.1;
@@ -24191,178 +25167,8 @@ impl MetadataStore for InMemoryStore {
         policy_id: Uuid,
         req: SyncPolicyWithParentRequest,
     ) -> Result<SyncPolicyWithParentResponse> {
-        self.audited_write(|guard| {
-            let child = guard
-                .policies
-                .get(&policy_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            if child.archived_at.is_some() {
-                return Err(ServerError::Conflict(format!(
-                    "archived policy `{}` cannot be synced with parent",
-                    child.name
-                )));
-            }
-            let parent_id = child.parent_policy_id.ok_or_else(|| {
-                ServerError::Validation(format!(
-                    "policy `{}` is not linked to a parent policy",
-                    child.name
-                ))
-            })?;
-            let parent = guard
-                .policies
-                .get(&parent_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: parent_id.to_string(),
-                })?;
-
-            let target_parent_ver = match req.parent_version {
-                Some(v) => v,
-                None => guard
-                    .policy_versions
-                    .range((parent_id, 0)..=(parent_id, u32::MAX))
-                    .rev()
-                    .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
-                    .map(|((_, v), _)| *v)
-                    .ok_or_else(|| {
-                        ServerError::Validation(format!(
-                            "parent policy `{}` has no approved version to sync",
-                            parent.name
-                        ))
-                    })?,
-            };
-            let target_parent_pv = guard
-                .policy_versions
-                .get(&(parent_id, target_parent_ver))
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "policy_version",
-                    id: format!("{parent_id}:v{target_parent_ver}"),
-                })?;
-            if target_parent_pv.state != PolicyVersionState::Approved {
-                return Err(ServerError::Validation(format!(
-                    "can only sync with an approved parent version (v{target_parent_ver} is {:?})",
-                    target_parent_pv.state
-                )));
-            }
-
-            let from_parent_version = child.inherited_parent_version;
-            let prev_parent_def = from_parent_version
-                .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
-                .map(|pv| pv.definition.clone());
-
-            let (current_patch, pre_conflicts) = if child.latest_version > 0 {
-                let latest_child_pv = guard
-                    .policy_versions
-                    .get(&(policy_id, child.latest_version))
-                    .cloned();
-                match latest_child_pv {
-                    Some(pv) if pv.override_patch.is_some() => {
-                        (pv.override_patch.unwrap_or_default(), Vec::new())
-                    }
-                    Some(pv) => {
-                        let patch_base_def = pv
-                            .inherited_parent_version
-                            .and_then(|v| guard.policy_versions.get(&(parent_id, v)))
-                            .map(|p| &p.definition)
-                            .or(prev_parent_def.as_ref());
-                        match patch_base_def {
-                            Some(base_def) => {
-                                compute_override_patch_lenient(base_def, &pv.definition)
-                            }
-                            None => (PolicyOverridePatch::default(), Vec::new()),
-                        }
-                    }
-                    None => (PolicyOverridePatch::default(), Vec::new()),
-                }
-            } else {
-                (PolicyOverridePatch::default(), Vec::new())
-            };
-
-            let mut merged = resolve_child_definition(
-                &target_parent_pv.definition,
-                &current_patch,
-                prev_parent_def.as_ref(),
-                child.environment,
-            );
-            if !pre_conflicts.is_empty() {
-                let mut combined_conflicts = pre_conflicts;
-                combined_conflicts.append(&mut merged.conflicts);
-                merged.conflicts = combined_conflicts;
-            }
-
-            // Enforce all policy and lower-env guardrails on the effective merged child definition.
-            guard.validate_policy_definition(
-                child.connection_id,
-                child.environment,
-                &merged.definition,
-            )?;
-            normalize_policy_definition_output_names(&mut merged.definition);
-            let definition_hash = hash_policy_definition(&merged.definition)?;
-            let target_index = PolicyTargetIndex::from_definition(&merged.definition);
-            let response_definition = merged.definition.clone();
-
-            let enriched_pv = guard.commit_draft_policy_version_with_inheritance(
-                policy_id,
-                actor.id(),
-                merged.definition,
-                response_definition,
-                definition_hash,
-                target_index,
-                Some(target_parent_ver),
-                Some(merged.cleaned_patch),
-            )?;
-
-            guard.sync_policy_preset_index(policy_id);
-            let updated_policy = guard
-                .policies
-                .get(&policy_id)
-                .map(|p| guard.enrich_policy(p))
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "policy.sync_parent".to_owned(),
-                resource_kind: "policy".to_owned(),
-                resource_id: policy_id.to_string(),
-                metadata: json!({
-                    "name": updated_policy.name,
-                    "parent_policy_id": parent_id,
-                    "from_parent_version": from_parent_version,
-                    "to_parent_version": target_parent_ver,
-                    "new_child_version": enriched_pv.version,
-                    "added_parent_rules": merged.added_parent_rules,
-                    "updated_parent_rules": merged.updated_parent_rules,
-                    "kept_overrides": merged.kept_overrides,
-                    "conflict_count": merged.conflicts.len(),
-                }),
-                ..Default::default()
-            };
-
-            Ok((
-                SyncPolicyWithParentResponse {
-                    policy: updated_policy,
-                    version: enriched_pv,
-                    from_parent_version,
-                    to_parent_version: target_parent_ver,
-                    added_parent_rules: merged.added_parent_rules,
-                    updated_parent_rules: merged.updated_parent_rules,
-                    kept_overrides: merged.kept_overrides,
-                    conflicts: merged.conflicts,
-                },
-                audit_event,
-            ))
-        })
-        .await
+        self.sync_policy_with_parent_inner(actor, policy_id, req, || async {})
+            .await
     }
 
     async fn detach_policy(&self, actor: &AuthUser, policy_id: Uuid) -> Result<Policy> {
@@ -34413,13 +35219,16 @@ impl MetadataStore for InMemoryStore {
                     None => None,
                 };
 
-                let old_roles = if let Some(u) = guard.users.get_mut(&user_id) {
+                let (old_roles, email_change) = if let Some(u) = guard.users.get_mut(&user_id) {
                     if let Some(dn) = req.display_name {
                         u.display_name = dn.trim().to_owned();
                     }
-                    if let Some(next_email) = normalized_email {
-                        u.email = next_email;
-                    }
+                    let email_change = if let Some(next_email) = normalized_email {
+                        let prev_email = std::mem::replace(&mut u.email, next_email.clone());
+                        Some((prev_email, next_email))
+                    } else {
+                        None
+                    };
                     u.active = next_active;
                     let replaced_roles = if req.roles.is_some() {
                         let prev = std::mem::replace(&mut u.roles, next_roles);
@@ -34429,10 +35238,17 @@ impl MetadataStore for InMemoryStore {
                         None
                     };
                     u.permission_overrides = next_overrides;
-                    replaced_roles
+                    (replaced_roles, email_change)
                 } else {
-                    None
+                    (None, None)
                 };
+                if let Some((old_email, new_email)) = email_change {
+                    guard.update_user_email_index(
+                        user_id,
+                        old_email.as_deref(),
+                        new_email.as_deref(),
+                    );
+                }
                 if let Some(old_roles) = old_roles {
                     guard.reindex_user_roles(user_id, &old_roles);
                 }
@@ -34732,9 +35548,6 @@ impl MetadataStore for InMemoryStore {
 
             let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
-            for group in guard.scim_groups.values_mut() {
-                group.member_ids.remove(&user_id);
-            }
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -34918,43 +35731,125 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn authenticate_scim_token(&self, token_hash: &[u8; 32]) -> Result<ScimTokenAuth> {
-        let mut guard = self.write()?;
         let now = Timestamp::now();
-        let token_id = *guard
-            .scim_token_ids_by_hash
-            .get(&TokenHashKey(*token_hash))
-            .ok_or_else(|| {
+        let (auth, needs_touch) = {
+            let guard = self.read()?;
+            let token_id = *guard
+                .scim_token_ids_by_hash
+                .get(&TokenHashKey(*token_hash))
+                .ok_or_else(|| {
+                    ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
+                })?;
+            let tok = guard.scim_tokens.get(&token_id).ok_or_else(|| {
                 ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
             })?;
-        let tok = guard.scim_tokens.get_mut(&token_id).ok_or_else(|| {
-            ServerError::Unauthorized("invalid or revoked SCIM bearer token".to_owned())
-        })?;
-        if tok.revoked_at.is_some()
-            || tok.expires_at.is_some_and(|exp| exp <= now)
-            || !token_hashes_equal(&tok.token_hash, token_hash)
+            if tok.revoked_at.is_some()
+                || tok.expires_at.is_some_and(|exp| exp <= now)
+                || !token_hashes_equal(&tok.token_hash, token_hash)
+            {
+                return Err(ServerError::Unauthorized(
+                    "invalid, expired, or revoked SCIM bearer token".to_owned(),
+                ));
+            }
+            let needs_touch = tok.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            });
+            let auth = ScimTokenAuth {
+                token_id: tok.id,
+                token_name: tok.name.clone(),
+                token_prefix: tok.token_prefix.clone(),
+            };
+            (auth, needs_touch)
+        };
+
+        // Best-effort, non-blocking throttled timestamp update: never block or fail auth.
+        if needs_touch
+            && let Ok(mut wguard) = self.inner.try_write()
+            && let Some(tok) = wguard.scim_tokens.get_mut(&auth.token_id)
+            && tok.revoked_at.is_none()
+            && tok.expires_at.is_none_or(|exp| exp > now)
+            && tok.last_used_at.is_none_or(|prev| {
+                now.as_second() - prev.as_second() >= API_TOKEN_LAST_USED_THROTTLE_SECS
+            })
         {
-            return Err(ServerError::Unauthorized(
-                "invalid, expired, or revoked SCIM bearer token".to_owned(),
-            ));
+            tok.last_used_at = Some(now);
+            #[cfg(any(test, feature = "test-support"))]
+            self.token_last_used_write_count
+                .fetch_add(1, Ordering::Relaxed);
         }
-        tok.last_used_at = Some(now);
-        Ok(ScimTokenAuth {
-            token_id: tok.id,
-            token_name: tok.name.clone(),
-            token_prefix: tok.token_prefix.clone(),
-        })
+
+        Ok(auth)
     }
 
-    async fn scim_list_users(&self) -> Result<Vec<ScimUserRecord>> {
+    async fn scim_list_users(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimUserRecord>> {
         let guard = self.read()?;
-        let mut users: Vec<ScimUserRecord> = guard
-            .users
-            .values()
-            .filter(|u| !u.is_service_account)
+        let mut candidate_set: Option<&BTreeSet<Uuid>> = None;
+        for clause in filters {
+            if clause.op != ScimFilterOp::Eq {
+                continue;
+            }
+            let indexed = match clause.attr.as_str() {
+                "username" => Some(
+                    guard
+                        .users_by_username_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "emails.value" => Some(
+                    guard
+                        .users_by_email_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "externalid" => Some(
+                    guard
+                        .users_by_scim_external_id_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                _ => None,
+            };
+            if let Some(lookup) = indexed {
+                let Some(ids) = lookup else {
+                    return Ok(ScimListPage {
+                        items: Vec::new(),
+                        total: 0,
+                    });
+                };
+                if candidate_set.is_none_or(|cur| ids.len() < cur.len()) {
+                    candidate_set = Some(ids);
+                }
+            }
+        }
+
+        let mut matched: Vec<&StoredUser> = match candidate_set {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| guard.users.get(id))
+                .filter(|u| !u.is_service_account && filters.iter().all(|c| scim_match_user(u, c)))
+                .collect(),
+            None => guard
+                .users
+                .values()
+                .filter(|u| !u.is_service_account && filters.iter().all(|c| scim_match_user(u, c)))
+                .collect(),
+        };
+        matched.sort_by_key(|u| (u.created_at, u.id));
+        let total = matched.len();
+        if limit == 0 || offset >= total {
+            return Ok(ScimListPage {
+                items: Vec::new(),
+                total,
+            });
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let items = matched[offset..end]
+            .iter()
             .map(|u| guard.scim_user_record(u))
             .collect();
-        users.sort_by_key(|a| a.profile.created_at);
-        Ok(users)
+        Ok(ScimListPage { items, total })
     }
 
     async fn scim_get_user(&self, user_id: Uuid) -> Result<ScimUserRecord> {
@@ -35140,10 +36035,13 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            let target_username = {
+            let (old_username, old_email, old_ext, target_username, new_email, new_ext) = {
                 let user = guard.users.get_mut(&user_id).ok_or_else(|| {
                     ServerError::Internal("user vanished during SCIM update".to_owned())
                 })?;
+                let old_un = user.username.clone();
+                let old_em = user.email.clone();
+                let old_ex = user.scim_external_id.clone();
                 if let Some(un) = next_username {
                     user.username = un;
                 }
@@ -35161,8 +36059,27 @@ impl MetadataStore for InMemoryStore {
                         .filter(|e| !e.is_empty());
                 }
                 user.active = next_active;
-                user.username.clone()
+                (
+                    old_un,
+                    old_em,
+                    old_ex,
+                    user.username.clone(),
+                    user.email.clone(),
+                    user.scim_external_id.clone(),
+                )
             };
+            guard.unindex_user_scim_fields(
+                user_id,
+                &old_username,
+                old_email.as_deref(),
+                old_ext.as_deref(),
+            );
+            guard.index_user_scim_fields_parts(
+                user_id,
+                &target_username,
+                new_email.as_deref(),
+                new_ext.as_deref(),
+            );
 
             let mut revoked_sessions = 0u32;
             let mut revoked_api_tokens = 0u32;
@@ -35323,15 +36240,74 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn scim_list_groups(&self) -> Result<Vec<ScimGroupRecord>> {
+    async fn scim_list_groups(
+        &self,
+        filters: &[ScimFilterClause],
+        offset: usize,
+        limit: usize,
+    ) -> Result<ScimListPage<ScimGroupRecord>> {
         let guard = self.read()?;
-        let mut groups: Vec<ScimGroupRecord> = guard
-            .scim_groups
-            .values()
+        let mut candidate_set: Option<&BTreeSet<Uuid>> = None;
+        for clause in filters {
+            if clause.op != ScimFilterOp::Eq {
+                continue;
+            }
+            let indexed = match clause.attr.as_str() {
+                "displayname" => Some(
+                    guard
+                        .scim_groups_by_display_name_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                "externalid" => Some(
+                    guard
+                        .scim_groups_by_external_id_lower
+                        .get(&clause.value.to_ascii_lowercase()),
+                ),
+                _ => None,
+            };
+            if let Some(lookup) = indexed {
+                let Some(ids) = lookup else {
+                    return Ok(ScimListPage {
+                        items: Vec::new(),
+                        total: 0,
+                    });
+                };
+                if candidate_set.is_none_or(|cur| ids.len() < cur.len()) {
+                    candidate_set = Some(ids);
+                }
+            }
+        }
+
+        let mut matched: Vec<&StoredScimGroup> = match candidate_set {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|id| guard.scim_groups.get(id))
+                .filter(|g| filters.iter().all(|c| scim_match_group(g, c)))
+                .collect(),
+            None => guard
+                .scim_groups
+                .values()
+                .filter(|g| filters.iter().all(|c| scim_match_group(g, c)))
+                .collect(),
+        };
+        matched.sort_by(|a, b| {
+            a.display_name
+                .cmp(&b.display_name)
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let total = matched.len();
+        if limit == 0 || offset >= total {
+            return Ok(ScimListPage {
+                items: Vec::new(),
+                total,
+            });
+        }
+        let end = offset.saturating_add(limit).min(total);
+        let items = matched[offset..end]
+            .iter()
             .map(|g| guard.scim_group_record(g))
             .collect();
-        groups.sort_by(|a, b| a.display_name.cmp(&b.display_name));
-        Ok(groups)
+        Ok(ScimListPage { items, total })
     }
 
     async fn list_scim_group_summaries(&self) -> Result<Vec<ScimGroupSummary>> {
@@ -35419,10 +36395,16 @@ impl MetadataStore for InMemoryStore {
                 created_at: now,
                 updated_at: now,
             };
-            guard.scim_groups.insert(group_id, stored);
+            guard.insert_scim_group(stored);
 
             let affected: Vec<Uuid> = member_ids.iter().copied().collect();
-            let changed = guard.sync_scim_roles_for_users(&affected)?;
+            let changed = match guard.sync_scim_roles_for_users(&affected) {
+                Ok(c) => c,
+                Err(err) => {
+                    guard.remove_scim_group(group_id);
+                    return Err(err);
+                }
+            };
             let record = {
                 let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
                     ServerError::Internal("SCIM group vanished after create".to_owned())
@@ -35537,26 +36519,28 @@ impl MetadataStore for InMemoryStore {
                 .map(|g| g.updated_at)
                 .unwrap_or_else(Timestamp::now);
 
-            {
-                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished during replace".to_owned())
-                })?;
-                group.display_name = display_name.clone();
-                group.external_id = external_id;
-                group.member_ids = next_members.clone();
-                group.updated_at = Timestamp::now();
-            }
+            guard.update_scim_group_fields(
+                group_id,
+                display_name.clone(),
+                external_id,
+                next_members.clone(),
+                Timestamp::now(),
+            )?;
 
-            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let affected: Vec<Uuid> = prev_members
+                .symmetric_difference(&next_members)
+                .copied()
+                .collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
-                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
-                        group.display_name = prev_display_name;
-                        group.external_id = prev_external_id;
-                        group.member_ids = prev_members;
-                        group.updated_at = prev_updated_at;
-                    }
+                    let _ = guard.update_scim_group_fields(
+                        group_id,
+                        prev_display_name,
+                        prev_external_id,
+                        prev_members,
+                        prev_updated_at,
+                    );
                     return Err(err);
                 }
             };
@@ -35678,26 +36662,28 @@ impl MetadataStore for InMemoryStore {
                 }
             }
 
-            {
-                let group = guard.scim_groups.get_mut(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished during patch".to_owned())
-                })?;
-                group.display_name = next_display_name.clone();
-                group.external_id = next_external_id;
-                group.member_ids = next_members.clone();
-                group.updated_at = Timestamp::now();
-            }
+            guard.update_scim_group_fields(
+                group_id,
+                next_display_name.clone(),
+                next_external_id,
+                next_members.clone(),
+                Timestamp::now(),
+            )?;
 
-            let affected: Vec<Uuid> = prev_members.union(&next_members).copied().collect();
+            let affected: Vec<Uuid> = prev_members
+                .symmetric_difference(&next_members)
+                .copied()
+                .collect();
             let changed = match guard.sync_scim_roles_for_users(&affected) {
                 Ok(c) => c,
                 Err(err) => {
-                    if let Some(group) = guard.scim_groups.get_mut(&group_id) {
-                        group.display_name = prev_display_name;
-                        group.external_id = prev_external_id;
-                        group.member_ids = prev_members;
-                        group.updated_at = prev_updated_at;
-                    }
+                    let _ = guard.update_scim_group_fields(
+                        group_id,
+                        prev_display_name,
+                        prev_external_id,
+                        prev_members,
+                        prev_updated_at,
+                    );
                     return Err(err);
                 }
             };
@@ -35787,7 +36773,7 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
     ) -> Result<ScimGroupMutationResult> {
         self.audited_write(|guard| {
-            let removed_group = guard.scim_groups.remove(&group_id).ok_or_else(|| {
+            let removed_group = guard.remove_scim_group(group_id).ok_or_else(|| {
                 ServerError::NotFound {
                     resource: "scim_group",
                     id: group_id.to_string(),
@@ -35798,7 +36784,7 @@ impl MetadataStore for InMemoryStore {
             let changed = match guard.sync_scim_roles_for_users(&former_members) {
                 Ok(c) => c,
                 Err(err) => {
-                    guard.scim_groups.insert(group_id, removed_group);
+                    guard.insert_scim_group(removed_group);
                     return Err(err);
                 }
             };
@@ -77261,6 +78247,464 @@ mod tests {
             .expect("clone_policy succeeded");
         assert_eq!(cloned.name, "clone-offload-copy");
         assert_eq!(cloned.latest_version, 1);
+    }
+
+    #[tokio::test]
+    async fn sync_policy_with_parent_offloads_merge_validation_and_hashing_from_store_lock() {
+        let store = Arc::new(InMemoryStore::new());
+        let (_op, steward, approver, parent_policy, leased_part, run_id) =
+            setup_policy_offload_worker_fixture(&store, "sync-parent-offload").await;
+
+        let child_policy = store
+            .clone_policy(
+                &steward,
+                parent_policy.id,
+                ClonePolicyRequest {
+                    name: "sync-parent-offload-child".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: None,
+                    target_mode: None,
+                    copy_rules: true,
+                    source_version: None,
+                    inheritance_mode: PolicyInheritanceMode::LinkedChild,
+                },
+            )
+            .await
+            .expect("clone linked child");
+
+        let parent_v2 = store
+            .create_policy_version(
+                &steward,
+                parent_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "visits")]),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create parent v2");
+        store
+            .submit_policy_version(&steward, parent_policy.id, parent_v2.version)
+            .await
+            .expect("submit parent v2");
+        store
+            .approve_policy_version(
+                &approver,
+                parent_policy.id,
+                parent_v2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve parent v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve parent v2");
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        store.set_sync_policy_with_parent_blocking_gate_for_test(Some((
+            Arc::clone(&entered),
+            Arc::clone(&release),
+        )));
+
+        let store_for_task = Arc::clone(&store);
+        let steward_for_task = steward.clone();
+        let child_id = child_policy.id;
+        let handle = tokio::spawn(async move {
+            store_for_task
+                .sync_policy_with_parent(
+                    &steward_for_task,
+                    child_id,
+                    SyncPolicyWithParentRequest {
+                        parent_version: None,
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("wait for sync_policy_with_parent gate");
+
+        assert_concurrent_reads_and_worker_ops_succeed(
+            &store,
+            leased_part.id,
+            "sync-parent-offload-hb-worker",
+            "sync-parent-offload-lease-worker",
+            run_id,
+            "sync_policy_with_parent",
+        )
+        .await;
+
+        store.set_sync_policy_with_parent_blocking_gate_for_test(None);
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release sync_policy_with_parent gate");
+
+        let synced = handle
+            .await
+            .expect("join sync_policy_with_parent")
+            .expect("sync_policy_with_parent succeeded");
+        assert_eq!(synced.from_parent_version, Some(1));
+        assert_eq!(synced.to_parent_version, 2);
+        assert_eq!(synced.version.version, 2);
+        assert_eq!(synced.version.inherited_parent_version, Some(2));
+        assert!(synced.added_parent_rules >= 1);
+        let guard = store.read().expect("read store");
+        assert!(
+            guard
+                .policy_version_targets
+                .contains_key(&synced.version.id)
+        );
+    }
+
+    #[tokio::test]
+    async fn sync_policy_with_parent_phase3_revalidates_stale_child_parent_and_lower_env_state() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "sp-conc-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "sp-conc-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(&store, "sp-conc-approver", vec![Role::Approver]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "sp-conc-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "sp-conc-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/sp-conc".to_owned()),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let col_a_id = Uuid::new_v4();
+        let job1 = store
+            .enqueue_discovery_job(&op, conn.id)
+            .await
+            .expect("enqueue discovery");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "sp-conc-w".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease discovery")
+            .expect("leased discovery");
+        let snap1 = store
+            .complete_discovery_job(
+                &op,
+                job1.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "sp-conc-w".to_owned(),
+                    snapshot_key: "sp-conc-1.bak".to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![mk_catalog_table(
+                        "dbo",
+                        "patients",
+                        vec![(col_a_id, "col_a", None)],
+                    )],
+                    suggestions: vec![crate::models::ReportedClassificationSuggestion {
+                        table_ref: "dbo.patients".to_owned(),
+                        column_name: "col_a".to_owned(),
+                        suggested_label: ClassificationLabel::Public,
+                        detector: "pattern".to_owned(),
+                        score: 0.95,
+                        match_rate: Some(1.0),
+                        masked_samples: vec![],
+                    }],
+                    table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete discovery")
+            .snapshot;
+
+        let sug_a = store
+            .list_classifications(snap1.id, false, ClassificationListParams::default())
+            .await
+            .expect("list classifications")
+            .items
+            .into_iter()
+            .find(|s| s.column_id == col_a_id)
+            .expect("sug_a");
+        store
+            .review_classification(
+                &steward,
+                sug_a.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("initial public".to_owned()),
+                },
+            )
+            .await
+            .expect("review col_a public");
+
+        let keep_col_a_def = PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "col_a".to_owned(),
+                    output_name: None,
+                    classification: Some(ClassificationLabel::Public),
+                    action: ColumnAction::Keep,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: None,
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                    locked_for_children: false,
+                }],
+                rows: Vec::new(),
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let mut parent_v2_def = keep_col_a_def.clone();
+        parent_v2_def.tables.push(PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "orders".to_owned(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "order_id".to_owned(),
+                output_name: None,
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+                locked_for_children: false,
+            }],
+            rows: Vec::new(),
+        });
+
+        let parent = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "sp-conc-parent".to_owned(),
+                    description: "parent".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("parent policy");
+        let pv1 = store
+            .create_policy_version(
+                &steward,
+                parent.id,
+                CreatePolicyVersionRequest {
+                    definition: keep_col_a_def.clone(),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("parent v1");
+        store
+            .submit_policy_version(&steward, parent.id, pv1.version)
+            .await
+            .expect("submit parent v1");
+        store
+            .approve_policy_version(
+                &approver,
+                parent.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve parent v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve parent v1");
+
+        let child = store
+            .clone_policy(
+                &steward,
+                parent.id,
+                ClonePolicyRequest {
+                    name: "sp-conc-child-lower".to_owned(),
+                    description: None,
+                    sink_id: None,
+                    environment: Some(PolicyEnvironment::LowerEnv),
+                    target_mode: None,
+                    copy_rules: true,
+                    source_version: None,
+                    inheritance_mode: PolicyInheritanceMode::LinkedChild,
+                },
+            )
+            .await
+            .expect("clone child");
+
+        // 1. Concurrent approval of a newer parent version when `parent_version` is None ->
+        // Phase 3 detects staleness, retries, and syncs to parent v2 (including `dbo.orders`).
+        let synced_v2 = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: None,
+                },
+                || async {
+                    let pv2 = store
+                        .create_policy_version(
+                            &steward,
+                            parent.id,
+                            CreatePolicyVersionRequest {
+                                definition: parent_v2_def.clone(),
+                                override_patch: None,
+                            },
+                        )
+                        .await
+                        .expect("concurrent parent v2");
+                    store
+                        .submit_policy_version(&steward, parent.id, pv2.version)
+                        .await
+                        .expect("submit concurrent parent v2");
+                    store
+                        .approve_policy_version(
+                            &approver,
+                            parent.id,
+                            pv2.version,
+                            ApprovalDecisionRequest {
+                                comment: "concurrent approve parent v2".to_owned(),
+                            },
+                        )
+                        .await
+                        .expect("approve concurrent parent v2");
+                },
+            )
+            .await
+            .expect("sync retries and picks up newly approved parent v2");
+        assert_eq!(synced_v2.to_parent_version, 2);
+        assert_eq!(synced_v2.version.version, 2);
+        assert!(
+            synced_v2
+                .version
+                .definition
+                .tables
+                .iter()
+                .any(|t| t.table_name == "orders"),
+            "retried sync must include dbo.orders from parent v2"
+        );
+
+        // 2. Concurrent child version creation during Phase 2 -> retries and commits monotonically.
+        let synced_after_child_edit = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .create_policy_version(
+                            &steward,
+                            child.id,
+                            CreatePolicyVersionRequest {
+                                definition: parent_v2_def.clone(),
+                                override_patch: None,
+                            },
+                        )
+                        .await
+                        .expect("concurrent child v3");
+                },
+            )
+            .await
+            .expect("sync retries after concurrent child version");
+        assert_eq!(synced_after_child_edit.version.version, 4);
+
+        // 3. Concurrent LowerEnv classification review to PhiDirect during Phase 2 -> retries
+        // and rejects keeping col_a in LowerEnv.
+        let lower_env_err = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .review_classification(
+                            &steward,
+                            sug_a.id,
+                            ReviewClassificationRequest {
+                                decision: ReviewDecision::Override,
+                                label: Some(ClassificationLabel::PhiDirect),
+                                rationale: Some("reclassified phi direct".to_owned()),
+                            },
+                        )
+                        .await
+                        .expect("reclassify col_a phi direct");
+                },
+            )
+            .await
+            .expect_err("retried sync must reject LowerEnv keep on PhiDirect column");
+        assert!(
+            matches!(lower_env_err, ServerError::Validation(_)),
+            "expected Validation error for LowerEnv reclassification, got {lower_env_err:?}"
+        );
+
+        // Restore col_a classification to Public so Phase 1/2 succeeds for the detach test.
+        store
+            .review_classification(
+                &steward,
+                sug_a.id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Public),
+                    rationale: Some("restore public".to_owned()),
+                },
+            )
+            .await
+            .expect("restore col_a public");
+
+        // 4. Concurrent detach during Phase 2 -> retries and rejects cleanly.
+        let detach_err = store
+            .sync_policy_with_parent_inner(
+                &steward,
+                child.id,
+                SyncPolicyWithParentRequest {
+                    parent_version: Some(2),
+                },
+                || async {
+                    store
+                        .detach_policy(&steward, child.id)
+                        .await
+                        .expect("concurrent detach");
+                },
+            )
+            .await
+            .expect_err("retried sync must reject detached child");
+        assert!(
+            matches!(detach_err, ServerError::Validation(_)),
+            "expected Validation error for detached policy, got {detach_err:?}"
+        );
     }
 
     #[tokio::test]
