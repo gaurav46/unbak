@@ -86,15 +86,15 @@ describe('SystemStatusPanel worker zones', () => {
 
     // Per-zone summary strip shows amber eu-central chip, healthy us-east-vpc chip, and Default chip.
     const strip = await screen.findByTestId('worker-zone-summary-strip');
-    expect(within(strip).getByTestId('worker-zone-chip-eu-central')).toHaveTextContent(
-      /eu-central.*0 online \(1 offline\)/i,
-    );
-    expect(within(strip).getByTestId('worker-zone-chip-us-east-vpc')).toHaveTextContent(
-      /us-east-vpc.*2 online/i,
-    );
-    expect(within(strip).getByTestId('worker-zone-chip-__default__')).toHaveTextContent(
-      /default \(unzoned\).*1 online/i,
-    );
+    const euCentralChip = within(strip).getByTestId('worker-zone-chip-eu-central');
+    const usEastChip = within(strip).getByTestId('worker-zone-chip-us-east-vpc');
+    const defaultChip = within(strip).getByTestId('worker-zone-chip-__default__');
+    expect(euCentralChip).toHaveTextContent(/eu-central.*0 online \(1 offline\)/i);
+    expect(euCentralChip).toHaveClass('border-amber-600');
+    expect(usEastChip).toHaveTextContent(/us-east-vpc.*2 online/i);
+    expect(usEastChip).toHaveClass('border-emerald-600');
+    expect(defaultChip).toHaveTextContent(/default \(unzoned\).*1 online/i);
+    expect(defaultChip).toHaveClass('border-outline');
 
     // Inline amber remediation banner for eu-central includes --zone 'eu-central'
     // without mounting a dynamic role="status" inside the mapped card.
@@ -124,13 +124,13 @@ describe('SystemStatusPanel worker zones', () => {
     );
 
     // Clicking the us-east-vpc chip filters to only us-east-vpc workers and hides eu-central remediation.
-    const usEastChip = within(strip).getByTestId('worker-zone-chip-us-east-vpc');
     expect(usEastChip).toHaveAttribute('aria-pressed', 'false');
     expect(usEastChip.querySelector('svg')).toBeNull();
 
     await user.click(usEastChip);
     expect(usEastChip).toHaveAttribute('aria-pressed', 'true');
     expect(usEastChip).toHaveClass('border-primary', 'ring-2', 'ring-primary', 'ring-offset-1');
+    expect(usEastChip).not.toHaveClass('border-emerald-600');
     expect(usEastChip).not.toHaveClass('ring-primary/40');
     const checkIcon = usEastChip.querySelector('svg');
     expect(checkIcon).not.toBeNull();

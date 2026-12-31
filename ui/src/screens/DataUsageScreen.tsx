@@ -1410,7 +1410,7 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-primary focus-ring-visible"
                 data-testid="usage-custom-from"
               />
             </label>
@@ -1425,7 +1425,7 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-primary focus-ring-visible"
                 data-testid="usage-custom-to"
               />
             </label>
