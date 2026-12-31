@@ -123,16 +123,16 @@ use crate::models::{
     RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
     RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
     RunDestinationTarget, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunLogsResponse,
-    RunPartition, RunStatus, RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange,
-    SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef, ScimGroupMutationResult,
-    ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary, ScimGroupWriteInput,
-    ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput, ScimUserMutationResult,
-    ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
-    SetGroupRolesRequest, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode, TableSyncStatus,
-    TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
+    RunPartition, RunPrivacyReport, RunStatus, RuntimeEnvironmentSettingOverride,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, ScimActivityEntry, ScimFilterClause, ScimFilterOp, ScimGroupMemberRef,
+    ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord, ScimGroupRef, ScimGroupSummary,
+    ScimGroupWriteInput, ScimListPage, ScimTokenAuth, ScimTokenSummary, ScimUserCreateInput,
+    ScimUserMutationResult, ScimUserPatchInput, ScimUserRecord, SecretRef, SecretUsageRef,
+    SeedSampleDatasetResponse, SetGroupRolesRequest, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, SyncPolicyWithParentRequest, SyncPolicyWithParentResponse, TableMode,
+    TableSyncStatus, TableUsageRollup, TableWatermark, TableWatermarkListResponse, TargetMode,
     TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
     TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -4714,6 +4714,7 @@ struct StoreInner {
     leased_partitions_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
+    privacy_reports: BTreeMap<Uuid, RunPrivacyReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
     smtp_settings: WorkspaceSmtpSettings,
     runtime_setting_overrides: BTreeMap<String, RuntimeEnvironmentSettingOverride>,
@@ -5218,6 +5219,7 @@ impl StoreInner {
             leased_partitions_by_run: BTreeMap::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
+            privacy_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
             smtp_settings: WorkspaceSmtpSettings::default(),
             runtime_setting_overrides: BTreeMap::new(),
@@ -31259,6 +31261,47 @@ impl MetadataStore for InMemoryStore {
                 }
                 let report_hash = hex::encode(report_hasher.finalize());
 
+                let mut snapshot_classifications: BTreeMap<(String, String), ClassificationLabel> =
+                    BTreeMap::new();
+                if let Some(sid) = snapshot_id
+                    && let Some(tables) = inner.catalog_tables.get(&sid)
+                {
+                    for table in tables.iter() {
+                        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+                        for col in &table.columns {
+                            let label = inner
+                                .latest_classification_label_for_column(col.id)
+                                .or_else(|| {
+                                    col.classification_label
+                                        .as_deref()
+                                        .and_then(|s| s.parse::<ClassificationLabel>().ok())
+                                });
+                            if let Some(lbl) = label {
+                                snapshot_classifications
+                                    .insert((table_ref.clone(), col.name.clone()), lbl);
+                            }
+                        }
+                    }
+                }
+                let policy_environment = inner
+                    .policies
+                    .get(&pv.policy_id)
+                    .map_or(PolicyEnvironment::ProdAnalytics, |p| p.environment);
+                let privacy_report_created_at = Timestamp::now();
+                let privacy_report = crate::privacy::build_run_privacy_report(
+                    &crate::privacy::RunPrivacyReportInput {
+                        run_id,
+                        policy_id: pv.policy_id,
+                        policy_version_id,
+                        policy_version: pv.version,
+                        environment: policy_environment,
+                        snapshot_hash: snapshot_hash.clone(),
+                        definition: &pv.definition,
+                        snapshot_classifications: &snapshot_classifications,
+                        created_at: privacy_report_created_at,
+                    },
+                );
+
                 let report = ComplianceReport {
                     id: Uuid::new_v4(),
                     run_id,
@@ -31276,9 +31319,10 @@ impl MetadataStore for InMemoryStore {
                     rejection_reasons: rejection_reasons_total,
                     dead_letter_artifacts: dead_letter_artifacts_total,
                     report_hash,
-                    created_at: Timestamp::now(),
+                    created_at: privacy_report_created_at,
                 };
                 guard.compliance_reports.insert(run_id, report.clone());
+                guard.privacy_reports.insert(run_id, privacy_report);
 
                 let final_run = guard
                     .runs
@@ -32016,6 +32060,18 @@ impl MetadataStore for InMemoryStore {
             .cloned()
             .ok_or(ServerError::NotFound {
                 resource: "compliance_report",
+                id: run_id.to_string(),
+            })
+    }
+
+    async fn get_privacy_report(&self, run_id: Uuid) -> Result<RunPrivacyReport> {
+        let guard = self.read()?;
+        guard
+            .privacy_reports
+            .get(&run_id)
+            .cloned()
+            .ok_or(ServerError::NotFound {
+                resource: "privacy_report",
                 id: run_id.to_string(),
             })
     }

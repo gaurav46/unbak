@@ -2246,6 +2246,48 @@ fn build_paths() -> Value {
         "/api/runs/{id}/compliance-report",
         json!({ "get": op("getComplianceReport", "runs", "Get the immutable compliance report for a committed run", true, json!([id_param.clone()]), None, "200", ref_schema("ComplianceReport")) }),
     );
+    let mut privacy_report_responses = error_responses();
+    if let Value::Object(ref mut map) = privacy_report_responses {
+        map.insert(
+            "200".to_owned(),
+            json!({
+                "description": "Immutable per-run privacy report with 1-to-6 column protection rankings (JSON by default, CSV when format=csv)",
+                "content": {
+                    "application/json": { "schema": ref_schema("RunPrivacyReport") },
+                    "text/csv": { "schema": { "type": "string" } }
+                }
+            }),
+        );
+        map.insert(
+            "400".to_owned(),
+            json!({
+                "description": "Unsupported privacy report format query parameter",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }),
+        );
+    }
+    add(
+        "/api/runs/{id}/privacy-report",
+        json!({
+            "get": {
+                "operationId": "getRunPrivacyReport",
+                "tags": ["runs"],
+                "summary": "Get the immutable per-run privacy report with 1-to-6 column rankings (JSON or CSV)",
+                "security": [{ "bearerAuth": [] }],
+                "parameters": [
+                    id_param.clone(),
+                    {
+                        "name": "format",
+                        "in": "query",
+                        "required": false,
+                        "schema": { "type": "string", "enum": ["json", "csv"] },
+                        "description": "Response format (`json` default, or `csv` attachment download)"
+                    }
+                ],
+                "responses": privacy_report_responses
+            }
+        }),
+    );
     add(
         "/api/runs/{id}/lineage",
         json!({ "get": op("getRunLineage", "runs", "Get column lineage edges recorded for a run", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("LineageEdge") })) }),
@@ -8826,6 +8868,77 @@ fn build_schemas() -> Value {
                 "rows_rejected": { "type": "integer", "minimum": 0 },
                 "rejection_reasons": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 0 } },
                 "dead_letter_artifacts": { "type": "array", "items": ref_schema("DeadLetterArtifact") },
+                "report_hash": { "type": "string" },
+                "created_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "PrivacyRankCounts",
+        json!({
+            "type": "object",
+            "required": ["rank_1", "rank_2", "rank_3", "rank_4", "rank_5", "rank_6"],
+            "properties": {
+                "rank_1": { "type": "integer", "minimum": 0 },
+                "rank_2": { "type": "integer", "minimum": 0 },
+                "rank_3": { "type": "integer", "minimum": 0 },
+                "rank_4": { "type": "integer", "minimum": 0 },
+                "rank_5": { "type": "integer", "minimum": 0 },
+                "rank_6": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
+        "RunPrivacyReportColumn",
+        json!({
+            "type": "object",
+            "required": ["table", "column", "classification", "privacy_status", "action", "privacy_rank", "rationale"],
+            "properties": {
+                "table": { "type": "string" },
+                "column": { "type": "string" },
+                "classification": { "type": "string" },
+                "privacy_status": ref_schema("PrivacyStatus"),
+                "action": ref_schema("ColumnAction"),
+                "privacy_rank": { "type": "integer", "minimum": 1, "maximum": 6 },
+                "rationale": { "type": "string" }
+            }
+        }),
+    );
+    add(
+        "RunPrivacyReport",
+        json!({
+            "type": "object",
+            "required": [
+                "id",
+                "run_id",
+                "policy_id",
+                "policy_version_id",
+                "policy_version",
+                "environment",
+                "snapshot_hash",
+                "total_columns",
+                "at_risk_columns",
+                "protected_columns",
+                "not_sensitive_columns",
+                "rank_counts",
+                "columns",
+                "report_hash",
+                "created_at"
+            ],
+            "properties": {
+                "id": { "type": "string", "format": "uuid" },
+                "run_id": { "type": "string", "format": "uuid" },
+                "policy_id": { "type": "string", "format": "uuid" },
+                "policy_version_id": { "type": "string", "format": "uuid" },
+                "policy_version": { "type": "integer", "minimum": 1 },
+                "environment": ref_schema("PolicyEnvironment"),
+                "snapshot_hash": { "type": "string" },
+                "total_columns": { "type": "integer", "minimum": 0 },
+                "at_risk_columns": { "type": "integer", "minimum": 0 },
+                "protected_columns": { "type": "integer", "minimum": 0 },
+                "not_sensitive_columns": { "type": "integer", "minimum": 0 },
+                "rank_counts": ref_schema("PrivacyRankCounts"),
+                "columns": { "type": "array", "items": ref_schema("RunPrivacyReportColumn") },
                 "report_hash": { "type": "string" },
                 "created_at": { "type": "string", "format": "date-time" }
             }

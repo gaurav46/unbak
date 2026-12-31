@@ -84,7 +84,7 @@ use crate::models::{
     RevokeSessionResponse, RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord,
     RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
     RotatePqcKeysRequest, RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel,
-    RunLogMode, RunPartition, RunStatus, RuntimeEnvironmentSettingCategory,
+    RunLogMode, RunPartition, RunPrivacyReport, RunStatus, RuntimeEnvironmentSettingCategory,
     RuntimeEnvironmentSettingEntry, RuntimeEnvironmentSettingOverride,
     RuntimeEnvironmentSettingReloadMode, RuntimeEnvironmentSettingSource,
     RuntimeEnvironmentSettingValueType, RuntimeEnvironmentSettings,
@@ -1382,6 +1382,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
         )
+        .route("/api/runs/{id}/privacy-report", get(get_privacy_report))
         .route("/api/runs/{id}/lineage", get(get_run_lineage))
         .route("/api/runs/{id}/logs", get(list_run_logs))
         .route("/api/runs/{id}/logs/download", get(download_run_logs))
@@ -7413,6 +7414,85 @@ async fn get_compliance_report(
 ) -> Result<Json<ComplianceReport>> {
     user.require_permission(Permission::CatalogRead)?;
     Ok(Json(state.store.get_compliance_report(run_id).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct PrivacyReportQuery {
+    format: Option<String>,
+}
+
+const PRIVACY_REPORT_CSV_HEADER: &str = "table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id\r\n";
+
+fn render_privacy_report_csv(report: &RunPrivacyReport) -> String {
+    let run_id_str = report.run_id.to_string();
+    let policy_version_str = report.policy_version.to_string();
+    let mut out = String::with_capacity(
+        PRIVACY_REPORT_CSV_HEADER
+            .len()
+            .saturating_add(report.columns.len().saturating_mul(160)),
+    );
+    out.push_str(PRIVACY_REPORT_CSV_HEADER);
+    for col in &report.columns {
+        let rank_str = col.privacy_rank.to_string();
+        let fields = [
+            col.table.as_str(),
+            col.column.as_str(),
+            col.classification.as_str(),
+            col.privacy_status.as_str(),
+            col.action.as_str(),
+            rank_str.as_str(),
+            col.rationale.as_str(),
+            report.report_hash.as_str(),
+            policy_version_str.as_str(),
+            run_id_str.as_str(),
+        ];
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_sanitized_csv_cell(&mut out, field);
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+async fn get_privacy_report(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<PrivacyReportQuery>,
+) -> Result<Response> {
+    user.require_permission(Permission::CatalogRead)?;
+    let format_raw = query.format.as_deref().unwrap_or("json").trim();
+    let format = match format_raw.to_ascii_lowercase().as_str() {
+        "" | "json" => "json",
+        "csv" => "csv",
+        _ => {
+            return Err(ServerError::BadRequest(
+                "unsupported privacy report format; expected `json` or `csv`".to_owned(),
+            ));
+        }
+    };
+
+    let report = state.store.get_privacy_report(run_id).await?;
+    if format == "csv" {
+        let csv = render_privacy_report_csv(&report);
+        let short_id = &run_id.to_string()[..8];
+        let disposition = format!("attachment; filename=\"privacy-report-{short_id}.csv\"");
+        let mut resp = csv.into_response();
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/csv; charset=utf-8"),
+        );
+        if let Ok(val) = HeaderValue::from_str(&disposition) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+        return Ok(resp);
+    }
+
+    Ok(Json(report).into_response())
 }
 
 async fn get_run_lineage(

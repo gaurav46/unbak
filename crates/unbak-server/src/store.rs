@@ -78,7 +78,7 @@ use crate::models::{
     RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse, Role,
     RoleRecord, RotateOAuthApplicationSecretRequest, RotateOAuthApplicationSecretResponse,
     RotatePqcKeysRequest, RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry,
-    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunStatus,
+    RunLogLevel, RunLogMode, RunLogsResponse, RunPartition, RunPrivacyReport, RunStatus,
     RuntimeEnvironmentSettingOverride, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, ScimActivityEntry,
     ScimFilterClause, ScimGroupMutationResult, ScimGroupPatchInput, ScimGroupRecord,
@@ -4067,6 +4067,9 @@ pub trait MetadataStore: Send + Sync {
 
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
+
+    /// Fetch the immutable per-run privacy report with 1-to-6 column rankings for a committed run.
+    async fn get_privacy_report(&self, run_id: Uuid) -> Result<RunPrivacyReport>;
 
     /// Fetch lineage edges recorded for a run.
     async fn get_lineage(&self, run_id: Uuid) -> Result<Vec<LineageEdge>>;

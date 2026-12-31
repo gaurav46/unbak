@@ -106,6 +106,7 @@ import {
   TableRollupStatusBadge,
   useDiagnosticTtlStatus,
 } from './shared';
+import { RunPrivacyReportPanel } from './RunPrivacyReportPanel';
 
 const RunTimelinePanel = lazyWithRetry(
   () =>
@@ -1614,7 +1615,7 @@ export function RunDetail({
     useResetPartitionCheckpoint();
   const downloadLogs = useDownloadRunLogs();
   const [activeTab, setActiveTab] = useState<
-    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected'
+    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected' | 'privacy_report'
   >('partitions');
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
@@ -1859,7 +1860,7 @@ export function RunDetail({
 
   const currentRunId = run?.id;
   const handleActiveTabChange = useCallback(
-    (nextTab: 'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected') => {
+    (nextTab: 'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected' | 'privacy_report') => {
       setActiveTab(nextTab);
       if (nextTab !== 'partitions') {
         setHighlightedPartitionKey(null);
@@ -2143,7 +2144,7 @@ export function RunDetail({
   const postJobWarnedCount = postJobResults.filter((r) => r.status === 'warned').length;
   const rowsRejectedCount = run.rows_rejected ?? 0;
   const detailTabs: readonly TabItem<
-    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected'
+    'partitions' | 'timeline' | 'logs' | 'post_job' | 'rejected' | 'privacy_report'
   >[] = [
     {
       id: 'partitions',
@@ -2156,7 +2157,10 @@ export function RunDetail({
     { id: 'logs', label: 'Job Log' },
     { id: 'post_job', label: `Post-Job Scripts (${postJobResults.length})` },
     { id: 'rejected', label: `Rejected Records (${formatNumber(rowsRejectedCount)})` },
+    ...(committed ? [{ id: 'privacy_report' as const, label: 'Privacy Report' }] : []),
   ];
+  const effectiveActiveTab =
+    activeTab === 'privacy_report' && !committed ? 'partitions' : activeTab;
 
   return (
     <>
@@ -2704,7 +2708,7 @@ export function RunDetail({
 
           <Tabs
             tabs={detailTabs}
-            activeTab={activeTab}
+            activeTab={effectiveActiveTab}
             onTabChange={handleActiveTabChange}
             ariaLabel="Run details sections"
             className="space-y-3"
@@ -3429,8 +3433,13 @@ export function RunDetail({
                     </ScrollableRegion>
                   )}
                 </div>
-              ) : (
+              ) : tabId === 'rejected' ? (
                 <RunRejectedRecordsPanel run={run} />
+              ) : (
+                <RunPrivacyReportPanel
+                  runId={run.id}
+                  enabled={committed && effectiveActiveTab === 'privacy_report'}
+                />
               )
             }
           />
