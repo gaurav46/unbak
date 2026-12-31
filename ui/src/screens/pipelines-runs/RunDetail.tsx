@@ -1579,6 +1579,7 @@ interface RunDetailProps {
       initialSelectedTables?: readonly string[];
     },
   ) => void;
+  onConfigureDeadLetterPolicy?: (pipelineId: string) => void;
   copiedId: string | null;
   onCopyValue: (value: string) => void;
   onCopyId: (runId: string) => void;
@@ -1597,6 +1598,7 @@ export function RunDetail({
   onRunStarted,
   onOpenRunOptions,
   onOpenClearDestination,
+  onConfigureDeadLetterPolicy,
   copiedId,
   onCopyValue,
   onCopyId,
@@ -3434,7 +3436,17 @@ export function RunDetail({
                   )}
                 </div>
               ) : (
-                <RunRejectedRecordsPanel run={run} />
+                <RunRejectedRecordsPanel
+                  run={run}
+                  onConfigureDeadLetterPolicy={
+                    onConfigureDeadLetterPolicy && run.pipeline_id
+                      ? () => {
+                          const targetPipelineId = run.pipeline_id;
+                          if (targetPipelineId) onConfigureDeadLetterPolicy(targetPipelineId);
+                        }
+                      : undefined
+                  }
+                />
               )
             }
           />

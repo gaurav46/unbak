@@ -146,7 +146,9 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByRole('button', { name: /copy gcs uri/i })).toBeInTheDocument();
   });
 
-  it('renders an empty state when a run has zero rejected records', () => {
+  it('renders plain-language empty state with no fail_partition enum and exposes recovery action when permitted', async () => {
+    const user = userEvent.setup();
+    const onConfigure = vi.fn();
     render(
       <RunRejectedRecordsPanel
         run={buildRun({
@@ -161,11 +163,40 @@ describe('RunRejectedRecordsPanel', () => {
           },
           partitions: [],
         })}
+        onConfigureDeadLetterPolicy={onConfigure}
       />,
     );
 
     expect(screen.getByText('No rejected records')).toBeInTheDocument();
-    expect(screen.getByText(/fail_partition mode/i)).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /Dead-letter quarantine is off for this run\. Rows that fail validation stop the partition instead of being quarantined\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/fail_partition/i)).not.toBeInTheDocument();
+
+    const configureButton = screen.getByRole('button', { name: /configure dead-letter policy/i });
+    await user.click(configureButton);
+    expect(onConfigure).toHaveBeenCalledTimes(1);
+  });
+
+  it('hides Configure dead-letter policy button when callback is omitted (read-only user)', () => {
+    render(
+      <RunRejectedRecordsPanel
+        run={buildRun({
+          rows_rejected: 0,
+          rejection_reasons: {},
+          dead_letter_policy: null,
+          partitions: [],
+        })}
+      />,
+    );
+
+    expect(screen.getByText('No rejected records')).toBeInTheDocument();
+    expect(screen.queryByText(/fail_partition/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: /configure dead-letter policy/i }),
+    ).not.toBeInTheDocument();
   });
 
   it('displays Copy failed and announces failure without announcing Copied when clipboard writes fail', async () => {

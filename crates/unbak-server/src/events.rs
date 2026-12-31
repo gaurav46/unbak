@@ -1500,7 +1500,16 @@ where
         ));
     };
 
-    match authenticate_bearer_token(state.store.as_ref(), token.expose_secret().as_str()).await {
+    let inactivity_timeout_secs = state
+        .runtime_settings_snapshot()
+        .session_inactivity_timeout_secs;
+    match authenticate_bearer_token(
+        state.store.as_ref(),
+        token.expose_secret().as_str(),
+        inactivity_timeout_secs,
+    )
+    .await
+    {
         Ok(auth_user) => {
             let token_hash = hash_bearer_token(&token);
             Ok((auth_user, token_hash))
@@ -1524,7 +1533,17 @@ async fn revalidate_ws_session<S>(
 where
     S: futures::Sink<Message, Error = axum::Error> + Unpin,
 {
-    match authenticate_token_hash(state.store.as_ref(), token_hash).await {
+    let inactivity_timeout_secs = state
+        .runtime_settings_snapshot()
+        .session_inactivity_timeout_secs;
+    match authenticate_token_hash(
+        state.store.as_ref(),
+        token_hash,
+        inactivity_timeout_secs,
+        false,
+    )
+    .await
+    {
         Err(ServerError::Unauthorized(_)) => {
             close_unauthorized(
                 ws_tx,
@@ -1795,9 +1814,13 @@ async fn handle_ws_connection(
                                 }
                             }
                             Ok(WsClientFrame::Auth { token }) => {
+                                let inactivity_timeout_secs = state
+                                    .runtime_settings_snapshot()
+                                    .session_inactivity_timeout_secs;
                                 match authenticate_bearer_token(
                                     state.store.as_ref(),
                                     token.expose_secret().as_str(),
+                                    inactivity_timeout_secs,
                                 )
                                 .await
                                 {
