@@ -1,9 +1,11 @@
 import {
   Bell,
+  BookOpen,
   ChartColumn,
   ChevronDown,
   CirclePlay,
   Database,
+  ExternalLink,
   FileCheckCorner,
   FolderTree,
   KeyRound,
@@ -22,6 +24,7 @@ import {
   X,
 } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
+import { API_BASE } from '../api/client';
 import { useSchemaChangesSummary, useSystemStatus } from '../api/shellHooks';
 import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { CountBadge } from './CountBadge';
@@ -483,10 +486,25 @@ export function AppShell({
     </nav>
   );
 
+  const apiDocsHref = `${API_BASE}/docs`;
+
   const renderStatusFooter = (includeTestIds: boolean) => {
     const statusPopoverResetKey = `${activeScreen}:${String(navDrawerOpen)}`;
     return (
       <div className="pt-3 border-t border-slate-200 flex flex-col gap-1.5">
+        <a
+          href={apiDocsHref}
+          target="_blank"
+          rel="noopener noreferrer"
+          data-testid={includeTestIds ? 'rail-api-docs-link' : undefined}
+          className="w-full flex items-center justify-between gap-2 rounded-lg px-3 py-1.5 text-left text-xs font-medium text-on-surface-variant hover:bg-surface-container hover:text-on-surface transition-colors"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <BookOpen className="h-3.5 w-3.5 shrink-0 text-primary" aria-hidden="true" />
+            <span className="truncate">API Docs</span>
+          </span>
+          <ExternalLink className="h-3 w-3 shrink-0 opacity-70" aria-hidden="true" />
+        </a>
         <DetailPopover
           heading="Deny-by-default"
           content="Deny-by-default is active: server-enforced RBAC and four-eyes approval"
@@ -798,6 +816,28 @@ export function AppShell({
                             />
                             Account &amp; API Tokens
                           </a>
+                          <a
+                            href={apiDocsHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            role="menuitem"
+                            onClick={() => {
+                              closeDesktopMenu();
+                            }}
+                            className="w-full inline-flex h-9 items-center justify-between gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container whitespace-nowrap transition-colors"
+                          >
+                            <span className="inline-flex items-center gap-2">
+                              <BookOpen
+                                className="h-3.5 w-3.5 text-on-surface-variant"
+                                aria-hidden="true"
+                              />
+                              API Docs
+                            </span>
+                            <ExternalLink
+                              className="h-3 w-3 text-on-surface-variant"
+                              aria-hidden="true"
+                            />
+                          </a>
                           {!isSsoUser && (
                             <button
                               type="button"
@@ -876,7 +916,7 @@ export function AppShell({
                       {isSsoUser && <SsoIssuerNote issuer={user.sso_issuer} variant="menu" />}
                     </div>
 
-                    <div className="border-b border-slate-200 pb-2.5">
+                    <div className="border-b border-slate-200 pb-2.5 space-y-0.5">
                       <a
                         href={accountHref}
                         aria-current={activeScreen === 'account' ? 'page' : undefined}
@@ -894,6 +934,24 @@ export function AppShell({
                       >
                         <UserCog className="h-4 w-4 text-primary" aria-hidden="true" />
                         Account &amp; API Tokens
+                      </a>
+                      <a
+                        href={apiDocsHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        onClick={() => {
+                          setMobileMenuOpen(false);
+                        }}
+                        className="w-full inline-flex h-10 items-center justify-between gap-2 rounded-lg px-2.5 text-xs font-medium text-on-surface hover:bg-surface-container-low transition-colors whitespace-nowrap"
+                      >
+                        <span className="inline-flex items-center gap-2">
+                          <BookOpen className="h-4 w-4 text-primary" aria-hidden="true" />
+                          API Docs
+                        </span>
+                        <ExternalLink
+                          className="h-3.5 w-3.5 text-on-surface-variant"
+                          aria-hidden="true"
+                        />
                       </a>
                     </div>
 

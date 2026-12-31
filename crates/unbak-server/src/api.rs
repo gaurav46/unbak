@@ -27,6 +27,7 @@ use tower_http::trace::TraceLayer;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
+use crate::api_docs::{get_api_docs, get_api_docs_css, get_api_docs_js};
 use crate::audit::AuditEvent;
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
@@ -1123,6 +1124,9 @@ pub fn build_router(mut state: AppState) -> Router {
     let http_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
+        .route("/api/docs", get(get_api_docs))
+        .route("/api/docs/explorer.css", get(get_api_docs_css))
+        .route("/api/docs/explorer.js", get(get_api_docs_js))
         .route("/api/system/status", get(get_system_status))
         .route("/api/system/workers", get(list_system_workers))
         .route("/api/system/settings", get(list_system_settings))
@@ -11808,5 +11812,165 @@ mod draft_probe_mtls_binding_tests {
         assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(4));
         // Key C emits: 0 remaining suppressions.
         assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn api_docs_serves_self_hosted_html_and_assets_without_external_cdns() {
+        use crate::api_docs::API_DOCS_CSP;
+
+        let store = Arc::new(InMemoryStore::new());
+        let app = build_router(AppState::new(store));
+
+        // 1. HTML shell at GET /api/docs
+        let html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs")
+                    .body(Body::empty())
+                    .expect("docs request"),
+            )
+            .await
+            .expect("docs response");
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(API_DOCS_CSP)
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(html_resp.into_body(), usize::MAX)
+                .await
+                .expect("html body")
+                .to_vec(),
+        )
+        .expect("utf8 html");
+        assert!(html.contains("/api/openapi.json"));
+        assert!(html.contains("/api/docs/explorer.css"));
+        assert!(html.contains("/api/docs/explorer.js"));
+        assert!(html.contains("bearerAuth"));
+        let html_without_svg_ns = html.replace("http://www.w3.org/2000/svg", "");
+        for forbidden in [
+            "https://",
+            "http://",
+            "//cdn.",
+            "unpkg.com",
+            "jsdelivr.net",
+            "fonts.googleapis.com",
+            "cdn.tailwindcss.com",
+        ] {
+            assert!(
+                !html_without_svg_ns.contains(forbidden),
+                "/api/docs HTML must not reference external CDN/URL {forbidden:?}"
+            );
+        }
+
+        // 2. Companion CSS asset at GET /api/docs/explorer.css
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs/explorer.css")
+                    .body(Body::empty())
+                    .expect("css request"),
+            )
+            .await
+            .expect("css response");
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        assert_eq!(
+            css_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(
+            css_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let css = String::from_utf8(
+            axum::body::to_bytes(css_resp.into_body(), usize::MAX)
+                .await
+                .expect("css body")
+                .to_vec(),
+        )
+        .expect("utf8 css");
+        assert!(!css.contains("https://") && !css.contains("http://"));
+
+        // 3. Companion JS asset at GET /api/docs/explorer.js
+        let js_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs/explorer.js")
+                    .body(Body::empty())
+                    .expect("js request"),
+            )
+            .await
+            .expect("js response");
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let js = String::from_utf8(
+            axum::body::to_bytes(js_resp.into_body(), usize::MAX)
+                .await
+                .expect("js body")
+                .to_vec(),
+        )
+        .expect("utf8 js");
+        assert!(js.contains("/api/openapi.json"));
+        assert!(js.contains("Authorization"));
+        let js_without_svg_ns = js.replace("http://www.w3.org/2000/svg", "");
+        assert!(
+            !js_without_svg_ns.contains("https://") && !js_without_svg_ns.contains("http://"),
+            "/api/docs/explorer.js must not reference external URLs"
+        );
+
+        // 4. Serving /api/docs does not weaken bearerAuth on protected API routes.
+        let unauth_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/connections")
+                    .body(Body::empty())
+                    .expect("connections request"),
+            )
+            .await
+            .expect("connections response");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

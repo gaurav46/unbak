@@ -20191,6 +20191,30 @@
         ]
       }
     },
+    "/api/docs": {
+      "get": {
+        "operationId": "getApiDocs",
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Interactive HTML API documentation explorer"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          }
+        },
+        "summary": "Serve self-hosted interactive OpenAPI 3.1.0 explorer",
+        "tags": [
+          "system"
+        ]
+      }
+    },
     "/api/events/ws": {
       "get": {
         "operationId": "streamRealtimeEvents",
