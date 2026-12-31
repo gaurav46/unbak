@@ -91,6 +91,8 @@ interface SessionContextValue {
   lastSignedInUserId: string | null;
   /** Username of the last signed-in user (retained across involuntary expiry for re-auth context). */
   lastSignedInUsername: string | null;
+  /** Active workspace ID of the last signed-in user (retained across involuntary expiry). */
+  lastSignedInWorkspaceId: string | null;
 }
 
 const SessionContext = createContext<SessionContextValue | null>(null);
@@ -120,8 +122,15 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   const [lastSignedInUser, setLastSignedInUser] = useState<{
     id: string;
     username: string;
+    workspaceId: string | null;
   } | null>(() =>
-    initialSession ? { id: initialSession.user.id, username: initialSession.user.username } : null,
+    initialSession
+      ? {
+          id: initialSession.user.id,
+          username: initialSession.user.username,
+          workspaceId: initialSession.user.active_workspace_id ?? null,
+        }
+      : null,
   );
   const suppressRevocationRef = useRef(false);
   const suppressTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -173,7 +182,11 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setActiveWorkspaceIdState(nextWorkspaceId);
       setSessionEndedReason(null);
       setSessionEndKind(null);
-      setLastSignedInUser({ id: response.user.id, username: response.user.username });
+      setLastSignedInUser({
+        id: response.user.id,
+        username: response.user.username,
+        workspaceId: nextWorkspaceId,
+      });
       setUser(response.user);
       setTokenVersion((v) => v + 1);
       return response.user;
@@ -288,6 +301,11 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         const resolvedId = refreshed.active_workspace_id ?? workspaceId;
         setActiveWorkspaceId(resolvedId);
         setActiveWorkspaceIdState(resolvedId);
+        setLastSignedInUser({
+          id: refreshed.id,
+          username: refreshed.username,
+          workspaceId: resolvedId,
+        });
         setUser(refreshed);
         setWorkspaceVersion((v) => v + 1);
       } catch (err) {
@@ -339,6 +357,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       sessionEndKind,
       lastSignedInUserId: lastSignedInUser?.id ?? null,
       lastSignedInUsername: lastSignedInUser?.username ?? null,
+      lastSignedInWorkspaceId: lastSignedInUser?.workspaceId ?? null,
     }),
     [
       user,

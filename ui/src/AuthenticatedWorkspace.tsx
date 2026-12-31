@@ -29,7 +29,11 @@ import {
   type SystemTab,
 } from './lib/router';
 import { getScreenMeta, type ScreenId } from './lib/screenMeta';
-import type { RequestNavigation, WorkspaceDirtyGuard } from './lib/dirtyGuard';
+import type {
+  RequestNavigation,
+  RequestWorkspaceSwitch,
+  WorkspaceDirtyGuard,
+} from './lib/dirtyGuard';
 import {
   ensureIndexedHistoryState,
   pushIndexedHistoryState,
@@ -196,7 +200,7 @@ function AuthenticatedWorkspaceContent({
   onStaySignedIn,
   onSignOutAndContinue,
 }: AuthenticatedWorkspaceProps) {
-  const { logout, workspaceVersion } = useSession();
+  const { logout, workspaceVersion, switchWorkspace } = useSession();
   const [route, setRoute] = useState<AppRoute>(() =>
     resetToDefaultOnMount
       ? { screen: initialScreen, params: {} }
@@ -277,6 +281,25 @@ function AuthenticatedWorkspaceContent({
     }
     prevUserIdRef.current = user.id;
   }, [user.id, initialScreen, registerDirtyGuard]);
+
+  // Keep routeRef, browser history, and dirty guard aligned on workspace switches.
+  const prevWorkspaceVersionRef = useRef<number>(workspaceVersion);
+  useEffect(() => {
+    if (prevWorkspaceVersionRef.current !== workspaceVersion) {
+      pendingCancelRef.current = null;
+      registerDirtyGuard(null);
+      const nextRoute: AppRoute = { screen: routeRef.current.screen, params: {} };
+      routeRef.current = nextRoute;
+      if (parsePublicAuthRoute(window.location.pathname, window.location.search) === null) {
+        const nextUrl = serializeRoute(nextRoute);
+        const currentUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextUrl !== currentUrl) {
+          historyIndexRef.current = replaceIndexedHistoryState(nextUrl);
+        }
+      }
+    }
+    prevWorkspaceVersionRef.current = workspaceVersion;
+  }, [workspaceVersion, registerDirtyGuard]);
 
   const activeScreen = route.screen;
 
@@ -388,6 +411,24 @@ function AuthenticatedWorkspaceContent({
     });
     return false;
   }, []);
+
+  const requestWorkspaceSwitch: RequestWorkspaceSwitch = useCallback(
+    (workspaceId: string) =>
+      new Promise<boolean>((resolve, reject) => {
+        requestNavigation(
+          () => {
+            void switchWorkspace(workspaceId).then(
+              () => resolve(true),
+              (err: unknown) => reject(err instanceof Error ? err : new Error(errorMessage(err))),
+            );
+          },
+          {
+            onCancel: () => resolve(false),
+          },
+        );
+      }),
+    [requestNavigation, switchWorkspace],
+  );
 
   const handleSignOutAndContinue = useCallback(() => {
     requestNavigation(onSignOutAndContinue, {
@@ -917,9 +958,10 @@ function AuthenticatedWorkspaceContent({
       onNavigate={navigate}
       hrefForScreen={hrefForScreen}
       onSignOut={handleSignOut}
+      onRequestWorkspaceSwitch={requestWorkspaceSwitch}
     >
       <ErrorBoundary
-        key={activeScreen}
+        key={`${activeScreen}:${workspaceVersion}`}
         title={`Unable to display ${activeNav.label}.`}
         description="Your session is still active. Click Try again or choose another screen from the navigation rail."
         onReset={() => {
@@ -1073,6 +1115,7 @@ function AuthenticatedWorkspaceContent({
               onSelectRole={handleSelectRole}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
+              onRequestWorkspaceSwitch={requestWorkspaceSwitch}
             />
           )}
           {activeScreen === 'alerts' && (

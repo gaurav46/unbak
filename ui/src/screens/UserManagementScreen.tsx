@@ -6,7 +6,11 @@ import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useCurrentUser, useSession } from '../context/SessionContext';
-import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import type {
+  RegisterDirtyGuard,
+  RequestNavigation,
+  RequestWorkspaceSwitch,
+} from '../lib/dirtyGuard';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AccessTab } from '../lib/router';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
@@ -57,6 +61,7 @@ export interface UserManagementScreenProps {
   onSelectRole?: (roleId: string | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
 }
 
 export function UserManagementScreen({
@@ -70,6 +75,7 @@ export function UserManagementScreen({
   onSelectRole,
   onRegisterDirtyGuard,
   onRequestNavigation,
+  onRequestWorkspaceSwitch,
 }: UserManagementScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission, hasAnyRole } = useSession();
@@ -233,7 +239,7 @@ export function UserManagementScreen({
                       title="Unable to load Workspaces tab."
                       loadingLabel="Loading workspaces…"
                     >
-                      <WorkspacesTab />
+                      <WorkspacesTab onRequestWorkspaceSwitch={onRequestWorkspaceSwitch} />
                     </LazyInlineSection>
                   );
                 }

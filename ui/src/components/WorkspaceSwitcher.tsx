@@ -4,6 +4,7 @@ import { errorMessage } from '../api/client';
 import { useWorkspaces } from '../api/shellHooks';
 import type { WorkspaceSummary } from '../api/types';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RequestWorkspaceSwitch } from '../lib/dirtyGuard';
 import { useMenuButton } from '../lib/useMenuButton';
 
 export interface WorkspaceSwitcherProps {
@@ -11,6 +12,8 @@ export interface WorkspaceSwitcherProps {
   onManageWorkspaces: (options?: { openCreate?: boolean }) => void;
   /** Optional callback after a workspace switch completes (e.g. close mobile nav drawer). */
   onWorkspaceSwitched?: () => void;
+  /** Guarded workspace switch callback routed through the shell dirty guard. */
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
 }
 
 function formatResourceCounts(ws: WorkspaceSummary): string {
@@ -22,6 +25,7 @@ function formatResourceCounts(ws: WorkspaceSummary): string {
 export function WorkspaceSwitcher({
   onManageWorkspaces,
   onWorkspaceSwitched,
+  onRequestWorkspaceSwitch,
 }: WorkspaceSwitcherProps) {
   const user = useCurrentUser();
   const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, hasAnyRole } = useSession();
@@ -60,7 +64,13 @@ export function WorkspaceSwitcher({
       return;
     }
     try {
-      await switchWorkspace(workspace.id);
+      const switched = onRequestWorkspaceSwitch
+        ? await onRequestWorkspaceSwitch(workspace.id)
+        : (await switchWorkspace(workspace.id), true);
+      if (!switched) {
+        close();
+        return;
+      }
       const active = document.activeElement;
       const shouldRestoreFocus =
         !active || active === document.body || (containerRef.current?.contains(active) ?? false);

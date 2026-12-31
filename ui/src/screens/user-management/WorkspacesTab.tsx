@@ -29,9 +29,14 @@ import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegi
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../../context/SessionContext';
+import type { RequestWorkspaceSwitch } from '../../lib/dirtyGuard';
 import { useDismissFocusRestore, useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 
 const DEFAULT_WORKSPACE_SLUG = 'default';
+
+export interface WorkspacesTabProps {
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
+}
 
 function slugifyWorkspaceName(value: string): string {
   return value
@@ -41,9 +46,9 @@ function slugifyWorkspaceName(value: string): string {
     .slice(0, 64);
 }
 
-export function WorkspacesTab() {
+export function WorkspacesTab({ onRequestWorkspaceSwitch }: WorkspacesTabProps = {}) {
   const user = useCurrentUser();
-  const { activeWorkspaceId, switchWorkspace } = useSession();
+  const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace } = useSession();
   const [includeArchived, setIncludeArchived] = useState(false);
   const [selectedWorkspaceId, setSelectedWorkspaceId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
@@ -58,6 +63,7 @@ export function WorkspacesTab() {
   }>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [switchingWorkspaceId, setSwitchingWorkspaceId] = useState<string | null>(null);
 
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editDescription, setEditDescription] = useState('');
@@ -212,6 +218,23 @@ export function WorkspacesTab() {
       setActionNotice(`Updated workspace "${editDisplayName.trim()}".`);
     } catch (err) {
       setFormError(errorMessage(err, 'Failed to update workspace.'));
+    }
+  };
+
+  const handleSwitchWorkspace = async (workspaceId: string) => {
+    if (isSwitchingWorkspace) return;
+    setFormError(null);
+    setSwitchingWorkspaceId(workspaceId);
+    try {
+      if (onRequestWorkspaceSwitch) {
+        await onRequestWorkspaceSwitch(workspaceId);
+      } else {
+        await switchWorkspace(workspaceId);
+      }
+    } catch (err) {
+      setFormError(errorMessage(err, 'Failed to switch workspace.'));
+    } finally {
+      setSwitchingWorkspaceId(null);
     }
   };
 
@@ -474,11 +497,17 @@ export function WorkspacesTab() {
 
                 {!isEditingSelectedMeta && (
                   <div className="flex flex-wrap items-center gap-2">
-                    {selectedWs.id !== currentWorkspaceId && selectedWs.status === 'active' && (
-                      <OutlinedButton onClick={() => void switchWorkspace(selectedWs.id)}>
-                        Switch to workspace
-                      </OutlinedButton>
-                    )}
+                    {selectedWs.status === 'active' &&
+                      (selectedWs.id !== currentWorkspaceId ||
+                        switchingWorkspaceId === selectedWs.id) && (
+                        <OutlinedButton
+                          pending={isSwitchingWorkspace}
+                          pendingAriaLabel="Switching workspace…"
+                          onClick={() => void handleSwitchWorkspace(selectedWs.id)}
+                        >
+                          {isSwitchingWorkspace ? 'Switching…' : 'Switch to workspace'}
+                        </OutlinedButton>
+                      )}
                     <OutlinedButton
                       ref={editMetaButtonRef}
                       onClick={() => beginEditMeta(selectedWs)}

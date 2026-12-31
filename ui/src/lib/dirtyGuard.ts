@@ -26,6 +26,7 @@ interface RequestNavigationOptions {
 
 export type RegisterDirtyGuard = (guard: WorkspaceDirtyGuard | null) => void;
 export type RequestNavigation = (action: () => void, options?: RequestNavigationOptions) => boolean;
+export type RequestWorkspaceSwitch = (workspaceId: string) => Promise<boolean>;
 
 export function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;

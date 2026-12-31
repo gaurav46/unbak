@@ -84,6 +84,7 @@ export function LoginScreen({
     sessionEndKind,
     lastSignedInUserId,
     lastSignedInUsername,
+    lastSignedInWorkspaceId,
   } = useSession();
   const isInvoluntaryExpiry = sessionEndKind === 'involuntary' && sessionEndedReason !== null;
   const expiredUsername = isInvoluntaryExpiry ? (lastSignedInUsername ?? '') : '';
@@ -199,8 +200,11 @@ export function LoginScreen({
   };
 
   const getDraftSnapshot = useCallback(
-    () => (isInvoluntaryExpiry ? getUserPolicyDraftSummary(lastSignedInUserId) : ''),
-    [isInvoluntaryExpiry, lastSignedInUserId],
+    () =>
+      isInvoluntaryExpiry
+        ? getUserPolicyDraftSummary(lastSignedInUserId, lastSignedInWorkspaceId)
+        : '',
+    [isInvoluntaryExpiry, lastSignedInUserId, lastSignedInWorkspaceId],
   );
   const preservedDraftSummary = useSyncExternalStore(
     subscribePolicyDrafts,

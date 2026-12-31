@@ -366,7 +366,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       act(() => {
         window.dispatchEvent(new Event('pagehide'));
       });
-      expect(loadPolicyDraft(steward.id, POLICY_CLINICAL_ID)).not.toBeNull();
+      expect(loadPolicyDraft(steward.id, null, POLICY_CLINICAL_ID)).not.toBeNull();
 
       // Open an invite link while signed in with unsaved edits.
       act(() => {
@@ -393,14 +393,14 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       expect(screen.getByRole('region', { name: /signed-in user/i })).toHaveTextContent(
         'alex.steward',
       );
-      expect(loadPolicyDraft(steward.id, POLICY_CLINICAL_ID)).not.toBeNull();
+      expect(loadPolicyDraft(steward.id, null, POLICY_CLINICAL_ID)).not.toBeNull();
 
       // Choosing Stay closes UnsavedChangesDialog, restores the console route, and preserves edits.
       await user.click(within(unsavedDialog).getByRole('button', { name: /^stay$/i }));
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       expect(window.location.pathname).toBe('/policies');
       expect(screen.getByText(/exclude when facility_code = 'CONFLICT01'/i)).toBeInTheDocument();
-      expect(loadPolicyDraft(steward.id, POLICY_CLINICAL_ID)).not.toBeNull();
+      expect(loadPolicyDraft(steward.id, null, POLICY_CLINICAL_ID)).not.toBeNull();
 
       // Trigger a password-reset link, click Sign out and continue, then confirm Discard changes.
       act(() => {
@@ -425,7 +425,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
         await screen.findByRole('form', { name: /confirm password reset/i }),
       ).toBeInTheDocument();
       expect(window.location.pathname).toBe('/reset-password/unbak_rst_seed_casey_demo');
-      expect(loadPolicyDraft(steward.id, POLICY_CLINICAL_ID)).toBeNull();
+      expect(loadPolicyDraft(steward.id, null, POLICY_CLINICAL_ID)).toBeNull();
     });
 
     it('saves edits before signing out when choosing Save & continue from conflict sign-out', async () => {
@@ -464,6 +464,90 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       ).toBeInTheDocument();
       expect(window.location.pathname).toBe('/invite/unbak_inv_seed_elena_demo');
       expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+    });
+  });
+
+  describe('workspace switch dirty guard, screen remount, and history sync', () => {
+    it('opens UnsavedChangesDialog on WorkspaceSwitcher selection, aborts on Stay, and remounts cleanly on Discard', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('region', { name: /source connections/i });
+      expect(await screen.findByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+
+      const navBefore = screen.getByRole('navigation', { name: /primary navigation/i });
+
+      // Dirty the Connections form so a dirty guard is registered.
+      await user.click(screen.getByRole('button', { name: /add source/i }));
+      const nameInput = await screen.findByLabelText(/connection name/i);
+      await user.type(nameInput, 'unsaved-ws-conn');
+      expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+      // Attempt to switch workspace via WorkspaceSwitcher.
+      const trigger = screen.getByRole('button', { name: /switch workspace/i });
+      await user.click(trigger);
+      const menu = await screen.findByRole('menu', { name: /workspaces/i });
+      await user.click(within(menu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+      // UnsavedChangesDialog opens and workspace has not switched yet.
+      const guardDialog = await screen.findByRole('dialog', { name: /unsaved/i });
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+
+      // Choosing Stay aborts the switch and preserves local edits.
+      await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+      expect(screen.getByLabelText(/connection name/i)).toHaveValue('unsaved-ws-conn');
+      expect(dispatchBeforeUnload().defaultPrevented).toBe(true);
+
+      // Retry switch and confirm Discard changes.
+      await user.click(trigger);
+      const retryMenu = await screen.findByRole('menu', { name: /workspaces/i });
+      await user.click(
+        within(retryMenu).getByRole('menuitemradio', { name: /finance analytics/i }),
+      );
+      const secondDialog = await screen.findByRole('dialog', { name: /unsaved/i });
+      await user.click(within(secondDialog).getByRole('button', { name: /discard/i }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+          'Workspace: Finance Analytics',
+        );
+      });
+
+      // Dirty guard is cleared, screen boundary remounted (Add source form closed), and AppShell stayed mounted.
+      expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
+      expect(screen.queryByLabelText(/connection name/i)).not.toBeInTheDocument();
+      expect(screen.getByRole('navigation', { name: /primary navigation/i })).toBe(navBefore);
+    });
+
+    it('clears previous-tenant URL query parameters on workspace switch', async () => {
+      const user = userEvent.setup();
+      window.history.replaceState(null, '', '/connections?connectionId=conn-tenant-a');
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('region', { name: /source connections/i });
+      expect(await screen.findByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+      expect(window.location.search).toBe('?connectionId=conn-tenant-a');
+
+      const trigger = screen.getByRole('button', { name: /switch workspace/i });
+      await user.click(trigger);
+      const menu = await screen.findByRole('menu', { name: /workspaces/i });
+      await user.click(within(menu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+      await waitFor(() => {
+        expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+          'Workspace: Finance Analytics',
+        );
+      });
+      expect(window.location.pathname).toBe('/connections');
+      expect(window.location.search).toBe('');
     });
   });
 });

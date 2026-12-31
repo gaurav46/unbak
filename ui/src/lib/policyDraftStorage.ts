@@ -27,8 +27,19 @@ export function subscribePolicyDrafts(listener: () => void): () => void {
   };
 }
 
-function draftKey(userId: string, policyId: string): string {
-  return `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:${policyId}`;
+const DEFAULT_DRAFT_WORKSPACE_SCOPE = 'default';
+
+function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
+  const trimmed = workspaceId?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_DRAFT_WORKSPACE_SCOPE;
+}
+
+function draftKey(
+  userId: string,
+  workspaceId: string | null | undefined,
+  policyId: string,
+): string {
+  return `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}:${policyId}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -52,16 +63,21 @@ function isValidPolicyDraftState(
 }
 
 /**
- * Load a persisted unsaved policy draft for `(userId, policyId)` from `sessionStorage`.
+ * Load a persisted unsaved policy draft for `(userId, workspaceId, policyId)` from `sessionStorage`.
  * Returns `null` if none exists or if storage is unavailable/corrupted.
  */
-export function loadPolicyDraft(userId: string, policyId: string): PolicyDraftState | null {
+export function loadPolicyDraft(
+  userId: string,
+  workspaceId: string | null | undefined,
+  policyId: string,
+): PolicyDraftState | null {
   try {
-    const raw = window.sessionStorage.getItem(draftKey(userId, policyId));
+    const key = draftKey(userId, workspaceId, policyId);
+    const raw = window.sessionStorage.getItem(key);
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!isValidPolicyDraftState(parsed, policyId)) {
-      window.sessionStorage.removeItem(draftKey(userId, policyId));
+      window.sessionStorage.removeItem(key);
       return null;
     }
     return parsed;
@@ -71,21 +87,32 @@ export function loadPolicyDraft(userId: string, policyId: string): PolicyDraftSt
 }
 
 /**
- * Persist an unsaved policy rule draft to `sessionStorage`, scoped to `(userId, policyId)`.
+ * Persist an unsaved policy rule draft to `sessionStorage`, scoped to `(userId, workspaceId, policyId)`.
  * Only policy rule definitions are stored here — never unmasked sample values.
  */
-export function savePolicyDraft(userId: string, state: PolicyDraftState): void {
+export function savePolicyDraft(
+  userId: string,
+  workspaceId: string | null | undefined,
+  state: PolicyDraftState,
+): void {
   try {
-    window.sessionStorage.setItem(draftKey(userId, state.policyId), JSON.stringify(state));
+    window.sessionStorage.setItem(
+      draftKey(userId, workspaceId, state.policyId),
+      JSON.stringify(state),
+    );
     emitDraftChange();
   } catch {
     // Ignore storage quota or restricted-environment errors; in-memory state still works.
   }
 }
 
-export function clearPolicyDraft(userId: string, policyId: string): void {
+export function clearPolicyDraft(
+  userId: string,
+  workspaceId: string | null | undefined,
+  policyId: string,
+): void {
   try {
-    window.sessionStorage.removeItem(draftKey(userId, policyId));
+    window.sessionStorage.removeItem(draftKey(userId, workspaceId, policyId));
     emitDraftChange();
   } catch {
     // Ignore storage errors.
@@ -94,11 +121,12 @@ export function clearPolicyDraft(userId: string, policyId: string): void {
 
 /**
  * Transfer an unsaved draft from `sourcePolicyId` to a newly cloned policy (`targetPolicyId`)
- * so the clone opens with the local edits ready to review and save as v1, while leaving
- * the source policy clean.
+ * within `workspaceId` so the clone opens with the local edits ready to review and save as v1,
+ * while leaving the source policy clean.
  */
 export function transferPolicyDraft(
   userId: string,
+  workspaceId: string | null | undefined,
   sourcePolicyId: string,
   targetPolicyId: string,
   targetPolicyName: string,
@@ -112,18 +140,21 @@ export function transferPolicyDraft(
     draft: structuredClone(draft),
     updatedAt: new Date().toISOString(),
   };
-  savePolicyDraft(userId, transferred);
-  clearPolicyDraft(userId, sourcePolicyId);
+  savePolicyDraft(userId, workspaceId, transferred);
+  clearPolicyDraft(userId, workspaceId, sourcePolicyId);
   return transferred;
 }
 
 /**
- * Remove all persisted policy drafts from `sessionStorage`, optionally scoped to a single `userId`.
+ * Remove all persisted policy drafts from `sessionStorage`, optionally scoped to a single `userId`
+ * and/or `workspaceId`.
  */
-export function clearAllPolicyDrafts(userId?: string): void {
+export function clearAllPolicyDrafts(userId?: string, workspaceId?: string): void {
   try {
     const prefix = userId
-      ? `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:`
+      ? workspaceId
+        ? `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}:`
+        : `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:`
       : POLICY_DRAFT_STORAGE_PREFIX;
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.sessionStorage.length; i += 1) {
@@ -168,15 +199,18 @@ export function clearOtherUserPolicyDrafts(activeUserId: string): void {
 }
 
 /**
- * Return a primitive summary of persisted policy drafts for `userId` (safe for `useSyncExternalStore`):
+ * Return a primitive summary of persisted policy drafts for `(userId, workspaceId)` (safe for `useSyncExternalStore`):
  * - `''` when no drafts exist
  * - `'named:<policyName>'` when a single named draft exists
  * - `'unnamed'` when one or more drafts exist without a single unique name
  */
-export function getUserPolicyDraftSummary(userId: string | null): string {
+export function getUserPolicyDraftSummary(
+  userId: string | null,
+  workspaceId?: string | null,
+): string {
   if (!userId) return '';
   try {
-    const prefix = `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:`;
+    const prefix = `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}:`;
     let count = 0;
     let singleName: string | null = null;
     for (let i = 0; i < window.sessionStorage.length; i += 1) {

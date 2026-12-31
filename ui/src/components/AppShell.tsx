@@ -39,6 +39,7 @@ import { UserAvatar } from './UserAvatar';
 import { WorkerFleetHeaderControl } from './WorkerFleetStatus';
 import { WorkspaceSwitcher } from './WorkspaceSwitcher';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
+import type { RequestWorkspaceSwitch } from '../lib/dirtyGuard';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { isModifiedClick, serializeRoute, type AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
@@ -144,6 +145,7 @@ interface AppShellProps {
   onNavigate?: (route: AppRoute, options?: NavigateOptions) => boolean | void;
   hrefForScreen?: (screen: ScreenId) => string;
   onSignOut?: () => void;
+  onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
   children: ReactNode;
 }
 
@@ -153,6 +155,7 @@ export function AppShell({
   onNavigate,
   hrefForScreen,
   onSignOut,
+  onRequestWorkspaceSwitch,
   children,
 }: AppShellProps) {
   const handleRouteNavigate = (route: AppRoute, options?: NavigateOptions): boolean | void => {
@@ -616,7 +619,10 @@ export function AppShell({
             </div>
 
             <div className="shrink-0">
-              <WorkspaceSwitcher onManageWorkspaces={handleManageWorkspaces} />
+              <WorkspaceSwitcher
+                onManageWorkspaces={handleManageWorkspaces}
+                onRequestWorkspaceSwitch={onRequestWorkspaceSwitch}
+              />
             </div>
 
             <div className="flex flex-col gap-5 overflow-y-auto pr-0.5 min-h-0 flex-1">
@@ -696,6 +702,7 @@ export function AppShell({
             <WorkspaceSwitcher
               onManageWorkspaces={handleManageWorkspaces}
               onWorkspaceSwitched={() => setNavDrawerOpen(false)}
+              onRequestWorkspaceSwitch={onRequestWorkspaceSwitch}
             />
           </div>
 

@@ -1632,12 +1632,12 @@ describe('PolicyEditorScreen', () => {
     const userId = '00000000-0000-4000-8001-000000000002';
     const policyId = '00000000-0000-4000-8008-000000000001';
     await waitFor(() => {
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('UNDO01');
     });
 
     await user.click(screen.getByRole('button', { name: /discard draft/i }));
     expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
-    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+    expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
 
     const discardUndoBanner = screen.getByTestId('policy-undo-banner');
     expect(discardUndoBanner).toHaveTextContent(/unsaved draft discarded/i);
@@ -1645,7 +1645,7 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('UNDO01');
+    expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('UNDO01');
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
 
     // 2. Delete a row rule -> undo restores the exact row rule.
@@ -1874,7 +1874,9 @@ describe('PolicyEditorScreen', () => {
     await user.clear(entityType);
     await user.type(entityType, 'dirty_restore_entity');
     await waitFor(() => {
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain(
+        'dirty_restore_entity',
+      );
     });
 
     await user.click(screen.getByRole('button', { name: /version history/i }));
@@ -1898,7 +1900,9 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('dirty_restore_entity');
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('dirty_restore_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain(
+      'dirty_restore_entity',
+    );
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
       /previous unsaved draft restored\./i,
     );
@@ -1949,7 +1953,9 @@ describe('PolicyEditorScreen', () => {
     await user.upload(fileInput, makeFile('second_imported_entity', 'override-rules.json'));
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('second_imported_entity');
     await waitFor(() => {
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('second_imported_entity');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain(
+        'second_imported_entity',
+      );
     });
 
     const undoBanner = screen.getByTestId('policy-undo-banner');
@@ -1961,7 +1967,9 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('clean_imported_entity');
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('clean_imported_entity');
+    expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain(
+      'clean_imported_entity',
+    );
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
       /previous unsaved draft restored\./i,
     );
@@ -2035,7 +2043,7 @@ describe('PolicyEditorScreen', () => {
     expect(
       screen.queryByText(/exclude when facility_code = 'CONFLICT_UNDO'/i),
     ).not.toBeInTheDocument();
-    expect(loadPolicyDraft(userId, policyId)).toBeNull();
+    expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
 
     const undoBanner = screen.getByTestId('policy-undo-banner');
     expect(undoBanner).toHaveTextContent(
@@ -2046,7 +2054,7 @@ describe('PolicyEditorScreen', () => {
     await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
-    expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('CONFLICT_UNDO');
+    expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('CONFLICT_UNDO');
     expect(screen.getByTestId('policy-conflict-banner')).toBeInTheDocument();
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
       /previous unsaved draft restored\./i,
@@ -2289,7 +2297,7 @@ describe('PolicyEditorScreen', () => {
         },
         { timeout: POLICY_DRAFT_SAVE_DEBOUNCE_MS + 1000 },
       );
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('rapid_xxxxxxxxxx');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('rapid_xxxxxxxxxx');
 
       // 2. Pending write flushes synchronously on beforeunload (and pagehide does not double-write).
       saveSpy.mockClear();
@@ -2299,7 +2307,9 @@ describe('PolicyEditorScreen', () => {
         window.dispatchEvent(new Event('beforeunload'));
       });
       expect(saveSpy).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_beforeunload');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain(
+        'flush_beforeunload',
+      );
       act(() => {
         window.dispatchEvent(new Event('pagehide'));
       });
@@ -2313,19 +2323,19 @@ describe('PolicyEditorScreen', () => {
         window.dispatchEvent(new Event('pagehide'));
       });
       expect(saveSpy).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_pagehide');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('flush_pagehide');
 
       // 4. Discarding a draft cancels any pending debounced write so storage stays empty.
       saveSpy.mockClear();
       fireEvent.change(entityType, { target: { value: 'will_be_discarded' } });
       expect(saveSpy).toHaveBeenCalledTimes(0);
       fireEvent.click(screen.getByRole('button', { name: /discard draft/i }));
-      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+      expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
       await new Promise((resolve) => {
         window.setTimeout(resolve, POLICY_DRAFT_SAVE_DEBOUNCE_MS + 80);
       });
       expect(saveSpy).toHaveBeenCalledTimes(0);
-      expect(loadPolicyDraft(userId, policyId)).toBeNull();
+      expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
 
       // 5. Pending write flushes synchronously on unmount (e.g. switching policies / navigating away).
       saveSpy.mockClear();
@@ -2333,7 +2343,7 @@ describe('PolicyEditorScreen', () => {
       expect(saveSpy).toHaveBeenCalledTimes(0);
       view.unmount();
       expect(saveSpy).toHaveBeenCalledTimes(1);
-      expect(JSON.stringify(loadPolicyDraft(userId, policyId))).toContain('flush_on_unmount');
+      expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('flush_on_unmount');
     } finally {
       saveSpy.mockRestore();
     }
@@ -4045,7 +4055,7 @@ describe('PolicyEditorScreen', () => {
     // Edge case 4: restored sessionStorage draft (dirty === true) with delayed snapshots
     {
       const alexUser = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
-      savePolicyDraft(alexUser.id, {
+      savePolicyDraft(alexUser.id, null, {
         policyId,
         policyName: 'Lower-Env Clinical De-ID',
         baseVersionId: '00000000-0000-4000-8009-000000000003',
@@ -6026,7 +6036,7 @@ describe('PolicyEditorScreen', () => {
     );
     // Edits are restored so the author does not lose work on archive failure.
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
-    expect(loadPolicyDraft(stewardId, clinicalId)).not.toBeNull();
+    expect(loadPolicyDraft(stewardId, null, clinicalId)).not.toBeNull();
 
     // Discard edits cleanly so we can switch to the unbound policy.
     await user.click(screen.getByRole('button', { name: /^discard draft$/i }));
@@ -6053,7 +6063,7 @@ describe('PolicyEditorScreen', () => {
 
     expect(await screen.findByTestId('policy-archived-banner')).toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
-    expect(loadPolicyDraft(stewardId, prodPolicyId)).toBeNull();
+    expect(loadPolicyDraft(stewardId, null, prodPolicyId)).toBeNull();
 
     // Switching away must NOT open the dirty navigation guard modal.
     await user.click(within(sidebar).getByRole('button', { name: /lower-env clinical de-id/i }));
@@ -6121,7 +6131,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
       'Saved v2 and archived policy "Analytics Prod Export".',
     );
-    expect(loadPolicyDraft(stewardId, prodPolicyId)).toBeNull();
+    expect(loadPolicyDraft(stewardId, null, prodPolicyId)).toBeNull();
   });
 
   it('ignores and purges stale sessionStorage drafts when reopening an archived policy', async () => {
@@ -6129,7 +6139,7 @@ describe('PolicyEditorScreen', () => {
     const stewardId = '00000000-0000-4000-8001-000000000002';
     const archivedPolicyId = '44444444-4444-4444-4444-444444444404';
 
-    savePolicyDraft(stewardId, {
+    savePolicyDraft(stewardId, null, {
       policyId: archivedPolicyId,
       policyName: 'Legacy Billing Masking',
       baseVersionId: 'ver-stale',
@@ -6146,7 +6156,7 @@ describe('PolicyEditorScreen', () => {
       },
       updatedAt: '2026-12-20T10:00:00Z',
     });
-    expect(loadPolicyDraft(stewardId, archivedPolicyId)).not.toBeNull();
+    expect(loadPolicyDraft(stewardId, null, archivedPolicyId)).not.toBeNull();
 
     renderAppAs('alex.steward', 'policies');
     await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
@@ -6163,7 +6173,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-archived-banner')).toBeInTheDocument();
     expect(screen.queryByTestId('unsaved-changes-badge')).not.toBeInTheDocument();
     await waitFor(() => {
-      expect(loadPolicyDraft(stewardId, archivedPolicyId)).toBeNull();
+      expect(loadPolicyDraft(stewardId, null, archivedPolicyId)).toBeNull();
     });
 
     // Switching back to another policy must not trigger a dirty guard modal.
@@ -6223,7 +6233,7 @@ describe('PolicyEditorScreen', () => {
     });
 
     // Source policy draft is cleared; cloned policy opens with transferred edits ready to save as v1.
-    expect(loadPolicyDraft(stewardId, clinicalId)).toBeNull();
+    expect(loadPolicyDraft(stewardId, null, clinicalId)).toBeNull();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /save as v1 \(draft\)/i })).toBeEnabled();
     expect(await screen.findByLabelText(/entity type/i)).toHaveValue('patient_carried');
@@ -6286,7 +6296,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
       'Saved v4 and cloned policy "Clinical Saved V4 Clone" with draft v1 rules.',
     );
-    expect(loadPolicyDraft(stewardId, clinicalId)).toBeNull();
+    expect(loadPolicyDraft(stewardId, null, clinicalId)).toBeNull();
     expect(await screen.findByLabelText(/entity type/i)).toHaveValue('patient_save_first');
   });
 
