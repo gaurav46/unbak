@@ -24,6 +24,7 @@ import {
   GitCompare,
   Info,
   LinkHorizontal,
+  LoaderCircle,
   Lock,
   Pencil,
   Plus,
@@ -171,6 +172,19 @@ import {
 } from '../lib/fkInheritance';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { pipelineHandoff } from '../lib/pipelineHandoff';
+import {
+  canAddRowOverrideForColumn,
+  formatSkippedLockedColumnsPhrase,
+  getInheritanceEditReadiness,
+  getRowOverrideLockReason,
+  getTableExcludeLockReason,
+  getTableModeLockReason,
+  isColumnLockedByParent,
+  isInheritanceEditBlocked,
+  isRowRuleLockedByParent,
+  isTableLockedByParent,
+  partitionBulkTargetsByParentLock,
+} from '../lib/policyInheritanceGuards';
 import { formatNumber, formatTimestamp } from '../lib/format';
 import {
   buildSimilarityLookupMap,
@@ -1408,6 +1422,7 @@ interface PolicyTableSidebarRowProps {
   hasBreakingDrift: boolean;
   isActiveTable: boolean;
   editable: boolean;
+  excludeLockReason?: string | null;
   onToggleSelectTable: (key: string, selected: boolean, shiftKey: boolean) => void;
   onToggleTable: (key: string, include: boolean) => void;
   onSelectTable: (key: string) => void;
@@ -1424,6 +1439,7 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
   hasBreakingDrift,
   isActiveTable,
   editable,
+  excludeLockReason,
   onToggleSelectTable,
   onToggleTable,
   onSelectTable,
@@ -1542,9 +1558,13 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         <Switch
           size="sm"
           checked={included}
-          disabled={!editable}
+          disabled={!editable || (included && Boolean(excludeLockReason))}
+          disabledReason={included && excludeLockReason ? excludeLockReason : undefined}
           aria-label={`Include table ${key}`}
-          onClick={() => onToggleTable(key, !included)}
+          onClick={() => {
+            if (included && excludeLockReason) return;
+            onToggleTable(key, !included);
+          }}
         />
       </div>
     </>
@@ -1562,6 +1582,7 @@ export interface PolicyTableSidebarListProps {
   tablePrivacyByRef: ReadonlyMap<string, TablePrivacySummary>;
   activeTableKey: string | null;
   editable: boolean;
+  policyInheritanceByColumn?: ReadonlyMap<string, PolicyColumnOrigin>;
   selectedTableKeys?: ReadonlySet<string>;
   onSelectedTableKeysChange?: (updater: (prev: ReadonlySet<string>) => ReadonlySet<string>) => void;
   onToggleTable: (key: string, include: boolean) => void;
@@ -1579,6 +1600,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
   tablePrivacyByRef,
   activeTableKey,
   editable,
+  policyInheritanceByColumn,
   selectedTableKeys = EMPTY_STRING_SET,
   onSelectedTableKeysChange,
   onToggleTable,
@@ -1846,6 +1868,9 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
         const driftSummary = unresolvedDriftSummaryByTable.get(key);
         const atRiskCount = tablePrivacyByRef.get(key)?.atRisk ?? 0;
         const isActiveTable = activeTableKey === key;
+        const excludeLockReason = included
+          ? getTableExcludeLockReason(policyInheritanceByColumn, key)
+          : null;
         return (
           <PolicyTableSidebarRow
             tableKey={key}
@@ -1858,6 +1883,7 @@ export const PolicyTableSidebarList = memo(function PolicyTableSidebarList({
             hasBreakingDrift={driftSummary?.hasBreaking ?? false}
             isActiveTable={isActiveTable}
             editable={editable}
+            excludeLockReason={excludeLockReason}
             onToggleSelectTable={handleToggleSelectTable}
             onToggleTable={handleRowToggle}
             onSelectTable={handleRowSelect}
@@ -1942,7 +1968,9 @@ function PolicyVersionEditor({
   const sinks = useSinks().data ?? [];
 
   const conflictDiffId = useId();
-  const [activePanel, setActivePanel] = useState<'none' | 'edit' | 'clone' | 'archive'>('none');
+  const [activePanel, setActivePanel] = useState<'none' | 'edit' | 'clone' | 'archive' | 'detach'>(
+    'none',
+  );
   const [editName, setEditName] = useState(policy.name);
   const [editDescription, setEditDescription] = useState(policy.description);
   const [editEnvironment, setEditEnvironment] = useState<PolicyEnvironment>(policy.environment);
@@ -1974,6 +2002,7 @@ function PolicyVersionEditor({
   const [cloneError, setCloneError] = useState<string | null>(null);
 
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [detachError, setDetachError] = useState<string | null>(null);
   const [archiveModePending, setArchiveModePending] = useState<'clean' | 'discard' | 'save' | null>(
     null,
   );
@@ -2052,6 +2081,20 @@ function PolicyVersionEditor({
     [isArchiveLocked, archivePolicy.isPending, archiveModePending],
   );
 
+  const handleDetachOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        if (detachPolicy.isPending) return;
+        setActivePanel('none');
+        return;
+      }
+      setDetachError(null);
+      setCloneSavedSourceVersion(null);
+      setActivePanel('detach');
+    },
+    [detachPolicy.isPending],
+  );
+
   const focusPoliciesHeadingFallback = useCallback(() => {
     const heading = policiesHeadingRef?.current;
     if (!heading || !heading.isConnected) return false;
@@ -2091,6 +2134,12 @@ function PolicyVersionEditor({
   const archiveDisclosure = useDisclosureFocus({
     open: activePanel === 'archive' && canAuthor && !isArchived,
     onOpenChange: handleArchiveOpenChange,
+    fallbackFocusRef: policyHeadingRef,
+  });
+
+  const detachDisclosure = useDisclosureFocus({
+    open: activePanel === 'detach' && canAuthor && !isArchived && isLinkedChild,
+    onOpenChange: handleDetachOpenChange,
     fallbackFocusRef: policyHeadingRef,
   });
 
@@ -2369,7 +2418,14 @@ function PolicyVersionEditor({
     return () => window.clearTimeout(timer);
   }, [pendingUndo, armUndoFocusRestore]);
 
-  const editable = canAuthor && !isViewingHistory && !isArchived;
+  const inheritanceReadiness = getInheritanceEditReadiness({
+    isLinkedChild,
+    isLoading: policyInheritanceQuery.isLoading,
+    isError: policyInheritanceQuery.isError,
+    hasData: Boolean(policyInheritanceQuery.data),
+  });
+  const inheritanceEditBlocked = isInheritanceEditBlocked(inheritanceReadiness);
+  const editable = canAuthor && !isViewingHistory && !isArchived && !inheritanceEditBlocked;
 
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
@@ -3101,19 +3157,23 @@ function PolicyVersionEditor({
   }, [syncWithParent, isLinkedChild, policy.id, setMessage]);
 
   const handleDetachPolicy = useCallback(async () => {
-    if (detachPolicy.isPending || !isLinkedChild) return;
+    if (detachPolicy.isPending || !isLinkedChild || dirty) return;
+    setDetachError(null);
     setMessage(null);
     setSyncConflicts([]);
     try {
       const detached = await detachPolicy.mutateAsync(policy.id);
+      setActivePanel('none');
       setMessage({
         tone: 'ok',
         text: `Detached "${detached.name}" from its parent policy. All current rules are now standalone.`,
       });
     } catch (err) {
-      setMessage({ tone: 'error', text: errorMessage(err) });
+      const errText = errorMessage(err);
+      setDetachError(errText);
+      setMessage({ tone: 'error', text: errText });
     }
-  }, [detachPolicy, isLinkedChild, policy.id, setMessage]);
+  }, [detachPolicy, isLinkedChild, dirty, policy.id, setMessage]);
 
   const updateBulkColumns = (
     mutator: (tables: PolicyTableRule[]) => PolicyTableRule[],
@@ -3175,33 +3235,79 @@ function PolicyVersionEditor({
 
   const handleBulkExcludeTables = useCallback(() => {
     if (!editable || effectiveSelectedTableKeys.size === 0) return;
-    const toRemove = new Set(
-      [...effectiveSelectedTableKeys].filter((k) => includedTableModeByKey.has(k)),
+    const includedSelected = [...effectiveSelectedTableKeys].filter((k) =>
+      includedTableModeByKey.has(k),
     );
-    if (toRemove.size === 0) return;
-    const undoText = `Excluded ${formatNumber(toRemove.size)} ${toRemove.size === 1 ? 'table' : 'tables'} from the policy allow-list.`;
+    const eligibleKeys: string[] = [];
+    let skippedLockedCount = 0;
+    for (const key of includedSelected) {
+      if (isLinkedChild && isTableLockedByParent(effectivePolicyOriginsByColumn, key)) {
+        skippedLockedCount += 1;
+      } else {
+        eligibleKeys.push(key);
+      }
+    }
+    const toRemove = new Set(eligibleKeys);
+    if (toRemove.size === 0) {
+      if (skippedLockedCount > 0) {
+        const msg = `Cannot exclude ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} containing parent-locked columns.`;
+        setMessage({ tone: 'error', text: msg });
+        announce(msg);
+      }
+      return;
+    }
+    const lockedSuffix =
+      skippedLockedCount > 0
+        ? ` (skipped ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} with parent-locked columns)`
+        : '';
+    const undoText = `Excluded ${formatNumber(toRemove.size)} ${toRemove.size === 1 ? 'table' : 'tables'} from the policy allow-list${lockedSuffix}.`;
     updateBulkTables((tables) => tables.filter((t) => !toRemove.has(tableKey(t))), undoText);
     announce(undoText);
-  }, [editable, effectiveSelectedTableKeys, includedTableModeByKey, updateBulkTables, announce]);
+  }, [
+    editable,
+    effectiveSelectedTableKeys,
+    includedTableModeByKey,
+    isLinkedChild,
+    effectivePolicyOriginsByColumn,
+    updateBulkTables,
+    setMessage,
+    announce,
+  ]);
 
   const handleBulkApplyTableMode = useCallback(() => {
     if (!editable || effectiveSelectedTableKeys.size === 0) return;
     const includedTargets = new Set<string>();
     const excludedTargets: string[] = [];
+    let skippedLockedCount = 0;
     for (const key of effectiveSelectedTableKeys) {
       if (includedTableModeByKey.has(key)) {
-        includedTargets.add(key);
+        if (isLinkedChild && isTableLockedByParent(effectivePolicyOriginsByColumn, key)) {
+          skippedLockedCount += 1;
+        } else {
+          includedTargets.add(key);
+        }
       } else if (autoIncludeExcludedTables) {
         excludedTargets.push(key);
       }
     }
     const totalAffected = includedTargets.size + excludedTargets.length;
-    if (totalAffected === 0) return;
+    if (totalAffected === 0) {
+      if (skippedLockedCount > 0) {
+        const msg = `Cannot change table mode on ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} containing parent-locked columns.`;
+        setMessage({ tone: 'error', text: msg });
+        announce(msg);
+      }
+      return;
+    }
     const modeLabel = formatTableModeLabel(bulkTableMode);
+    const lockedSuffix =
+      skippedLockedCount > 0
+        ? ` (skipped ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} with parent-locked columns)`
+        : '';
     const undoText =
       excludedTargets.length > 0
-        ? `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel} (including ${formatNumber(excludedTargets.length)} previously excluded).`
-        : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}.`;
+        ? `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel} (including ${formatNumber(excludedTargets.length)} previously excluded)${lockedSuffix}.`
+        : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}${lockedSuffix}.`;
     updateBulkTables((tables) => {
       const next = tables.map((t) =>
         includedTargets.has(tableKey(t)) ? { ...t, mode: bulkTableMode } : t,
@@ -3227,9 +3333,12 @@ function PolicyVersionEditor({
     editable,
     effectiveSelectedTableKeys,
     includedTableModeByKey,
+    isLinkedChild,
+    effectivePolicyOriginsByColumn,
     autoIncludeExcludedTables,
     bulkTableMode,
     updateBulkTables,
+    setMessage,
     announce,
   ]);
 
@@ -3262,6 +3371,15 @@ function PolicyVersionEditor({
 
   const toggleTable = useCallback(
     (key: string, include: boolean) => {
+      if (!editable) return;
+      if (!include && isLinkedChild) {
+        const excludeLockReason = getTableExcludeLockReason(effectivePolicyOriginsByColumn, key);
+        if (excludeLockReason) {
+          setMessage({ tone: 'error', text: excludeLockReason });
+          announce(excludeLockReason);
+          return;
+        }
+      }
       const [schema_name = '', ...rest] = key.split('.');
       const table_name = rest.join('.');
       update((tables) =>
@@ -3285,7 +3403,17 @@ function PolicyVersionEditor({
         handleSelectTable(key);
       }
     },
-    [editorViewMode, handleSelectTable, update, displayedDefinition, announce],
+    [
+      editable,
+      isLinkedChild,
+      effectivePolicyOriginsByColumn,
+      setMessage,
+      editorViewMode,
+      handleSelectTable,
+      update,
+      displayedDefinition,
+      announce,
+    ],
   );
 
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
@@ -3293,6 +3421,7 @@ function PolicyVersionEditor({
     const byTable = new Map<string, AppliedRecommendedRule[]>();
     let appliedCount = 0;
     let skippedPreservedCount = 0;
+    let skippedLockedCount = 0;
     const skippedPreservedTables = new Set<string>();
 
     for (const rule of rules) {
@@ -3304,6 +3433,13 @@ function PolicyVersionEditor({
         continue;
       }
       if (tableMode === undefined) continue;
+      if (
+        isLinkedChild &&
+        isColumnLockedByParent(effectivePolicyOriginsByColumn, key, rule.column_name)
+      ) {
+        skippedLockedCount += 1;
+        continue;
+      }
       appliedCount += 1;
       const list = byTable.get(key) ?? [];
       list.push(rule);
@@ -3376,12 +3512,20 @@ function PolicyVersionEditor({
 
     closeRecommendationsDrawer();
     const skippedTableCount = skippedPreservedTables.size;
-    const skippedSummary =
-      skippedPreservedCount > 0
-        ? `Skipped ${skippedPreservedCount} ${skippedPreservedCount === 1 ? 'rule' : 'rules'} across ${skippedTableCount} preserved ${skippedTableCount === 1 ? 'table' : 'tables'} (read-only).`
-        : '';
+    const skippedParts: string[] = [];
+    if (skippedPreservedCount > 0) {
+      skippedParts.push(
+        `Skipped ${skippedPreservedCount} ${skippedPreservedCount === 1 ? 'rule' : 'rules'} across ${skippedTableCount} preserved ${skippedTableCount === 1 ? 'table' : 'tables'} (read-only).`,
+      );
+    }
+    if (skippedLockedCount > 0) {
+      skippedParts.push(
+        `Skipped ${formatSkippedLockedColumnsPhrase(skippedLockedCount)} (locked by parent policy).`,
+      );
+    }
+    const skippedSummary = skippedParts.join(' ');
 
-    if (appliedCount === 0 && skippedPreservedCount > 0) {
+    if (appliedCount === 0 && skippedSummary.length > 0) {
       const summaryText = `No rules applied. ${skippedSummary}`;
       setMessage({ tone: 'ok', text: summaryText });
       announce(summaryText);
@@ -3893,23 +4037,32 @@ function PolicyVersionEditor({
     [activeKey, editable, editorViewMode, paramTarget, tableRuleByKey, update],
   );
 
+  const inheritanceBlockedReason =
+    inheritanceReadiness.status === 'loading' || inheritanceReadiness.status === 'error'
+      ? inheritanceReadiness.reason
+      : undefined;
+
   const saveDisabledReason = !canAuthor
     ? 'Saving policy versions requires the Data Steward or Admin role.'
     : isArchived
       ? 'Archived policies are read-only. Restore the policy to save new versions.'
-      : !dirty
-        ? 'Make edits to the policy before saving a new draft version.'
-        : undefined;
+      : inheritanceBlockedReason
+        ? inheritanceBlockedReason
+        : !dirty
+          ? 'Make edits to the policy before saving a new draft version.'
+          : undefined;
 
   const submitDisabledReason = !canAuthor
     ? 'Submitting policy versions for approval requires the Data Steward or Admin role.'
     : isArchived
       ? 'Archived policies cannot be submitted for approval.'
-      : dirty
-        ? 'Save or discard draft changes before submitting for approval.'
-        : latest && latest.state !== 'draft'
-          ? 'Only draft versions can be submitted for approval.'
-          : undefined;
+      : inheritanceBlockedReason
+        ? inheritanceBlockedReason
+        : dirty
+          ? 'Save or discard draft changes before submitting for approval.'
+          : latest && latest.state !== 'draft'
+            ? 'Only draft versions can be submitted for approval.'
+            : undefined;
 
   const workflowHelperText = !canAuthor
     ? 'Editing requires the Data Steward or Admin role.'
@@ -4259,16 +4412,19 @@ function PolicyVersionEditor({
                   Clone
                 </button>
                 {isLinkedChild && (
-                  <ActionButton
-                    tone="outlined"
-                    size="sm"
-                    pending={detachPolicy.isPending}
-                    pendingLabel="Detaching…"
-                    onClick={() => void handleDetachPolicy()}
-                    icon={<Unlink className="h-3 w-3" aria-hidden="true" />}
+                  <button
+                    type="button"
+                    {...detachDisclosure.triggerProps}
+                    onClick={detachDisclosure.toggle}
+                    className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
+                      detachDisclosure.open
+                        ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
+                        : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                    }`}
                   >
+                    <Unlink className="h-3 w-3" aria-hidden="true" />
                     Detach from parent
-                  </ActionButton>
+                  </button>
                 )}
                 <button
                   type="button"
@@ -4331,89 +4487,148 @@ function PolicyVersionEditor({
           Table allow-list (deny-by-default): only the tables and columns listed in a version are
           read. The server validates every version when it is saved.
         </p>
-        {isLinkedChild && policyInheritanceQuery.data && (
+        {isLinkedChild && inheritanceReadiness.status === 'loading' && (
           <div
             data-testid="policy-inheritance-banner"
-            className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
-              policyInheritanceQuery.data.parent_update_available
-                ? 'border-amber-300 bg-amber-50/90 text-amber-950'
-                : 'border-slate-200 bg-slate-50/80 text-slate-700'
-            }`}
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 text-xs text-slate-700"
           >
-            <div className="flex flex-wrap items-center gap-2">
-              {policyInheritanceQuery.data.parent_update_available ? (
-                <TriangleExclamationPoint
-                  className="h-4 w-4 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-              ) : (
-                <LinkHorizontal className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
-              )}
+            <div className="flex items-center gap-2">
+              <LoaderCircle
+                className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
+                aria-hidden="true"
+              />
               <span>
-                Inherits from{' '}
+                Loading parent inheritance rules for{' '}
                 <strong className="font-semibold">
-                  {policyInheritanceQuery.data.parent_policy_name ?? 'parent policy'}
-                </strong>{' '}
-                {policyInheritanceQuery.data.parent_update_available &&
-                policyInheritanceQuery.data.parent_latest_approved_version !== null ? (
-                  <>
-                    (v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &rarr; v
-                    {policyInheritanceQuery.data.parent_latest_approved_version} available)
-                    {policyInheritanceQuery.data.pending_new_parent_rules > 0 && (
-                      <>
-                        {' '}
-                        &middot; {policyInheritanceQuery.data.pending_new_parent_rules} new parent{' '}
-                        {policyInheritanceQuery.data.pending_new_parent_rules === 1
-                          ? 'rule'
-                          : 'rules'}
-                      </>
-                    )}
-                    {policyInheritanceQuery.data.pending_updated_parent_rules > 0 && (
-                      <>
-                        {' '}
-                        &middot; {policyInheritanceQuery.data.pending_updated_parent_rules} updated
-                        parent{' '}
-                        {policyInheritanceQuery.data.pending_updated_parent_rules === 1
-                          ? 'rule'
-                          : 'rules'}
-                      </>
-                    )}{' '}
-                    &middot; {liveOverrideCount} local{' '}
-                    {liveOverrideCount === 1 ? 'override' : 'overrides'} kept
-                  </>
-                ) : (
-                  <>
-                    v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &middot; Synced
-                    &middot; {liveOverrideCount} local{' '}
-                    {liveOverrideCount === 1 ? 'override' : 'overrides'}
-                  </>
-                )}
+                  {policy.parent_policy_name ?? 'parent policy'}
+                </strong>
+                … Rule editing is locked until parent locks finish loading.
               </span>
             </div>
-            {policyInheritanceQuery.data.parent_update_available &&
-              policyInheritanceQuery.data.parent_latest_approved_version !== null &&
-              canAuthor &&
-              !isArchived && (
-                <ActionButton
-                  ref={syncWithParentButtonRef}
-                  size="sm"
-                  disabled={dirty || isViewingHistory}
-                  disabledReason={
-                    dirty
-                      ? 'Save or discard your local draft before syncing with the parent policy.'
-                      : isViewingHistory
-                        ? 'Return to the latest version before syncing with the parent policy.'
-                        : undefined
-                  }
-                  pending={syncWithParent.isPending}
-                  pendingLabel="Syncing…"
-                  onClick={() => void handleSyncWithParent()}
-                >
-                  Sync with parent v{policyInheritanceQuery.data.parent_latest_approved_version}
-                </ActionButton>
-              )}
           </div>
         )}
+        {isLinkedChild && inheritanceReadiness.status === 'error' && (
+          <div
+            data-testid="policy-inheritance-banner"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900"
+          >
+            <div role="alert" className="flex items-start gap-2 min-w-0">
+              <TriangleExclamationPoint
+                className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 space-y-0.5">
+                <p className="font-semibold">
+                  Failed to load parent inheritance rules. Rule editing is locked until parent locks
+                  can be verified.
+                </p>
+                <p className="text-rose-800 wrap-break-word">
+                  {errorMessage(policyInheritanceQuery.error)}
+                </p>
+              </div>
+            </div>
+            <OutlinedButton
+              tone="danger"
+              size="sm"
+              aria-disabled={policyInheritanceQuery.isFetching}
+              aria-busy={policyInheritanceQuery.isFetching}
+              onClick={() => {
+                if (!policyInheritanceQuery.isFetching) void policyInheritanceQuery.refetch();
+              }}
+            >
+              <RefreshCw
+                className={`h-3 w-3 ${policyInheritanceQuery.isFetching ? 'animate-spin' : ''}`}
+                aria-hidden="true"
+              />
+              <span>{policyInheritanceQuery.isFetching ? 'Retrying…' : 'Retry'}</span>
+            </OutlinedButton>
+          </div>
+        )}
+        {isLinkedChild &&
+          inheritanceReadiness.status === 'ready' &&
+          policyInheritanceQuery.data && (
+            <div
+              data-testid="policy-inheritance-banner"
+              className={`flex flex-wrap items-center justify-between gap-3 rounded-lg border px-3.5 py-2.5 text-xs ${
+                policyInheritanceQuery.data.parent_update_available
+                  ? 'border-amber-300 bg-amber-50/90 text-amber-950'
+                  : 'border-slate-200 bg-slate-50/80 text-slate-700'
+              }`}
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                {policyInheritanceQuery.data.parent_update_available ? (
+                  <TriangleExclamationPoint
+                    className="h-4 w-4 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                ) : (
+                  <LinkHorizontal className="h-4 w-4 shrink-0 text-indigo-600" aria-hidden="true" />
+                )}
+                <span>
+                  Inherits from{' '}
+                  <strong className="font-semibold">
+                    {policyInheritanceQuery.data.parent_policy_name ?? 'parent policy'}
+                  </strong>{' '}
+                  {policyInheritanceQuery.data.parent_update_available &&
+                  policyInheritanceQuery.data.parent_latest_approved_version !== null ? (
+                    <>
+                      (v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &rarr; v
+                      {policyInheritanceQuery.data.parent_latest_approved_version} available)
+                      {policyInheritanceQuery.data.pending_new_parent_rules > 0 && (
+                        <>
+                          {' '}
+                          &middot; {policyInheritanceQuery.data.pending_new_parent_rules} new parent{' '}
+                          {policyInheritanceQuery.data.pending_new_parent_rules === 1
+                            ? 'rule'
+                            : 'rules'}
+                        </>
+                      )}
+                      {policyInheritanceQuery.data.pending_updated_parent_rules > 0 && (
+                        <>
+                          {' '}
+                          &middot; {policyInheritanceQuery.data.pending_updated_parent_rules}{' '}
+                          updated parent{' '}
+                          {policyInheritanceQuery.data.pending_updated_parent_rules === 1
+                            ? 'rule'
+                            : 'rules'}
+                        </>
+                      )}{' '}
+                      &middot; {liveOverrideCount} local{' '}
+                      {liveOverrideCount === 1 ? 'override' : 'overrides'} kept
+                    </>
+                  ) : (
+                    <>
+                      v{policyInheritanceQuery.data.inherited_parent_version ?? 0} &middot; Synced
+                      &middot; {liveOverrideCount} local{' '}
+                      {liveOverrideCount === 1 ? 'override' : 'overrides'}
+                    </>
+                  )}
+                </span>
+              </div>
+              {policyInheritanceQuery.data.parent_update_available &&
+                policyInheritanceQuery.data.parent_latest_approved_version !== null &&
+                canAuthor &&
+                !isArchived && (
+                  <ActionButton
+                    ref={syncWithParentButtonRef}
+                    size="sm"
+                    disabled={dirty || isViewingHistory}
+                    disabledReason={
+                      dirty
+                        ? 'Save or discard your local draft before syncing with the parent policy.'
+                        : isViewingHistory
+                          ? 'Return to the latest version before syncing with the parent policy.'
+                          : undefined
+                    }
+                    pending={syncWithParent.isPending}
+                    pendingLabel="Syncing…"
+                    onClick={() => void handleSyncWithParent()}
+                  >
+                    Sync with parent v{policyInheritanceQuery.data.parent_latest_approved_version}
+                  </ActionButton>
+                )}
+            </div>
+          )}
         <LiveStatusRegion
           message={
             syncConflicts.length > 0
@@ -4547,7 +4762,7 @@ function PolicyVersionEditor({
                         ? 'Importing policy JSON requires the Data Steward or Admin role.'
                         : isArchived
                           ? 'Archived policies are read-only.'
-                          : undefined
+                          : inheritanceBlockedReason
                     }
                     onClick={() => importInputRef.current?.click()}
                   >
@@ -4929,6 +5144,76 @@ function PolicyVersionEditor({
                   </div>
                 </div>
               </form>
+            </div>
+          )}
+
+          {detachDisclosure.open && (
+            <div {...detachDisclosure.panelProps}>
+              <div
+                role="region"
+                aria-label="Detach from parent confirmation"
+                className="mt-4 rounded-xl border border-amber-300 bg-amber-50/70 p-4 space-y-3"
+              >
+                <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                  <Unlink className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                  <div>
+                    <p className="font-semibold">
+                      Detach &ldquo;{policy.name}&rdquo; from{' '}
+                      {policy.parent_policy_name ?? 'its parent policy'}?
+                    </p>
+                    <p className="mt-0.5 text-amber-900">
+                      This converts the policy into a standalone policy. Existing rules stay in
+                      place, but future parent updates and parent locks will no longer apply.
+                    </p>
+                  </div>
+                </div>
+                {dirty && (
+                  <div
+                    data-testid="detach-dirty-warning"
+                    className="flex items-start gap-2 rounded-lg border border-amber-400/80 bg-amber-100/70 px-3 py-2 text-xs text-amber-950"
+                  >
+                    <TriangleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <p className="font-semibold">You have unsaved draft edits</p>
+                      <p className="mt-0.5 text-amber-900">
+                        Save or discard your local draft before detaching from the parent policy.
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {detachError && (
+                  <p role="alert" className="text-xs font-medium text-rose-700">
+                    {detachError}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2">
+                  <OutlinedButton
+                    disabled={detachPolicy.isPending}
+                    onClick={detachDisclosure.close}
+                    size="sm"
+                  >
+                    Cancel
+                  </OutlinedButton>
+                  <ActionButton
+                    tone="primary"
+                    size="sm"
+                    disabled={dirty}
+                    disabledReason={
+                      dirty
+                        ? 'Save or discard your local draft before detaching from the parent policy.'
+                        : undefined
+                    }
+                    pending={detachPolicy.isPending}
+                    pendingLabel="Detaching…"
+                    onClick={() => void handleDetachPolicy()}
+                  >
+                    Confirm detach
+                  </ActionButton>
+                </div>
+              </div>
             </div>
           )}
 
@@ -5609,6 +5894,7 @@ function PolicyVersionEditor({
               tablePrivacyByRef={tablePrivacyByRef}
               activeTableKey={editorViewMode === 'table' ? activeKey : null}
               editable={editable}
+              policyInheritanceByColumn={isLinkedChild ? effectivePolicyOriginsByColumn : undefined}
               selectedTableKeys={effectiveSelectedTableKeys}
               onSelectedTableKeysChange={setSelectedTableKeys}
               onToggleTable={toggleTable}
@@ -5942,6 +6228,16 @@ function PolicyVersionEditor({
                   const targetTableKey = tableKey(overrideRule);
                   const targetRowIdx = overrideTarget.rowRuleIndex;
                   const targetCol = overrideTarget.column;
+                  if (
+                    isLinkedChild &&
+                    isColumnLockedByParent(
+                      effectivePolicyOriginsByColumn,
+                      targetTableKey,
+                      targetCol,
+                    )
+                  ) {
+                    return;
+                  }
                   const compacted: RowColumnOverride = compactRowOverride(nextOverride);
                   update((tables) =>
                     tables.map((t) => {
@@ -6788,13 +7084,25 @@ function TableRuleEditor({
     () => ({ visible, fkInheritanceByColumn, outputNameConflictByColumn }),
     [visible, fkInheritanceByColumn, outputNameConflictByColumn],
   );
+  const selectableVisible = useMemo(
+    () =>
+      visible.filter(
+        (r) => !isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, r.name),
+      ),
+    [visible, policyInheritanceByColumn, currentTableRef],
+  );
   const visibleSelectedNames = useMemo(
     () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
     [visible, selectedColumns],
   );
   const selectedCount = visibleSelectedNames.length;
-  const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
-  const someVisibleSelected = selectedCount > 0 && !allVisibleSelected;
+  const selectableSelectedCount = useMemo(
+    () => selectableVisible.filter((r) => selectedColumns.has(r.name)).length,
+    [selectableVisible, selectedColumns],
+  );
+  const allVisibleSelected =
+    selectableVisible.length > 0 && selectableSelectedCount === selectableVisible.length;
+  const someVisibleSelected = selectableSelectedCount > 0 && !allVisibleSelected;
   const hasActiveFilters =
     filter.trim().length > 0 ||
     classificationFilter !== '' ||
@@ -6873,6 +7181,7 @@ function TableRuleEditor({
   };
 
   const toggleSelectColumn = (name: string) => {
+    if (isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, name)) return;
     setSelectedColumns((prev) => {
       const next = new Set(prev);
       if (next.has(name)) next.delete(name);
@@ -6882,7 +7191,9 @@ function TableRuleEditor({
   };
 
   const toggleSelectAllVisible = () => {
-    setSelectedColumns(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.name)));
+    setSelectedColumns(
+      allVisibleSelected ? new Set() : new Set(selectableVisible.map((r) => r.name)),
+    );
   };
 
   const catalogLabelByName = useMemo(() => {
@@ -6894,7 +7205,10 @@ function TableRuleEditor({
   const pruneRuleColumn = (nextColumns: readonly PolicyColumnRule[]) => {
     if (!ruleColumn) return;
     const stillOverridable = nextColumns.some(
-      (c) => c.column === ruleColumn && c.action !== 'drop',
+      (c) =>
+        c.column === ruleColumn &&
+        c.action !== 'drop' &&
+        canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, c.column),
     );
     if (!stillOverridable) {
       setRuleColumn('');
@@ -6902,6 +7216,7 @@ function TableRuleEditor({
   };
 
   const isPreserved = rule.mode === 'preserve_destination';
+  const tableModeLockReason = getTableModeLockReason(policyInheritanceByColumn, currentTableRef);
   const rulesEditable = editable && !isPreserved;
   const incrementalWatermarkStatus = useMemo(
     () =>
@@ -6913,6 +7228,7 @@ function TableRuleEditor({
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     if (!rulesEditable) return;
+    if (isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, name)) return;
     const others = rule.columns.filter((c) => c.column !== name);
     const nextColumns = next ? [...others, next] : others;
     pruneSelectionForColumns(nextColumns);
@@ -6922,6 +7238,7 @@ function TableRuleEditor({
 
   const patchColumn = (name: string, patch: Partial<PolicyColumnRule>) => {
     if (!rulesEditable) return;
+    if (isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, name)) return;
     const current = rule.columns.find((c) => c.column === name);
     if (!current) return;
     const nextColumns = rule.columns.map((c) =>
@@ -6934,9 +7251,20 @@ function TableRuleEditor({
 
   const applyBulkAllow = () => {
     if (!rulesEditable || visibleSelectedNames.length === 0) return;
+    const { eligible, skippedLocked } = partitionBulkTargetsByParentLock(
+      visibleSelectedNames,
+      (name) => ({ tableKey: currentTableRef, column: name }),
+      policyInheritanceByColumn,
+    );
+    if (eligible.length === 0) {
+      if (skippedLocked.length > 0) {
+        announce(`Skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)}.`);
+      }
+      return;
+    }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
     const additions: PolicyColumnRule[] = [];
-    for (const name of visibleSelectedNames) {
+    for (const name of eligible) {
       if (!existingByName.has(name)) {
         const label = asLabel(catalogLabelByName.get(name));
         additions.push({
@@ -6951,32 +7279,60 @@ function TableRuleEditor({
       pruneSelectionForColumns(nextColumns);
       onChange({ ...rule, columns: nextColumns });
     }
+    const skippedSuffix =
+      skippedLocked.length > 0
+        ? ` (skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)})`
+        : '';
     announce(
-      `Allowed ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+      `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'}${skippedSuffix}.`,
     );
   };
 
   const applyBulkDeny = () => {
     if (!rulesEditable || visibleSelectedNames.length === 0) return;
-    const targetSet = new Set(visibleSelectedNames);
+    const { eligible, skippedLocked } = partitionBulkTargetsByParentLock(
+      visibleSelectedNames,
+      (name) => ({ tableKey: currentTableRef, column: name }),
+      policyInheritanceByColumn,
+    );
+    if (eligible.length === 0) {
+      if (skippedLocked.length > 0) {
+        announce(`Skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)}.`);
+      }
+      return;
+    }
+    const targetSet = new Set(eligible);
     const nextColumns = rule.columns.filter((c) => !targetSet.has(c.column));
     if (nextColumns.length !== rule.columns.length) {
       pruneSelectionForColumns(nextColumns);
       pruneRuleColumn(nextColumns);
       onChange({ ...rule, columns: nextColumns });
     }
+    const skippedSuffix =
+      skippedLocked.length > 0
+        ? ` (skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)})`
+        : '';
     announce(
-      `Denied ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+      `Denied ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'}${skippedSuffix}.`,
     );
   };
 
   const selectedColumnClassifications = useMemo(() => {
     if (selectedCount === 0) return [];
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
-    return visibleSelectedNames.map(
-      (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
-    );
-  }, [selectedCount, rule.columns, visibleSelectedNames, catalogLabelByName]);
+    return visibleSelectedNames
+      .filter((name) => !isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, name))
+      .map(
+        (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
+      );
+  }, [
+    selectedCount,
+    rule.columns,
+    visibleSelectedNames,
+    policyInheritanceByColumn,
+    currentTableRef,
+    catalogLabelByName,
+  ]);
 
   const bulkState = useBulkColumnEditorState({
     selectedCount,
@@ -6996,7 +7352,18 @@ function TableRuleEditor({
     ) {
       return;
     }
-    const targetSet = new Set(visibleSelectedNames);
+    const { eligible, skippedLocked } = partitionBulkTargetsByParentLock(
+      visibleSelectedNames,
+      (name) => ({ tableKey: currentTableRef, column: name }),
+      policyInheritanceByColumn,
+    );
+    if (eligible.length === 0) {
+      if (skippedLocked.length > 0) {
+        announce(`Skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)}.`);
+      }
+      return;
+    }
+    const targetSet = new Set(eligible);
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
 
     const updatedExisting = rule.columns.map((col) =>
@@ -7004,7 +7371,7 @@ function TableRuleEditor({
     );
 
     const additions: PolicyColumnRule[] = [];
-    for (const name of visibleSelectedNames) {
+    for (const name of eligible) {
       if (existingByName.has(name)) continue;
       additions.push(buildBulkAddedColumnRule(name, catalogLabelByName.get(name), mutationConfig));
     }
@@ -7013,14 +7380,24 @@ function TableRuleEditor({
     pruneSelectionForColumns(nextColumns);
     pruneRuleColumn(nextColumns);
     onChange({ ...rule, columns: nextColumns });
+    const skippedSuffix =
+      skippedLocked.length > 0
+        ? ` (skipped ${formatSkippedLockedColumnsPhrase(skippedLocked.length)})`
+        : '';
     announce(
       chosenPreset
-        ? `Applied preset "${chosenPreset.name}" to ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`
-        : `Updated ${visibleSelectedNames.length} ${visibleSelectedNames.length === 1 ? 'column' : 'columns'}.`,
+        ? `Applied preset "${chosenPreset.name}" to ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'}${skippedSuffix}.`
+        : `Updated ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'}${skippedSuffix}.`,
     );
   };
 
-  const allowedNames = rule.columns.filter((c) => c.action !== 'drop').map((c) => c.column);
+  const allowedNames = rule.columns
+    .filter(
+      (c) =>
+        c.action !== 'drop' &&
+        canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, c.column),
+    )
+    .map((c) => c.column);
   const effectiveRuleColumn = allowedNames.includes(ruleColumn) ? ruleColumn : '';
   const rowOverrideClassification =
     rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification ?? null;
@@ -7042,8 +7419,31 @@ function TableRuleEditor({
       rowRuleExprInputRef.current?.focus();
       return;
     }
+    if (
+      ruleKind === 'when' &&
+      ruleColumn &&
+      !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, ruleColumn)
+    ) {
+      setRuleError({
+        field: 'column',
+        message: getRowOverrideLockReason(currentTableRef, ruleColumn),
+      });
+      rowRuleColumnSelectRef.current?.focus();
+      return;
+    }
     if (ruleKind === 'when' && !effectiveRuleColumn) {
       setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
+      rowRuleColumnSelectRef.current?.focus();
+      return;
+    }
+    if (
+      ruleKind === 'when' &&
+      !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, effectiveRuleColumn)
+    ) {
+      setRuleError({
+        field: 'column',
+        message: getRowOverrideLockReason(currentTableRef, effectiveRuleColumn),
+      });
       rowRuleColumnSelectRef.current?.focus();
       return;
     }
@@ -7103,18 +7503,23 @@ function TableRuleEditor({
   const handleUpdatePreviewColumn = useCallback(
     (columnName: string, patch: Partial<PolicyColumnRule>) => {
       if (!rulesEditable) return;
+      if (isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, columnName)) return;
       onChange({
         ...rule,
         columns: rule.columns.map((c) => (c.column === columnName ? { ...c, ...patch } : c)),
       });
     },
-    [onChange, rule, rulesEditable],
+    [onChange, rule, rulesEditable, policyInheritanceByColumn, currentTableRef],
   );
 
   const handleUpdatePreviewColumns = useCallback(
     (updates: readonly GeoColumnPairUpdate[]) => {
       if (!rulesEditable || updates.length === 0) return;
-      const patchByColumn = new Map(updates.map((u) => [u.column, u.patch]));
+      const eligibleUpdates = updates.filter(
+        (u) => !isColumnLockedByParent(policyInheritanceByColumn, currentTableRef, u.column),
+      );
+      if (eligibleUpdates.length === 0) return;
+      const patchByColumn = new Map(eligibleUpdates.map((u) => [u.column, u.patch]));
       onChange({
         ...rule,
         columns: rule.columns.map((c) => {
@@ -7123,7 +7528,7 @@ function TableRuleEditor({
         }),
       });
     },
-    [onChange, rule, rulesEditable],
+    [onChange, rule, rulesEditable, policyInheritanceByColumn, currentTableRef],
   );
 
   return (
@@ -7227,9 +7632,11 @@ function TableRuleEditor({
                 </div>
                 <Select
                   aria-label={`Table mode for ${tableKey(rule)}`}
-                  disabled={!editable}
+                  disabled={!editable || Boolean(tableModeLockReason)}
+                  title={tableModeLockReason ?? undefined}
                   value={rule.mode ?? 'de_identify'}
                   onChange={(e) => {
+                    if (tableModeLockReason) return;
                     const nextMode = e.target.value as TableMode;
                     if (nextMode === 'incremental') {
                       onChange({
@@ -7254,6 +7661,15 @@ function TableRuleEditor({
                   </option>
                 </Select>
               </div>
+              {tableModeLockReason && (
+                <p
+                  data-testid="table-mode-parent-lock-note"
+                  className="flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900"
+                >
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-indigo-700" aria-hidden="true" />
+                  <span>{tableModeLockReason}</span>
+                </p>
+              )}
               {rule.mode === 'incremental' && (
                 <IncrementalTableModeConfig
                   key={`${policyId}:${tableKey(rule)}`}
@@ -7613,6 +8029,11 @@ function TableRuleEditor({
                     ? `exclude when ${rr.exclude_when}`
                     : predicateLabel;
                   const isRuleActive = activeOverrideTarget?.rowRuleIndex === idx;
+                  const isRowRuleLocked = isRowRuleLockedByParent(
+                    policyInheritanceByColumn,
+                    currentTableRef,
+                    rr,
+                  );
                   return (
                     <li
                       key={`${idx}-${ruleLabel}`}
@@ -7711,12 +8132,19 @@ function TableRuleEditor({
                           </>
                         )}
                       </div>
-                      <button
+                      <OutlinedButton
                         ref={getRowRuleDeleteBtnRef(idx)}
-                        type="button"
+                        tone="danger"
+                        size="sm"
                         aria-label={`Delete row rule ${ruleLabel}`}
-                        disabled={!rulesEditable}
+                        disabled={!rulesEditable || isRowRuleLocked}
+                        disabledReason={
+                          isRowRuleLocked
+                            ? 'Locked by parent policy — row rules governing parent-locked columns cannot be deleted.'
+                            : undefined
+                        }
                         onClick={() => {
+                          if (isRowRuleLocked) return;
                           armRowRuleRemovalFocus(idx);
                           const nextRule = {
                             ...rule,
@@ -7728,10 +8156,10 @@ function TableRuleEditor({
                             onChange(nextRule);
                           }
                         }}
-                        className="text-rose-700 shrink-0 disabled:opacity-40"
+                        className="shrink-0 !p-1"
                       >
                         <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
+                      </OutlinedButton>
                     </li>
                   );
                 })}
@@ -8175,11 +8603,20 @@ function AllColumnsRuleEditor({
     () => ({ visible, fkInheritanceByColumn, outputNameConflictByRowKey }),
     [visible, fkInheritanceByColumn, outputNameConflictByRowKey],
   );
+  const selectableVisible = useMemo(
+    () =>
+      visible.filter((r) => !isColumnLockedByParent(policyInheritanceByColumn, r.tableKey, r.name)),
+    [visible, policyInheritanceByColumn],
+  );
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
     [visible, selectedRowKeys],
   );
   const selectedCount = visibleSelectedRows.length;
+  const selectableSelectedCount = useMemo(
+    () => selectableVisible.filter((r) => selectedRowKeys.has(r.rowKey)).length,
+    [selectableVisible, selectedRowKeys],
+  );
   const selectedExcludedCount = useMemo(
     () => visibleSelectedRows.filter((r) => !r.tableIncluded).length,
     [visibleSelectedRows],
@@ -8188,8 +8625,9 @@ function AllColumnsRuleEditor({
     () => visibleSelectedRows.filter((r) => r.tablePreserved).length,
     [visibleSelectedRows],
   );
-  const allVisibleSelected = visible.length > 0 && selectedCount === visible.length;
-  const someVisibleSelected = selectedCount > 0 && !allVisibleSelected;
+  const allVisibleSelected =
+    selectableVisible.length > 0 && selectableSelectedCount === selectableVisible.length;
+  const someVisibleSelected = selectableSelectedCount > 0 && !allVisibleSelected;
   const totalAllowedCount = useMemo(
     () => tables.reduce((sum, t) => sum + t.columns.length, 0),
     [tables],
@@ -8290,6 +8728,8 @@ function AllColumnsRuleEditor({
   };
 
   const toggleSelectRow = (rowKey: string) => {
+    const row = visible.find((r) => r.rowKey === rowKey);
+    if (row && isColumnLockedByParent(policyInheritanceByColumn, row.tableKey, row.name)) return;
     setSelectedRowKeys((prev) => {
       const next = new Set(prev);
       if (next.has(rowKey)) next.delete(rowKey);
@@ -8299,12 +8739,15 @@ function AllColumnsRuleEditor({
   };
 
   const toggleSelectAllVisible = () => {
-    setSelectedRowKeys(allVisibleSelected ? new Set() : new Set(visible.map((r) => r.rowKey)));
+    setSelectedRowKeys(
+      allVisibleSelected ? new Set() : new Set(selectableVisible.map((r) => r.rowKey)),
+    );
   };
 
   const setColumnForTable = (tKey: string, colName: string, next: PolicyColumnRule | null) => {
     const targetTable = tables.find((t) => tableKey(t) === tKey);
     if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
+    if (isColumnLockedByParent(policyInheritanceByColumn, tKey, colName)) return;
     const nextTables = tables.map((t) => {
       if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       const others = t.columns.filter((c) => c.column !== colName);
@@ -8325,6 +8768,7 @@ function AllColumnsRuleEditor({
   const patchColumnForTable = (tKey: string, colName: string, patch: Partial<PolicyColumnRule>) => {
     const targetTable = tables.find((t) => tableKey(t) === tKey);
     if (!editable || !targetTable || targetTable.mode === 'preserve_destination') return;
+    if (isColumnLockedByParent(policyInheritanceByColumn, tKey, colName)) return;
     const nextTables = tables.map((t) => {
       if (tableKey(t) !== tKey || t.mode === 'preserve_destination') return t;
       return {
@@ -8348,31 +8792,45 @@ function AllColumnsRuleEditor({
     );
   };
 
-  const formatBulkSkippedSummary = (skippedPreserved: number, skippedExcluded: number): string => {
+  const formatBulkSkippedSummary = (
+    skippedPreserved: number,
+    skippedExcluded: number,
+    skippedLocked = 0,
+  ): string => {
     const parts: string[] = [];
     if (skippedPreserved > 0) parts.push(`${skippedPreserved} in preserved tables`);
     if (skippedExcluded > 0) parts.push(`${skippedExcluded} in excluded tables`);
+    if (skippedLocked > 0) parts.push(formatSkippedLockedColumnsPhrase(skippedLocked));
     return parts.length > 0 ? `${parts.join(' and ')} skipped` : '';
   };
 
   const collectBulkTargets = () => {
-    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
-    const nonPreserved = visibleSelectedRows.filter((r) => !r.tablePreserved);
+    const { eligible: unlockedRows, skippedLocked: lockedRows } = partitionBulkTargetsByParentLock(
+      visibleSelectedRows,
+      (row) => ({ tableKey: row.tableKey, column: row.name }),
+      policyInheritanceByColumn,
+    );
+    const skippedLocked = lockedRows.length;
+    const skippedPreserved = unlockedRows.filter((r) => r.tablePreserved).length;
+    const nonPreserved = unlockedRows.filter((r) => !r.tablePreserved);
     const eligible = nonPreserved.filter((r) => r.tableIncluded || autoIncludeExcludedTables);
     const skippedExcluded = nonPreserved.length - eligible.length;
     if (eligible.length === 0) {
-      if (skippedPreserved > 0 && skippedExcluded > 0) {
-        announce(
-          `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables and ${skippedExcluded} in excluded tables.`,
-        );
-      } else if (skippedPreserved > 0) {
+      if (skippedLocked > 0 && skippedPreserved === 0 && skippedExcluded === 0) {
+        announce(`Skipped ${formatSkippedLockedColumnsPhrase(skippedLocked)}.`);
+      } else if (skippedPreserved > 0 && skippedExcluded === 0 && skippedLocked === 0) {
         announce(
           `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
         );
-      } else {
+      } else if (skippedExcluded > 0 && skippedPreserved === 0 && skippedLocked === 0) {
         announce(
           `Skipped ${skippedExcluded} ${skippedExcluded === 1 ? 'column' : 'columns'} in excluded tables. Enable "Auto-include excluded tables" to include them.`,
         );
+      } else {
+        const summary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded, skippedLocked);
+        if (summary) {
+          announce(`Skipped columns (${summary}).`);
+        }
       }
       return null;
     }
@@ -8384,7 +8842,7 @@ function AllColumnsRuleEditor({
       targetsByTable.set(row.tableKey, list);
     }
 
-    return { eligible, skippedExcluded, skippedPreserved, targetsByTable };
+    return { eligible, skippedExcluded, skippedPreserved, skippedLocked, targetsByTable };
   };
 
   const buildAutoIncludedTables = (
@@ -8411,7 +8869,8 @@ function AllColumnsRuleEditor({
     if (!editable || visibleSelectedRows.length === 0) return;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, skippedLocked, targetsByTable } =
+      bulkTargets;
 
     const buildColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
       const label = asLabel(row.catalogLabel);
@@ -8463,7 +8922,11 @@ function AllColumnsRuleEditor({
       onUpdateTables(mutateTables, undoMessage);
     }
 
-    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
+    const skippedSummary = formatBulkSkippedSummary(
+      skippedPreserved,
+      skippedExcluded,
+      skippedLocked,
+    );
     announce(
       skippedSummary
         ? `Allowed ${eligible.length} ${eligible.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
@@ -8473,13 +8936,24 @@ function AllColumnsRuleEditor({
 
   const applyBulkDeny = () => {
     if (!editable || visibleSelectedRows.length === 0) return;
-    const skippedPreserved = visibleSelectedRows.filter((r) => r.tablePreserved).length;
-    const eligibleRows = visibleSelectedRows.filter((r) => r.tableIncluded && !r.tablePreserved);
+    const { eligible: unlockedRows, skippedLocked: lockedRows } = partitionBulkTargetsByParentLock(
+      visibleSelectedRows,
+      (row) => ({ tableKey: row.tableKey, column: row.name }),
+      policyInheritanceByColumn,
+    );
+    const skippedLocked = lockedRows.length;
+    const skippedPreserved = unlockedRows.filter((r) => r.tablePreserved).length;
+    const eligibleRows = unlockedRows.filter((r) => r.tableIncluded && !r.tablePreserved);
     if (eligibleRows.length === 0) {
-      if (skippedPreserved > 0) {
+      if (skippedLocked > 0 && skippedPreserved === 0) {
+        announce(`Skipped ${formatSkippedLockedColumnsPhrase(skippedLocked)}.`);
+      } else if (skippedPreserved > 0 && skippedLocked === 0) {
         announce(
           `Skipped ${skippedPreserved} ${skippedPreserved === 1 ? 'column' : 'columns'} in preserved tables. Switch table mode to De-identify to edit them.`,
         );
+      } else if (skippedLocked > 0 || skippedPreserved > 0) {
+        const summary = formatBulkSkippedSummary(skippedPreserved, 0, skippedLocked);
+        announce(`Skipped columns (${summary}).`);
       }
       return;
     }
@@ -8520,19 +8994,23 @@ function AllColumnsRuleEditor({
       onUpdateTables(mutateTables, undoMessage);
     }
 
+    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, 0, skippedLocked);
     announce(
-      skippedPreserved > 0
-        ? `Denied ${eligibleRows.length} ${eligibleRows.length === 1 ? 'column' : 'columns'} (${skippedPreserved} in preserved tables skipped).`
-        : `Denied ${visibleSelectedRows.length} ${visibleSelectedRows.length === 1 ? 'column' : 'columns'}.`,
+      skippedSummary
+        ? `Denied ${eligibleRows.length} ${eligibleRows.length === 1 ? 'column' : 'columns'} (${skippedSummary}).`
+        : `Denied ${eligibleRows.length} ${eligibleRows.length === 1 ? 'column' : 'columns'}.`,
     );
   };
 
   const eligibleSelectedRows = useMemo(
     () =>
       visibleSelectedRows.filter(
-        (row) => !row.tablePreserved && (row.tableIncluded || autoIncludeExcludedTables),
+        (row) =>
+          !row.tablePreserved &&
+          (row.tableIncluded || autoIncludeExcludedTables) &&
+          !isColumnLockedByParent(policyInheritanceByColumn, row.tableKey, row.name),
       ),
-    [visibleSelectedRows, autoIncludeExcludedTables],
+    [visibleSelectedRows, autoIncludeExcludedTables, policyInheritanceByColumn],
   );
 
   const selectedColumnClassifications = useMemo(() => {
@@ -8556,7 +9034,8 @@ function AllColumnsRuleEditor({
     const { bulkClassification, chosenPreset, mutationConfig } = bulkState;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
-    const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
+    const { eligible, skippedExcluded, skippedPreserved, skippedLocked, targetsByTable } =
+      bulkTargets;
 
     const eligibleClassifications =
       bulkClassification !== UNCHANGED
@@ -8615,7 +9094,11 @@ function AllColumnsRuleEditor({
         : null;
     onUpdateTables(mutateTables, undoMessage);
 
-    const skippedSummary = formatBulkSkippedSummary(skippedPreserved, skippedExcluded);
+    const skippedSummary = formatBulkSkippedSummary(
+      skippedPreserved,
+      skippedExcluded,
+      skippedLocked,
+    );
     if (chosenPreset) {
       announce(
         skippedSummary

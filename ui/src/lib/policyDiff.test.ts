@@ -1102,4 +1102,102 @@ describe('diffPolicyDefinitions', () => {
       },
     ]);
   });
+
+  it('reports locked_for_children toggles on regular, semi-structured, and CSV columns', () => {
+    const beforeDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'ssn',
+              action: 'redact',
+              classification: 'phi.direct',
+              locked_for_children: false,
+            },
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              locked_for_children: false,
+              transform_params: {
+                path_rules: [{ path: '$.ssn', action: 'redact' }],
+              },
+            },
+            {
+              column: 'raw_csv',
+              action: 'csv_mask',
+              classification: 'phi.direct',
+              locked_for_children: true,
+              transform_params: {
+                index_rules: [{ index: 0, action: 'redact' }],
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    const afterDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          columns: [
+            {
+              column: 'ssn',
+              action: 'redact',
+              classification: 'phi.direct',
+              locked_for_children: true,
+            },
+            {
+              column: 'payload',
+              action: 'json_mask',
+              classification: 'phi.direct',
+              locked_for_children: true,
+              transform_params: {
+                path_rules: [{ path: '$.ssn', action: 'redact' }],
+              },
+            },
+            {
+              column: 'raw_csv',
+              action: 'csv_mask',
+              classification: 'phi.direct',
+              locked_for_children: false,
+              transform_params: {
+                index_rules: [{ index: 0, action: 'redact' }],
+              },
+            },
+          ],
+          rows: [],
+        },
+      ],
+    };
+
+    expect(diffPolicyDefinitions(beforeDef, afterDef)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'column ssn',
+        before: 'Redact · Direct PHI',
+        after: 'Redact · Direct PHI · locked_for_children=true',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'column payload',
+        before: 'JSON Mask · Direct PHI',
+        after: 'JSON Mask · Direct PHI · locked_for_children=true',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'column raw_csv',
+        before: 'CSV Mask · Direct PHI · locked_for_children=true',
+        after: 'CSV Mask · Direct PHI',
+      },
+    ]);
+  });
 });

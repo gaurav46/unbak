@@ -152,6 +152,7 @@ export function CreatePipelineForm({
   const [backfillNewColumns, setBackfillNewColumns] = useState<boolean>(false);
   const [workerZone, setWorkerZone] = useState<string | null>(null);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
+  const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
   const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
     createExecutionLimitsDraft(null),
   );
@@ -598,7 +599,7 @@ export function CreatePipelineForm({
             setWorkerZone(nextZone);
             setError(null);
           }}
-          error={!workerZoneValidation.ok ? workerZoneValidation.error : null}
+          error={workerZoneError}
           workers={workers}
           workersLoaded={workersQuery.isSuccess}
           knownZones={[selectedConnection?.worker_zone, selectedSink?.worker_zone]}
@@ -613,6 +614,39 @@ export function CreatePipelineForm({
           targetSinkZone={selectedSink?.worker_zone}
           testIdPrefix="create-pipeline-worker-zone"
         />
+        {workersQuery.error && (
+          <QueryErrorBanner
+            error={workersQuery.error}
+            title="Unable to load worker availability."
+            onRetry={() => void workersQuery.refetch()}
+            isRetrying={workersQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-workers-error"
+          />
+        )}
+        {connectionsQuery.error && (
+          <QueryErrorBanner
+            error={connectionsQuery.error}
+            title="Unable to load source connections."
+            onRetry={() => void connectionsQuery.refetch()}
+            isRetrying={connectionsQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-connections-error"
+          />
+        )}
+        {sinksQuery.error && (
+          <QueryErrorBanner
+            error={sinksQuery.error}
+            title="Unable to load target sinks."
+            onRetry={() => void sinksQuery.refetch()}
+            isRetrying={sinksQuery.isFetching}
+            tone="warning"
+            compact
+            testId="create-pipeline-sinks-error"
+          />
+        )}
       </div>
       <div className="sm:col-span-2">
         <PipelineExecutionLimitsSection
@@ -809,6 +843,7 @@ export function CreatePipelineForm({
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
             isScheduleInvalid ||
+            !workerZoneValidation.ok ||
             Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }
