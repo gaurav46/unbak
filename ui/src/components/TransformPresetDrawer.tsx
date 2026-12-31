@@ -94,6 +94,7 @@ import {
   defaultRegexRules,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
+  getIntegerKeyValidationError,
   inspectRegexPattern,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -661,6 +662,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
 
   const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
+  const [integerKeyDraftError, setIntegerKeyDraftError] = useState<string | null>(null);
+  const [arrayMapIntegerKeyDraftError, setArrayMapIntegerKeyDraftError] = useState<string | null>(
+    null,
+  );
 
   const linkGroupAction =
     effectiveRule.action === 'fake' || effectiveRule.action === 'continuous'
@@ -1176,12 +1181,50 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     (effectiveRule.classification === 'phi.direct' ||
       effectiveRule.classification === 'free_text_possible_phi');
   const maxKeepLast = isLowerEnvPhiDirect ? 4 : 8;
+  const currentColumnLogicalType = useMemo(() => {
+    const fromCatalogColumns = availableTableColumns.find(
+      (col) => col.name === effectiveRule.column,
+    )?.dataType;
+    if (fromCatalogColumns) return fromCatalogColumns;
+    const fromCatalogTable = catalogTables
+      ?.get(parentTableKey)
+      ?.columns.find((col) => col.name === effectiveRule.column)?.logical_type;
+    if (fromCatalogTable) return fromCatalogTable;
+    return (docked ? dockedPreviewColumnResult : previewColumnResult)?.logical_type ?? null;
+  }, [
+    availableTableColumns,
+    catalogTables,
+    parentTableKey,
+    effectiveRule.column,
+    docked,
+    dockedPreviewColumnResult,
+    previewColumnResult,
+  ]);
   const continuousValidationError =
     getContinuousTransformValidationError(effectiveRule.action, params, { isLowerEnvPhiDirect }) ??
     (effectiveRule.action === 'continuous' ? continuousDraftError : null);
   const hasInvalidContinuous = continuousValidationError !== null;
+  const integerKeyValidationError =
+    (effectiveRule.action === 'integer_key'
+      ? (integerKeyDraftError ??
+        getIntegerKeyValidationError(effectiveRule.action, params, currentColumnLogicalType))
+      : null) ??
+    (effectiveRule.action === 'array_map'
+      ? (arrayMapIntegerKeyDraftError ??
+        (params?.element_rule?.action === 'integer_key'
+          ? getIntegerKeyValidationError(
+              'integer_key',
+              params.element_rule.transform_params ?? null,
+            )
+          : null))
+      : null);
+  const hasInvalidIntegerKey = integerKeyValidationError !== null;
   const activeOverrideError =
-    hasActiveLinkGroupError || hasInvalidCsvMask || hasInvalidFindAndReplace || hasInvalidContinuous
+    hasActiveLinkGroupError ||
+    hasInvalidCsvMask ||
+    hasInvalidFindAndReplace ||
+    hasInvalidContinuous ||
+    hasInvalidIntegerKey
       ? overrideError
       : null;
 
@@ -1346,6 +1389,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasInvalidFindAndReplace ||
     hasInvalidCsvMask ||
     hasInvalidContinuous ||
+    hasInvalidIntegerKey ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1383,6 +1427,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidContinuous) {
       setPredicateError(null);
       setOverrideError(continuousValidationError);
+      return;
+    }
+    if (hasInvalidIntegerKey) {
+      setPredicateError(null);
+      setOverrideError(integerKeyValidationError);
       return;
     }
     if (
@@ -1469,6 +1518,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidContinuous) {
       setPresetNameError(null);
       setPresetError(continuousValidationError);
+      return;
+    }
+    if (hasInvalidIntegerKey) {
+      setPresetNameError(null);
+      setPresetError(integerKeyValidationError);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2678,7 +2732,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasInvalidNumeric ||
                   hasInvalidFindAndReplace ||
                   hasInvalidCsvMask ||
-                  hasInvalidContinuous
+                  hasInvalidContinuous ||
+                  hasInvalidIntegerKey
                 }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
@@ -2834,6 +2889,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             availableKeys={tokenizationKeys}
             canReadKeys={canReadKeys}
             keysQueryStatus={keysQueryStatus}
+            onIntegerKeyDraftErrorChange={setArrayMapIntegerKeyDraftError}
             onChange={updateParams}
           />
         </LazyInlineSection>
@@ -2853,6 +2909,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             draftSourceKey={draftSourceKey}
             onChange={updateParams}
             onContinuousDraftErrorChange={setContinuousDraftError}
+            onIntegerKeyDraftErrorChange={setIntegerKeyDraftError}
+            columnLogicalType={currentColumnLogicalType}
             flushRef={flushTopLevelDraftsRef}
             tableColumns={availableTableColumns}
             currentColumnName={effectiveRule.column}

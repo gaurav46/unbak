@@ -33,6 +33,7 @@ import {
   SIMPLE_CAST_TYPES,
   validateEmailDomain,
   validateFindAndReplaceParams,
+  validateIntegerKeyBounds,
   validateRandomTimestampBounds,
   validateSequenceGroupName,
 } from '../lib/transformParams';
@@ -338,6 +339,10 @@ export interface LeafTransformParamsEditorProps {
   extraLinkGroupContent?: ReactNode;
   /** Reports invalid live numeric drafts for `continuous` transforms (e.g. non-finite or unparseable values that are not yet committed to `params`). */
   onContinuousDraftErrorChange?: (error: string | null) => void;
+  /** Reports invalid live bounds drafts for `integer_key` transforms (e.g. non-integer, inverted, or out-of-range values that are not yet committed to `params`). */
+  onIntegerKeyDraftErrorChange?: (error: string | null) => void;
+  /** Optional column logical type (e.g. `Int8`, `Int16`, `Int32`, `Int64`, `UInt8`) for native bounds validation and type hints. */
+  columnLogicalType?: string | null;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
   /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
@@ -671,6 +676,7 @@ interface FlushLeafTransformDraftsInput {
   sequenceOrderDraft: NumericDraft | null;
   intKeyMinDraft: NumericDraft | null;
   intKeyMaxDraft: NumericDraft | null;
+  columnLogicalType?: string | null;
 }
 
 function clearOptionalParam<K extends keyof TransformParams>(
@@ -721,6 +727,7 @@ function computeFlushedLeafTransformParams({
   sequenceOrderDraft,
   intKeyMinDraft,
   intKeyMaxDraft,
+  columnLogicalType,
 }: FlushLeafTransformDraftsInput): TransformParams | null {
   let nextParams: TransformParams | null = params ?? null;
 
@@ -1056,45 +1063,33 @@ function computeFlushedLeafTransformParams({
   }
 
   if (action === 'integer_key') {
-    let nextMin = params?.min_int ?? undefined;
-    let nextMax = params?.max_int ?? undefined;
-    let changed = false;
-
-    if (intKeyMinDraft && intKeyMinDraft.source === fullDraftSourceKey) {
-      const trimmed = intKeyMinDraft.value.trim();
-      if (!trimmed) {
-        if (nextMin !== undefined) {
-          nextMin = undefined;
-          changed = true;
-        }
-      } else {
-        const parsed = parseIntegerDraft(trimmed);
-        if (parsed !== null && parsed !== nextMin) {
-          nextMin = parsed;
-          changed = true;
-        }
-      }
-    }
-
-    if (intKeyMaxDraft && intKeyMaxDraft.source === fullDraftSourceKey) {
-      const trimmed = intKeyMaxDraft.value.trim();
-      if (!trimmed) {
-        if (nextMax !== undefined) {
-          nextMax = undefined;
-          changed = true;
-        }
-      } else {
-        const parsed = parseIntegerDraft(trimmed);
-        if (parsed !== null && parsed !== nextMax) {
-          nextMax = parsed;
-          changed = true;
-        }
-      }
-    }
-
-    if (changed) {
-      const effMin = nextMin ?? 1;
-      if (nextMax === undefined || effMin <= nextMax) {
+    const hasMinDraft = Boolean(intKeyMinDraft && intKeyMinDraft.source === fullDraftSourceKey);
+    const hasMaxDraft = Boolean(intKeyMaxDraft && intKeyMaxDraft.source === fullDraftSourceKey);
+    if (hasMinDraft || hasMaxDraft) {
+      const minDraft = hasMinDraft
+        ? intKeyMinDraft!.value
+        : params?.min_int !== undefined && params?.min_int !== null
+          ? String(params.min_int)
+          : '';
+      const maxDraft = hasMaxDraft
+        ? intKeyMaxDraft!.value
+        : params?.max_int !== undefined && params?.max_int !== null
+          ? String(params.max_int)
+          : '';
+      const validation = validateIntegerKeyBounds({
+        minDraft,
+        maxDraft,
+        columnLogicalType,
+      });
+      if (validation.error === null) {
+        const nextMin =
+          validation.parsedMin !== null && Number.isSafeInteger(Number(validation.parsedMin))
+            ? Number(validation.parsedMin)
+            : undefined;
+        const nextMax =
+          validation.parsedMax !== null && Number.isSafeInteger(Number(validation.parsedMax))
+            ? Number(validation.parsedMax)
+            : undefined;
         const copy: TransformParams = { ...nextParams };
         if (nextMin === undefined) {
           delete copy.min_int;
@@ -1126,6 +1121,8 @@ export function LeafTransformParamsEditor({
   onChange,
   extraLinkGroupContent,
   onContinuousDraftErrorChange,
+  onIntegerKeyDraftErrorChange,
+  columnLogicalType,
   flushRef,
   tableColumns = [],
   currentColumnName,
@@ -1387,6 +1384,27 @@ export function LeafTransformParamsEditor({
       : params?.max_int !== undefined && params?.max_int !== null
         ? String(params.max_int)
         : '';
+  const resolvedColumnLogicalType =
+    columnLogicalType !== undefined
+      ? columnLogicalType
+      : (tableColumns.find((col) => col.name === currentColumnName)?.dataType ?? null);
+  const intKeyValidation =
+    action === 'integer_key'
+      ? validateIntegerKeyBounds({
+          minDraft: displayedIntKeyMin,
+          maxDraft: displayedIntKeyMax,
+          columnLogicalType: resolvedColumnLogicalType,
+        })
+      : null;
+  const integerKeyLiveDraftError = intKeyValidation?.error ?? null;
+  useEffect(() => {
+    onIntegerKeyDraftErrorChange?.(integerKeyLiveDraftError);
+  }, [onIntegerKeyDraftErrorChange, integerKeyLiveDraftError]);
+  useEffect(() => {
+    return () => {
+      onIntegerKeyDraftErrorChange?.(null);
+    };
+  }, [onIntegerKeyDraftErrorChange]);
   const hasAnyIntKeyBounds =
     displayedIntKeyMin.trim() !== '' ||
     displayedIntKeyMax.trim() !== '' ||
@@ -1457,6 +1475,7 @@ export function LeafTransformParamsEditor({
         sequenceOrderDraft,
         intKeyMinDraft,
         intKeyMaxDraft,
+        columnLogicalType: resolvedColumnLogicalType,
       });
 
       setKeepLastDraft(null);
@@ -1485,8 +1504,10 @@ export function LeafTransformParamsEditor({
       setRandTsEndDraft(null);
       setSequenceGroupDraft(null);
       setSequenceOrderDraft(null);
-      setIntKeyMinDraft(null);
-      setIntKeyMaxDraft(null);
+      if (integerKeyLiveDraftError === null) {
+        setIntKeyMinDraft(null);
+        setIntKeyMaxDraft(null);
+      }
 
       return nextParams;
     };
@@ -1531,6 +1552,8 @@ export function LeafTransformParamsEditor({
     sequenceOrderDraft,
     intKeyMinDraft,
     intKeyMaxDraft,
+    resolvedColumnLogicalType,
+    integerKeyLiveDraftError,
     dpEpsilonDraft,
     dpMinCategoryCountDraft,
   ]);
@@ -1686,27 +1709,27 @@ export function LeafTransformParamsEditor({
   }
 
   if (action === 'integer_key') {
-    const trimmedMin = displayedIntKeyMin.trim();
-    const trimmedMax = displayedIntKeyMax.trim();
-    const parsedMin = trimmedMin === '' ? null : parseIntegerDraft(trimmedMin);
-    const parsedMax = trimmedMax === '' ? null : parseIntegerDraft(trimmedMax);
+    const intKeyError = intKeyValidation?.error ?? null;
+    const intKeyColumnTypeWarning = intKeyValidation?.columnTypeWarning ?? null;
+    const intKeyNativeRange = intKeyValidation?.nativeRange ?? null;
 
-    let intKeyError: string | null = null;
-    if (trimmedMin !== '' && parsedMin === null) {
-      intKeyError = 'Minimum value must be a whole integer.';
-    } else if (trimmedMax !== '' && parsedMax === null) {
-      intKeyError = 'Maximum value must be a whole integer.';
-    } else if (parsedMin !== null && parsedMax !== null && parsedMin > parsedMax) {
-      intKeyError = 'Minimum value must be less than or equal to maximum value.';
-    } else if (trimmedMin === '' && parsedMax !== null && parsedMax < 1) {
-      intKeyError = 'Maximum value must be at least 1 when minimum value is blank.';
-    }
-
-    const commitIntKeyBounds = (nextMinVal: number | undefined, nextMaxVal: number | undefined) => {
-      const effMin = nextMinVal ?? 1;
-      if (nextMaxVal !== undefined && effMin > nextMaxVal) {
-        return;
+    const commitIntKeyDraftsIfValid = (nextMinDraft: string, nextMaxDraft: string) => {
+      const nextValidation = validateIntegerKeyBounds({
+        minDraft: nextMinDraft,
+        maxDraft: nextMaxDraft,
+        columnLogicalType: resolvedColumnLogicalType,
+      });
+      if (nextValidation.error !== null) {
+        return false;
       }
+      const nextMinVal =
+        nextValidation.parsedMin !== null && Number.isSafeInteger(Number(nextValidation.parsedMin))
+          ? Number(nextValidation.parsedMin)
+          : undefined;
+      const nextMaxVal =
+        nextValidation.parsedMax !== null && Number.isSafeInteger(Number(nextValidation.parsedMax))
+          ? Number(nextValidation.parsedMax)
+          : undefined;
       const next: TransformParams = {};
       if (nextMinVal !== undefined) {
         next.min_int = nextMinVal;
@@ -1715,10 +1738,24 @@ export function LeafTransformParamsEditor({
         next.max_int = nextMaxVal;
       }
       onChange(Object.keys(next).length > 0 ? next : null);
+      return true;
     };
 
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {intKeyColumnTypeWarning && (
+          <div
+            role="alert"
+            data-testid="integer-key-column-type-warning"
+            className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-2 text-xs text-amber-900"
+          >
+            <TriangleExclamationPoint
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+              aria-hidden="true"
+            />
+            <span>{intKeyColumnTypeWarning}</span>
+          </div>
+        )}
         <div>
           <div
             className={compact ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}
@@ -1732,36 +1769,17 @@ export function LeafTransformParamsEditor({
                 aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
                 type="number"
                 step={1}
-                placeholder="Column min"
+                placeholder="Default: 1"
                 value={displayedIntKeyMin}
                 onChange={(e) => {
                   const raw = e.target.value;
                   setIntKeyMinDraft({ source: fullDraftSourceKey, value: raw });
-                  const trimmed = raw.trim();
-                  const currentMax =
-                    trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
-                  if (trimmed === '') {
-                    commitIntKeyBounds(undefined, currentMax);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null) {
-                    commitIntKeyBounds(parsed, currentMax);
-                  }
+                  commitIntKeyDraftsIfValid(raw, displayedIntKeyMax);
                 }}
                 onBlur={() => {
                   if (intKeyError) return;
-                  const trimmed = displayedIntKeyMin.trim();
-                  setIntKeyMinDraft(null);
-                  const currentMax =
-                    trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
-                  if (trimmed === '') {
-                    commitIntKeyBounds(undefined, currentMax);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null) {
-                    commitIntKeyBounds(parsed, currentMax);
+                  if (commitIntKeyDraftsIfValid(displayedIntKeyMin, displayedIntKeyMax)) {
+                    setIntKeyMinDraft(null);
                   }
                 }}
                 className={`${inputClass} font-mono tabular-nums`}
@@ -1780,49 +1798,38 @@ export function LeafTransformParamsEditor({
                 onChange={(e) => {
                   const raw = e.target.value;
                   setIntKeyMaxDraft({ source: fullDraftSourceKey, value: raw });
-                  const trimmed = raw.trim();
-                  const currentMin =
-                    trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
-                  if (trimmed === '') {
-                    commitIntKeyBounds(currentMin, undefined);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null) {
-                    commitIntKeyBounds(currentMin, parsed);
-                  }
+                  commitIntKeyDraftsIfValid(displayedIntKeyMin, raw);
                 }}
                 onBlur={() => {
                   if (intKeyError) return;
-                  const trimmed = displayedIntKeyMax.trim();
-                  setIntKeyMaxDraft(null);
-                  const currentMin =
-                    trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
-                  if (trimmed === '') {
-                    commitIntKeyBounds(currentMin, undefined);
-                    return;
-                  }
-                  const parsed = parseIntegerDraft(trimmed);
-                  if (parsed !== null) {
-                    commitIntKeyBounds(currentMin, parsed);
+                  if (commitIntKeyDraftsIfValid(displayedIntKeyMin, displayedIntKeyMax)) {
+                    setIntKeyMaxDraft(null);
                   }
                 }}
                 className={`${inputClass} font-mono tabular-nums`}
               />
             </label>
           </div>
-          <FieldError
-            id={intKeyBoundsErrorId}
-            error={intKeyError}
-            live="polite"
-            compact={compact}
-          />
+          <FieldError id={intKeyBoundsErrorId} error={intKeyError} compact={compact} />
         </div>
 
         <div className="flex items-start justify-between gap-2">
           <p className="text-[11px] leading-relaxed text-slate-500">
-            Bijective Feistel FPE guarantees unique integers within bounds. Leave blank for native
-            positive integer range.
+            Bijective Feistel FPE guarantees unique integers within bounds.{' '}
+            {intKeyNativeRange ? (
+              <>
+                Native <span className="font-mono">{intKeyNativeRange.type}</span> range:{' '}
+                <span className="font-mono tabular-nums">
+                  [{intKeyNativeRange.min.toString()}, {intKeyNativeRange.max.toString()}]
+                </span>
+                . Blank minimum defaults to <span className="font-mono">1</span>.
+              </>
+            ) : (
+              <>
+                Blank minimum defaults to <span className="font-mono">1</span>; leave maximum blank
+                for native column max.
+              </>
+            )}
           </p>
           {editable && hasAnyIntKeyBounds && (
             <button

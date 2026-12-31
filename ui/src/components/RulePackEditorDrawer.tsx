@@ -31,6 +31,7 @@ import {
   actionSupportsKeyName,
   formatTransformParamsForDiff,
   getFindAndReplaceValidationError,
+  getIntegerKeyValidationError,
   LEAF_COLUMN_ACTIONS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
@@ -388,6 +389,7 @@ function RulePackEditorDrawerContent({
   const [submitIntent, setSubmitIntent] = useState<'save' | 'rescan'>('save');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [localError, setLocalError] = useState<string | null>(null);
+  const [quickCreateIntegerKeyError, setQuickCreateIntegerKeyError] = useState<string | null>(null);
   const [localCreatedPresets, setLocalCreatedPresets] = useState<TransformPresetRecord[]>([]);
   const [quickCreateRuleKey, setQuickCreateRuleKey] = useState<string | null>(null);
   const [quickCreateDraft, setQuickCreateDraft] =
@@ -640,6 +642,19 @@ function RulePackEditorDrawerContent({
         submitError: null,
       }));
       focusFieldById(`${baseId}-${ruleKey}-quick-preset-name`);
+      return;
+    }
+    const quickCreateIntKeyErr =
+      quickCreateDraft.action === 'integer_key'
+        ? (quickCreateIntegerKeyError ??
+          getIntegerKeyValidationError(quickCreateDraft.action, quickCreateDraft.transform_params))
+        : null;
+    if (quickCreateIntKeyErr) {
+      setQuickCreateDraft((prev) => ({
+        ...prev,
+        nameError: null,
+        submitError: quickCreateIntKeyErr,
+      }));
       return;
     }
     const flushedParams = quickCreateFlushParamsRef.current
@@ -1508,6 +1523,7 @@ function RulePackEditorDrawerContent({
                                           submitError: null,
                                         }))
                                       }
+                                      onIntegerKeyDraftErrorChange={setQuickCreateIntegerKeyError}
                                       flushRef={quickCreateFlushParamsRef}
                                     />
                                   </div>
@@ -1532,7 +1548,13 @@ function RulePackEditorDrawerContent({
                                 getFindAndReplaceValidationError(
                                   quickCreateDraft.action,
                                   quickCreateDraft.transform_params,
-                                ) !== null
+                                ) !== null ||
+                                (quickCreateDraft.action === 'integer_key' &&
+                                  (quickCreateIntegerKeyError !== null ||
+                                    getIntegerKeyValidationError(
+                                      quickCreateDraft.action,
+                                      quickCreateDraft.transform_params,
+                                    ) !== null))
                               }
                               pending={creatingPreset}
                               pendingLabel="Creating…"
