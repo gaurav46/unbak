@@ -311,14 +311,14 @@ export function PendingInvitationsCard({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <input
+            <TextInput
               type="text"
               readOnly
               aria-label="One-time activation link"
               value={latestFreshUrl}
               onClick={(e) => e.currentTarget.select()}
               onFocus={(e) => e.currentTarget.select()}
-              className="focus-ring-visible flex-1 min-w-0 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 font-mono text-xs text-slate-800"
+              className="focus-ring-visible flex-1 min-w-0 rounded-md px-2.5 py-1.5 font-mono text-xs text-slate-800"
             />
             <OutlinedButton
               type="button"
@@ -418,14 +418,14 @@ export function PendingInvitationsCard({
                   )}
                   {rowCopyFailed && freshPath && (
                     <div className="pt-1.5 space-y-1.5">
-                      <input
+                      <TextInput
                         type="text"
                         readOnly
                         aria-label={`Activation link for ${inv.email}`}
                         value={`${window.location.origin}${freshPath}`}
                         onClick={(e) => e.currentTarget.select()}
                         onFocus={(e) => e.currentTarget.select()}
-                        className="focus-ring-visible w-full rounded-md border border-slate-300 bg-white px-2.5 py-1 font-mono text-xs text-slate-800"
+                        className="focus-ring-visible w-full rounded-md px-2.5 py-1 font-mono text-xs text-slate-800"
                       />
                       <p
                         role="alert"

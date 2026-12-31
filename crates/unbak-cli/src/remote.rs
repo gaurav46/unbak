@@ -11,9 +11,10 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use anyhow::{Context, bail};
+use base64::Engine as _;
 use clap::{Args, Subcommand};
 use serde_json::json;
-use unbak_core::Sensitive;
+use unbak_core::{SecretBytes, Sensitive};
 use unbak_server::models::{
     AbortRunRequest, CreateApiTokenRequest, CreateConnectionRequest, CreatePipelineRequest,
     CreatePolicyRequest, CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest,
@@ -21,6 +22,7 @@ use unbak_server::models::{
     StartRunRequest, TargetMode, UpdateConnectionRequest, UpdatePipelineRequest,
     UpdatePolicyRequest, UpdateSinkRequest,
 };
+use unbak_server::store::is_server_generated_secret_purpose;
 use uuid::Uuid;
 
 use crate::CliOutput;
@@ -520,6 +522,12 @@ pub struct KeyCreateArgs {
     /// Optional external secret reference pointer (for external backends).
     #[arg(long)]
     pub external_ref: Option<String>,
+    /// Path to a file containing raw secret bytes to encrypt client-side with ML-KEM-768 before upload (exact bytes are preserved, e.g. for PEM keys; never pass secrets as CLI args).
+    #[arg(long, conflicts_with = "secret_stdin")]
+    pub secret_file: Option<PathBuf>,
+    /// Read raw secret bytes from standard input and encrypt client-side with ML-KEM-768 before upload (exact bytes are preserved).
+    #[arg(long, default_value_t = false)]
+    pub secret_stdin: bool,
 }
 
 // ---------------- System ----------------
@@ -596,6 +604,36 @@ fn read_password(args: &AuthLoginArgs) -> anyhow::Result<Sensitive<String>> {
         bail!("password must not be empty");
     }
     Ok(Sensitive::new(trimmed))
+}
+
+const MAX_SECRET_INPUT_BYTES: usize = 1024 * 1024;
+
+fn read_secret_bytes(args: &KeyCreateArgs) -> anyhow::Result<SecretBytes> {
+    let mut raw = Vec::new();
+    let limit = (MAX_SECRET_INPUT_BYTES as u64) + 1;
+    if let Some(path) = &args.secret_file {
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("failed to read secret file `{}`", path.display()))?;
+        file.take(limit)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("failed to read secret file `{}`", path.display()))?;
+    } else if args.secret_stdin {
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_end(&mut raw)
+            .context("failed to read secret from stdin")?;
+    } else {
+        bail!("provide either `--secret-file <path>` or `--secret-stdin`");
+    }
+    let secret = SecretBytes::new(raw);
+    if secret.expose_secret().is_empty() {
+        bail!("secret input must not be empty");
+    }
+    if secret.expose_secret().len() > MAX_SECRET_INPUT_BYTES {
+        bail!("secret input exceeds maximum size of {MAX_SECRET_INPUT_BYTES} bytes");
+    }
+    Ok(secret)
 }
 
 fn parse_env(raw: &str) -> anyhow::Result<PolicyEnvironment> {
@@ -1315,16 +1353,60 @@ pub async fn run_keys(
             Ok(ok_output("keys.get", serde_json::to_value(&item)?, human))
         }
         KeysCommand::Create(c) => {
+            let storage_backend = parse_storage_backend(&c.storage_backend)?;
+            let name = c.name.trim().to_owned();
+            let purpose = c.purpose.trim().to_owned();
+            let has_secret_input = c.secret_file.is_some() || c.secret_stdin;
+
+            let pqc_encrypted_secret = if storage_backend.is_external() {
+                if has_secret_input {
+                    bail!(
+                        "`--secret-file` and `--secret-stdin` cannot be used with external storage backend `{}`; pass `--external-ref` instead",
+                        c.storage_backend
+                    );
+                }
+                None
+            } else if is_server_generated_secret_purpose(&purpose) {
+                if has_secret_input {
+                    bail!(
+                        "secret purpose `{purpose}` is server-generated and does not accept `--secret-file` or `--secret-stdin`; omit secret input flags to generate a random key on the server"
+                    );
+                }
+                None
+            } else {
+                if !has_secret_input {
+                    bail!(
+                        "secret purpose `{purpose}` with `internal_envelope` storage requires secret material; pass `--secret-file <path>` or `--secret-stdin`, or use an external `--storage-backend` with `--external-ref`"
+                    );
+                }
+                let secret_bytes = read_secret_bytes(&c)?;
+                let pqc_keys = client.get_pqc_keys().await?;
+                let challenge = client.issue_pqc_challenge().await?;
+                let kem_pk = base64::engine::general_purpose::STANDARD
+                    .decode(&pqc_keys.credential_kem.public_key_b64)
+                    .context("failed to decode server ML-KEM-768 public key")?;
+                let aad = format!("keys.create:{name}:{purpose}:{}", challenge.challenge);
+                let mut envelope = unbak_keys::encapsulate_seal(
+                    &kem_pk,
+                    &pqc_keys.credential_kem.key_id,
+                    aad.as_bytes(),
+                    secret_bytes.expose_secret(),
+                )
+                .context("failed to encrypt secret with ML-KEM-768")?;
+                envelope.challenge = Some(challenge.challenge);
+                Some(envelope)
+            };
+
             let item = client
                 .create_key(&CreateSecretRequest {
-                    name: c.name,
-                    purpose: c.purpose,
+                    name,
+                    purpose,
                     kek_id: c.kek_id,
-                    storage_backend: parse_storage_backend(&c.storage_backend)?,
+                    storage_backend,
                     external_ref: c.external_ref,
                     ciphertext_hex: None,
                     wrapped_dek_hex: None,
-                    pqc_encrypted_secret: None,
+                    pqc_encrypted_secret,
                 })
                 .await?;
             let human = format!("Created secret reference {} ({})", item.name, item.id);

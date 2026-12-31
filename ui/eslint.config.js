@@ -260,8 +260,7 @@ const NO_DEPRECATED_REACT_IMPORT_PATHS = [
   {
     name: 'react',
     importNames: ['FormEvent'],
-    message:
-      'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `FormEvent`.',
+    message: 'Use `SubmitEvent<HTMLFormElement>` from `react` instead of deprecated `FormEvent`.',
   },
 ];
 
@@ -322,6 +321,25 @@ const NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES = [
   {
     selector: `${FORM_CONTROL_WITHOUT_INVALID_CLASSNAME_SELECTOR} TemplateElement[value.raw=/\\bborder-rose-600\\b/]`,
     message: NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_MESSAGE,
+  },
+];
+
+const INTERACTIVE_CONTROL_CLASSNAME_SELECTOR =
+  'JSXOpeningElement[name.name=/^(input|select|textarea|button)$/] > JSXAttribute[name.name="className"]';
+
+const LOW_CONTRAST_BORDER_SLATE_300_REGEX = '(?:^|\\s)border-slate-300(?=$|\\s)';
+
+const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE =
+  'Do not use low-contrast `border-slate-300` (--md-outline-variant, < 3:1) on interactive <input>, <select>, <textarea>, or <button> elements; use shared FormControls primitives (TextInput, Select, TextArea, OutlinedButton) or `border-outline` (--md-outline, >= 3:1) instead (WCAG 2.2 SC 1.4.11).';
+
+const NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES = [
+  {
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} Literal[value=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
+  },
+  {
+    selector: `${INTERACTIVE_CONTROL_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${LOW_CONTRAST_BORDER_SLATE_300_REGEX}/]`,
+    message: NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_MESSAGE,
   },
 ];
 
@@ -408,13 +426,6 @@ const NO_BUTTON_INSIDE_ROLE_ALERT_RULE = {
 
 // Pre-existing alert banners that still nest recovery/retry buttons inside role="alert".
 // Keep this list shrinking over time; do not add new files.
-const LEGACY_RAW_BUTTON_DISABLED_TITLE_FILES = [
-  'src/components/IncrementalTableModeConfig.tsx',
-  'src/components/RealtimeNotifications.tsx',
-  'src/components/SubsettingPanelBody.tsx',
-  'src/screens/PolicyColumnGrid.tsx',
-];
-
 const LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES = [
   'src/components/ApplyDriftToDraftDrawer.tsx',
   'src/components/CreateSecretDialog.tsx',
@@ -459,12 +470,12 @@ const NO_BADGE_SPAN_TITLE_RULES = [
 ];
 
 const NO_NON_INTERACTIVE_TITLE_MESSAGE =
-  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, or <p> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
+  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, <p>, <td>, <time>, or non-focusable <span role="group"> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
 
 const NO_NON_INTERACTIVE_TITLE_RULES = [
   {
     selector:
-      'JSXOpeningElement[name.name=/^(span|div|code|p)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|group|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
+      'JSXOpeningElement[name.name=/^(span|div|code|p|td|time)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
     message: NO_NON_INTERACTIVE_TITLE_MESSAGE,
   },
 ];
@@ -476,20 +487,23 @@ const NO_DIRECT_CLIPBOARD_WRITE_RULE = {
     'Do not call navigator.clipboard.writeText directly; use <CopyButton> from src/components/FormControls.tsx or useCopyFeedback from src/lib/useCopyFeedback.ts so clipboard actions provide non-HTTPS fallback and live-region announcements (WCAG 2.2 SC 4.1.3).',
 };
 
+const NO_UNNAMED_TABLE_RULE = {
+  selector:
+    'JSXElement[openingElement.name.name="table"]:not(:has(> JSXOpeningElement:has(> JSXAttribute[name.name=/^(aria-label|aria-labelledby)$/]))):not(:has(> JSXOpeningElement:has(> JSXSpreadAttribute))):not(:has(> JSXElement[openingElement.name.name="caption"]))',
+  message:
+    'Data <table> elements must expose an accessible name via `aria-label`, `aria-labelledby`, or `<caption className="sr-only">` (WCAG 2.2 SC 1.3.1 / H39 / ARIA6 / ARIA16). Avoid repeating the word "table" in the name.',
+};
+
 // Pre-existing legacy files with hover-only `title` attributes on non-interactive elements.
 // They continue to enforce `NO_BADGE_SPAN_TITLE_RULES`; migrate off this list over time and
 // never add new files here.
 const LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS = [
   'src/screens/CatalogSchemaSidebar.tsx',
-  'src/screens/DataUsageScreen.tsx',
   'src/screens/PolicyColumnGrid.tsx',
   'src/components/ActionGuardrailField.tsx',
   'src/components/AppShell.tsx',
   'src/components/ColumnPreviewDrawer.tsx',
   'src/components/ConnectorFormFields.tsx',
-  'src/components/PartitionControls.tsx',
-  'src/components/PipelineSyncStatusPanel.tsx',
-  'src/components/PolicyVersionHistoryDrawer.tsx',
   'src/components/RunTimelinePanel.tsx',
   'src/components/SimilarColumnsPopover.tsx',
   'src/components/SubsetCascadeGraph.tsx',
@@ -528,6 +542,7 @@ function buildRestrictedSyntaxRules({
     NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
     ...(includeRawButtonDisabledTitle ? [NO_RAW_BUTTON_DISABLED_TITLE_RULE] : []),
     ...NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES,
+    ...NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES,
     ...(includeRawPrimaryButton ? NO_RAW_PRIMARY_BUTTON_RULES : []),
     ...NO_STATIC_PENDING_ARIA_LABEL_RULES,
     ...NO_CONDITIONAL_ROLE_STATUS_RULES,
@@ -543,6 +558,7 @@ function buildRestrictedSyntaxRules({
     NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
     NO_LEGACY_CONTEXT_PROVIDER_RULE,
     NO_DEPRECATED_REACT_FORM_EVENT_RULE,
+    NO_UNNAMED_TABLE_RULE,
     ...(forbidDirectClipboardWrite ? [NO_DIRECT_CLIPBOARD_WRITE_RULE] : []),
   ];
 }
@@ -565,14 +581,12 @@ const SCOPED_FILE_OVERRIDES = (() => {
 
   setFlag(LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS, 'broadenNonInteractiveTitle', false);
   setFlag(LEGACY_CLIPBOARD_WRITE_EXEMPTIONS, 'forbidDirectClipboardWrite', false);
-  setFlag(LEGACY_RAW_BUTTON_DISABLED_TITLE_FILES, 'includeRawButtonDisabledTitle', false);
   setFlag(LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES, 'includeButtonInsideRoleAlert', false);
 
   setFlag(['src/components/FormControls.tsx'], 'includeRawPrimaryButton', false);
   setFlag(['src/components/FormControls.tsx'], 'includeRawButtonDisabledTitle', false);
   setFlag(['src/components/ScrollableRegion.tsx'], 'includeRawOverflowXAuto', false);
   setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'includeUnconditionalAriaControls', false);
-  setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'broadenNonInteractiveTitle', false);
   setFlag(['src/components/Tabs.tsx'], 'includeUnconditionalAriaControls', false);
   setFlag(['src/components/DestinationNamingSection.tsx'], 'includeButtonInsideRoleStatus', false);
   setFlag(

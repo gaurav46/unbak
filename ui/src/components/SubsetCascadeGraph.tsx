@@ -221,8 +221,8 @@ const DagNodeCard = memo(function DagNodeCard({
           : isSearchMatch
             ? 'border-2 border-indigo-400 z-10'
             : isDimmed
-              ? 'border border-dashed border-slate-300 hover:border-slate-500 z-10'
-              : 'border border-slate-300 hover:border-slate-500 z-10'
+              ? 'border border-dashed border-outline hover:border-slate-500 z-10'
+              : 'border border-outline hover:border-slate-500 z-10'
       }`}
     >
       <span

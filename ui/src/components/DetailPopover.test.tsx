@@ -254,4 +254,33 @@ describe('DetailPopover', () => {
     expect(onModalClose).not.toHaveBeenCalled();
     expect(trigger).toHaveFocus();
   });
+
+  it('applies optional triggerAriaLabel to the native trigger button', async () => {
+    const user = userEvent.setup();
+    render(
+      <DetailPopover
+        heading="Real-time updates"
+        content="Connected (SharedWorker WS)"
+        ariaLabel="Real-time updates status details"
+        triggerAriaLabel="Live sync status: Connected (SharedWorker WS)"
+      >
+        <span>Live Sync</span>
+      </DetailPopover>,
+    );
+
+    const trigger = screen.getByRole('button', {
+      name: 'Live sync status: Connected (SharedWorker WS)',
+    });
+    trigger.focus();
+    await user.keyboard(' ');
+    expect(
+      screen.getByRole('dialog', { name: 'Real-time updates status details' }),
+    ).toHaveTextContent('Connected (SharedWorker WS)');
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: 'Real-time updates status details' }),
+    ).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
 });

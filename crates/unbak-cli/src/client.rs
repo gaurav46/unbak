@@ -18,9 +18,10 @@ use unbak_server::models::{
     CreatePolicyVersionRequest, CreateSecretRequest, CreateSinkRequest, DeleteConnectionResponse,
     DeletePipelineResponse, DeleteSecretResponse, DeleteSinkResponse, GovernanceReadiness,
     LineageEdge, LoginRequest, LoginResponse, Pipeline, Policy, PolicyVersion,
-    PolicyVersionSummary, RevokeApiTokenResponse, Run, RunListResponse, SecretRef, SinkRecord,
-    StartRunRequest, SystemStatusResponse, UpdateConnectionRequest, UpdatePipelineRequest,
-    UpdatePolicyRequest, UpdateSinkRequest, UserProfile,
+    PolicyVersionSummary, PqcChallengeResponse, PqcPublicKeysResponse, RevokeApiTokenResponse, Run,
+    RunListResponse, SecretRef, SinkRecord, StartRunRequest, SystemStatusResponse,
+    UpdateConnectionRequest, UpdatePipelineRequest, UpdatePolicyRequest, UpdateSinkRequest,
+    UserProfile,
 };
 use uuid::Uuid;
 
@@ -476,6 +477,20 @@ impl UnbakClient {
     /// `DELETE /api/keys/{id}`
     pub async fn delete_key(&self, id: Uuid) -> anyhow::Result<DeleteSecretResponse> {
         self.send_json::<(), DeleteSecretResponse>(Method::DELETE, &format!("/api/keys/{id}"), None)
+            .await
+    }
+
+    // ---- PQC Crypto ----
+
+    /// `GET /api/crypto/pqc-keys`
+    pub async fn get_pqc_keys(&self) -> anyhow::Result<PqcPublicKeysResponse> {
+        self.send_json::<(), PqcPublicKeysResponse>(Method::GET, "/api/crypto/pqc-keys", None)
+            .await
+    }
+
+    /// `POST /api/crypto/pqc-challenge`
+    pub async fn issue_pqc_challenge(&self) -> anyhow::Result<PqcChallengeResponse> {
+        self.send_json::<(), PqcChallengeResponse>(Method::POST, "/api/crypto/pqc-challenge", None)
             .await
     }
 
