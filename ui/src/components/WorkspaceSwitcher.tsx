@@ -29,7 +29,8 @@ export function WorkspaceSwitcher({
   onRequestWorkspaceSwitch,
 }: WorkspaceSwitcherProps) {
   const user = useCurrentUser();
-  const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, hasAnyRole } = useSession();
+  const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, isPlatformAdmin } =
+    useSession();
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
   const {
     open,
@@ -74,7 +75,6 @@ export function WorkspaceSwitcher({
         : isWorkspacesLoading
           ? 'Loading…'
           : primaryRoleLabel;
-  const isPlatformAdmin = Boolean(user.is_platform_admin || hasAnyRole('admin'));
 
   const handleSelectWorkspace = async (workspace: WorkspaceSummary) => {
     if (isSwitchingWorkspace) return;
