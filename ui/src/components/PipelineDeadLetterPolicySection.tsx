@@ -719,11 +719,13 @@ export function PipelineDeadLetterPolicySection({
                         className="w-full rounded-md px-2.5 py-1.5 text-xs font-mono"
                       />
                     )}
-                    <div
-                      id={encryptionKeyHintId}
-                      className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-500"
-                    >
-                      <span>
+                    <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-[11px] text-slate-500">
+                      <span
+                        id={encryptionKeyHintId}
+                        role="status"
+                        aria-live="polite"
+                        aria-atomic="true"
+                      >
                         {!canReadKeyMetadata
                           ? 'Enter an approved key ID (keys:read not granted).'
                           : keysQuery.isLoading || keyMetadataQuery.isLoading
@@ -761,7 +763,7 @@ export function PipelineDeadLetterPolicySection({
                                 armChooseFromListFocusRestore();
                                 setUseManualKeyInput(false);
                               }}
-                              className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                              className="inline-flex min-h-6 items-center shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
                             >
                               Choose from list
                             </button>

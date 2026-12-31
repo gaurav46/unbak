@@ -607,6 +607,66 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(screen.queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
   });
 
+  it('scopes encryptionKeyHintId to a persistent polite live region outside Retry and Choose from list, with min-h-6 target size', async () => {
+    const user = userEvent.setup();
+    mockUseKeys.mockReturnValue({
+      data: [
+        {
+          id: 'key-1',
+          name: 'kms-dlq-prod',
+          kek_id: 'dlq-kek',
+          version: 3,
+          purpose: 'tokenization',
+        },
+      ],
+      isLoading: false,
+      isFetching: false,
+      error: new Error('partial metadata error'),
+      refetch: vi.fn(),
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: { active_kek_id: 'server-kek-v1', external_backends: [] },
+      isLoading: false,
+      isFetching: false,
+      error: null,
+      refetch: vi.fn(),
+    });
+
+    render(
+      <Harness
+        initialDraft={{
+          ...createDeadLetterPolicyDraft(null),
+          mode: 'quarantine_continue',
+          uriPrefixInput: 's3://prod-unbak-dlq/orders/',
+          encryptionKeyIdInput: 'dlq-kek',
+        }}
+      />,
+    );
+
+    // Switch to manual entry so both Retry and Choose from list buttons are rendered
+    const keySelect = screen.getByLabelText(/^encryption key$/i);
+    await user.selectOptions(keySelect, '__custom_key_id__');
+
+    const keyInput = screen.getByLabelText(/^encryption key$/i);
+    const describedByIds = (keyInput.getAttribute('aria-describedby') ?? '').split(/\s+/);
+    const hintNode = describedByIds
+      .map((id) => document.getElementById(id))
+      .find((el) => el?.getAttribute('role') === 'status');
+
+    expect(hintNode).toBeTruthy();
+    expect(hintNode).toHaveAttribute('aria-live', 'polite');
+    expect(hintNode).toHaveAttribute('aria-atomic', 'true');
+    expect(hintNode).toHaveTextContent(
+      'Some key metadata could not be loaded; verify or enter a KEK ID directly.',
+    );
+
+    const retryButton = screen.getByRole('button', { name: 'Retry' });
+    const chooseFromListButton = screen.getByRole('button', { name: 'Choose from list' });
+    expect(hintNode).not.toContainElement(retryButton);
+    expect(hintNode).not.toContainElement(chooseFromListButton);
+    expect(chooseFromListButton).toHaveClass('min-h-6');
+  });
+
   it('renders high-contrast focus-within outlines on the allowed-columns wrapper in valid and error states', async () => {
     const user = userEvent.setup();
     render(
