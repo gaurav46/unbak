@@ -35,12 +35,19 @@ use crate::selective::PageId;
 /// Fixed byte length of a SQL Server 24-byte `RowOverflowPointer` (`type == 0x02`).
 pub const ROW_OVERFLOW_POINTER_SIZE: usize = 24;
 
-/// Fixed byte length of a legacy 16-byte direct `TextPointer` (`type == 0x01`).
+/// Fixed byte length of a direct `TextPointer` to an off-row LOB root.
 pub const TEXT_POINTER_SIZE: usize = 16;
 
 /// Fixed byte length of a single child link `(size: u32, page_id: i32, file_id: i16, slot: u16)`
-/// inside `InRowLobRoot`, `LargeRoot`, or `Internal` LOB tree nodes.
+/// inside `InRowLobRoot` and `LargeRoot` LOB tree nodes.
 pub const LOB_CHILD_LINK_SIZE: usize = 12;
+
+/// Fixed byte length of a single child link `(size: u64, page_id: i32, file_id: i16, slot: u16)`
+/// inside `Internal` LOB tree nodes.
+pub const LOB_INTERNAL_LINK_SIZE: usize = 16;
+
+/// `SmallRoot` body header before the payload: `length(2) + unused(4)`.
+pub const SMALL_ROOT_HEADER_SIZE: usize = 6;
 
 /// Minimum byte length of an `InRowLobRoot` (`type == 0x04`) header before child links.
 const IN_ROW_LOB_ROOT_HEADER_SIZE: usize = 12;
@@ -52,11 +59,18 @@ pub const BLOB_FRAGMENT_HEADER_SIZE: usize = 14;
 /// Complex variable-column pointer tag: 16-byte direct `TextPointer`.
 pub const COMPLEX_PTR_TEXT: u8 = 0x01;
 
+/// First byte of a 16-byte `TextPointer` that carries no tag. It starts with the 8-byte blob id,
+/// whose low 16 bits are zero.
+pub const COMPLEX_PTR_TEXT_UNTAGGED: u8 = 0x00;
+
 /// Complex variable-column pointer tag: 24-byte `RowOverflowPointer` (`ROW_OVERFLOW_DATA`).
 pub const COMPLEX_PTR_ROW_OVERFLOW: u8 = 0x02;
 
 /// Complex variable-column pointer tag: variable-length `InRowLobRoot` (`LOB_DATA`).
 pub const COMPLEX_PTR_IN_ROW_ROOT: u8 = 0x04;
+
+/// Offset of `cur_links` in `LargeRoot` and `Internal` node bodies.
+const LOB_NODE_CUR_LINKS_OFFSET: usize = 2;
 
 /// Hard upper bound on LOB/row-overflow nodes visited while reassembling a single column value.
 pub const MAX_LOB_CHAIN_NODES: usize = 4096;
@@ -112,7 +126,7 @@ pub struct RowOverflowPointer {
     pub target: LobAddress,
 }
 
-/// A 12-byte child link inside an `InRowLobRoot`, `LargeRoot`, or `Internal` LOB node.
+/// A 12-byte child link inside an `InRowLobRoot` or `LargeRoot` LOB node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LobChildLink {
     /// Cumulative or chunk byte size recorded on the link entry.
@@ -128,10 +142,6 @@ pub struct InRowLobRoot {
     pub level: u8,
     /// Internal LOB timestamp.
     pub timestamp: u32,
-    /// Number of active child links.
-    pub cur_links: u16,
-    /// Maximum child links configured for this root.
-    pub max_links: u16,
     /// Ordered list of child fragment links.
     pub links: Vec<LobChildLink>,
 }
@@ -143,7 +153,7 @@ pub enum ParsedComplexPointer {
     RowOverflow(RowOverflowPointer),
     /// In-row LOB root (`0x04`) with inline child links.
     InRowRoot(InRowLobRoot),
-    /// 16-byte direct `TextPointer` (`0x01`).
+    /// 16-byte direct `TextPointer` (`0x01`, or untagged `0x00`).
     DirectText {
         /// Internal LOB timestamp.
         timestamp: u32,
@@ -157,12 +167,14 @@ pub enum ParsedComplexPointer {
 pub enum BlobFragmentType {
     /// `0`: Small root carrying inline payload bytes.
     SmallRoot,
-    /// `2`: Internal B-tree node carrying 12-byte child links.
+    /// `2`: Internal B-tree node carrying 16-byte child links.
     Internal,
     /// `3`: Leaf data fragment carrying raw column payload bytes.
     Data,
     /// `5`: Large B-tree root node carrying `max_links`, `cur_links`, `level`, and child links.
     LargeRoot,
+    /// `8`: Root of a value that was set to `NULL`.
+    Null,
 }
 
 impl BlobFragmentType {
@@ -172,6 +184,7 @@ impl BlobFragmentType {
             2 => Ok(Self::Internal),
             3 => Ok(Self::Data),
             5 => Ok(Self::LargeRoot),
+            8 => Ok(Self::Null),
             _ => Err(BakError::InvalidLob {
                 file_id: addr.file_id,
                 page_id: addr.page_id,
@@ -233,11 +246,25 @@ pub fn parse_row_overflow_pointer(raw: &[u8]) -> BakResult<RowOverflowPointer> {
     })
 }
 
+/// Byte length of an off-row value as declared by its pointer, or `None` if only the LOB root page
+/// records it.
+pub(crate) fn declared_lob_len(raw_pointer: &[u8]) -> BakResult<Option<u32>> {
+    Ok(match parse_complex_pointer_ref(raw_pointer)? {
+        ComplexPointerRef::RowOverflow(ptr) => Some(ptr.length),
+        // Link sizes are cumulative, so the last one is the length of the whole value.
+        ComplexPointerRef::InRowRoot(root) => root
+            .links_slice
+            .as_chunks::<LOB_CHILD_LINK_SIZE>()
+            .0
+            .last()
+            .map(|entry| decode_child_link(entry).size),
+        ComplexPointerRef::DirectText { .. } => None,
+    })
+}
+
 struct InRowLobRootRaw<'a> {
     level: u8,
     timestamp: u32,
-    cur_links: u16,
-    max_links: u16,
     links_slice: &'a [u8],
 }
 
@@ -259,7 +286,7 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
         COMPLEX_PTR_ROW_OVERFLOW => Ok(ComplexPointerRef::RowOverflow(parse_row_overflow_pointer(
             raw,
         )?)),
-        COMPLEX_PTR_TEXT => {
+        COMPLEX_PTR_TEXT | COMPLEX_PTR_TEXT_UNTAGGED => {
             let text_err = || BakError::InvalidLob {
                 file_id: 0,
                 page_id: 0,
@@ -294,9 +321,17 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
                 .ok_or_else(hdr_err)?;
             let level = hdr[1];
             let timestamp = read_u32_le(hdr, 4).ok_or_else(hdr_err)?;
-            let cur_links = read_u16_le(hdr, 8).ok_or_else(hdr_err)?;
-            let max_links = read_u16_le(hdr, 10).ok_or_else(hdr_err)?;
-            let link_count = usize::from(cur_links);
+            // The header holds no link count: the pointer length is the only source for it.
+            let links_slice = &raw[IN_ROW_LOB_ROOT_HEADER_SIZE..];
+            let link_count = links_slice.len() / LOB_CHILD_LINK_SIZE;
+            if link_count == 0 || !links_slice.len().is_multiple_of(LOB_CHILD_LINK_SIZE) {
+                return Err(BakError::InvalidLob {
+                    file_id: 0,
+                    page_id: 0,
+                    slot: 0,
+                    detail: "InRowLobRoot child links truncated",
+                });
+            }
             if link_count > MAX_LOB_CHAIN_NODES {
                 return Err(BakError::DecompressionBomb {
                     context: "in_row_lob_root_links",
@@ -304,31 +339,9 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
                     limit: MAX_LOB_CHAIN_NODES,
                 });
             }
-            let links_bytes =
-                link_count
-                    .checked_mul(LOB_CHILD_LINK_SIZE)
-                    .ok_or(BakError::Overflow {
-                        context: "in_row_lob_links_bytes",
-                    })?;
-            let links_end =
-                IN_ROW_LOB_ROOT_HEADER_SIZE
-                    .checked_add(links_bytes)
-                    .ok_or(BakError::Overflow {
-                        context: "in_row_lob_links_end",
-                    })?;
-            let links_slice =
-                raw.get(IN_ROW_LOB_ROOT_HEADER_SIZE..links_end)
-                    .ok_or(BakError::InvalidLob {
-                        file_id: 0,
-                        page_id: 0,
-                        slot: 0,
-                        detail: "InRowLobRoot child links truncated",
-                    })?;
             Ok(ComplexPointerRef::InRowRoot(InRowLobRootRaw {
                 level,
                 timestamp,
-                cur_links,
-                max_links,
                 links_slice,
             }))
         }
@@ -345,7 +358,7 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
 }
 
 /// Parse any supported SQL Server complex variable-column pointer (`0x02` `RowOverflowPointer`,
-/// `0x04` `InRowLobRoot`, or `0x01` 16-byte `TextPointer`).
+/// `0x04` `InRowLobRoot`, or `0x01`/`0x00` 16-byte `TextPointer`).
 ///
 /// # Errors
 /// Returns [`BakError::InvalidLob`] or [`BakError::UnsupportedFeature`] if malformed or
@@ -359,8 +372,6 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
         ComplexPointerRef::InRowRoot(root) => Ok(ParsedComplexPointer::InRowRoot(InRowLobRoot {
             level: root.level,
             timestamp: root.timestamp,
-            cur_links: root.cur_links,
-            max_links: root.max_links,
             links: parse_child_links(root.links_slice),
         })),
     }
@@ -397,6 +408,19 @@ fn push_child_links_rev(links_slice: &[u8], depth: usize, stack: &mut Vec<(LobAd
     stack.reserve(chunks.len());
     for entry in chunks.iter().rev() {
         stack.push((decode_child_link(entry).target, depth));
+    }
+}
+
+fn push_internal_links_rev(links_slice: &[u8], depth: usize, stack: &mut Vec<(LobAddress, usize)>) {
+    let chunks = links_slice.as_chunks::<LOB_INTERNAL_LINK_SIZE>().0;
+    stack.reserve(chunks.len());
+    for &[_, _, _, _, _, _, _, _, p0, p1, p2, p3, f0, f1, s0, s1] in chunks.iter().rev() {
+        let target = LobAddress {
+            page_id: i32::from_le_bytes([p0, p1, p2, p3]),
+            file_id: i16::from_le_bytes([f0, f1]),
+            slot: u16::from_le_bytes([s0, s1]),
+        };
+        stack.push((target, depth));
     }
 }
 
@@ -687,9 +711,10 @@ fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragm
     Ok((blob_type, body))
 }
 
+/// Bytes of `max_links(2) + cur_links(2) + level(2)`, plus 4 unused bytes for `LargeRoot`.
 struct LobNodeLayout {
     hdr_len: usize,
-    cur_links_off: usize,
+    link_len: usize,
     short_detail: &'static str,
     trunc_detail: &'static str,
     depth_overflow_ctx: &'static str,
@@ -707,24 +732,26 @@ fn push_lob_node_children(
 ) -> BakResult<()> {
     let layout = match blob_type {
         BlobFragmentType::LargeRoot => LobNodeLayout {
-            hdr_len: 6,
-            cur_links_off: 2,
-            short_detail: "LargeRoot fragment shorter than 6-byte root header",
+            hdr_len: 10,
+            link_len: LOB_CHILD_LINK_SIZE,
+            short_detail: "LargeRoot fragment shorter than 10-byte root header",
             trunc_detail: "LargeRoot child link array truncated",
             depth_overflow_ctx: "lob_depth_inc",
             links_bytes_overflow_ctx: "lob_large_root_links_bytes",
             links_end_overflow_ctx: "lob_large_root_links_end",
         },
         BlobFragmentType::Internal => LobNodeLayout {
-            hdr_len: 4,
-            cur_links_off: 0,
-            short_detail: "Internal LOB fragment shorter than 4-byte header",
+            hdr_len: 6,
+            link_len: LOB_INTERNAL_LINK_SIZE,
+            short_detail: "Internal LOB fragment shorter than 6-byte header",
             trunc_detail: "Internal LOB child link array truncated",
             depth_overflow_ctx: "lob_internal_depth_inc",
             links_bytes_overflow_ctx: "lob_internal_links_bytes",
             links_end_overflow_ctx: "lob_internal_links_end",
         },
-        BlobFragmentType::Data | BlobFragmentType::SmallRoot => return Ok(()),
+        BlobFragmentType::Data | BlobFragmentType::SmallRoot | BlobFragmentType::Null => {
+            return Ok(());
+        }
     };
 
     let node_err = || BakError::InvalidLob {
@@ -734,7 +761,8 @@ fn push_lob_node_children(
         detail: layout.short_detail,
     };
     let node_hdr = body.get(0..layout.hdr_len).ok_or_else(node_err)?;
-    let cur_links = usize::from(read_u16_le(node_hdr, layout.cur_links_off).ok_or_else(node_err)?);
+    let cur_links =
+        usize::from(read_u16_le(node_hdr, LOB_NODE_CUR_LINKS_OFFSET).ok_or_else(node_err)?);
     let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
         context: layout.depth_overflow_ctx,
     })?;
@@ -756,7 +784,7 @@ fn push_lob_node_children(
         });
     }
     let links_bytes = cur_links
-        .checked_mul(LOB_CHILD_LINK_SIZE)
+        .checked_mul(layout.link_len)
         .ok_or(BakError::Overflow {
             context: layout.links_bytes_overflow_ctx,
         })?;
@@ -774,8 +802,27 @@ fn push_lob_node_children(
             slot: addr.slot,
             detail: layout.trunc_detail,
         })?;
-    push_child_links_rev(links_slice, next_depth, stack);
+    if blob_type == BlobFragmentType::Internal {
+        push_internal_links_rev(links_slice, next_depth, stack);
+    } else {
+        push_child_links_rev(links_slice, next_depth, stack);
+    }
     Ok(())
+}
+
+/// Payload of a `SmallRoot` body, without its header or the padding after the value.
+fn small_root_payload(body: &[u8], addr: LobAddress) -> BakResult<&[u8]> {
+    read_u16_le(body, 0)
+        .and_then(|len| {
+            let end = SMALL_ROOT_HEADER_SIZE.checked_add(usize::from(len))?;
+            body.get(SMALL_ROOT_HEADER_SIZE..end)
+        })
+        .ok_or(BakError::InvalidLob {
+            file_id: addr.file_id,
+            page_id: addr.page_id,
+            slot: addr.slot,
+            detail: "SmallRoot payload length out of fragment bounds",
+        })
 }
 
 /// Indexed physical location of a `TextMix` (`3`) or `TextTree` (`4`) LOB page inside the
@@ -944,6 +991,7 @@ pub(crate) struct LobScratch {
     visited: HashSet<LobAddress>,
     out: Vec<u8>,
     permits: Vec<BudgetPermit>,
+    is_null: bool,
 }
 
 impl LobScratch {
@@ -957,6 +1005,7 @@ impl LobScratch {
         self.out.clear();
         self.stack.clear();
         self.visited.clear();
+        self.is_null = false;
     }
 }
 
@@ -975,6 +1024,12 @@ impl ReassembledLobRef<'_> {
     #[must_use]
     pub(crate) fn as_bytes(&self) -> &[u8] {
         &self.scratch.out
+    }
+
+    /// Whether the pointer leads to a `NULL` value instead of a payload.
+    #[must_use]
+    pub(crate) fn is_null(&self) -> bool {
+        self.scratch.is_null
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1090,14 +1145,31 @@ impl LobStoreRef<'_> {
             self.with_page(addr, |raw_page| {
                 let (blob_type, body) = parse_lob_fragment(raw_page, addr)?;
                 match blob_type {
-                    BlobFragmentType::Data | BlobFragmentType::SmallRoot => append_lob_leaf_body(
-                        body,
-                        max_lob_bytes,
-                        budget,
-                        reserved_bytes,
-                        &mut guard.scratch.out,
-                        &mut guard.scratch.permits,
-                    ),
+                    BlobFragmentType::Data | BlobFragmentType::SmallRoot => {
+                        let payload = if blob_type == BlobFragmentType::SmallRoot {
+                            small_root_payload(body, addr)?
+                        } else {
+                            body
+                        };
+                        append_lob_leaf_body(
+                            payload,
+                            max_lob_bytes,
+                            budget,
+                            reserved_bytes,
+                            &mut guard.scratch.out,
+                            &mut guard.scratch.permits,
+                        )
+                    }
+                    BlobFragmentType::Null if depth == 0 && expected_len.is_none() => {
+                        guard.scratch.is_null = true;
+                        Ok(())
+                    }
+                    BlobFragmentType::Null => Err(BakError::InvalidLob {
+                        file_id: addr.file_id,
+                        page_id: addr.page_id,
+                        slot: addr.slot,
+                        detail: "NULL LOB fragment inside a value",
+                    }),
                     BlobFragmentType::LargeRoot | BlobFragmentType::Internal => {
                         push_lob_node_children(
                             blob_type,
@@ -1228,7 +1300,7 @@ mod tests {
     }
 
     fn craft_large_root_fragment(blob_id: u64, links: &[(u32, LobAddress)]) -> Vec<u8> {
-        let body_len = 6 + links.len() * LOB_CHILD_LINK_SIZE;
+        let body_len = 10 + links.len() * LOB_CHILD_LINK_SIZE;
         let total_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + body_len).expect("len");
         let mut buf = Vec::with_capacity(usize::from(total_len));
         buf.push(0x08);
@@ -1240,6 +1312,7 @@ mod tests {
         buf.extend_from_slice(&cnt.to_le_bytes()); // max_links
         buf.extend_from_slice(&cnt.to_le_bytes()); // cur_links
         buf.extend_from_slice(&1u16.to_le_bytes()); // level
+        buf.extend_from_slice(&[0; 4]); // unused
         for &(size, addr) in links {
             buf.extend_from_slice(&size.to_le_bytes());
             buf.extend_from_slice(&addr.page_id.to_le_bytes());
@@ -1250,7 +1323,7 @@ mod tests {
     }
 
     fn craft_internal_fragment(blob_id: u64, links: &[(u32, LobAddress)]) -> Vec<u8> {
-        let body_len = 4 + links.len() * LOB_CHILD_LINK_SIZE;
+        let body_len = 6 + links.len() * LOB_INTERNAL_LINK_SIZE;
         let total_len = u16::try_from(BLOB_FRAGMENT_HEADER_SIZE + body_len).expect("len");
         let mut buf = Vec::with_capacity(usize::from(total_len));
         buf.push(0x08);
@@ -1258,11 +1331,12 @@ mod tests {
         buf.extend_from_slice(&total_len.to_le_bytes());
         buf.extend_from_slice(&blob_id.to_le_bytes());
         buf.extend_from_slice(&2u16.to_le_bytes()); // BlobFragmentType::Internal
+        buf.extend_from_slice(&501u16.to_le_bytes()); // max_links
         let cnt = u16::try_from(links.len()).expect("links");
         buf.extend_from_slice(&cnt.to_le_bytes()); // cur_links
         buf.extend_from_slice(&1u16.to_le_bytes()); // level
         for &(size, addr) in links {
-            buf.extend_from_slice(&size.to_le_bytes());
+            buf.extend_from_slice(&u64::from(size).to_le_bytes());
             buf.extend_from_slice(&addr.page_id.to_le_bytes());
             buf.extend_from_slice(&addr.file_id.to_le_bytes());
             buf.extend_from_slice(&addr.slot.to_le_bytes());
@@ -1632,7 +1706,7 @@ mod tests {
                 "short large root header",
                 5,
                 &[0u8; 5],
-                "LargeRoot fragment shorter than 6-byte root header",
+                "LargeRoot fragment shorter than 10-byte root header",
             ),
             (
                 "truncated large root links",
@@ -1641,6 +1715,7 @@ mod tests {
                     1, 0, // max_links = 1
                     1, 0, // cur_links = 1
                     1, 0, // level = 1
+                    0, 0, 0, 0, // unused
                     0, 0, 0, 0, // only 4 of 12 link bytes
                 ],
                 "LargeRoot child link array truncated",
@@ -1649,15 +1724,16 @@ mod tests {
                 "short internal header",
                 2,
                 &[0u8; 3],
-                "Internal LOB fragment shorter than 4-byte header",
+                "Internal LOB fragment shorter than 6-byte header",
             ),
             (
                 "truncated internal links",
                 2,
                 &[
+                    1, 0, // max_links = 1
                     1, 0, // cur_links = 1
                     1, 0, // level = 1
-                    0, 0, 0, 0, // only 4 of 12 link bytes
+                    0, 0, 0, 0, // only 4 of 16 link bytes
                 ],
                 "Internal LOB child link array truncated",
             ),
@@ -1737,8 +1813,9 @@ mod tests {
 
         // Node cap: an Internal node declaring MAX_LOB_CHAIN_NODES children exceeds MAX_LOB_CHAIN_NODES
         // once the root node itself is counted (projected_nodes = 1 + MAX_LOB_CHAIN_NODES).
-        let mut excess_body = Vec::from(
-            u16::try_from(MAX_LOB_CHAIN_NODES)
+        let mut excess_body = 501u16.to_le_bytes().to_vec(); // max_links
+        excess_body.extend_from_slice(
+            &u16::try_from(MAX_LOB_CHAIN_NODES)
                 .expect("u16")
                 .to_le_bytes(),
         );

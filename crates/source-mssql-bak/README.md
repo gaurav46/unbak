@@ -20,7 +20,9 @@ streams without restoring the backup to a running SQL Server instance:
 - **Page & record decoder** (`page`, `record`, `record_cd`, `page_compression`, `values`,
   `arrow_builder`): 8 KiB page headers, reverse slot arrays, uncompressed (`NONE`), `ROW` (`CD`),
   and `PAGE` (`CI` Anchor + Column Prefix + Page Dictionary `0xB`) data records, and all
-  P0–P3 SQL Server types.
+  P0–P3 SQL Server types. Tables that use `ROW`, `PAGE` or columnstore compression are refused by
+  `plan()` and `read()` and give an empty `sample()`, because the compressed decoders do not match
+  what SQL Server writes yet.
 - **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
   dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
   `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning. The module is
@@ -38,7 +40,8 @@ streams without restoring the backup to a running SQL Server instance:
 - **Automatic catalog discovery** (`catalog`): discovers schemas, user tables, columns, primary
   keys, row counts, boot checkpoint LSN, and allocation units directly from SQL Server's internal
   system base tables (`sys.sysowners`, `sys.sysschobjs`, `sys.sysrowsets`, `sys.sysallocunits`,
-  `sys.syscolpars`, `sys.sysrscols`, and boot page `(1:9)`).
+  `sys.syscolpars`, `sys.sysrscols`, `sys.sysseobjvalues`, and boot page `(1:9)`). Columns that cannot
+  be decoded are left out and listed in `DiscoveredBackup::skipped_columns`.
 - **Random-access byte-range reader** (`reader`): `BakReadAt`, `BakReader`, and `SliceReader`
   providing safe positioned byte-range reads over local files, in-memory `Arc<[u8]>` buffers, and
   custom storage backends without `unsafe` code or `mmap`.

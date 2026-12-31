@@ -7,6 +7,9 @@ use crate::mapper::{NativeType, TypeMapper};
 /// Maximum inline byte length for fixed and variable-length SQL Server non-LOB columns.
 const MAX_INLINE_BYTES: i32 = 8000;
 
+/// `max_length` sentinel SQL Server uses for `(max)` columns.
+const MAX_LENGTH_LOB: i32 = -1;
+
 /// Default precision for SQL Server `decimal`/`numeric` when omitted in DDL.
 const DEFAULT_DECIMAL_PRECISION: u8 = 18;
 
@@ -17,8 +20,9 @@ const DEFAULT_DECIMAL_SCALE: i8 = 0;
 ///
 /// Maps supported SQL Server native types (case-insensitive, trimmed) into [`LogicalType`].
 /// Unsupported types (`datetimeoffset`, `hierarchyid`, `geometry`, `geography`,
-/// `(max)` LOB columns, `text`, `ntext`, `image`, and unrecognized types) fail explicitly
-/// with [`TypeError::Unsupported`].
+/// `text`, `ntext`, `image`, and unrecognized types) fail explicitly with
+/// [`TypeError::Unsupported`]. `varchar(max)` / `nvarchar(max)` map to [`LogicalType::Utf8`] and
+/// `varbinary(max)` maps to [`LogicalType::Binary`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MssqlTypeMapper;
 
@@ -29,18 +33,6 @@ impl TypeMapper for MssqlTypeMapper {
 
     fn to_logical(&self, native: &NativeType) -> Result<LogicalType, TypeError> {
         let normalized = native.name.trim().to_ascii_lowercase();
-
-        // Reject explicit "(max)" spellings in the type name.
-        if normalized == "varchar(max)"
-            || normalized == "nvarchar(max)"
-            || normalized == "varbinary(max)"
-        {
-            return Err(TypeError::Unsupported {
-                source_kind: self.kind(),
-                native_type: native.name.clone(),
-                reason: "LOB (max) types are not supported in P0",
-            });
-        }
 
         match normalized.as_str() {
             "bit" => Ok(LogicalType::Boolean),
@@ -53,8 +45,14 @@ impl TypeMapper for MssqlTypeMapper {
             "decimal" | "numeric" => map_decimal(self.kind(), native),
             "money" => LogicalType::decimal(19, 4),
             "smallmoney" => LogicalType::decimal(10, 4),
-            "char" | "varchar" | "nchar" | "nvarchar" => {
+            "varchar(max)" | "nvarchar(max)" => Ok(LogicalType::Utf8),
+            "varbinary(max)" => Ok(LogicalType::Binary),
+            "char" | "nchar" => {
                 validate_inline_length(self.kind(), native)?;
+                Ok(LogicalType::Utf8)
+            }
+            "varchar" | "nvarchar" => {
+                validate_variable_length(self.kind(), native)?;
                 Ok(LogicalType::Utf8)
             }
             "binary" => {
@@ -65,7 +63,7 @@ impl TypeMapper for MssqlTypeMapper {
                 }
             }
             "varbinary" => {
-                validate_inline_length(self.kind(), native)?;
+                validate_variable_length(self.kind(), native)?;
                 Ok(LogicalType::Binary)
             }
             "uniqueidentifier" => Ok(LogicalType::Uuid),
@@ -126,22 +124,26 @@ fn map_decimal(source_kind: &'static str, native: &NativeType) -> Result<Logical
     }
 }
 
+/// Validate a variable-length declaration, where `max_length == -1` denotes `(max)`.
+fn validate_variable_length(
+    source_kind: &'static str,
+    native: &NativeType,
+) -> Result<(), TypeError> {
+    if native.max_length == Some(MAX_LENGTH_LOB) {
+        return Ok(());
+    }
+    validate_inline_length(source_kind, native)
+}
+
 fn validate_inline_length(source_kind: &'static str, native: &NativeType) -> Result<(), TypeError> {
-    if let Some(len) = native.max_length {
-        if len == -1 {
-            return Err(TypeError::Unsupported {
-                source_kind,
-                native_type: native.name.clone(),
-                reason: "LOB (max) types (max_length = -1) are not supported in P0",
-            });
-        }
-        if !(1..=MAX_INLINE_BYTES).contains(&len) {
-            return Err(TypeError::InvalidNativeType {
-                source_kind,
-                native_type: native.name.clone(),
-                reason: "inline max_length must be in 1..=8000",
-            });
-        }
+    if let Some(len) = native.max_length
+        && !(1..=MAX_INLINE_BYTES).contains(&len)
+    {
+        return Err(TypeError::InvalidNativeType {
+            source_kind,
+            native_type: native.name.clone(),
+            reason: "inline max_length must be in 1..=8000",
+        });
     }
     Ok(())
 }
@@ -265,6 +267,21 @@ mod tests {
                 NativeType::new("datetime2"),
                 LogicalType::TimestampNanosecond,
             ),
+            (
+                NativeType::new("varchar").with_max_length(-1),
+                LogicalType::Utf8,
+            ),
+            (
+                NativeType::new("nvarchar").with_max_length(-1),
+                LogicalType::Utf8,
+            ),
+            (
+                NativeType::new("varbinary").with_max_length(-1),
+                LogicalType::Binary,
+            ),
+            (NativeType::new("varchar(max)"), LogicalType::Utf8),
+            (NativeType::new("NVARCHAR(MAX)"), LogicalType::Utf8),
+            (NativeType::new("varbinary(max)"), LogicalType::Binary),
             (NativeType::new("xml"), LogicalType::Utf8),
             (NativeType::new("XML"), LogicalType::Utf8),
         ];
@@ -287,12 +304,6 @@ mod tests {
             NativeType::new("text"),
             NativeType::new("ntext"),
             NativeType::new("image"),
-            NativeType::new("varchar").with_max_length(-1),
-            NativeType::new("nvarchar").with_max_length(-1),
-            NativeType::new("varbinary").with_max_length(-1),
-            NativeType::new("varchar(max)"),
-            NativeType::new("NVARCHAR(MAX)"),
-            NativeType::new("varbinary(max)"),
             NativeType::new("unknown_type"),
         ];
 

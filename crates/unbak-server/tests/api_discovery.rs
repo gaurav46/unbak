@@ -293,6 +293,32 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
         "losing worker must not leave orphaned snapshots"
     );
 
+    // A wide catalog is larger than Axum's 2 MiB default, so this must reach the lease check.
+    let mut wide_req = losing_req;
+    wide_req.database_name = Some("x".repeat(3 * 1024 * 1024));
+    let wide_body = serde_json::to_value(&wide_req).expect("serialize");
+    let complete_uri = format!("/api/worker/discovery/{}/complete", job.id);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &complete_uri,
+        Some(&operator_tok),
+        Some(wide_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    // The permission is checked before the body, which is not even valid here.
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &complete_uri,
+        Some(&viewer_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
     // Second lease while active returns null.
     let (status, empty_lease_val) = send_json(
         &app,
@@ -1893,4 +1919,44 @@ async fn complete_discovery_stores_and_serves_bounded_json_schemas_in_catalog() 
     assert_eq!(schema.nodes[1].path, "$.patient.ssn");
     assert_eq!(schema.sample_documents.len(), 1);
     drop(store);
+}
+
+#[tokio::test]
+async fn discovery_complete_sheds_load_before_reading_body() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let sem = state.discovery_complete_semaphore();
+    let app = build_router(state);
+
+    let operator_tok =
+        create_and_login(&app, &store, "op-load", "OpPass!1234", vec![Role::Operator]).await;
+    let held_permits = sem
+        .try_acquire_many_owned(
+            u32::try_from(unbak_server::api::DEFAULT_DISCOVERY_COMPLETE_CONCURRENCY_LIMIT)
+                .expect("limit fits u32"),
+        )
+        .expect("acquire all discovery completion permits");
+
+    // Even invalid JSON must get 429 rather than 422 because load shedding precedes body reads.
+    let uri = format!("/api/worker/discovery/{}/complete", Uuid::new_v4());
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &uri,
+        Some(&operator_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+
+    drop(held_permits);
+    let (status, _) = send_json(
+        &app,
+        Method::POST,
+        &uri,
+        Some(&operator_tok),
+        Some(json!("not a discovery result")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
 }

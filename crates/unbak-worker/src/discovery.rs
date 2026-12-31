@@ -1028,7 +1028,21 @@ where
 
     match outcome {
         Ok(complete_req) => {
-            let resp = client.complete_discovery(job_id, complete_req).await?;
+            let resp = match client.complete_discovery(job_id, complete_req).await {
+                Ok(resp) => resp,
+                Err(err) if rejects_discovery_result(&err) => {
+                    // Scanning again would produce the same result, so end the job.
+                    let safe_msg = sanitize_discovery_error(&err);
+                    tracing::error!(
+                        job_id = %job_id,
+                        status = err.http_status(),
+                        "server rejected the discovery result: {safe_msg}"
+                    );
+                    client.fail_discovery(job_id, worker_id, &safe_msg).await?;
+                    return Ok(());
+                }
+                Err(err) => return Err(err),
+            };
             tracing::info!(
                 job_id = %job_id,
                 snapshot_id = %resp.snapshot.id,
@@ -1050,6 +1064,7 @@ where
             tracing::warn!(
                 job_id = %job_id,
                 error_kind = err.kind_label(),
+                cause = discovery_error_cause(&err).as_deref(),
                 "snapshot discovery job failed: {safe_msg}"
             );
             if let Err(fail_err) = client.fail_discovery(job_id, worker_id, &safe_msg).await
@@ -1061,6 +1076,29 @@ where
     }
 
     Ok(())
+}
+
+/// Whether the server refused the content of a discovery result, so that retrying cannot help.
+fn rejects_discovery_result(err: &WorkerError) -> bool {
+    matches!(err, WorkerError::ControlPlaneHttp { .. })
+        && matches!(err.http_status(), Some(400 | 413 | 422))
+}
+
+/// Decoder detail for the worker's own log when [`sanitize_discovery_error`] hides it.
+///
+/// Source errors never contain row values. `LocalSourceUnavailable` is left out because it can
+/// carry a path, and the API still receives only the uniform message.
+fn discovery_error_cause(err: &WorkerError) -> Option<String> {
+    match err {
+        WorkerError::Core(source) | WorkerError::Stage { source, .. } => Some(
+            source
+                .to_string()
+                .chars()
+                .take(MAX_SANITIZED_ERROR_LEN)
+                .collect(),
+        ),
+        _ => None,
+    }
 }
 
 /// Convert a [`WorkerError`] into a short, value-free, credential-free diagnostic message safe
@@ -2045,6 +2083,7 @@ mod tests {
         max_in_flight: std::sync::atomic::AtomicUsize,
         completed: std::sync::Mutex<Option<CompleteDiscoveryJobRequest>>,
         failed: std::sync::Mutex<Option<String>>,
+        complete_status: Option<u16>,
     }
 
     impl ScriptedDiscoveryClient {
@@ -2058,6 +2097,7 @@ mod tests {
                 max_in_flight: std::sync::atomic::AtomicUsize::new(0),
                 completed: std::sync::Mutex::new(None),
                 failed: std::sync::Mutex::new(None),
+                complete_status: None,
             }
         }
     }
@@ -2128,6 +2168,12 @@ mod tests {
             job_id: Uuid,
             req: CompleteDiscoveryJobRequest,
         ) -> Result<unbak_server::models::CompleteDiscoveryJobResponse> {
+            if let Some(status) = self.complete_status {
+                return Err(WorkerError::ControlPlaneHttp {
+                    context: "complete_discovery",
+                    detail: format!("unexpected HTTP status {status}"),
+                });
+            }
             let now = jiff::Timestamp::now();
             let snap_id = Uuid::new_v4();
             let conn_id = Uuid::new_v4();
@@ -2246,6 +2292,38 @@ mod tests {
             suggestions: Vec::new(),
             table_samples: Vec::new(),
             json_schemas: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_discovery_result_fails_the_job_but_outages_are_retried() {
+        for (status, ends_job) in [(413, true), (422, true), (503, false)] {
+            let mut client = ScriptedDiscoveryClient::new(
+                sample_leased_discovery_job(),
+                HeartbeatBehavior::Delayed {
+                    delay: Duration::ZERO,
+                    fail_first: false,
+                },
+            );
+            client.complete_status = Some(status);
+            let result = poll_discovery_once_with(
+                &client,
+                "worker-hb-test",
+                60,
+                Arc::new(ByteBudget::new(1024).expect("budget")),
+                CancellationToken::new(),
+                |wid, _conn, _packs, _budget, _cancel| async move {
+                    Ok(sample_complete_discovery_request(wid))
+                },
+            )
+            .await;
+            let failed = client.failed.lock().expect("failed lock").clone();
+            assert_eq!(result.is_ok(), ends_job, "{status}");
+            assert_eq!(
+                failed.is_some_and(|msg| msg.contains(&status.to_string())),
+                ends_job,
+                "{status}"
+            );
         }
     }
 

@@ -1,5 +1,9 @@
 # SQL Server `PAGE` Data Compression (Anchor, Column Prefix & Page Dictionary)
 
+> **Not used for real backups yet.** This layout has only been tested with hand-built pages, and
+> compressed tables written by SQL Server do not match it. `MssqlBakSource` therefore refuses to plan
+> or read tables with `ROW`, `PAGE` or columnstore compression, and returns an empty sample for them.
+
 ## References
 
 - Microsoft SQL Server Documentation: *Page Compression Implementation* (`Data Compression` —

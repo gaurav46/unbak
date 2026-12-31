@@ -5819,7 +5819,7 @@ pub const MAX_TABLE_SAMPLE_BYTES: usize = 64 * 1024;
 
 /// Maximum total estimated serialized JSON byte budget across all `table_samples` in a
 /// [`CompleteDiscoveryJobRequest`], leaving ample headroom for catalog metadata and suggestions
-/// under the server's 2 MiB default HTTP body limit.
+/// under `DISCOVERY_COMPLETE_MAX_BODY_BYTES`.
 pub const MAX_DISCOVERY_TABLE_SAMPLES_BYTES: usize = 1024 * 1024;
 
 /// Maximum JSON nesting depth traversed during worker discovery schema extraction.

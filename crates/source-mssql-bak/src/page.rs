@@ -12,6 +12,9 @@ pub const PAGE_SIZE: usize = 8192;
 /// Fixed size of the SQL Server page header (`m_headerVersion` .. end of header) in bytes.
 pub const PAGE_HEADER_SIZE: usize = 96;
 
+/// `m_headerVersion` of every formatted page (header offset `0`).
+pub const PAGE_HEADER_VERSION: u8 = 1;
+
 /// Hard upper bound on slot entries per 8 KiB page (`(8192 - 96) / 2 = 4048`).
 pub const MAX_SLOTS_PER_PAGE: usize = (PAGE_SIZE - PAGE_HEADER_SIZE) / 2;
 
@@ -161,6 +164,15 @@ impl PageHeader {
 pub fn is_zeroed_page(page: &[u8]) -> bool {
     page.get(0..PAGE_HEADER_SIZE)
         .is_some_and(|hdr| hdr.iter().all(|&b| b == 0))
+}
+
+/// Returns `true` if the page carries the header version SQL Server writes when formatting a page.
+///
+/// Backups copy whole extents, so a page that was never formatted holds leftover disk contents.
+/// Only its page id is reliable: the backup stamps it at the usual offset.
+#[must_use]
+pub fn has_formatted_header(page: &[u8]) -> bool {
+    page.first() == Some(&PAGE_HEADER_VERSION)
 }
 
 /// Parse the 96-byte [`PageHeader`] from an 8 KiB SQL Server page buffer.

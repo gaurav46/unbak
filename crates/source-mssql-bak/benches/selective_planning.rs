@@ -346,7 +346,7 @@ fn bench_index_and_extent_planning_100k() {
         pfs_map.insert(pfs);
     }
     let alloc_index =
-        AllocationIndex::from_parts(iam_pages, pfs_map, built_index.page_mtf_offsets().to_vec());
+        AllocationIndex::from_parts(iam_pages, pfs_map, built_index.page_mtf_offsets());
 
     let t_pageset = Instant::now();
     let page_set = alloc_index.page_set_for_aus(black_box(&relevant_aus));

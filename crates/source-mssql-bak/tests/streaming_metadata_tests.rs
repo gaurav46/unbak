@@ -124,6 +124,10 @@ fn build_boot_page(db_name: &str, checkpt_lsn: PageLsn) -> [u8; PAGE_SIZE] {
     page
 }
 
+/// Pages below this id hold system tables and `IAM` chains in these fixtures. Real backups always
+/// mark such pages as allocated.
+const FIRST_USER_PAGE: usize = 48;
+
 fn build_pfs_page(allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
     let mut page = [0u8; PAGE_SIZE];
     page[0] = 1;
@@ -133,6 +137,7 @@ fn build_pfs_page(allocated_pages: &[usize]) -> [u8; PAGE_SIZE] {
     page[36..38].copy_from_slice(&1i16.to_le_bytes());
     page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
     page[98..100].copy_from_slice(&8092u16.to_le_bytes());
+    page[100..100 + FIRST_USER_PAGE].fill(PFS_FLAG_ALLOCATED);
     for &p in allocated_pages {
         page[100 + p] = PFS_FLAG_ALLOCATED;
     }
@@ -232,7 +237,8 @@ fn build_core_pages(
     let make_rc = |colid: i32, leaf_off: i16, null_bit: u16| {
         let mut rc = vec![0u8; 50];
         rc[0..8].copy_from_slice(&hobt_id.to_le_bytes());
-        rc[12..16].copy_from_slice(&colid.to_le_bytes());
+        rc[8..12].copy_from_slice(&colid.to_le_bytes()); // rscolid
+        rc[12..16].copy_from_slice(&colid.to_le_bytes()); // hbcolid
         rc[40..42].copy_from_slice(&leaf_off.to_le_bytes());
         rc[44..46].copy_from_slice(&null_bit.to_le_bytes());
         make_sys_record(0, &rc, None)
