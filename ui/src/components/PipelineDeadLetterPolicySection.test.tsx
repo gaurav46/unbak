@@ -239,10 +239,69 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(screen.getByLabelText(/max rejected rows per partition/i)).toHaveValue(500);
     expect(screen.getByLabelText(/allowed columns/i)).toBeInTheDocument();
 
-    // Key selector shows loaded keys when keys:read is granted
+    // Key selector shows active KEK ID and deduplicated non-empty key.kek_id values (never SecretRef.name)
     const keySelect = screen.getByLabelText(/^encryption key$/i);
     expect(keySelect.tagName).toBe('SELECT');
-    expect(screen.getByRole('option', { name: 'kms-dlq-prod (v3 active)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'server-kek-v1 (active KEK)' })).toHaveValue(
+      'server-kek-v1',
+    );
+    expect(screen.getByRole('option', { name: 'dlq-kek' })).toHaveValue('dlq-kek');
+    expect(screen.getByRole('option', { name: 'dlq-kek-staging' })).toHaveValue('dlq-kek-staging');
+    expect(screen.queryByRole('option', { name: /kms-dlq-prod/i })).not.toBeInTheDocument();
+  });
+
+  it('handles keyMetadataQuery.error for keys:manage-only users by falling back to manual input with error hint', async () => {
+    mockHasPermission.mockImplementation((perm) => perm === 'keys:manage');
+    mockUseKeys.mockReturnValue({ data: undefined, isLoading: false, error: null });
+    mockUseKeyMetadata.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error('metadata unavailable'),
+    });
+
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: 'Quarantine & continue' }));
+
+    const keyInput = screen.getByLabelText(/^encryption key$/i);
+    expect(keyInput.tagName).toBe('INPUT');
+    expect(
+      screen.getByText(/could not load active kek metadata; enter a key id directly/i),
+    ).toBeInTheDocument();
+  });
+
+  it('keeps a valid active_kek_id selectable when only keysQuery fails', async () => {
+    mockUseKeys.mockReturnValue({
+      data: undefined,
+      isLoading: false,
+      error: new Error('key list unavailable'),
+    });
+    mockUseKeyMetadata.mockReturnValue({
+      data: { active_kek_id: 'server-kek-v1', external_backends: [] },
+      isLoading: false,
+      error: null,
+    });
+
+    const user = userEvent.setup();
+    render(<Harness />);
+
+    await user.click(screen.getByRole('button', { name: 'Quarantine & continue' }));
+
+    const keySelect = screen.getByLabelText(/^encryption key$/i);
+    expect(keySelect.tagName).toBe('SELECT');
+    expect(screen.getByRole('option', { name: 'server-kek-v1 (active KEK)' })).toHaveValue(
+      'server-kek-v1',
+    );
+    expect(
+      screen.getByText(/showing active kek; full key list could not be loaded/i),
+    ).toBeInTheDocument();
+
+    // Switching to manual input still offers "Choose from list" since active_kek_id is available
+    await user.selectOptions(keySelect, '__custom_key_id__');
+    expect(screen.getByLabelText(/^encryption key$/i).tagName).toBe('INPUT');
+    await user.click(screen.getByRole('button', { name: /choose from list/i }));
+    expect(screen.getByLabelText(/^encryption key$/i).tagName).toBe('SELECT');
   });
 
   it('falls back to a validated text input when the user lacks keys:read permission', async () => {

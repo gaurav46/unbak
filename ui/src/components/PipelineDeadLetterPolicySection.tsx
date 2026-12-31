@@ -425,23 +425,23 @@ export function PipelineDeadLetterPolicySection({
     const options: { value: string; label: string }[] = [];
     const seen = new Set<string>();
 
-    const keys = keysQuery.data ?? [];
-    for (const key of keys) {
-      const value = key.name.trim();
-      if (!value || seen.has(value)) continue;
-      seen.add(value);
-      options.push({
-        value,
-        label: `${value} (v${key.version} active)`,
-      });
-    }
-
     const activeKekId = keyMetadataQuery.data?.active_kek_id?.trim();
-    if (activeKekId && !seen.has(activeKekId)) {
+    if (activeKekId) {
       seen.add(activeKekId);
       options.push({
         value: activeKekId,
         label: `${activeKekId} (active KEK)`,
+      });
+    }
+
+    const keys = keysQuery.data ?? [];
+    for (const key of keys) {
+      const kekId = key.kek_id.trim();
+      if (!kekId || seen.has(kekId)) continue;
+      seen.add(kekId);
+      options.push({
+        value: kekId,
+        label: kekId,
       });
     }
 
@@ -452,12 +452,13 @@ export function PipelineDeadLetterPolicySection({
     draft.encryptionKeyIdInput.trim() === '' ||
     keyOptions.some((opt) => opt.value === draft.encryptionKeyIdInput.trim());
 
+  const isLoadingKeys =
+    (canReadKeys && keysQuery.isLoading) || (canReadKeyMetadata && keyMetadataQuery.isLoading);
+  const hasMetadataError = canReadKeyMetadata && Boolean(keyMetadataQuery.error);
+  const hasKeysListError = canReadKeys && Boolean(keysQuery.error);
+
   const showKeySelect =
-    !useManualKeyInput &&
-    canReadKeyMetadata &&
-    !keysQuery.error &&
-    keyOptions.length > 0 &&
-    hasCurrentKeyInOptions;
+    !useManualKeyInput && canReadKeyMetadata && keyOptions.length > 0 && hasCurrentKeyInOptions;
 
   const commitAllowedColumnInput = (rawText: string) => {
     const tokens = splitPendingAllowedColumns(rawText);
@@ -668,16 +669,22 @@ export function PipelineDeadLetterPolicySection({
                       <span>
                         {!canReadKeyMetadata
                           ? 'Enter an approved key ID (keys:read not granted).'
-                          : keysQuery.isLoading || keyMetadataQuery.isLoading
+                          : isLoadingKeys && keyOptions.length === 0
                             ? 'Loading available keys…'
-                            : keysQuery.error
-                              ? 'Could not load key list; enter a key ID directly.'
-                              : 'Required to encrypt quarantined records.'}
+                            : hasMetadataError && keyOptions.length === 0
+                              ? 'Could not load active KEK metadata; enter a key ID directly.'
+                              : hasKeysListError && keyOptions.length === 0
+                                ? 'Could not load key list; enter a key ID directly.'
+                                : hasKeysListError
+                                  ? 'Showing active KEK; full key list could not be loaded.'
+                                  : hasMetadataError
+                                    ? 'Active KEK metadata could not be loaded; showing KEK IDs from existing secrets.'
+                                    : 'Required to encrypt quarantined records.'}
                       </span>
                       {!showKeySelect &&
                         canReadKeyMetadata &&
-                        !keysQuery.error &&
-                        keyOptions.length > 0 && (
+                        keyOptions.length > 0 &&
+                        hasCurrentKeyInOptions && (
                           <button
                             type="button"
                             disabled={disabled}

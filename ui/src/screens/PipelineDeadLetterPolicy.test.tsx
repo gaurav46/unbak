@@ -35,15 +35,16 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
       within(dlqSection).getByLabelText(/object-store uri prefix/i),
       's3://prod-unbak-dlq/orders/',
     );
-    const keyControl = await within(dlqSection).findByLabelText(/^encryption key$/i);
-    if (keyControl.tagName === 'SELECT') {
-      const options = within(keyControl).getAllByRole<HTMLOptionElement>('option');
-      const selectable = options.find((opt) => opt.value && opt.value !== '__custom_key_id__');
-      expect(selectable).toBeDefined();
-      await user.selectOptions(keyControl, selectable!.value);
-    } else {
-      await user.type(keyControl, 'kms-dlq-prod');
-    }
+    const keySelect = await waitFor(() => {
+      const el = within(dlqSection).getByLabelText(/^encryption key$/i);
+      expect(el.tagName).toBe('SELECT');
+      return el;
+    });
+    const kekOption = within(keySelect).getByRole<HTMLOptionElement>('option', {
+      name: /kek-primary-2026/i,
+    });
+    expect(kekOption.value).toBe('kek-primary-2026');
+    await user.selectOptions(keySelect, 'kek-primary-2026');
 
     await user.type(within(dlqSection).getByLabelText(/key version/i), '3');
     const maxRejected = within(dlqSection).getByLabelText(/max rejected rows per partition/i);
@@ -69,6 +70,7 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
     expect(within(editForm).getByLabelText(/object-store uri prefix/i)).toHaveValue(
       's3://prod-unbak-dlq/orders/',
     );
+    expect(within(editForm).getByLabelText(/^encryption key$/i)).toHaveValue('kek-primary-2026');
     expect(within(editForm).getByLabelText(/key version/i)).toHaveValue(3);
     expect(within(editForm).getByLabelText(/max rejected rows per partition/i)).toHaveValue(750);
     expect(within(editForm).getByRole('button', { name: 'Remove order_id' })).toBeInTheDocument();
@@ -245,15 +247,16 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
       within(dlqSection).getByLabelText(/object-store uri prefix/i),
       'az://prod-dlq/wizard/',
     );
-    const keyControl = await within(dlqSection).findByLabelText(/^encryption key$/i);
-    if (keyControl.tagName === 'SELECT') {
-      const options = within(keyControl).getAllByRole<HTMLOptionElement>('option');
-      const selectable = options.find((opt) => opt.value && opt.value !== '__custom_key_id__');
-      expect(selectable).toBeDefined();
-      await user.selectOptions(keyControl, selectable!.value);
-    } else {
-      await user.type(keyControl, 'kms-wizard-dlq');
-    }
+    const keySelect = await waitFor(() => {
+      const el = within(dlqSection).getByLabelText(/^encryption key$/i);
+      expect(el.tagName).toBe('SELECT');
+      return el;
+    });
+    const kekOption = within(keySelect).getByRole<HTMLOptionElement>('option', {
+      name: /kek-primary-2026/i,
+    });
+    expect(kekOption.value).toBe('kek-primary-2026');
+    await user.selectOptions(keySelect, 'kek-primary-2026');
 
     await user.click(within(wizard).getByRole('button', { name: /^create pipeline$/i }));
 
@@ -270,5 +273,6 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
     expect(within(editForm).getByLabelText(/object-store uri prefix/i)).toHaveValue(
       'az://prod-dlq/wizard/',
     );
+    expect(within(editForm).getByLabelText(/^encryption key$/i)).toHaveValue('kek-primary-2026');
   });
 });
