@@ -3637,6 +3637,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4440,6 +4441,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntry"][];
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4485,6 +4487,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][] | null;
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -6216,6 +6219,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -6238,6 +6242,7 @@ export interface components {
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
+            stall_timeout_secs?: number | null;
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
             worker_zone?: string | null;
         };
