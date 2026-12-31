@@ -255,6 +255,7 @@ export function EnvironmentSettingsPanel({
   const getEditButtonId = useCallback((key: string) => `${idPrefix}-edit-${key}`, [idPrefix]);
   const getEditorFieldId = useCallback((key: string) => `${idPrefix}-editor-${key}`, [idPrefix]);
   const getErrorFieldId = useCallback((key: string) => `${idPrefix}-error-${key}`, [idPrefix]);
+  const getHintFieldId = useCallback((key: string) => `${idPrefix}-hint-${key}`, [idPrefix]);
 
   const queueFocus = useCallback((request: PendingFocusRequest) => {
     pendingFocusRef.current = request;
@@ -799,6 +800,15 @@ export function EnvironmentSettingsPanel({
                         const editButtonId = getEditButtonId(entry.key);
                         const editorFieldId = getEditorFieldId(entry.key);
                         const errorFieldId = getErrorFieldId(entry.key);
+                        const hintFieldId = getHintFieldId(entry.key);
+                        const inlineEditHint =
+                          isEditing && entry.value_type !== 'boolean'
+                            ? formatInlineEditHint(entry, draftValue)
+                            : null;
+                        const textInputDescribedBy =
+                          [inlineError ? errorFieldId : null, inlineEditHint ? hintFieldId : null]
+                            .filter(Boolean)
+                            .join(' ') || undefined;
 
                         return (
                           <tr
@@ -870,7 +880,7 @@ export function EnvironmentSettingsPanel({
                                         }
                                         aria-label={`Edit ${entry.key}`}
                                         invalid={Boolean(inlineError)}
-                                        aria-describedby={inlineError ? errorFieldId : undefined}
+                                        aria-describedby={textInputDescribedBy}
                                         placeholder={
                                           entry.key === 'public_url'
                                             ? 'https://console.example.com'
@@ -880,9 +890,12 @@ export function EnvironmentSettingsPanel({
                                         aria-disabled={isSavingThis || undefined}
                                         className="font-mono text-sm w-full max-w-[280px] aria-disabled:bg-slate-100 aria-disabled:text-slate-500 aria-disabled:cursor-not-allowed"
                                       />
-                                      {formatInlineEditHint(entry, draftValue) && (
-                                        <span className="font-sans text-xs text-slate-500 whitespace-nowrap">
-                                          {formatInlineEditHint(entry, draftValue)}
+                                      {inlineEditHint && (
+                                        <span
+                                          id={hintFieldId}
+                                          className="font-sans text-xs text-slate-500 whitespace-nowrap"
+                                        >
+                                          {inlineEditHint}
                                         </span>
                                       )}
                                     </div>

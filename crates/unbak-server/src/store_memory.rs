@@ -19854,9 +19854,11 @@ impl MetadataStore for InMemoryStore {
             } else {
                 let is_interactive = tok.personal_token_id.is_none();
                 if is_interactive
-                    && inactivity_timeout_secs > 0
-                    && let Ok(timeout_i64) = i64::try_from(inactivity_timeout_secs)
-                    && tok.last_seen_at + SignedDuration::from_secs(timeout_i64) <= now
+                    && crate::auth::is_interactive_session_idle_expired(
+                        tok.last_seen_at,
+                        now,
+                        inactivity_timeout_secs,
+                    )
                 {
                     return Err(ServerError::Unauthorized(
                         "invalid or expired bearer token".to_owned(),
@@ -33388,6 +33390,7 @@ impl MetadataStore for InMemoryStore {
         &self,
         user_id: Uuid,
         current_token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
     ) -> Result<Vec<ActiveSessionSummary>> {
         let now = Timestamp::now();
         let guard = self.read()?;
@@ -33397,7 +33400,14 @@ impl MetadataStore for InMemoryStore {
                 let Some(tok) = guard.tokens_by_hash.get(key) else {
                     continue;
                 };
-                if tok.personal_token_id.is_some() || tok.expires_at <= now {
+                if tok.personal_token_id.is_some()
+                    || tok.expires_at <= now
+                    || crate::auth::is_interactive_session_idle_expired(
+                        tok.last_seen_at,
+                        now,
+                        inactivity_timeout_secs,
+                    )
+                {
                     continue;
                 }
                 let Some(session_id) = tok.session_id else {
@@ -63583,7 +63593,7 @@ mod tests {
         let token_hash = crate::auth::hash_bearer_token(&token);
 
         let initial_sessions = store
-            .list_user_sessions(user_id, &token_hash)
+            .list_user_sessions(user_id, &token_hash, 0)
             .await
             .expect("list sessions");
         assert_eq!(initial_sessions.len(), 1);
@@ -63601,7 +63611,7 @@ mod tests {
             .expect("authenticate within throttle window");
         assert_eq!(authed.profile.id, user_id);
         let after_fast_auth = store
-            .list_user_sessions(user_id, &token_hash)
+            .list_user_sessions(user_id, &token_hash, 0)
             .await
             .expect("list sessions");
         assert_eq!(after_fast_auth[0].last_seen_at, initial_last_seen);
@@ -63626,7 +63636,7 @@ mod tests {
             .expect("authenticate after throttle window");
         assert_eq!(authed_stale.profile.id, user_id);
         let refreshed = store
-            .list_user_sessions(user_id, &token_hash)
+            .list_user_sessions(user_id, &token_hash, 0)
             .await
             .expect("list refreshed sessions");
         assert!(

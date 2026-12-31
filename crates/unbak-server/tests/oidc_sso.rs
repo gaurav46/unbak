@@ -987,7 +987,7 @@ async fn oidc_callback_revokes_minted_session_when_exchange_code_storage_fails()
         .expect("provisioned oidc user");
     let probe_hash: [u8; 32] = Sha256::digest(b"oidc-rollback-session-probe").into();
     let active_sessions = store
-        .list_user_sessions(oidc_user.id, &probe_hash)
+        .list_user_sessions(oidc_user.id, &probe_hash, 0)
         .await
         .expect("list user sessions");
     assert!(
@@ -2781,5 +2781,46 @@ async fn oidc_authorize_and_disabled_callback_honor_live_public_url_and_reset_to
     assert_eq!(
         redirect_location(&discovery_reverted),
         "/auth/oidc/callback?error_code=provider_error&return_to=%2Fusers"
+    );
+}
+
+#[tokio::test]
+async fn oidc_callback_honors_startup_session_max_length_hours_without_db_override() {
+    let (issuer, _idp) = spawn_mock_idp().await;
+    let store = Arc::new(InMemoryStore::new());
+    let oidc = build_oidc_runtime(&issuer, false);
+    // OIDC config defaults to 8h in build_oidc_runtime; startup UNBAK_SESSION_MAX_LENGTH_HOURS=3
+    // must be honored without requiring a persisted DB override.
+    let app = build_router(
+        AppState::new(store.clone())
+            .with_oidc(oidc)
+            .with_session_max_length_hours(3),
+    );
+
+    let (code, state, cookie) = run_authorize_and_idp(&app, None).await;
+    let cb_resp = app
+        .clone()
+        .oneshot(
+            Request::get(format!("/api/auth/oidc/callback?code={code}&state={state}"))
+                .header(header::COOKIE, &cookie)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("callback");
+    assert_eq!(cb_resp.status(), StatusCode::FOUND);
+
+    let users = store.list_users().await.expect("list users");
+    assert_eq!(users.len(), 1);
+    let probe_hash: [u8; 32] = Sha256::digest(b"oidc-startup-max-length-probe").into();
+    let sessions = store
+        .list_user_sessions(users[0].id, &probe_hash, 0)
+        .await
+        .expect("list sessions");
+    assert_eq!(sessions.len(), 1);
+    let ttl_secs = sessions[0].expires_at.as_second() - sessions[0].created_at.as_second();
+    assert!(
+        (3 * 3600 - 60..=3 * 3600 + 60).contains(&ttl_secs),
+        "expected OIDC session TTL near startup 3h (10800s), got {ttl_secs}s"
     );
 }

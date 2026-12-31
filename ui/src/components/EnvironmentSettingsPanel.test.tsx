@@ -781,7 +781,9 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     const idleInput = within(idleRow).getByLabelText('Edit session_inactivity_timeout_secs');
     await user.clear(idleInput);
     await user.type(idleInput, '1800');
-    expect(within(idleRow).getByText('30m')).toBeVisible();
+    const idleHint = within(idleRow).getByText('30m');
+    expect(idleHint).toBeVisible();
+    expect(idleInput).toHaveAttribute('aria-describedby', idleHint.id);
 
     await user.click(
       within(idleRow).getByRole('button', { name: 'Save session_inactivity_timeout_secs' }),

@@ -2792,12 +2792,27 @@ async fn oidc_callback(
         }
     };
 
-    let has_runtime_max_length_override = state
-        .store
-        .list_runtime_setting_overrides()
-        .await
-        .is_ok_and(|overrides| overrides.contains_key("session_max_length_hours"));
-    let effective_ttl_hours = if has_runtime_max_length_override {
+    let has_runtime_max_length_override = match state.store.list_runtime_setting_overrides().await {
+        Ok(overrides) => overrides.contains_key("session_max_length_hours"),
+        Err(err) => {
+            append_oidc_rejected_audit(
+                &state,
+                &oidc.config.issuer_url,
+                &err.to_string(),
+                Some(&verified.user_upsert.subject),
+            )
+            .await;
+            return build_oidc_error_redirect(
+                effective_public_url,
+                OidcErrorCode::ProviderError,
+                verified.return_to.as_deref(),
+                Some(&clear_cookie),
+            );
+        }
+    };
+    let effective_ttl_hours = if has_runtime_max_length_override
+        || state.startup_settings.session_max_length_hours_from_startup
+    {
         state.runtime_settings_snapshot().session_max_length_hours
     } else {
         oidc.config.session_ttl_hours
@@ -3401,9 +3416,12 @@ async fn list_sessions(
 ) -> Result<Json<Vec<ActiveSessionSummary>>> {
     user.require_interactive_session()?;
     let token_hash = extract_bearer_token_hash(&headers)?;
+    let inactivity_timeout_secs = state
+        .runtime_settings_snapshot()
+        .session_inactivity_timeout_secs;
     let sessions = state
         .store
-        .list_user_sessions(user.id(), &token_hash)
+        .list_user_sessions(user.id(), &token_hash, inactivity_timeout_secs)
         .await?;
     Ok(Json(sessions))
 }

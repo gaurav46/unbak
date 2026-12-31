@@ -260,6 +260,29 @@ impl AuthUser {
     }
 }
 
+/// Return `true` when an interactive session has exceeded the configured sliding inactivity
+/// timeout (`inactivity_timeout_secs > 0`).
+///
+/// Fails closed (returns `true`, treating the session as expired) if `inactivity_timeout_secs`
+/// exceeds `i64::MAX` or if `last_activity_at + timeout` overflows [`Timestamp`].
+#[must_use]
+pub(crate) fn is_interactive_session_idle_expired(
+    last_activity_at: Timestamp,
+    now: Timestamp,
+    inactivity_timeout_secs: u64,
+) -> bool {
+    if inactivity_timeout_secs == 0 {
+        return false;
+    }
+    let Ok(timeout_i64) = i64::try_from(inactivity_timeout_secs) else {
+        return true;
+    };
+    match last_activity_at.checked_add(jiff::SignedDuration::from_secs(timeout_i64)) {
+        Ok(idle_deadline) => idle_deadline <= now,
+        Err(_) => true,
+    }
+}
+
 /// Verify a previously hashed bearer token against [`crate::store::MetadataStore`] using only its
 /// SHA-256 hash and live user status, without re-running `ML-DSA-65` signature verification.
 ///
@@ -287,9 +310,11 @@ pub async fn authenticate_token_hash(
     let is_interactive_session =
         token.personal_token_id.is_none() && token.oauth_application_id.is_none();
     if is_interactive_session
-        && inactivity_timeout_secs > 0
-        && let Ok(timeout_i64) = i64::try_from(inactivity_timeout_secs)
-        && token.last_activity_at + jiff::SignedDuration::from_secs(timeout_i64) <= Timestamp::now()
+        && is_interactive_session_idle_expired(
+            token.last_activity_at,
+            Timestamp::now(),
+            inactivity_timeout_secs,
+        )
     {
         return Err(ServerError::Unauthorized(
             "invalid or expired bearer token".to_owned(),
@@ -1339,12 +1364,38 @@ mod tests {
             authenticate_token_hash(&store, &session_hash, 120, false).await,
             Err(ServerError::Unauthorized(_))
         ));
-        // When inactivity timeout is disabled (0), the same session remains valid.
+        // When inactivity timeout is disabled (0), the same session remains valid and listed.
         assert!(
             authenticate_token_hash(&store, &session_hash, 0, false)
                 .await
                 .is_ok()
         );
+        assert_eq!(
+            store
+                .list_user_sessions(admin.id, &session_hash, 0)
+                .await
+                .expect("list sessions with idle timeout disabled")
+                .len(),
+            1
+        );
+        // Idle-expired sessions are excluded from list_user_sessions when timeout is active.
+        assert!(
+            store
+                .list_user_sessions(admin.id, &session_hash, 120)
+                .await
+                .expect("list sessions with idle timeout active")
+                .is_empty(),
+            "idle-expired sessions must be filtered from list_user_sessions"
+        );
+        // Out-of-range timeouts (> i64::MAX or Timestamp overflow) fail closed (Unauthorized).
+        assert!(matches!(
+            authenticate_token_hash(&store, &session_hash, u64::MAX, false).await,
+            Err(ServerError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            authenticate_token_hash(&store, &session_hash, i64::MAX as u64, false).await,
+            Err(ServerError::Unauthorized(_))
+        ));
 
         // 2. Personal API tokens are exempt from idle logoff.
         let pat = store

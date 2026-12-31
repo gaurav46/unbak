@@ -1445,7 +1445,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
         .expect("mint interactive session");
     let interactive_hash = hash_bearer_token(&interactive_bearer);
     let sessions = store
-        .list_user_sessions(interactive_actor.id(), &interactive_hash)
+        .list_user_sessions(interactive_actor.id(), &interactive_hash, 0)
         .await
         .expect("list interactive sessions");
     assert_eq!(sessions.len(), 1);
@@ -1479,7 +1479,7 @@ async fn store_personal_token_mutations_reject_personal_token_actor_directly() {
 
     // Interactive session must remain intact after rejected store calls.
     let remaining_sessions = store
-        .list_user_sessions(interactive_actor.id(), &interactive_hash)
+        .list_user_sessions(interactive_actor.id(), &interactive_hash, 0)
         .await
         .expect("list remaining sessions");
     assert_eq!(remaining_sessions.len(), 1);

@@ -4215,14 +4215,16 @@ pub trait MetadataStore: Send + Sync {
         metadata: SessionClientMetadata,
     ) -> Result<ZeroizingSecret>;
 
-    /// List active interactive sessions owned by `user_id` (excluding personal API tokens),
-    /// flagging the session matching `current_token_hash` with `is_current: true`.
+    /// List active interactive sessions owned by `user_id` (excluding personal API tokens and
+    /// sessions that have exceeded `inactivity_timeout_secs` when non-zero), flagging the session
+    /// matching `current_token_hash` with `is_current: true`.
     ///
     /// Never returns raw bearer tokens or SHA-256 token hashes.
     async fn list_user_sessions(
         &self,
         user_id: Uuid,
         current_token_hash: &[u8; 32],
+        inactivity_timeout_secs: u64,
     ) -> Result<Vec<ActiveSessionSummary>>;
 
     /// Revoke a single active interactive session owned by `actor` without affecting other

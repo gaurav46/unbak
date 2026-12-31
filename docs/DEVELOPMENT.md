@@ -261,7 +261,10 @@ Omitting all bootstrap flags starts `InMemoryStore` with zero users and logs a s
 `unbak-server` loads `UNBAK_KEK_FILE` via `InMemoryStore::try_from_env()` /
 `FileKekProvider::from_env()`, falling back to `EphemeralKekProvider` only when `UNBAK_KEK_FILE` is
 unset and failing closed at startup if configured and unreadable or invalid (permissions/format).
-`unbak-server` also reads `UNBAK_OIDC_*` (plus legacy `UNBAK_COOKIE_SECURE` and
+`unbak-server` also reads `UNBAK_SESSION_INACTIVITY_TIMEOUT_SECS` (`0..=86400`, default `0` /
+disabled) and `UNBAK_SESSION_MAX_LENGTH_HOURS` (`1..=168`, default `12`, falling back to
+`UNBAK_SESSION_TTL_HOURS`) for startup interactive session timeouts (both live-reloadable via
+`/api/system/settings`), `UNBAK_OIDC_*` (plus legacy `UNBAK_COOKIE_SECURE` and
 `UNBAK_SESSION_TTL_HOURS` fallbacks) for OIDC SSO configuration, and both `unbak-server` and
 `unbak-worker` load optional external secret store backends via
 `ExternalSecretStoreRegistry::from_env()` from `UNBAK_AWS_SECRETS_*`, `UNBAK_GCP_SECRETS_*`,
