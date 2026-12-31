@@ -463,12 +463,12 @@ fn main() {
 
         let unified_started = Instant::now();
         let unified_completed = runner
-            .run_lease_loop_with_discovery(
+            .run_lease_loop_with_checkpoints(
                 &client,
                 Some(unified_run_id),
                 &CancellationToken::new(),
                 Some(1),
-                |part, _cancel| async move {
+                |part, _cancel, _tracker, _budget| async move {
                     Ok((
                         PartitionWriteManifest {
                             partition_id: part.partition_id,

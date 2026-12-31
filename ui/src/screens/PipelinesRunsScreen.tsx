@@ -42,11 +42,7 @@ import {
   PipelineTagPill,
 } from '../components/PipelineTagControls';
 import { PipelineFiltersPopover } from '../components/PipelineFiltersPopover';
-import {
-  healthStatusDotClass,
-  healthStatusLabel,
-  PipelineRunSparkline,
-} from '../components/PipelineRunSparkline';
+import { PipelineHealthBadge, PipelineRunSparkline } from '../components/PipelineRunSparkline';
 import { DetailPopover } from '../components/DetailPopover';
 import { StatusIndicator } from '../components/StatusIndicator';
 import {
@@ -2490,18 +2486,15 @@ const PipelineCard = memo(function PipelineCard({
                   />
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      {healthItem && (
-                        <span
-                          role="img"
-                          data-testid={`pipeline-health-dot-${pipe.id}`}
-                          title={healthStatusLabel(healthItem.health_status)}
-                          aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}
-                          className={`h-2 w-2 rounded-full shrink-0 ${healthStatusDotClass(healthItem.health_status)}`}
-                        />
-                      )}
                       <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
                         {pipe.name}
                       </h3>
+                      {healthItem && (
+                        <PipelineHealthBadge
+                          status={healthItem.health_status}
+                          testId={`pipeline-health-badge-${pipe.id}`}
+                        />
+                      )}
                       {pipe.parent_policy_update_available && (
                         <span
                           data-testid={`pipeline-parent-policy-update-${pipe.id}`}
