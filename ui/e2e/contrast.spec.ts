@@ -632,10 +632,20 @@ test.describe('WCAG 2.2 AA color contrast regression checks', () => {
       await signIn(page, 'casey.admin');
       await setTheme(page, theme);
 
-      // 1. Policy Editor: verify denied column labels render and pass contrast.
+      // 1. Policy Editor: verify denied column labels and archived sidebar buttons pass contrast.
       await page.getByRole('link', { name: /policy editor/i }).click();
       await expect(page.getByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
       await expect(page.getByText('denied', { exact: true }).first()).toBeVisible();
+
+      const policiesSidebar = page.getByRole('complementary', { name: /^policies$/i });
+      await policiesSidebar.getByRole('switch', { name: /show archived/i }).click();
+      const policyHierarchyList = page.getByTestId('policy-hierarchy-list');
+      const archivedPolicyBtn = policyHierarchyList.getByRole('button', {
+        name: /legacy billing masking/i,
+      });
+      await expect(archivedPolicyBtn).toBeVisible();
+      await expect(archivedPolicyBtn.getByText('Archived', { exact: true })).toBeVisible();
+      await expect(policyHierarchyList.locator('.opacity-75')).toHaveCount(0);
       await expectZeroContrastViolations(page, `Policy Editor (${theme})`);
 
       // 2. Users & Access (Users tab -> Effective Permissions Inspector with ungranted permissions).
