@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref } fr
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
 import { ClearableTextInput } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
-import { ApiError, validatePolicyPredicate } from '../api/client';
+import { ApiClientError, validatePolicyPredicate } from '../api/client';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 
 export interface TableFilterPanelProps {
@@ -125,13 +125,12 @@ export function TableFilterPanel({
           if (controller.signal.aborted || seq !== requestSeqRef.current || isAbortError(err)) {
             return;
           }
-          const isHttpClientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+          const isHttpClientError =
+            err instanceof ApiClientError && err.status >= 400 && err.status < 500;
           setServerValidation({
             status: 'warning',
             key,
-            message: isHttpClientError
-              ? err.message
-              : SERVER_UNREACHABLE_WARNING,
+            message: isHttpClientError ? err.message : SERVER_UNREACHABLE_WARNING,
           });
         });
     },
