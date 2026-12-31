@@ -279,20 +279,35 @@ class ClassifyPathsTest(unittest.TestCase):
                 )
                 self.assertFalse(is_fallback)
                 self.assertIsNone(fallback_path)
-                self.assertEqual({k for k, v in scopes.items() if v}, {"workflows", "python"})
+                self.assertEqual(
+                    {k for k, v in scopes.items() if v},
+                    {"workflows", "python", "python_sdk"},
+                )
 
     def test_python_and_go_scopes_classify_known_paths_only(self) -> None:
         python_sdk_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["python/unbak-sdk/src/unbak_sdk/client.py"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in python_sdk_scopes.items() if v}, {"python"})
+        self.assertEqual({k for k, v in python_sdk_scopes.items() if v}, {"python", "python_sdk"})
 
         python_manifest_scopes, is_fallback, _ = detect_changed_scopes.classify_paths(
             ["python/requirements-ci.txt"], ALL_PRESENT
         )
         self.assertFalse(is_fallback)
-        self.assertEqual({k for k, v in python_manifest_scopes.items() if v}, {"python"})
+        self.assertEqual(
+            {k for k, v in python_manifest_scopes.items() if v}, {"python", "python_sdk"}
+        )
+
+        openapi_scopes, is_fallback, fallback_path = detect_changed_scopes.classify_paths(
+            ["docs/api/openapi.json"],
+            ALL_PRESENT,
+        )
+        self.assertFalse(is_fallback)
+        self.assertIsNone(fallback_path)
+        self.assertEqual(
+            {k for k, v in openapi_scopes.items() if v}, {"docs", "openapi", "python_sdk"}
+        )
 
         known_py_cases = (
             (".github/scripts/check_workflow_pins.py", {"workflows", "python"}),
@@ -543,6 +558,7 @@ class DetectScopesEventsAndFallbackTest(unittest.TestCase):
             self.assertEqual(outputs["containers"], "false")
             self.assertEqual(outputs["docs"], "false")
             self.assertEqual(outputs["openapi"], "false")
+            self.assertEqual(outputs["python_sdk"], "false")
             self.assertEqual(outputs["actions"], "false")
             self.assertEqual(outputs["python"], "false")
             self.assertEqual(outputs["go"], "false")
@@ -568,6 +584,8 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertEqual(detect_step["env"]["BASE_SHA"], "${{ github.event.pull_request.base.sha }}")
         self.assertEqual(detect_step["env"]["HEAD_SHA"], "${{ github.event.pull_request.head.sha }}")
         self.assertEqual(detect["outputs"]["openapi"], "${{ steps.d.outputs.openapi }}")
+        self.assertEqual(detect["outputs"]["python_sdk"], "${{ steps.d.outputs.python_sdk }}")
+        self.assertEqual(detect["outputs"]["python"], "${{ steps.d.outputs.python }}")
 
         runner_step = next(s for s in detect["steps"] if s.get("id") == "runner")
         self.assertEqual(runner_step["env"]["RUST_ENABLED"], "${{ steps.d.outputs.rust }}")
@@ -673,6 +691,7 @@ class WorkflowWiringContractTest(unittest.TestCase):
             "workflows": "needs.detect.outputs.workflows == 'true'",
             "compose": "needs.detect.outputs.compose == 'true'",
             "deploy-scripts": "needs.detect.outputs.deploy_scripts == 'true'",
+            "python-sdk": "needs.detect.outputs.python_sdk == 'true'",
             "containers": "needs.detect.outputs.containers == 'true'",
             "terraform-and-openapi": (
                 "needs.detect.outputs.rust == 'true' "
@@ -684,6 +703,18 @@ class WorkflowWiringContractTest(unittest.TestCase):
         for job_id, expected_if in expected_gated.items():
             self.assertEqual(jobs[job_id]["needs"], "detect", msg=job_id)
             self.assertEqual(jobs[job_id]["if"], expected_if, msg=job_id)
+
+        # python-sdk caches pip dependencies keyed on python/requirements-ci.txt.
+        setup_python_step = next(
+            s
+            for s in jobs["python-sdk"]["steps"]
+            if str(s.get("uses", "")).startswith("actions/setup-python@")
+        )
+        self.assertEqual(setup_python_step["with"]["cache"], "pip")
+        self.assertEqual(
+            setup_python_step["with"]["cache-dependency-path"],
+            "python/requirements-ci.txt",
+        )
 
         # Unfiltered compliance jobs.
         self.assertNotIn("needs", jobs["dco"])

@@ -43,6 +43,7 @@ SCOPE_NAMES: tuple[str, ...] = (
     "workflows",
     "compose",
     "deploy_scripts",
+    "python_sdk",
     "containers",
     "actions",
     "python",
@@ -201,6 +202,10 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
     has_workflows = (root / ".github" / "workflows").is_dir()
     has_compose = (root / "deploy" / "docker-compose.yml").is_file()
     has_deploy_scripts = (root / "deploy" / "dev").is_dir()
+    has_python_sdk = (
+        (root / "python" / "pyproject.toml").is_file()
+        or (root / "python" / "requirements-ci.txt").is_file()
+    )
     has_containers = has_rust and (root / "Dockerfile").is_file()
     has_actions = (
         (root / ".github" / "workflows").is_dir()
@@ -223,6 +228,7 @@ def detect_present_scopes(root: Path) -> tuple[dict[str, bool], list[str]]:
         "workflows": has_workflows,
         "compose": has_compose,
         "deploy_scripts": has_deploy_scripts,
+        "python_sdk": has_python_sdk,
         "containers": has_containers,
         "actions": has_actions,
         "python": has_python,
@@ -310,6 +316,11 @@ def classify_paths(
         # Deploy scripts boundary
         if path.startswith("deploy/dev/"):
             matched["deploy_scripts"] = True
+            path_matched = True
+
+        # Python SDK boundary (python/ and OpenAPI spec consumed by contract tests)
+        if path.startswith("python/") or path == "docs/api/openapi.json":
+            matched["python_sdk"] = True
             path_matched = True
 
         # Containers boundary (Dockerfile / .dockerignore / Rust workspace changes)

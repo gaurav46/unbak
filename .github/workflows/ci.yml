@@ -38,8 +38,10 @@ jobs:
       workflows: ${{ steps.d.outputs.workflows }}
       compose: ${{ steps.d.outputs.compose }}
       deploy_scripts: ${{ steps.d.outputs.deploy_scripts }}
+      python_sdk: ${{ steps.d.outputs.python_sdk }}
       containers: ${{ steps.d.outputs.containers }}
       actions: ${{ steps.d.outputs.actions }}
+      python: ${{ steps.d.outputs.python }}
       go: ${{ steps.d.outputs.go }}
       runner: ${{ steps.runner.outputs.runner }}
       use_self_hosted: ${{ steps.runner.outputs.use_self_hosted }}
@@ -575,6 +577,8 @@ jobs:
 
   python-sdk:
     name: Python · SDK, Airflow, Dagster & OpenAPI contract
+    needs: detect
+    if: needs.detect.outputs.python_sdk == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -584,6 +588,8 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: "3.14"
+          cache: pip
+          cache-dependency-path: python/requirements-ci.txt
       - name: Install Python SDK, Airflow provider, and Dagster packages
         run: |
           python3 -m venv .venv-python-sdk
@@ -770,6 +776,9 @@ jobs:
           TERRAFORM_AND_OPENAPI_RESULT: ${{ needs.terraform-and-openapi.result }}
           CONTAINERS_RESULT: ${{ needs.containers.result }}
           RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          OPENAPI_ENABLED: ${{ needs.detect.outputs.openapi }}
+          GO_ENABLED: ${{ needs.detect.outputs.go }}
+          PYTHON_SDK_ENABLED: ${{ needs.detect.outputs.python_sdk }}
           HELM_ENABLED: ${{ needs.detect.outputs.helm }}
           WORKFLOWS_ENABLED: ${{ needs.detect.outputs.workflows }}
           COMPOSE_ENABLED: ${{ needs.detect.outputs.compose }}
@@ -810,14 +819,17 @@ jobs:
           check_always_required "fuzz-smoke" "${FUZZ_SMOKE_RESULT:-}"
           check_always_required "ui" "${UI_RESULT:-}"
           check_always_required "docs-gate" "${DOCS_GATE_RESULT:-}"
-          check_always_required "python-sdk" "${PYTHON_SDK_RESULT:-}"
-
           check_scoped "integration-smoke" "${RUST_ENABLED:-}" "${INTEGRATION_SMOKE_RESULT:-}"
           check_scoped "helm" "${HELM_ENABLED:-}" "${HELM_RESULT:-}"
           check_scoped "workflows" "${WORKFLOWS_ENABLED:-}" "${WORKFLOWS_RESULT:-}"
           check_scoped "compose" "${COMPOSE_ENABLED:-}" "${COMPOSE_RESULT:-}"
           check_scoped "deploy-scripts" "${DEPLOY_SCRIPTS_ENABLED:-}" "${DEPLOY_SCRIPTS_RESULT:-}"
-          check_scoped "terraform-and-openapi" "${RUST_ENABLED:-}" "${TERRAFORM_AND_OPENAPI_RESULT:-}"
+          check_scoped "python-sdk" "${PYTHON_SDK_ENABLED:-}" "${PYTHON_SDK_RESULT:-}"
+          TERRAFORM_AND_OPENAPI_ENABLED="false"
+          if [ "${RUST_ENABLED:-}" = "true" ] || [ "${OPENAPI_ENABLED:-}" = "true" ] || [ "${GO_ENABLED:-}" = "true" ]; then
+            TERRAFORM_AND_OPENAPI_ENABLED="true"
+          fi
+          check_scoped "terraform-and-openapi" "${TERRAFORM_AND_OPENAPI_ENABLED}" "${TERRAFORM_AND_OPENAPI_RESULT:-}"
           check_scoped "containers" "${CONTAINERS_ENABLED:-}" "${CONTAINERS_RESULT:-}"
 
           if [ "${#failures[@]}" -gt 0 ]; then
