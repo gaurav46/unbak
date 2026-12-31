@@ -673,15 +673,15 @@ export function PipelineDeadLetterPolicySection({
                                 : 'Required to encrypt quarantined records.'}
                       </span>
                       {!showKeySelect && canReadKeyMetadata && keyOptions.length > 0 && (
-                          <button
-                            type="button"
-                            disabled={disabled}
-                            onClick={() => setUseManualKeyInput(false)}
-                            className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
-                          >
-                            Choose from list
-                          </button>
-                        )}
+                        <button
+                          type="button"
+                          disabled={disabled}
+                          onClick={() => setUseManualKeyInput(false)}
+                          className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                        >
+                          Choose from list
+                        </button>
+                      )}
                     </div>
                   </>
                 )}

@@ -239,10 +239,13 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(screen.getByLabelText(/max rejected rows per partition/i)).toHaveValue(500);
     expect(screen.getByLabelText(/allowed columns/i)).toBeInTheDocument();
 
-    // Key selector shows loaded keys when keys:read is granted
+    // Key selector shows active KEK and deduplicated key KEK IDs (never SecretRef.name)
     const keySelect = screen.getByLabelText(/^encryption key$/i);
     expect(keySelect.tagName).toBe('SELECT');
-    expect(screen.getByRole('option', { name: 'kms-dlq-prod (v3 active)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'server-kek-v1 (active KEK)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'dlq-kek (KEK)' })).toBeInTheDocument();
+    expect(screen.getByRole('option', { name: 'dlq-kek-staging (KEK)' })).toBeInTheDocument();
+    expect(screen.queryByRole('option', { name: /kms-dlq-prod/i })).not.toBeInTheDocument();
   });
 
   it('falls back to a validated text input when the user lacks keys:read permission', async () => {
