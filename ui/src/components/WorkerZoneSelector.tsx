@@ -23,6 +23,7 @@ export interface WorkerZoneSelectorProps {
   id?: string;
   label?: string;
   hint?: string;
+  error?: string | null;
   testIdPrefix?: string;
 }
 
@@ -41,23 +42,43 @@ export function WorkerZoneSelector({
   id,
   label = 'Worker Zone (optional)',
   hint = 'Leave as Default (Unzoned) to run on unzoned workers, or pin to a specific zone for strict isolation.',
+  error = null,
   testIdPrefix = 'worker-zone',
 }: WorkerZoneSelectorProps) {
-  const normalizedValue = normalizeWorkerZoneOrNull(value);
-  const [customMode, setCustomMode] = useState(false);
-  const [customDraft, setCustomDraft] = useState(normalizedValue ?? '');
+  const valueValidation = useMemo(() => validateWorkerZone(value ?? ''), [value]);
+  const validValue = valueValidation.ok ? valueValidation.value : null;
+  const [customMode, setCustomMode] = useState(!valueValidation.ok);
+  const [customDraft, setCustomDraft] = useState(value ?? '');
+  const [prevValue, setPrevValue] = useState(value);
+
+  if (value !== prevValue) {
+    setPrevValue(value);
+    const nextValidated = validateWorkerZone(value ?? '');
+    const currentValidated = validateWorkerZone(customDraft);
+    const matchesCurrentDraft =
+      value === customDraft ||
+      (nextValidated.ok && currentValidated.ok && nextValidated.value === currentValidated.value);
+    if (!matchesCurrentDraft) {
+      setCustomDraft(value ?? '');
+      if (nextValidated.ok) {
+        setCustomMode(false);
+      }
+    }
+  }
+
+  const isCustomMode = customMode || !valueValidation.ok;
 
   const zoneOptions = useMemo(
-    () => collectKnownZones(workers, [...knownZones, normalizedValue]),
-    [workers, knownZones, normalizedValue],
+    () => collectKnownZones(workers, [...knownZones, validValue]),
+    [workers, knownZones, validValue],
   );
 
   const customValidation = useMemo(() => validateWorkerZone(customDraft), [customDraft]);
-  const effectiveZone = customMode
+  const effectiveZone = isCustomMode
     ? customValidation.ok
       ? customValidation.value
       : null
-    : normalizedValue;
+    : validValue;
 
   const onlineInZone = useMemo(
     () => countOnlineWorkersInZone(workers, effectiveZone),
@@ -66,15 +87,17 @@ export function WorkerZoneSelector({
 
   const showZeroOnlineWarning =
     workersLoaded &&
-    (!customMode || customValidation.ok) &&
+    valueValidation.ok &&
+    (!isCustomMode || customValidation.ok) &&
     onlineInZone === 0 &&
     (effectiveZone !== null || workers.length > 0);
 
-  const selectValue = customMode ? CUSTOM_ZONE_OPTION : (normalizedValue ?? '');
+  const selectValue = isCustomMode ? CUSTOM_ZONE_OPTION : (validValue ?? '');
+  const customError = !customValidation.ok ? customValidation.error : (error ?? null);
 
   return (
     <div className="space-y-2" data-testid={`${testIdPrefix}-selector`}>
-      <FormField id={id} label={label} hint={hint} error={null}>
+      <FormField id={id} label={label} hint={hint} error={!isCustomMode ? (error ?? null) : null}>
         {(controlProps) => (
           <Select
             {...controlProps}
@@ -85,7 +108,7 @@ export function WorkerZoneSelector({
               const next = e.target.value;
               if (next === CUSTOM_ZONE_OPTION) {
                 setCustomMode(true);
-                setCustomDraft(normalizedValue ?? '');
+                setCustomDraft(validValue ?? '');
                 return;
               }
               setCustomMode(false);
@@ -109,12 +132,12 @@ export function WorkerZoneSelector({
         )}
       </FormField>
 
-      {customMode && (
+      {isCustomMode && (
         <FormField
           id={id ? `${id}-custom` : undefined}
           srOnlyLabel
           label={`${label} custom name`}
-          error={!customValidation.ok ? customValidation.error : null}
+          error={customError}
           errorLive="polite"
         >
           {(controlProps) => (
@@ -129,9 +152,7 @@ export function WorkerZoneSelector({
                 const raw = e.target.value;
                 setCustomDraft(raw);
                 const validated = validateWorkerZone(raw);
-                if (validated.ok) {
-                  onChange(validated.value);
-                }
+                onChange(validated.ok ? validated.value : raw);
               }}
               className="w-full font-mono text-xs"
             />
@@ -198,13 +219,19 @@ export function PipelineZoneMismatchWarning({
   targetSinkZone,
   testIdPrefix = 'pipeline-worker-zone',
 }: PipelineZoneMismatchWarningProps) {
-  const normalizedPipelineZone = normalizeWorkerZoneOrNull(pipelineZone);
+  const pipelineZoneValidation = validateWorkerZone(pipelineZone ?? '');
+  const normalizedPipelineZone = pipelineZoneValidation.ok ? pipelineZoneValidation.value : null;
   const normalizedSourceZone = normalizeWorkerZoneOrNull(sourceConnectionZone);
   const normalizedSinkZone = normalizeWorkerZoneOrNull(targetSinkZone);
 
   const sourceDiffers =
-    sourceConnectionName !== undefined && normalizedPipelineZone !== normalizedSourceZone;
-  const sinkDiffers = targetSinkName !== undefined && normalizedPipelineZone !== normalizedSinkZone;
+    pipelineZoneValidation.ok &&
+    sourceConnectionName !== undefined &&
+    normalizedPipelineZone !== normalizedSourceZone;
+  const sinkDiffers =
+    pipelineZoneValidation.ok &&
+    targetSinkName !== undefined &&
+    normalizedPipelineZone !== normalizedSinkZone;
 
   const pipelineLabel = formatWorkerZoneLabel(normalizedPipelineZone);
   const sourceLabel = formatWorkerZoneLabel(normalizedSourceZone);

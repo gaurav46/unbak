@@ -357,20 +357,6 @@ impl DeadLetterContext {
     pub fn normalized_attempt(&self) -> u32 {
         self.attempt.max(1)
     }
-
-    /// Populate [`Self::excluded_columns`] from a compiled table policy when
-    /// `self.policy.allowed_columns` is non-empty (ADR 0006 defense-in-depth).
-    #[must_use]
-    pub fn with_compiled_policy(mut self, plan: &CompiledTablePlan) -> Self {
-        if !self.policy.allowed_columns.is_empty() {
-            self.excluded_columns
-                .extend(excluded_columns_from_compiled_policy(
-                    plan,
-                    &self.policy.allowed_columns,
-                ));
-        }
-        self
-    }
 }
 
 /// Derive policy-excluded column names from a [`CompiledTablePlan`] when `allowed_columns` is
