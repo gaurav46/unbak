@@ -3981,9 +3981,9 @@ SYSTEM REFRESH VIEW mv_two;
         );
         assert!(
             joined.contains(
-                "INSERT INTO `analytics`.`public_audit_snapshots` SELECT * FROM `analytics`."
+                "INSERT INTO `analytics`.`public_audit_snapshots` (`snapshot_id`, `region`) SELECT `snapshot_id`, `region` FROM `analytics`."
             ),
-            "full_refresh_append commit must append rows via INSERT INTO ... SELECT *: {joined}"
+            "full_refresh_append commit must append rows via explicit column list INSERT INTO ... SELECT: {joined}"
         );
         assert!(
             !joined.contains("EXCHANGE TABLES"),
