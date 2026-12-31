@@ -3117,6 +3117,10 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                 json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
             ),
             (
+                "stall_timeout_secs",
+                json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
+            ),
+            (
                 "memory_limit_bytes",
                 json!({
                     "type": ["integer", "null"],

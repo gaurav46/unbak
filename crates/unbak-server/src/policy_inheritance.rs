@@ -540,6 +540,9 @@ pub fn resolve_child_definition(
                     cleaned_ov.mode = None;
                 } else {
                     merged_table.mode = mode;
+                    if matches!(mode, TableMode::Truncate | TableMode::PreserveDestination) {
+                        merged_table.where_filter = None;
+                    }
                 }
             }
             if let Some(ref inc) = ov.incremental {

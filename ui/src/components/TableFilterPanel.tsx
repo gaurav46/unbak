@@ -109,7 +109,7 @@ export function TableFilterPanel({
             placeholder="e.g. status = 'active' AND region_code = 'US'"
             onChange={(e) => {
               const next = e.target.value;
-              onChange(next.length > 0 ? next : undefined);
+              onChange(next.trim().length > 0 ? next : undefined);
             }}
             onKeyDown={(e) => {
               if (e.key === 'Enter') {

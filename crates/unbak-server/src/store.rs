@@ -5343,17 +5343,20 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 table.mode,
                 crate::models::TableMode::Truncate | crate::models::TableMode::PreserveDestination
             ) {
-                if !trimmed.is_empty() {
-                    let mode_label = match table.mode {
-                        crate::models::TableMode::Truncate => "truncate",
-                        crate::models::TableMode::PreserveDestination => "preserve_destination",
-                        _ => "non-row-emitting",
-                    };
-                    return Err(ServerError::Validation(format!(
-                        "table `{table_key}` cannot set `where_filter` when mode is `{mode_label}`"
-                    )));
-                }
-            } else if !trimmed.is_empty() {
+                let mode_label = match table.mode {
+                    crate::models::TableMode::Truncate => "truncate",
+                    crate::models::TableMode::PreserveDestination => "preserve_destination",
+                    _ => "non-row-emitting",
+                };
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` cannot set `where_filter` when mode is `{mode_label}`"
+                )));
+            }
+            if trimmed.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` `where_filter` must be non-empty when set"
+                )));
+            } else {
                 unbak_policy::RowPredicate::parse(trimmed).map_err(|err| {
                     ServerError::Validation(format!(
                         "table `{table_key}` invalid `where_filter`: {err}"

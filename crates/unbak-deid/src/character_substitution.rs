@@ -117,13 +117,20 @@ impl UnicodeCharClass {
 
 fn unicode_block_bounds(ch: char) -> (u32, u32) {
     let cp = u32::from(ch);
-    for &(start, end) in UNICODE_BLOCKS {
-        if cp >= start && cp <= end {
-            return (start, end);
+    let mut start = cp & !0xFF;
+    let mut end = start | 0xFF;
+    for &(block_start, block_end) in UNICODE_BLOCKS {
+        if cp >= block_start && cp <= block_end {
+            return (block_start, block_end);
+        }
+        if block_end < cp && block_end >= start {
+            start = block_end + 1;
+        }
+        if block_start > cp && block_start <= end {
+            end = block_start - 1;
         }
     }
-    let start = cp & !0xFF;
-    (start, start | 0xFF)
+    (start, end)
 }
 
 struct HmacRng {
@@ -170,7 +177,7 @@ impl HmacRng {
         if bound_u32 <= 1 {
             return 0;
         }
-        let threshold = (u32::MAX - bound_u32 + 1) % bound_u32;
+        let threshold = bound_u32.wrapping_neg() % bound_u32;
         loop {
             let v = self.next_u32();
             if v >= threshold {
@@ -598,5 +605,30 @@ mod tests {
             format!("{compiled:?}"),
             "CompiledCharacterSubstitution(<redacted>)"
         );
+    }
+
+    #[test]
+    fn unicode_fallback_blocks_are_disjoint_from_explicit_blocks() {
+        let probes = [
+            ('\u{0250}', '\u{024F}'), // IPA vs Latin Extended-B
+            ('\u{0B05}', '\u{0B85}'), // Oriya vs Tamil
+            ('\u{1000}', '\u{10A0}'), // Myanmar vs Georgian
+            ('\u{3005}', '\u{3041}'), // CJK Symbols vs Hiragana
+            ('\u{3005}', '\u{30A1}'), // CJK Symbols vs Katakana
+        ];
+        for (fallback_ch, explicit_ch) in probes {
+            let (fs, fe) = unicode_block_bounds(fallback_ch);
+            let (es, ee) = unicode_block_bounds(explicit_ch);
+            assert!(
+                fe < es || ee < fs,
+                "fallback block ({fs:#x}..={fe:#x}) overlaps explicit block ({es:#x}..={ee:#x})"
+            );
+        }
+        let key = test_key(29);
+        for (a, b) in probes {
+            let oa = character_substitution_str(&a.to_string(), true, &EntityType::Patient, &key);
+            let ob = character_substitution_str(&b.to_string(), true, &EntityType::Patient, &key);
+            assert_ne!(oa, ob, "cross-block characters must never collide");
+        }
     }
 }

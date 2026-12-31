@@ -1770,13 +1770,34 @@ impl Sink for ClickHouseSink {
                     "appending ClickHouse incremental delta batch into ReplacingMergeTree target",
                 )
             }
-            WriteMode::FullRefreshAppend => (
-                format!(
-                    "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
-                ),
-                "ch-full-refresh-append",
-                "appending ClickHouse full-refresh snapshot batch into MergeTree target",
-            ),
+            WriteMode::FullRefreshAppend => {
+                let stage_meta = self
+                    .stages
+                    .read()
+                    .ok()
+                    .and_then(|guard| guard.get(&handle.stage_id).cloned());
+                let sql = match stage_meta {
+                    Some(meta) if !meta.columns.is_empty() => {
+                        let quoted_cols: Vec<String> = meta
+                            .columns
+                            .iter()
+                            .map(|c| quote_ident(c))
+                            .collect::<Result<Vec<_>>>()?;
+                        let cols_csv = quoted_cols.join(", ");
+                        format!(
+                            "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}) SELECT {cols_csv} FROM {quoted_db}.{quoted_stage}"
+                        )
+                    }
+                    _ => format!(
+                        "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
+                    ),
+                };
+                (
+                    sql,
+                    "ch-full-refresh-append",
+                    "appending ClickHouse full-refresh snapshot batch into MergeTree target",
+                )
+            }
             WriteMode::Raw | WriteMode::Lake => (
                 format!(
                     "EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}"
