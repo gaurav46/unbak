@@ -6507,7 +6507,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 26] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 25] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -7790,6 +7790,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `geo` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedIntegerKeyForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `integer_key` inside `{}`",
                 outer_format.rule_label()
             )
         }

@@ -1254,7 +1254,8 @@ fn map_semi_structured_error(
                 label,
             }
         }
-        other @ (SemiStructuredValidationError::InvalidCsvDelimiter
+        other @ (SemiStructuredValidationError::NestedIntegerKeyForbidden { .. }
+        | SemiStructuredValidationError::InvalidCsvDelimiter
         | SemiStructuredValidationError::InvalidCsvQuoteChar
         | SemiStructuredValidationError::CsvDelimiterEqualsQuote
         | SemiStructuredValidationError::EmptyCsvRules
