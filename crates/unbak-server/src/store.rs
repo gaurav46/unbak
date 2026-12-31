@@ -8671,18 +8671,6 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     .into_owned()
 }
 
-/// Sanitize a diagnostic run log message by scrubbing control characters, URI credentials,
-/// unbak tokens, auth schemes, and credential key-value pairs while keeping data values intact
-/// for authorized troubleshooting, capped at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
-#[must_use]
-pub fn sanitize_diagnostic_run_log_message(raw: &str) -> String {
-    let scrubbed = scrub_credentials(raw);
-    chain_cow(scrubbed, |s| {
-        truncate_error_detail(s, MAX_RUN_LOG_MESSAGE_CHARS)
-    })
-    .into_owned()
-}
-
 /// Sanitize a structured run log message for the default redacted stream by running the full
 /// credential/token/control-character redaction pipeline PLUS sensitive data value redaction
 /// (quoted SQL literals, emails, SSNs, card numbers, and phone numbers → `<redacted>`), capped
@@ -8702,8 +8690,7 @@ pub fn sanitize_run_log_message(raw: &str) -> String {
 /// credential-scrubbing passes instead of running them twice.
 ///
 /// The diagnostic message is truncated at [`MAX_RUN_LOG_MESSAGE_CHARS`] from the
-/// credential-scrubbed intermediate string before PII and SQL literal redaction runs, matching
-/// [`sanitize_diagnostic_run_log_message`] byte for byte.
+/// credential-scrubbed intermediate string before PII and SQL literal redaction runs.
 #[must_use]
 pub fn sanitize_run_log_message_pair(
     raw: &str,
@@ -14993,7 +14980,9 @@ mod tests {
         let raw = "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.example:5432/prod";
 
         let redacted = sanitize_run_log_message(raw);
-        let diagnostic = sanitize_diagnostic_run_log_message(raw);
+        let (pair_redacted, diagnostic) = sanitize_run_log_message_pair(raw, true);
+        assert_eq!(pair_redacted, redacted);
+        let diagnostic = diagnostic.expect("diagnostic message captured");
 
         // Structural metadata is preserved in both tiers.
         for structural in [
@@ -15082,7 +15071,9 @@ mod tests {
 
         for raw in cases {
             let expected_redacted = sanitize_run_log_message(raw);
-            let expected_diag = sanitize_diagnostic_run_log_message(raw);
+            let scrubbed = scrub_credentials(raw);
+            let expected_diag =
+                truncate_error_detail(&scrubbed, MAX_RUN_LOG_MESSAGE_CHARS).into_owned();
 
             let (pair_redacted, pair_diag) = sanitize_run_log_message_pair(raw, true);
             assert_eq!(
