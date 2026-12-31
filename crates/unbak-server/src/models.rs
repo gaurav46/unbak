@@ -2681,6 +2681,37 @@ pub struct KeyMetadataResponse {
     pub external_backends: Vec<ExternalBackendHealth>,
 }
 
+/// Request body for `POST /api/policies/validate-predicate` to parse and validate a row predicate
+/// expression (including `RLIKE` regex compilation under `MAX_RLIKE_REGEX_BYTES`) without mutating
+/// server state.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ValidatePredicateRequest {
+    /// SQL-like row predicate expression to validate.
+    pub predicate: String,
+    /// Optional list of known column names for the target table. When non-empty, any referenced
+    /// column missing from this list is reported as an error.
+    #[serde(default)]
+    pub columns: Vec<String>,
+    /// Optional table name used to contextualize unknown-column errors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub table_name: Option<String>,
+}
+
+/// Validation result returned by `POST /api/policies/validate-predicate`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatePredicateResponse {
+    /// `true` when the predicate parses cleanly, all `RLIKE` patterns compile within
+    /// `MAX_RLIKE_REGEX_BYTES`, and all referenced columns exist (when `columns` is provided).
+    pub valid: bool,
+    /// Actionable validation error message when `valid` is `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Sorted list of column names referenced by the predicate (empty when parsing failed).
+    #[serde(default)]
+    pub referenced_columns: Vec<String>,
+}
+
 /// Request body for `POST /api/keys/validate-external-ref` to validate reference syntax and read
 /// access before saving an external secret reference.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

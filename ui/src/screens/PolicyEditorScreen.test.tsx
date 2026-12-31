@@ -7913,4 +7913,77 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(keyControl).not.toHaveAttribute('aria-invalid');
     expect(saveBtn).not.toHaveAttribute('aria-disabled', 'true');
   });
+
+  it('blocks saving drafts when any table has an invalid where_filter, focuses the first invalid filter, and allows saving once valid', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000099',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Enter an invalid where_filter on dbo.Patients (unknown column).
+    const patientsFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Patients/i,
+    );
+    fireEvent.change(patientsFilterInput, { target: { value: "ghost_col = 'active'" } });
+    expect(screen.getByTestId('table-filter-error-banner')).toHaveTextContent(
+      /Unknown column "ghost_col" in dbo\.Patients\./i,
+    );
+
+    // Switch to another table (dbo.Encounters) and click Save as v4 (draft).
+    await user.click(screen.getByRole('button', { name: 'dbo.Encounters' }));
+    await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    // Save must be blocked, surface an inline error, switch back to dbo.Patients, and focus its filter input.
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Invalid table filter for dbo\.Patients: Unknown column "ghost_col" in dbo\.Patients\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+    const refocusedInput = await screen.findByLabelText(/SQL WHERE predicate for dbo\.Patients/i);
+    await waitFor(() => {
+      expect(refocusedInput).toHaveFocus();
+    });
+
+    // Replace with a JS-only lookahead RLIKE pattern: server validation must also block save.
+    fireEvent.change(refocusedInput, { target: { value: "mrn RLIKE '(?=foo)bar'" } });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Invalid table filter for dbo\.Patients:.*look-around/i),
+      ).toBeInTheDocument();
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // Fix to a valid Rust inline-flag RLIKE pattern: save now succeeds.
+    fireEvent.change(refocusedInput, { target: { value: "mrn RLIKE '(?i)^MRN-[0-9]+$'" } });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(versionPostCalls).toBe(1);
+    });
+  });
 });

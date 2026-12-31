@@ -1,6 +1,10 @@
 import { useState } from 'react';
-import { describe, expect, it } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { http, HttpResponse } from 'msw';
+import { API_BASE, setBearerToken } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { TableFilterPanel } from './TableFilterPanel';
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
 
@@ -45,6 +49,14 @@ const MSSQL_SOURCE: IncrementalSourceConnection = {
 };
 
 describe('TableFilterPanel', () => {
+  beforeEach(() => {
+    setBearerToken(issueMockSession('alex.steward').accessToken);
+  });
+
+  afterEach(() => {
+    setBearerToken(null);
+  });
+
   it('validates a SQL predicate and shows the emerald PostgreSQL pushdown banner', () => {
     render(<Harness sourceConnection={PG_SOURCE} />);
 
@@ -176,5 +188,145 @@ describe('TableFilterPanel', () => {
     unmount();
     render(<Harness initialValue="   " editable={true} sourceConnection={PG_SOURCE} />);
     expect(screen.queryByRole('button', { name: 'Clear table filter' })).not.toBeInTheDocument();
+  });
+
+  it('updates validation reactively as the user types without requiring Validate or Enter', () => {
+    render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status = 'active'" } });
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toHaveTextContent(
+      /valid predicate/i,
+    );
+
+    fireEvent.change(input, { target: { value: "status = 'active' AND bad_col = 1" } });
+    expect(screen.getByTestId('table-filter-error-banner')).toHaveTextContent(/unknown column/i);
+    expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
+  });
+
+  it('revalidates existing predicates immediately when catalogColumnNames loads after mount', () => {
+    const { rerender } = render(
+      <Harness
+        initialValue="ghost_col = 'active'"
+        catalogColumnNames={[]}
+        sourceConnection={PG_SOURCE}
+      />,
+    );
+
+    // Before catalog columns load, syntax is valid and column check is deferred.
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toBeInTheDocument();
+
+    // Once catalog columns arrive, the stale valid badge is replaced with an unknown-column error.
+    rerender(
+      <Harness
+        initialValue="ghost_col = 'active'"
+        catalogColumnNames={['id', 'status']}
+        sourceConnection={PG_SOURCE}
+      />,
+    );
+    expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('table-filter-error-banner')).toHaveTextContent(
+      /Unknown column "ghost_col" in public\.patients\./i,
+    );
+  });
+
+  it('validates Rust RLIKE inline flags via the server endpoint and rejects JS lookarounds', async () => {
+    render(<Harness sourceConnection={PG_SOURCE} />);
+
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+
+    expect(screen.getByTestId('table-filter-checking-banner')).toHaveTextContent(
+      /Validating RLIKE pattern/i,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-filter-pushdown-banner')).toHaveTextContent(
+        /valid predicate/i,
+      );
+    });
+
+    fireEvent.change(input, { target: { value: "status RLIKE '(?=foo)bar'" } });
+    await waitFor(() => {
+      expect(screen.getByTestId('table-filter-error-banner')).toHaveTextContent(
+        /lookahead|look-around|invalid rlike/i,
+      );
+    });
+  });
+
+  it('ignores out-of-order server responses during rapid RLIKE edits', async () => {
+    const firstResolver: { current: ((res: Response) => void) | null } = { current: null };
+    let callCount = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, async ({ request }) => {
+        callCount += 1;
+        const body = (await request.json()) as { predicate: string };
+        if (callCount === 1) {
+          return new Promise<Response>((resolve) => {
+            firstResolver.current = resolve;
+          });
+        }
+        return HttpResponse.json({
+          valid: body.predicate.includes('active'),
+          error: body.predicate.includes('active') ? undefined : 'stale error',
+          referenced_columns: ['status'],
+        });
+      }),
+    );
+
+    render(<Harness sourceConnection={PG_SOURCE} />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+
+    // Trigger first RLIKE request immediately via Validate button.
+    fireEvent.change(input, { target: { value: "status RLIKE '(?=slow)bar'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    await waitFor(() => {
+      expect(firstResolver.current).not.toBeNull();
+    });
+
+    // User rapidly edits to a valid RLIKE pattern and validates before the first response returns.
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-filter-pushdown-banner')).toBeInTheDocument();
+    });
+
+    // Now resolve the stale first request with an error; UI must ignore it.
+    firstResolver.current?.(
+      HttpResponse.json({
+        valid: false,
+        error: 'stale lookahead error',
+        referenced_columns: [],
+      }),
+    );
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toBeInTheDocument();
+    expect(screen.queryByTestId('table-filter-error-banner')).not.toBeInTheDocument();
+  });
+
+  it('shows a warning fallback instead of valid when the validation endpoint is unreachable', async () => {
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () =>
+        HttpResponse.json(
+          { error: { code: 'SERVER_UNREACHABLE', message: 'Service unavailable' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    render(<Harness sourceConnection={PG_SOURCE} />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('table-filter-warning-banner')).toHaveTextContent(
+        /Could not verify RLIKE pattern/i,
+      );
+    });
+    expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
   });
 });

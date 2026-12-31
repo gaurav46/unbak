@@ -25,6 +25,7 @@ import {
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
+import { extractRlikePatterns, validateRowPredicate } from '../lib/rowPredicate';
 import { evaluateTemplateRow, parseTemplate } from '../lib/templateParser';
 import {
   actionSupportsKeyName,
@@ -143,6 +144,8 @@ import type {
   PostJobScriptInput,
   PqcEncryptedEnvelope,
   ValidateExternalSecretRefRequest,
+  ValidatePredicateRequest,
+  ValidatePredicateResponse,
   PreviewRow,
   PreviewRowCell,
   PreviewSamplePair,
@@ -11148,6 +11151,70 @@ export const handlers: HttpHandler[] = [
       similar_column_groups: computeMockSimilarColumnGroups(columns),
     };
     return summary;
+  }),
+
+  route('post', '/policies/validate-predicate', async ({ request, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const body = await jsonBody<ValidatePredicateRequest>(request);
+    const trimmed = body.predicate?.trim() ?? '';
+    if (!trimmed) {
+      const res: ValidatePredicateResponse = {
+        valid: false,
+        error: 'Predicate must not be empty.',
+        referenced_columns: [],
+      };
+      return res;
+    }
+
+    const localResult = validateRowPredicate(
+      trimmed,
+      body.columns && body.columns.length > 0 ? body.columns : undefined,
+      body.table_name ?? undefined,
+    );
+    if (!localResult.ok) {
+      const res: ValidatePredicateResponse = {
+        valid: false,
+        error: localResult.error,
+        referenced_columns: [],
+      };
+      return res;
+    }
+
+    const patterns = extractRlikePatterns(trimmed);
+    for (const pattern of patterns) {
+      if (pattern.length === 0) continue;
+      if (/\(\?(?:[=!]|<[=!])/.test(pattern)) {
+        const res: ValidatePredicateResponse = {
+          valid: false,
+          error:
+            'invalid RLIKE regex: regex parse error: look-around, including look-ahead and look-behind, is not supported',
+          referenced_columns: [],
+        };
+        return res;
+      }
+      if (/(^|[^\\])(?:\\\\)*\\[1-9]/.test(pattern)) {
+        const res: ValidatePredicateResponse = {
+          valid: false,
+          error: 'invalid RLIKE regex: regex parse error: backreferences are not supported',
+          referenced_columns: [],
+        };
+        return res;
+      }
+      if (!compileRustRegexForJs(pattern)) {
+        const res: ValidatePredicateResponse = {
+          valid: false,
+          error: `invalid RLIKE regex: invalid pattern "${pattern}"`,
+          referenced_columns: [],
+        };
+        return res;
+      }
+    }
+
+    const res: ValidatePredicateResponse = {
+      valid: true,
+      referenced_columns: [...localResult.referencedColumns].sort(),
+    };
+    return res;
   }),
 
   route('post', '/policies/{id}/subset-estimate', async ({ params, request, caller }) => {

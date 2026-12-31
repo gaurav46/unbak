@@ -1752,6 +1752,31 @@ fn build_paths() -> Value {
         "/api/policies/{id}/subset-estimate",
         json!({ "post": subset_estimate_op }),
     );
+    let mut validate_predicate_op = op(
+        "validatePolicyPredicate",
+        "policies",
+        "Statelessly parse and validate a row predicate expression including Rust RLIKE regex compilation under MAX_RLIKE_REGEX_BYTES (catalog:read)",
+        true,
+        json!([]),
+        Some(req_body("ValidatePredicateRequest")),
+        "200",
+        ref_schema("ValidatePredicateResponse"),
+    );
+    if let Some(responses) = validate_predicate_op
+        .get_mut("responses")
+        .and_then(Value::as_object_mut)
+    {
+        responses.insert(
+            "413".to_owned(),
+            json!({
+                "description": "Payload Too Large (predicate validation request body exceeds 128 KiB limit; empty body)"
+            }),
+        );
+    }
+    add(
+        "/api/policies/validate-predicate",
+        json!({ "post": validate_predicate_op }),
+    );
     let mut create_pipeline_op = op(
         "createPipeline",
         "pipelines",
@@ -4735,6 +4760,31 @@ fn build_schemas() -> Value {
                 "configured": { "type": "boolean" },
                 "healthy": { "type": "boolean" },
                 "message": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ValidatePredicateRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["predicate"],
+            "properties": {
+                "predicate": { "type": "string" },
+                "columns": { "type": "array", "items": { "type": "string" } },
+                "table_name": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
+        "ValidatePredicateResponse",
+        json!({
+            "type": "object",
+            "required": ["valid", "referenced_columns"],
+            "properties": {
+                "valid": { "type": "boolean" },
+                "error": { "type": ["string", "null"] },
+                "referenced_columns": { "type": "array", "items": { "type": "string" } }
             }
         }),
     );
