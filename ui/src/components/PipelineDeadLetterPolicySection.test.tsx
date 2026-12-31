@@ -353,7 +353,9 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(manualInput).toHaveFocus();
 
     // Clicking "Choose from list" with a key in options mounts Select and focuses it
-    await user.click(screen.getByRole('button', { name: 'Choose from list' }));
+    const chooseFromListButton = screen.getByRole('button', { name: 'Choose from list' });
+    expect(chooseFromListButton).toHaveClass('min-h-6', 'focus-ring-visible');
+    await user.click(chooseFromListButton);
     const restoredSelect = screen.getByLabelText(/^encryption key$/i);
     expect(restoredSelect.tagName).toBe('SELECT');
     expect(restoredSelect).toHaveFocus();
@@ -369,7 +371,7 @@ describe('PipelineDeadLetterPolicySection', () => {
     expect(fallbackInput).toHaveFocus();
   });
 
-  it('renders high-contrast focus-within outlines on the allowed-columns wrapper in valid and error states', async () => {
+  it('renders high-contrast input-scoped focus-visible outlines on the allowed-columns wrapper in valid and error states', async () => {
     const user = userEvent.setup();
     render(
       <Harness
@@ -386,10 +388,11 @@ describe('PipelineDeadLetterPolicySection', () => {
     const wrapper = colInput.parentElement;
     expect(wrapper).not.toBeNull();
     expect(wrapper).toHaveClass(
-      'focus-within:outline-2',
-      'focus-within:outline-offset-2',
-      'focus-within:outline-indigo-600',
+      'has-[>input:focus-visible]:outline-2',
+      'has-[>input:focus-visible]:outline-offset-2',
+      'has-[>input:focus-visible]:outline-indigo-600',
     );
+    expect(wrapper?.className).not.toContain('focus-within:outline');
     expect(wrapper?.className).not.toContain('ring-indigo-600/20');
     expect(wrapper?.className).not.toContain('ring-rose-600/20');
 
@@ -397,10 +400,11 @@ describe('PipelineDeadLetterPolicySection', () => {
     await user.type(colInput, '_unbak_meta');
     expect(wrapper).toHaveClass(
       'border-rose-600',
-      'focus-within:outline-2',
-      'focus-within:outline-offset-2',
-      'focus-within:outline-rose-600',
+      'has-[>input:focus-visible]:outline-2',
+      'has-[>input:focus-visible]:outline-offset-2',
+      'has-[>input:focus-visible]:outline-rose-600',
     );
+    expect(wrapper?.className).not.toContain('focus-within:outline');
     expect(wrapper?.className).not.toContain('ring-rose-600/20');
   });
 });

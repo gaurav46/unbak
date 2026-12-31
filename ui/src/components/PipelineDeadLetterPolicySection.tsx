@@ -714,7 +714,7 @@ export function PipelineDeadLetterPolicySection({
                             armChooseFromListFocusRestore();
                             setUseManualKeyInput(false);
                           }}
-                          className="shrink-0 font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 cursor-pointer disabled:opacity-50"
+                          className="inline-flex min-h-6 shrink-0 items-center rounded font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible cursor-pointer disabled:opacity-50"
                         >
                           Choose from list
                         </button>
@@ -787,10 +787,10 @@ export function PipelineDeadLetterPolicySection({
                 Allowed columns (optional)
               </label>
               <div
-                className={`min-h-[34px] w-full rounded-md border bg-white px-2 py-1 flex flex-wrap items-center gap-1.5 focus-within:outline-2 focus-within:outline-offset-2 ${
+                className={`min-h-[34px] w-full rounded-md border bg-white px-2 py-1 flex flex-wrap items-center gap-1.5 has-[>input:focus-visible]:outline-2 has-[>input:focus-visible]:outline-offset-2 ${
                   validation.allowedColumnsError
-                    ? 'border-rose-600 focus-within:border-rose-600 focus-within:outline-rose-600'
-                    : 'border-outline focus-within:border-indigo-600 focus-within:outline-indigo-600'
+                    ? 'border-rose-600 has-[>input:focus-visible]:border-rose-600 has-[>input:focus-visible]:outline-rose-600'
+                    : 'border-outline has-[>input:focus-visible]:border-indigo-600 has-[>input:focus-visible]:outline-indigo-600'
                 }`}
               >
                 {draft.allowedColumns.map((col, index) => (
