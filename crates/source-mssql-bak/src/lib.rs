@@ -32,6 +32,7 @@
 #![warn(clippy::pedantic)]
 
 pub mod arrow_builder;
+mod budget;
 pub mod catalog;
 pub mod columnstore;
 pub mod container;

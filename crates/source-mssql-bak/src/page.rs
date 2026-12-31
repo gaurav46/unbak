@@ -356,8 +356,10 @@ impl<'a> Page<'a> {
         Ok(Some(offset))
     }
 
-    /// Return the bounded record slice starting at `slot`'s offset and ending at the start of the
-    /// reverse slot array (preventing any record parser from reading into slot-array metadata).
+    /// Return the bounded record slice starting at `slot`'s offset and ending at the next higher
+    /// valid slot offset on this page (or the start of the reverse slot array if no higher slot
+    /// exists), preventing any record parser from reading into another slot's record or slot-array
+    /// metadata.
     ///
     /// Returns `Ok(None)` if the slot is unused (`offset == 0`).
     ///
@@ -367,19 +369,50 @@ impl<'a> Page<'a> {
         let Some(offset) = self.slot_offset(slot)? else {
             return Ok(None);
         };
-        let slice = self
-            .bytes
-            .get(offset..self.slot_array_start)
-            .ok_or(BakError::InvalidPage {
-                file_id: self.header.file_id,
-                page_id: self.header.page_id,
-                detail: "record slice out of page bounds",
-            })?;
+        let end = self.next_slot_end(offset)?;
+        let slice = self.bytes.get(offset..end).ok_or(BakError::InvalidPage {
+            file_id: self.header.file_id,
+            page_id: self.header.page_id,
+            detail: "record slice out of page bounds",
+        })?;
         Ok(Some(slice))
+    }
+
+    fn next_slot_end(&self, offset: usize) -> BakResult<usize> {
+        let mut end = self.slot_array_start;
+        for other_slot in 0..usize::from(self.header.slot_count) {
+            let rev_delta = other_slot
+                .checked_add(1)
+                .and_then(|v| v.checked_mul(2))
+                .ok_or(BakError::Overflow {
+                    context: "page_slot_rev_delta",
+                })?;
+            let entry_pos = PAGE_SIZE
+                .checked_sub(rev_delta)
+                .ok_or(BakError::InvalidPage {
+                    file_id: self.header.file_id,
+                    page_id: self.header.page_id,
+                    detail: "slot entry offset underflow",
+                })?;
+            let other_offset = usize::from(read_u16_le(self.bytes, entry_pos).ok_or(
+                BakError::InvalidPage {
+                    file_id: self.header.file_id,
+                    page_id: self.header.page_id,
+                    detail: "slot entry out of page bounds",
+                },
+            )?);
+            if other_offset > offset && other_offset < end {
+                end = other_offset;
+            }
+        }
+        Ok(end)
     }
 }
 
 fn validate_unique_slot_offsets(bytes: &[u8], header: &PageHeader) -> BakResult<()> {
+    const {
+        assert!(PAGE_SIZE.is_multiple_of(64));
+    }
     if header.slot_count < 2 {
         return Ok(());
     }
@@ -408,14 +441,19 @@ fn validate_unique_slot_offsets(bytes: &[u8], header: &PageHeader) -> BakResult<
         }
         let word_idx = offset / 64;
         let bit_mask = 1u64 << (offset % 64);
-        if (seen[word_idx] & bit_mask) != 0 {
+        let word = seen.get_mut(word_idx).ok_or(BakError::InvalidPage {
+            file_id: header.file_id,
+            page_id: header.page_id,
+            detail: "slot offset out of page bounds",
+        })?;
+        if (*word & bit_mask) != 0 {
             return Err(BakError::InvalidPage {
                 file_id: header.file_id,
                 page_id: header.page_id,
                 detail: "duplicate non-zero slot offset",
             });
         }
-        seen[word_idx] |= bit_mask;
+        *word |= bit_mask;
     }
     Ok(())
 }
@@ -511,5 +549,71 @@ mod tests {
         assert_eq!(page.slot_offset(1).expect("slot 1"), Some(96));
         assert_eq!(page.slot_offset(2).expect("slot 2"), None);
         assert_eq!(page.slot_offset(3).expect("slot 3"), Some(200));
+    }
+
+    #[test]
+    fn record_slice_bounds_each_slot_to_next_higher_slot_offset() {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 1; // Data
+        raw[22..24].copy_from_slice(&4u16.to_le_bytes());
+        raw[32..36].copy_from_slice(&44i32.to_le_bytes());
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes());
+        // Out-of-order slots plus an unused 0 slot:
+        // Slot 0 @ 200, Slot 1 @ 96, Slot 2 @ 0, Slot 3 @ 150
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&200u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 6..PAGE_SIZE - 4].copy_from_slice(&0u16.to_le_bytes());
+        raw[PAGE_SIZE - 8..PAGE_SIZE - 6].copy_from_slice(&150u16.to_le_bytes());
+
+        let page = Page::parse(&raw).expect("valid out-of-order slots");
+        let slot_array_start = PAGE_SIZE - 8;
+        assert_eq!(
+            page.record_slice(1)
+                .expect("slot 1")
+                .expect("present")
+                .len(),
+            150 - 96
+        );
+        assert_eq!(
+            page.record_slice(3)
+                .expect("slot 3")
+                .expect("present")
+                .len(),
+            200 - 150
+        );
+        assert_eq!(
+            page.record_slice(0)
+                .expect("slot 0")
+                .expect("present")
+                .len(),
+            slot_array_start - 200
+        );
+        assert_eq!(page.record_slice(2).expect("slot 2"), None);
+    }
+
+    #[test]
+    fn staggered_overlapping_slots_cannot_read_into_neighboring_record() {
+        let mut raw = [0u8; PAGE_SIZE];
+        raw[0] = 1;
+        raw[1] = 1; // Data
+        raw[22..24].copy_from_slice(&2u16.to_le_bytes());
+        raw[32..36].copy_from_slice(&45i32.to_le_bytes());
+        raw[36..38].copy_from_slice(&1i16.to_le_bytes());
+        // Slot 0 @ 96, Slot 1 @ 100 (only 4 bytes apart).
+        raw[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&96u16.to_le_bytes());
+        raw[PAGE_SIZE - 4..PAGE_SIZE - 2].copy_from_slice(&100u16.to_le_bytes());
+        // Craft a record header at offset 96 claiming fixed_len = 64 bytes (overlapping slot 1).
+        raw[96] = 0x10;
+        raw[97] = 0x00;
+        raw[98..100].copy_from_slice(&64u16.to_le_bytes());
+
+        let page = Page::parse(&raw).expect("distinct slot offsets parse");
+        let slice0 = page.record_slice(0).expect("slot 0").expect("present");
+        assert_eq!(slice0.len(), 4);
+        assert!(matches!(
+            crate::record::parse_record(slice0, 1, 45, 0),
+            Err(BakError::InvalidRecord { .. })
+        ));
     }
 }

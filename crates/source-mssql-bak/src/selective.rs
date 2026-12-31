@@ -15,6 +15,8 @@ use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
+use crate::budget::BudgetTracker;
+
 #[cfg(any(test, feature = "test-support"))]
 use crate::container::ChunkKind;
 use crate::container::{
@@ -115,17 +117,11 @@ impl IamPage {
     /// Returns [`BakError::InvalidPage`] if `page` is not an IAM page or its slot 0 / slot 1
     /// structures are malformed.
     pub fn parse(page: &Page<'_>) -> BakResult<Self> {
-        let mut no_permit = None;
-        let mut tracked = 0;
-        Self::parse_with_budget(page, None, &mut no_permit, &mut tracked)
+        let mut unbudgeted = BudgetTracker::default();
+        Self::parse_with_budget(page, &mut unbudgeted)
     }
 
-    fn parse_with_budget(
-        page: &Page<'_>,
-        budget: Option<&ByteBudget>,
-        permit: &mut Option<BudgetPermit>,
-        tracked_bytes: &mut usize,
-    ) -> BakResult<Self> {
+    fn parse_with_budget(page: &Page<'_>, budget: &mut BudgetTracker) -> BakResult<Self> {
         let hdr = page.header();
         if hdr.page_type != PageType::Iam {
             return Err(BakError::InvalidPage {
@@ -199,7 +195,7 @@ impl IamPage {
                 .ok_or(BakError::Overflow {
                     context: "iam_heap_budget_add",
                 })?;
-        charge_budget_bytes(budget, permit, tracked_bytes, heap_bytes)?;
+        budget.charge_bytes(heap_bytes)?;
 
         let mut single_page_slots = Vec::with_capacity(single_slot_count);
         single_page_slots.extend_from_slice(&single_slot_buf[..single_slot_count]);
@@ -866,125 +862,6 @@ fn resolve_overlapping_runs(runs: &mut [PageRun]) -> impl Iterator<Item = PageRu
     resolved.into_values()
 }
 
-/// Charge an exact number of heap bytes against an optional [`ByteBudget`], consuming pre-reserved
-/// headroom first and acquiring only the deficit into `permit` before allocating.
-fn charge_budget_bytes(
-    budget: Option<&ByteBudget>,
-    permit: &mut Option<BudgetPermit>,
-    total_tracked_bytes: &mut usize,
-    bytes: usize,
-) -> BakResult<()> {
-    if bytes == 0 {
-        return Ok(());
-    }
-    let Some(budget) = budget else {
-        return Ok(());
-    };
-    let permit_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
-    let headroom = permit_bytes.saturating_sub(*total_tracked_bytes);
-    if bytes <= headroom {
-        *total_tracked_bytes = total_tracked_bytes.saturating_add(bytes);
-        return Ok(());
-    }
-    let deficit = bytes - headroom;
-    let extra = match budget.try_acquire(deficit) {
-        Ok(Some(extra)) => extra,
-        Ok(None) | Err(CoreError::BudgetExceeded { .. }) => {
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: permit_bytes.saturating_add(deficit),
-                capacity: budget.capacity(),
-            }));
-        }
-        Err(err) => return Err(BakError::Core(err)),
-    };
-    if let Some(active) = permit.as_mut() {
-        active.merge(extra).map_err(BakError::Core)?;
-    } else {
-        *permit = Some(extra);
-    }
-    *total_tracked_bytes = total_tracked_bytes.saturating_add(bytes);
-    Ok(())
-}
-
-/// Reserve additional capacity for `vec` against an optional [`ByteBudget`], consuming pre-reserved
-/// headroom first and acquiring only the deficit into `permit` before allocating.
-fn reserve_budgeted<T>(
-    vec: &mut Vec<T>,
-    budget: Option<&ByteBudget>,
-    permit: &mut Option<BudgetPermit>,
-    total_tracked_bytes: &mut usize,
-) -> BakResult<()> {
-    const INITIAL_CAPACITY: usize = 16;
-
-    if vec.len() < vec.capacity() {
-        return Ok(());
-    }
-    let elem_size = std::mem::size_of::<T>();
-    let cur_cap = vec.capacity();
-    let desired_add = if cur_cap == 0 {
-        INITIAL_CAPACITY
-    } else {
-        cur_cap
-    };
-
-    let Some(budget) = budget else {
-        vec.reserve(desired_add);
-        return Ok(());
-    };
-
-    let permit_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
-    let headroom = permit_bytes.saturating_sub(*total_tracked_bytes);
-    let desired_bytes = desired_add
-        .checked_mul(elem_size)
-        .ok_or(BakError::Overflow {
-            context: "alloc_index_budget_mul",
-        })?;
-    if desired_bytes <= headroom {
-        *total_tracked_bytes = total_tracked_bytes.saturating_add(desired_bytes);
-        vec.reserve_exact(desired_add);
-        return Ok(());
-    }
-
-    let acquire_add = |add: usize| -> BakResult<Option<(usize, Option<BudgetPermit>)>> {
-        let delta_bytes = add.checked_mul(elem_size).ok_or(BakError::Overflow {
-            context: "alloc_index_budget_mul",
-        })?;
-        if delta_bytes <= headroom {
-            return Ok(Some((delta_bytes, None)));
-        }
-        let deficit = delta_bytes - headroom;
-        match budget.try_acquire(deficit) {
-            Ok(Some(extra)) => Ok(Some((delta_bytes, Some(extra)))),
-            Ok(None) | Err(CoreError::BudgetExceeded { .. }) => Ok(None),
-            Err(err) => Err(BakError::Core(err)),
-        }
-    };
-
-    let (actual_add, delta_bytes, extra_permit) =
-        if let Some((bytes, extra)) = acquire_add(desired_add)? {
-            (desired_add, bytes, extra)
-        } else if let Some((bytes, extra)) = acquire_add(1)? {
-            (1, bytes, extra)
-        } else {
-            let deficit = elem_size.saturating_sub(headroom);
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: permit_bytes.saturating_add(deficit),
-                capacity: budget.capacity(),
-            }));
-        };
-
-    if let Some(extra) = extra_permit {
-        if let Some(active) = permit.as_mut() {
-            active.merge(extra).map_err(BakError::Core)?;
-        } else {
-            *permit = Some(extra);
-        }
-    }
-    *total_tracked_bytes = total_tracked_bytes.saturating_add(delta_bytes);
-    vec.reserve_exact(actual_add);
-    Ok(())
-}
-
 /// Extracted allocation metadata and page-to-MTF-offset mapping collected during backup inspection.
 #[derive(Debug, Default, Clone)]
 pub struct AllocationIndex {
@@ -999,6 +876,7 @@ pub struct AllocationIndex {
 
 const ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE: usize = 64;
 const ALLOC_METADATA_HEADROOM_CAP_BYTES: usize = 32 * 1024;
+const ALLOC_INDEX_BUDGET_OVERFLOW_CTX: &str = "alloc_index_budget_mul";
 
 /// Streaming builder for [`AllocationIndex`] that parses `IAM`/`PFS` pages on the fly and
 /// records compact runs of consecutive pages under optional [`ByteBudget`] accounting
@@ -1008,10 +886,8 @@ pub struct AllocationIndexBuilder {
     iam_pages: Vec<IamPage>,
     pfs_map: PfsMap,
     page_runs: Vec<PageRun>,
-    tracked_bytes: usize,
-    budget: Option<Arc<ByteBudget>>,
-    // Declared last so all owned vectors drop before the permit releases bytes to `ByteBudget`.
-    permit: Option<BudgetPermit>,
+    // Declared last so all owned collections drop before the permit releases bytes to `ByteBudget`.
+    budget: BudgetTracker,
 }
 
 impl AllocationIndexBuilder {
@@ -1026,7 +902,7 @@ impl AllocationIndexBuilder {
     #[must_use]
     pub fn with_budget(budget: Arc<ByteBudget>) -> Self {
         Self {
-            budget: Some(budget),
+            budget: BudgetTracker::with_budget(budget),
             ..Self::default()
         }
     }
@@ -1034,14 +910,14 @@ impl AllocationIndexBuilder {
     /// Return the total [`ByteBudget`] bytes currently held by this builder's permit.
     #[must_use]
     pub(crate) fn permit_bytes(&self) -> usize {
-        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+        self.budget.permit_bytes()
     }
 
     /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve capacity for
     /// `additional_pages` upcoming page observations (plus modest IAM/PFS headroom).
     #[must_use]
     pub(crate) fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
-        if self.budget.is_none() || additional_pages == 0 {
+        if !self.budget.is_budgeted() || additional_pages == 0 {
             return 0;
         }
         // Worst case: no page continues the previous run.
@@ -1049,11 +925,12 @@ impl AllocationIndexBuilder {
         let runs_bytes = target_runs
             .saturating_sub(self.page_runs.capacity())
             .saturating_mul(std::mem::size_of::<PageRun>());
-        let headroom = self.permit_bytes().saturating_sub(self.tracked_bytes);
-        let needed_headroom = additional_pages
-            .saturating_mul(ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE)
-            .min(ALLOC_METADATA_HEADROOM_CAP_BYTES);
-        runs_bytes.saturating_add(needed_headroom.saturating_sub(headroom))
+        let headroom_bytes = self.budget.additional_headroom_bytes(
+            additional_pages,
+            ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE,
+            ALLOC_METADATA_HEADROOM_CAP_BYTES,
+        );
+        runs_bytes.saturating_add(headroom_bytes)
     }
 
     /// Pre-reserve internal buffer capacity for up to `additional_pages` upcoming observations
@@ -1068,12 +945,8 @@ impl AllocationIndexBuilder {
         let runs_add = target_runs.saturating_sub(self.page_runs.capacity());
         let runs_bytes = runs_add.saturating_mul(std::mem::size_of::<PageRun>());
 
-        if let Some(active) = self.permit.as_mut() {
-            active.merge(permit).map_err(BakError::Core)?;
-        } else {
-            self.permit = Some(permit);
-        }
-        self.tracked_bytes = self.tracked_bytes.saturating_add(runs_bytes);
+        self.budget.merge_permit(permit)?;
+        self.budget.record_tracked_bytes(runs_bytes);
         if runs_add > 0 {
             // `reserve_exact` counts from `len`, so this grows capacity by exactly `runs_add`.
             self.page_runs.reserve_exact(additional_pages);
@@ -1092,8 +965,8 @@ impl AllocationIndexBuilder {
     ///
     /// # Errors
     /// Returns [`BakError::InvalidPage`] if an `IAM` or `PFS` page is malformed, or
-    /// [`BakError::Core`] with [`CoreError::BudgetExceeded`] if internal buffer growth exceeds
-    /// the configured [`ByteBudget`].
+    /// [`BakError::Core`] with [`unbak_core::Error::BudgetExceeded`] if internal buffer growth
+    /// exceeds the configured [`ByteBudget`].
     pub fn observe_page(&mut self, mtf_off: u64, page: &Page<'_>) -> BakResult<()> {
         let hdr = page.header();
         if hdr.file_id > 0 && hdr.page_id >= 0 {
@@ -1111,12 +984,8 @@ impl AllocationIndexBuilder {
                 let seq = u32::try_from(self.page_runs.len()).map_err(|_| BakError::Overflow {
                     context: "alloc_index_run_count",
                 })?;
-                reserve_budgeted(
-                    &mut self.page_runs,
-                    self.budget.as_deref(),
-                    &mut self.permit,
-                    &mut self.tracked_bytes,
-                )?;
+                self.budget
+                    .reserve_vec(&mut self.page_runs, ALLOC_INDEX_BUDGET_OVERFLOW_CTX)?;
                 self.page_runs.push(PageRun {
                     start: pid,
                     pages: 1,
@@ -1128,18 +997,9 @@ impl AllocationIndexBuilder {
         }
         match hdr.page_type {
             PageType::Iam if hdr.file_id > 0 && hdr.page_id >= 0 => {
-                reserve_budgeted(
-                    &mut self.iam_pages,
-                    self.budget.as_deref(),
-                    &mut self.permit,
-                    &mut self.tracked_bytes,
-                )?;
-                let iam = IamPage::parse_with_budget(
-                    page,
-                    self.budget.as_deref(),
-                    &mut self.permit,
-                    &mut self.tracked_bytes,
-                )?;
+                self.budget
+                    .reserve_vec(&mut self.iam_pages, ALLOC_INDEX_BUDGET_OVERFLOW_CTX)?;
+                let iam = IamPage::parse_with_budget(page, &mut self.budget)?;
                 self.iam_pages.push(iam);
             }
             PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
@@ -1155,12 +1015,7 @@ impl AllocationIndexBuilder {
                             context: "pfs_budget_add",
                         })?,
                 };
-                charge_budget_bytes(
-                    self.budget.as_deref(),
-                    &mut self.permit,
-                    &mut self.tracked_bytes,
-                    delta_bytes,
-                )?;
+                self.budget.charge_bytes(delta_bytes)?;
                 self.pfs_map.insert(PfsPage {
                     file_id,
                     start_page_id,
