@@ -84,8 +84,20 @@ describe('ApplicationsTab in Users & Access', () => {
     expect(within(banner).getAllByText(/unbak_sec_/i).length).toBeGreaterThanOrEqual(1);
     expect(within(banner).getByText(/grant_type=client_credentials/i)).toBeInTheDocument();
 
-    // Dismissing hides the one-time secret banner and restores focus to Create Application.
-    await user.click(within(banner).getByRole('button', { name: /dismiss credential banner/i }));
+    // Dismissing before copying prompts inline confirmation; confirming clears the banner and restores focus.
+    const dismissButton = within(banner).getByRole('button', {
+      name: /dismiss credential banner/i,
+    });
+    await user.click(dismissButton);
+    const confirmGroup = within(banner).getByRole('group', {
+      name: /confirm dismissing uncopied secret/i,
+    });
+    expect(
+      within(confirmGroup).getByText(
+        /you have not copied this secret yet\. once dismissed, it cannot be recovered\./i,
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(confirmGroup).getByRole('button', { name: /dismiss anyway/i }));
     expect(
       screen.queryByRole('region', { name: /one-time client secret reveal/i }),
     ).not.toBeInTheDocument();
@@ -698,5 +710,275 @@ describe('ApplicationsTab in Users & Access', () => {
     const saveButton = within(editDialog).getByRole('button', { name: /save changes/i });
     expect(saveButton).not.toHaveAttribute('aria-disabled', 'true');
     expect(saveButton).not.toBeDisabled();
+  });
+
+  it('renders future overlap countdown with exact UTC DetailPopover instead of Overlap until just now', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    await user.click(screen.getByRole('button', { name: /rotate secret.*airflow-nightly-sync/i }));
+    const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+    await user.selectOptions(within(rotateDialog).getByLabelText(/overlap window/i), '30');
+    await user.click(within(rotateDialog).getByRole('button', { name: /^rotate secret$/i }));
+
+    const table = screen.getByRole('table');
+    const airflowRow = within(table).getByText('airflow-nightly-sync').closest('tr');
+    expect(airflowRow).not.toBeNull();
+    expect(within(airflowRow!).queryByText(/overlap until just now/i)).not.toBeInTheDocument();
+
+    const expiryTrigger = await within(airflowRow!).findByRole('button', {
+      name: /expires in (29m|30m)/i,
+    });
+    expect(expiryTrigger).toBeInTheDocument();
+
+    await user.click(expiryTrigger);
+    const expiryDialog = await screen.findByRole('dialog', {
+      name: /exact previous secret expiry timestamp for airflow-nightly-sync/i,
+    });
+    expect(expiryDialog).toHaveTextContent(/previous secret expires/i);
+    expect(expiryDialog).toHaveTextContent(/UTC/);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', {
+        name: /exact previous secret expiry timestamp for airflow-nightly-sync/i,
+      }),
+    ).not.toBeInTheDocument();
+    expect(expiryTrigger).toHaveFocus();
+  });
+
+  it('renders wrapped selectable credentials, enforces copy-before-dismiss, and clears guard after copying secret or curl', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      await user.click(
+        screen.getByRole('button', { name: /rotate secret.*github-actions-deploy/i }),
+      );
+      const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+      await user.click(within(rotateDialog).getByRole('button', { name: /^rotate secret$/i }));
+
+      const banner = await screen.findByRole('region', { name: /one-time client secret reveal/i });
+      const clientIdCode = within(banner)
+        .getAllByText(/^unbak_app_/i)
+        .find((node) => node.tagName === 'CODE');
+      expect(clientIdCode).toBeDefined();
+      expect(clientIdCode).toHaveClass('break-all', 'select-all');
+      expect(clientIdCode).not.toHaveClass('truncate');
+
+      const secretNodes = within(banner).getAllByText(/unbak_sec_/i);
+      const clientSecretCode = secretNodes.find((node) => node.tagName === 'CODE');
+      expect(clientSecretCode).toBeDefined();
+      expect(clientSecretCode).toHaveClass('break-all', 'select-all');
+      expect(clientSecretCode).not.toHaveClass('truncate');
+
+      // Copying Client ID alone does not satisfy secret copy guard.
+      await user.click(within(banner).getByRole('button', { name: 'Copy Client ID' }));
+      const dismissBtn = within(banner).getByRole('button', { name: /dismiss credential banner/i });
+      await user.click(dismissBtn);
+
+      const confirmGroup = within(banner).getByRole('group', {
+        name: /confirm dismissing uncopied secret/i,
+      });
+      const cancelBtn = within(confirmGroup).getByRole('button', { name: /^cancel$/i });
+      expect(cancelBtn).toHaveFocus();
+
+      // Escape cancels confirmation and returns focus to dismiss button.
+      await user.keyboard('{Escape}');
+      expect(
+        within(banner).queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
+      ).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(dismissBtn).toHaveFocus();
+      });
+
+      // Re-open confirmation, then copy curl command -> confirmation clears and dismiss succeeds immediately.
+      await user.click(dismissBtn);
+      expect(
+        within(banner).getByRole('group', { name: /confirm dismissing uncopied secret/i }),
+      ).toBeInTheDocument();
+      await user.click(within(banner).getByRole('button', { name: 'Copy curl command' }));
+      await waitFor(() => {
+        expect(
+          within(banner).queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
+        ).not.toBeInTheDocument();
+      });
+
+      await user.click(dismissBtn);
+      expect(
+        screen.queryByRole('region', { name: /one-time client secret reveal/i }),
+      ).not.toBeInTheDocument();
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
+  });
+
+  it('guards tab navigation while a revealed secret is uncopied with Copy secret & continue and Leave without copying', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText },
+      configurable: true,
+    });
+
+    try {
+      // Rotate to reveal an uncopied secret.
+      await user.click(
+        screen.getByRole('button', { name: /rotate secret.*github-actions-deploy/i }),
+      );
+      const rotateDialog = await screen.findByRole('dialog', { name: /rotate client secret/i });
+      await user.click(within(rotateDialog).getByRole('button', { name: /^rotate secret$/i }));
+      await screen.findByRole('region', { name: /one-time client secret reveal/i });
+
+      // Attempting to switch to Users tab opens the shared dirty-navigation guard dialog.
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      const guardDialog = await screen.findByRole('dialog', {
+        name: /uncopied oauth2 client secret/i,
+      });
+      expect(
+        within(guardDialog).getByRole('button', { name: /copy secret & continue/i }),
+      ).toBeInTheDocument();
+      expect(
+        within(guardDialog).getByRole('button', { name: /leave without copying/i }),
+      ).toBeInTheDocument();
+
+      // Choosing Copy secret & continue copies the secret and completes navigation.
+      await user.click(
+        within(guardDialog).getByRole('button', { name: /copy secret & continue/i }),
+      );
+      await waitFor(() => {
+        expect(writeText).toHaveBeenCalledWith(expect.stringMatching(/^unbak_sec_/));
+      });
+      await screen.findByText('Casey Morales');
+
+      // Return to Applications tab, rotate again, and choose Leave without copying.
+      await user.click(screen.getByRole('tab', { name: /^applications$/i }));
+      await screen.findByRole('heading', { name: /workspace oauth2 applications/i });
+      await user.click(
+        screen.getByRole('button', { name: /rotate secret.*github-actions-deploy/i }),
+      );
+      const rotateDialog2 = await screen.findByRole('dialog', { name: /rotate client secret/i });
+      await user.click(within(rotateDialog2).getByRole('button', { name: /^rotate secret$/i }));
+      await screen.findByRole('region', { name: /one-time client secret reveal/i });
+
+      await user.click(screen.getByRole('tab', { name: /^users$/i }));
+      const guardDialog2 = await screen.findByRole('dialog', {
+        name: /uncopied oauth2 client secret/i,
+      });
+      await user.click(
+        within(guardDialog2).getByRole('button', { name: /leave without copying/i }),
+      );
+      await screen.findByText('Casey Morales');
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
+  });
+
+  it('shows a visible dismissible LiveStatusRegion for mutations and restores focus to Create Application on dismiss', async () => {
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    const createButton = screen.getByRole('button', { name: /create application/i });
+    await user.click(screen.getByRole('button', { name: /edit.*airflow-nightly-sync/i }));
+    const editDialog = await screen.findByRole('dialog', {
+      name: /edit airflow-nightly-sync/i,
+    });
+    const ttlInput = within(editDialog).getByLabelText(/access token ttl/i);
+    await user.clear(ttlInput);
+    await user.type(ttlInput, '25');
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    const statusMsg = await screen.findByText(/updated oauth2 application airflow-nightly-sync\./i);
+    expect(statusMsg.closest('.sr-only')).toBeNull();
+
+    const dismissBtn = screen.getByRole('button', { name: /^dismiss$/i });
+    await user.click(dismissBtn);
+    expect(
+      screen.queryByText(/updated oauth2 application airflow-nightly-sync\./i),
+    ).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(createButton).toHaveFocus();
+    });
+  });
+
+  it('preserves already-loaded application rows beneath QueryErrorBanner when a background refetch fails', async () => {
+    let failNextList = false;
+    server.use(
+      http.get(`*${API_BASE}/auth/applications`, () => {
+        if (failNextList) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary network outage' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+    );
+
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    expect(screen.getByText('github-actions-deploy')).toBeInTheDocument();
+
+    // Fail the next refetch triggered by an edit mutation's query invalidation.
+    failNextList = true;
+    await user.click(screen.getByRole('button', { name: /edit.*airflow-nightly-sync/i }));
+    const editDialog = await screen.findByRole('dialog', { name: /edit airflow-nightly-sync/i });
+    await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+    await screen.findByText(/unable to load oauth2 applications\./i);
+    expect(screen.getByText('github-actions-deploy')).toBeInTheDocument();
+    expect(screen.getByText('airflow-nightly-sync')).toBeInTheDocument();
+  });
+
+  it('shows an explicit empty-catalog notice and read-only formScopes when the permission catalog is empty', async () => {
+    server.use(http.get(`*${API_BASE}/permissions`, () => HttpResponse.json([])));
+
+    const user = userEvent.setup();
+    await openApplicationsTab(user);
+
+    // Create modal shows permission catalog unavailable notice and disables submit.
+    await user.click(screen.getByRole('button', { name: /create application/i }));
+    const createDialog = await screen.findByRole('dialog', {
+      name: /create oauth2 application/i,
+    });
+    expect(within(createDialog).getByText(/permission catalog unavailable/i)).toBeInTheDocument();
+    expect(
+      within(createDialog).getByRole('button', { name: /^create application$/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
+    await user.click(within(createDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // Edit modal shows all assigned scopes in read-only list matching selected count.
+    await user.click(screen.getByRole('button', { name: /edit.*github-actions-deploy/i }));
+    const editDialog = await screen.findByRole('dialog', {
+      name: /edit github-actions-deploy/i,
+    });
+    const scopesFieldset = within(editDialog).getByRole('group', {
+      name: /permission scopes \(2 selected\)/i,
+    });
+    expect(within(scopesFieldset).getByText(/assigned scopes \(read-only\)/i)).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('pipelines:dry_run')).toBeInTheDocument();
+    expect(within(scopesFieldset).getByText('runs:execute')).toBeInTheDocument();
+    expect(
+      within(scopesFieldset).getByText(/permission catalog is currently empty/i),
+    ).toBeInTheDocument();
   });
 });
