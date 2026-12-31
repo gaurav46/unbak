@@ -317,7 +317,7 @@ fn build_large_v2_container(
     // Pad prefix to a multiple of 64 KiB with zero bytes (part of the zeroed filler pages).
     // Note: those trailing zero bytes are still inside MQDA; compute how many whole filler 64 KiB
     // chunks remain plus a final chunk containing the trailing zero bytes + SPAD.
-    let prefix_aligned = prefix.len().div_ceil(CHUNK_64K) * CHUNK_64K;
+    let prefix_aligned = prefix.len().next_multiple_of(CHUNK_64K);
     let extra_zeros_in_prefix = prefix_aligned - prefix.len();
     prefix.resize(prefix_aligned, 0);
 
@@ -332,7 +332,7 @@ fn build_large_v2_container(
     let mut tail = vec![0u8; tail_zero_bytes];
     // Append SPAD stream covering the rest of the final 64 KiB chunk.
     let after_spad = tail.len() + 22;
-    let tail_aligned = after_spad.div_ceil(CHUNK_64K) * CHUNK_64K;
+    let tail_aligned = after_spad.next_multiple_of(CHUNK_64K);
     let spad_len = u64::try_from(tail_aligned - after_spad).expect("u64");
     let mut spad2 = [0u8; 22];
     spad2[0..4].copy_from_slice(b"SPAD");
@@ -388,7 +388,7 @@ fn build_large_v2_container(
     push_uncomp_chunks(&mut bak, &tail);
 
     bak.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
-    let aligned = bak.len().div_ceil(4096) * 4096;
+    let aligned = bak.len().next_multiple_of(4096);
     bak.resize(aligned, 0);
     bak
 }
@@ -649,7 +649,7 @@ async fn mssqlbak_v2_over_512mib_succeeds_and_oversized_single_chunk_fails_bomb(
     bomb.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
     bomb.extend_from_slice(&comp);
     bomb.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
-    let aligned = bomb.len().div_ceil(4096) * 4096;
+    let aligned = bomb.len().next_multiple_of(4096);
     bomb.resize(aligned, 0);
 
     let bomb_source = MssqlBakSource::from_bytes(bomb);
@@ -881,7 +881,7 @@ async fn metadata_scan_rejects_single_chunk_exceeding_window_cap_as_decompressio
     bak.extend_from_slice(&[0u8; CHUNK_HEADER_SIZE - 4]);
     bak.extend_from_slice(&[0u8; 16]);
     bak.extend_from_slice(&u32::from(FLAG_SEGMENT_END).to_le_bytes());
-    let aligned = bak.len().div_ceil(4096) * 4096;
+    let aligned = bak.len().next_multiple_of(4096);
     bak.resize(aligned, 0);
 
     let source = MssqlBakSource::from_bytes(bak).with_config(MssqlBakConfig {
