@@ -30,7 +30,7 @@ function formatSlugPhrase(slug: string): string {
   return tokens
     .map((token, index) => {
       const lower = token.toLowerCase();
-      const acronym = ACRONYM_MAP[lower];
+      const acronym = Object.hasOwn(ACRONYM_MAP, lower) ? ACRONYM_MAP[lower] : undefined;
       if (acronym) return acronym;
       if (index === 0) {
         return lower.charAt(0).toUpperCase() + lower.slice(1);
@@ -85,17 +85,18 @@ export function formatRejectionReasonSummary(
   const rawParts: string[] = [];
 
   for (const [rawReason, count] of entries) {
+    const trimmedRaw = rawReason.trim();
     const formatted = formatRejectionReason(rawReason);
-    if (formatted !== rawReason) {
+    if (formatted !== trimmedRaw) {
       hasFormattedDiff = true;
     }
     if (entries.length > 1) {
       const formattedCount = formatNumber(count);
       formattedParts.push(`${formatted} (${formattedCount})`);
-      rawParts.push(`${rawReason} (${formattedCount})`);
+      rawParts.push(`${trimmedRaw} (${formattedCount})`);
     } else {
       formattedParts.push(formatted);
-      rawParts.push(rawReason);
+      rawParts.push(trimmedRaw);
     }
   }
 

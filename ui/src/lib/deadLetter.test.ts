@@ -55,6 +55,12 @@ describe('formatRejectionReason', () => {
     expect(formatRejectionReason('row_rule:missing_json_id')).toBe('Row rule: Missing JSON ID');
   });
 
+  it('ignores Object.prototype keys when checking acronyms', () => {
+    expect(formatRejectionReason('transform:constructor')).toBe('Transform: Constructor');
+    expect(formatRejectionReason('transform:toString')).toBe('Transform: Tostring');
+    expect(formatRejectionReason('constructor:valueOf')).toBe('Constructor: Valueof');
+  });
+
   it('preserves non-colon human-readable strings as-is', () => {
     expect(formatRejectionReason('Decimal overflow')).toBe('Decimal overflow');
     expect(formatRejectionReason('Invalid UTF-8')).toBe('Invalid UTF-8');
@@ -93,6 +99,10 @@ describe('formatRejectionReasonSummary', () => {
 
   it('omits rawTitle when the single reason is already human-readable', () => {
     expect(formatRejectionReasonSummary({ 'Decimal overflow': 31 })).toEqual({
+      label: 'Decimal overflow',
+      rawTitle: undefined,
+    });
+    expect(formatRejectionReasonSummary({ ' Decimal overflow ': 31 })).toEqual({
       label: 'Decimal overflow',
       rawTitle: undefined,
     });

@@ -17624,16 +17624,30 @@ describe('PipelinesRunsScreen', () => {
       http.get(`${API_BASE}/runs/${runId}/lineage`, () => HttpResponse.json([])),
     );
 
+    const user = userEvent.setup();
     renderAppAs('riley.operator', 'pipelines');
     await screen.findByRole('article', { name: `Run ${runId}` });
     const complianceSection = await screen.findByRole('region', { name: /compliance report/i });
 
-    const invalidDateLabel = await within(complianceSection).findByText('Transform: Invalid date');
-    expect(invalidDateLabel).toHaveAttribute('title', 'transform:invalid_date');
-    expect(invalidDateLabel.parentElement).toHaveTextContent('Transform: Invalid date: 31');
+    const invalidDateTrigger = await within(complianceSection).findByRole('button', {
+      name: 'Transform: Invalid date',
+    });
+    expect(invalidDateTrigger).not.toHaveAttribute('title');
+    expect(invalidDateTrigger.parentElement).toHaveTextContent('Transform: Invalid date: 31');
+    await user.click(invalidDateTrigger);
+    expect(
+      screen.getByRole('dialog', { name: 'Raw rejection reason for Transform: Invalid date' }),
+    ).toHaveTextContent('transform:invalid_date');
+    await user.keyboard('{Escape}');
 
-    const overflowLabel = within(complianceSection).getByText('Other: Additional reasons');
-    expect(overflowLabel).toHaveAttribute('title', 'other:additional_reasons');
-    expect(overflowLabel.parentElement).toHaveTextContent('Other: Additional reasons: 5');
+    const overflowTrigger = within(complianceSection).getByRole('button', {
+      name: 'Other: Additional reasons',
+    });
+    expect(overflowTrigger).not.toHaveAttribute('title');
+    expect(overflowTrigger.parentElement).toHaveTextContent('Other: Additional reasons: 5');
+    await user.click(overflowTrigger);
+    expect(
+      screen.getByRole('dialog', { name: 'Raw rejection reason for Other: Additional reasons' }),
+    ).toHaveTextContent('other:additional_reasons');
   });
 });

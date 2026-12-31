@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
 import type { Run } from '../api/types';
+import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { CopyButton } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
@@ -144,7 +145,7 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
           ariaLabel="Rejected records by partition"
           className="rounded-lg border border-slate-200 bg-white"
         >
-          <table className="w-full text-left text-xs">
+          <table aria-label="Rejected records by partition" className="w-full text-left text-xs">
             <thead className="border-b border-slate-200 bg-slate-50 text-[11px] font-semibold uppercase tracking-wide text-slate-600">
               <tr>
                 <th scope="col" className="px-3.5 py-2.5">
@@ -179,8 +180,21 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
                       {row.table}
                     </td>
                     <td className="px-3.5 py-2.5 font-mono text-slate-700">{row.partitionId}</td>
-                    <td className="px-3.5 py-2.5 text-slate-700" title={row.reasonRawTitle}>
-                      {row.reasonCategory}
+                    <td className="px-3.5 py-2.5 text-slate-700">
+                      {row.reasonRawTitle ? (
+                        <DetailPopover
+                          heading="Raw rejection reason"
+                          content={row.reasonRawTitle}
+                          ariaLabel={`Raw rejection reason for ${row.table} ${row.partitionId}`}
+                          contentMonospace
+                          resetKey={run.id}
+                          triggerClassName="inline-flex min-h-6 items-center rounded-xs text-left text-slate-700 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                        >
+                          {row.reasonCategory}
+                        </DetailPopover>
+                      ) : (
+                        row.reasonCategory
+                      )}
                     </td>
                     <td className="px-3.5 py-2.5 font-semibold tabular-nums text-amber-800">
                       {formatNumber(row.rowsRejected)}
@@ -234,9 +248,16 @@ export function RunRejectedRecordsPanel({ run }: RunRejectedRecordsPanelProps) {
             <p className="text-slate-600">
               Reasons:{' '}
               {runReasonSummary.rawTitle ? (
-                <abbr title={runReasonSummary.rawTitle} className="no-underline">
+                <DetailPopover
+                  heading="Raw rejection reason"
+                  content={runReasonSummary.rawTitle}
+                  ariaLabel="Raw rejection reason details"
+                  contentMonospace
+                  resetKey={run.id}
+                  triggerClassName="inline-flex min-h-6 items-center rounded-xs text-left text-slate-600 hover:text-slate-900 underline decoration-dotted decoration-slate-400 underline-offset-2 cursor-pointer"
+                >
                   {runReasonSummary.label}
-                </abbr>
+                </DetailPopover>
               ) : (
                 runReasonSummary.label
               )}

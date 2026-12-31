@@ -97,6 +97,9 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByText('Encrypted: dlq-kek v3')).toBeInTheDocument();
     expect(screen.getByText(/Max partition: 31 \/ 500 limit \(42 total\)/i)).toBeInTheDocument();
 
+    expect(
+      screen.getByRole('table', { name: 'Rejected records by partition' }),
+    ).toBeInTheDocument();
     expect(screen.getByText('dbo.Encounters')).toBeInTheDocument();
     expect(screen.getByText('part-02')).toBeInTheDocument();
     expect(screen.getByText('Decimal overflow')).toBeInTheDocument();
@@ -251,7 +254,8 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByText('Threshold exceeded')).toBeInTheDocument();
   });
 
-  it('renders summary banner and fallback notice without an empty table when rows_rejected > 0 and partitions is empty', () => {
+  it('renders summary banner and fallback notice without an empty table when rows_rejected > 0 and partitions is empty', async () => {
+    const user = userEvent.setup();
     const { container } = render(
       <RunRejectedRecordsPanel
         run={buildRun({
@@ -266,8 +270,10 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByTestId('run-rejected-records-fallback')).toHaveTextContent(
       /12 rejected records were recorded at the run level/i,
     );
-    expect(screen.getByText('Transform: Invalid date')).toHaveAttribute(
-      'title',
+    const reasonTrigger = screen.getByRole('button', { name: 'Transform: Invalid date' });
+    expect(reasonTrigger).not.toHaveAttribute('title');
+    await user.click(reasonTrigger);
+    expect(screen.getByRole('dialog', { name: 'Raw rejection reason details' })).toHaveTextContent(
       'transform:invalid_date',
     );
     expect(container.querySelector('table')).toBeNull();
@@ -338,7 +344,8 @@ describe('RunRejectedRecordsPanel', () => {
     expect(screen.getByText('Not configured')).toHaveClass('text-rose-800');
   });
 
-  it('formats backend rejection reason slugs into readable labels with raw slug tooltips', () => {
+  it('formats backend rejection reason slugs into readable labels with keyboard-accessible DetailPopover raw slugs', async () => {
+    const user = userEvent.setup();
     render(
       <RunRejectedRecordsPanel
         run={buildRun({
@@ -365,13 +372,15 @@ describe('RunRejectedRecordsPanel', () => {
       />,
     );
 
-    const reasonCell = screen.getByText(
-      'Transform: Invalid date (31) · Other: Additional reasons (5)',
-    );
-    expect(reasonCell).toBeInTheDocument();
-    expect(reasonCell).toHaveAttribute(
-      'title',
-      'transform:invalid_date (31) · other:additional_reasons (5)',
-    );
+    const reasonTrigger = screen.getByRole('button', {
+      name: 'Transform: Invalid date (31) · Other: Additional reasons (5)',
+    });
+    expect(reasonTrigger).toBeInTheDocument();
+    expect(reasonTrigger.closest('td')).not.toHaveAttribute('title');
+
+    await user.click(reasonTrigger);
+    expect(
+      screen.getByRole('dialog', { name: 'Raw rejection reason for dbo.Encounters part-02' }),
+    ).toHaveTextContent('transform:invalid_date (31) · other:additional_reasons (5)');
   });
 });

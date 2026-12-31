@@ -3584,16 +3584,24 @@ export function RunDetail({
                           <div className="flex flex-wrap gap-1.5">
                             {Object.entries(report.rejection_reasons ?? {}).map(
                               ([reason, count]) => {
+                                const trimmedReason = reason.trim();
                                 const formattedReason = formatRejectionReason(reason);
                                 return (
                                   <span
                                     key={reason}
                                     className="rounded bg-white border border-amber-200 px-2 py-0.5 text-[11px] text-amber-900"
                                   >
-                                    {formattedReason !== reason ? (
-                                      <abbr title={reason} className="no-underline">
+                                    {formattedReason !== trimmedReason ? (
+                                      <DetailPopover
+                                        heading="Raw rejection reason"
+                                        content={trimmedReason}
+                                        ariaLabel={`Raw rejection reason for ${formattedReason}`}
+                                        contentMonospace
+                                        resetKey={run.id}
+                                        triggerClassName="inline-flex items-center rounded-xs text-left text-amber-900 hover:text-amber-950 underline decoration-dotted decoration-amber-500 underline-offset-2 cursor-pointer"
+                                      >
                                         {formattedReason}
-                                      </abbr>
+                                      </DetailPopover>
                                     ) : (
                                       formattedReason
                                     )}
