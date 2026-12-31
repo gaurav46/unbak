@@ -1581,7 +1581,7 @@ export function IncrementalTableModeConfig({
             <label htmlFor={lookbackInputId} className="block text-xs font-medium text-slate-800">
               Lookback overlap
             </label>
-            <div className="flex items-center rounded-lg border border-slate-300 bg-white focus-within:ring-2 focus-within:ring-emerald-600 focus-within:border-emerald-600 overflow-hidden">
+            <div className="flex items-center rounded-lg border border-outline bg-white focus-within:ring-2 focus-within:ring-emerald-600 focus-within:border-emerald-600 overflow-hidden">
               <input
                 id={lookbackInputId}
                 aria-label="Lookback overlap (seconds)"

@@ -610,10 +610,10 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                     summary.offlineCount > 0 ? ` (${summary.offlineCount} offline)` : ''
                   }`;
               const chipToneClasses = isZeroOnline
-                ? 'border-amber-300 bg-amber-50 text-amber-950 hover:bg-amber-100/80'
+                ? `${isSelected ? '' : 'border-amber-300 '}bg-amber-50 text-amber-950 hover:bg-amber-100/80`
                 : summary.zone !== null
-                  ? 'border-emerald-200 bg-emerald-50/70 text-emerald-950 hover:bg-emerald-100/70'
-                  : 'border-slate-200 bg-surface-container-low text-on-surface hover:bg-slate-100';
+                  ? `${isSelected ? '' : 'border-emerald-200 '}bg-emerald-50/70 text-emerald-950 hover:bg-emerald-100/70`
+                  : `${isSelected ? '' : 'border-slate-200 '}bg-surface-container-low text-on-surface hover:bg-slate-100`;
               const dotClass = isZeroOnline ? 'bg-amber-500' : 'bg-emerald-600';
               return (
                 <button
@@ -626,9 +626,12 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
                     setZoneFilter(isSelected ? 'all' : summary.key);
                   }}
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-medium transition-colors ${chipToneClasses} ${
-                    isSelected ? 'ring-2 ring-primary/40 ring-offset-1' : ''
+                    isSelected ? 'border-primary ring-2 ring-primary ring-offset-1' : ''
                   }`}
                 >
+                  {isSelected && (
+                    <Check className="h-3 w-3 shrink-0 text-primary" aria-hidden="true" />
+                  )}
                   <span className={`h-1.5 w-1.5 rounded-full ${dotClass}`} aria-hidden="true" />{' '}
                   <span className={summary.zone ? 'font-mono font-semibold' : 'font-semibold'}>
                     {summary.label}

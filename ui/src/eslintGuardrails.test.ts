@@ -830,3 +830,63 @@ describe('ESLint direct navigator.clipboard.writeText guardrails', () => {
     expect(testViolations).toEqual([]);
   });
 });
+
+describe('ESLint interactive control border-slate-300 guardrails', () => {
+  async function lintBorderContrastGuardrails(
+    code: string,
+    relativePath = 'src/components/ModalDialog.tsx',
+  ) {
+    const results = await sharedEslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it('rejects border-slate-300 on interactive input, select, textarea, and button elements', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      export function LowContrastControls({ active }: { active: boolean }) {
+        return (
+          <div>
+            <input type="text" aria-label="Search" className="rounded border border-slate-300" />
+            <select aria-label="Role" className="rounded border border-slate-300">
+              <option value="a">A</option>
+            </select>
+            <textarea aria-label="Notes" className={\`rounded border \${active ? 'border-primary' : 'border-slate-300'}\`} />
+            <button type="button" className={\`rounded-full border border-slate-300 \${active ? 'bg-slate-50' : 'bg-white'}\`}>
+              Filter
+            </button>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(4);
+    for (const v of violations) {
+      expect(v.message).toContain('FormControls');
+      expect(v.message).toContain('border-outline');
+    }
+  });
+
+  it('allows border-slate-300 on decorative containers and border-outline or FormControls on interactive controls', async () => {
+    const violations = await lintBorderContrastGuardrails(`
+      import { OutlinedButton, TextInput } from './FormControls';
+
+      export function AccessibleControls() {
+        return (
+          <div className="rounded-lg border border-dashed border-slate-300 p-4">
+            <span className="rounded-full border border-slate-300 px-2 py-0.5">Badge</span>
+            <TextInput type="date" aria-label="From" className="rounded-lg px-2 py-1" />
+            <OutlinedButton size="sm">Cancel</OutlinedButton>
+            <button type="button" className="rounded-full border border-outline bg-white px-2.5 py-0.5">
+              Chip
+            </button>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+});

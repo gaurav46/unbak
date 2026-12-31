@@ -21,7 +21,13 @@ import {
 } from '../api/hooks';
 import type { PipelineUsageRollup, PlannedReadMode, TableUsageRollup } from '../api/types';
 import { EmptyState } from '../components/EmptyState';
-import { ActionButton, ClearableTextInput, Heading, Select } from '../components/FormControls';
+import {
+  ActionButton,
+  ClearableTextInput,
+  Heading,
+  Select,
+  TextInput,
+} from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -1395,7 +1401,7 @@ export function DataUsageScreen({
           <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-2.5 text-xs">
             <label className="flex items-center gap-2 text-slate-700">
               <span className="font-medium">From</span>
-              <input
+              <TextInput
                 type="date"
                 value={fromDate}
                 onChange={(e) => {
@@ -1404,13 +1410,13 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-from"
               />
             </label>
             <label className="flex items-center gap-2 text-slate-700">
               <span className="font-medium">To</span>
-              <input
+              <TextInput
                 type="date"
                 value={toDate}
                 onChange={(e) => {
@@ -1419,7 +1425,7 @@ export function DataUsageScreen({
                 }}
                 aria-invalid={customRangeInvalid || undefined}
                 aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                className="rounded-lg px-2.5 py-1 text-xs focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-to"
               />
             </label>

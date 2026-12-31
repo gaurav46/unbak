@@ -2843,13 +2843,13 @@ export function RunDetail({
                   {hasPartitionFilters && filteredPartitions.length === 0 ? (
                     <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
                       <p>No partitions match the current failure origin or category filters.</p>
-                      <button
-                        type="button"
+                      <OutlinedButton
+                        size="sm"
                         onClick={handleResetPartitionFilters}
-                        className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                        className="mt-2"
                       >
                         Reset filters
-                      </button>
+                      </OutlinedButton>
                     </div>
                   ) : partitionsViewMode === 'flat' ? (
                     <RunPartitionsTable
