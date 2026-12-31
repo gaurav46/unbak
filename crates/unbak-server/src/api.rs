@@ -12971,7 +12971,7 @@ mod draft_probe_mtls_binding_tests {
     #[tokio::test]
     async fn validate_policy_predicate_enforces_rust_regex_and_column_rules() {
         let store = Arc::new(InMemoryStore::new());
-        let pass = format!("Pw-{}!", Uuid::new_v4());
+        let pass = format!("Pw-{}!", uuid::Uuid::new_v4());
         let hash = hash_password(&secret_string(&pass)).expect("hash");
         store
             .create_user(NewUser {
