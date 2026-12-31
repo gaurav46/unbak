@@ -298,6 +298,7 @@ async fn run_benchmark() {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             })
             .collect(),
         subsetting: None,

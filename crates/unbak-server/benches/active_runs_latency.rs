@@ -213,6 +213,7 @@ async fn run_benchmark() {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     }],
                     subsetting: None,
                     virtual_foreign_keys: Vec::new(),

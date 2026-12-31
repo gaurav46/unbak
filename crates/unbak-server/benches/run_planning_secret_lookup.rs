@@ -153,6 +153,7 @@ async fn setup_large_masked_pipeline(
             entity_key_column: None,
             columns,
             rows: vec![],
+            where_filter: None,
         });
     }
 

@@ -6210,7 +6210,8 @@ fn build_schemas() -> Value {
                 "entity_type": { "type": ["string", "null"] },
                 "entity_key_column": { "type": ["string", "null"] },
                 "columns": { "type": "array", "items": ref_schema("PolicyColumnRule") },
-                "rows": { "type": "array", "items": ref_schema("PolicyRowRule") }
+                "rows": { "type": "array", "items": ref_schema("PolicyRowRule") },
+                "where_filter": { "type": ["string", "null"] }
             }
         }),
     );

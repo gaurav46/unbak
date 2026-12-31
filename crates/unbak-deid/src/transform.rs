@@ -430,6 +430,7 @@ pub struct DeidTransform {
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
+    bound_where_filter: RwLock<Option<Arc<BoundPredicateCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
     bound_conditionals: RwLock<Option<Arc<BoundPredicateCache>>>,
     column_eval_order: Vec<usize>,
@@ -557,6 +558,7 @@ impl DeidTransform {
             output_col_indices: owned_output_col_indices,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
+            bound_where_filter: RwLock::new(None),
             bound_excludes: RwLock::new(None),
             bound_conditionals: RwLock::new(None),
             column_eval_order,
@@ -1474,46 +1476,72 @@ impl DeidTransform {
         batch: &RecordBatch,
         #[cfg(test)] stats: &mut BatchDeidStats,
     ) -> Result<RecordBatch> {
-        if self.plan.exclude_predicates.is_empty() || batch.num_rows() == 0 {
+        if (self.plan.where_filter.is_none() && self.plan.exclude_predicates.is_empty())
+            || batch.num_rows() == 0
+        {
             return Ok(batch.clone());
         }
 
-        let bound_excludes = bind_predicate_list(
-            &self.bound_excludes,
-            batch.schema_ref(),
-            self.plan.exclude_predicates.iter(),
-            #[cfg(test)]
-            &mut stats.exclude_predicate_binds,
-        )?;
         let n = batch.num_rows();
         let mut combined_excluded = None;
         let mut all_excluded = false;
 
-        for pred in &bound_excludes.predicates {
-            let excluded = pred.evaluate_mask(batch)?;
-            if all_excluded {
-                continue;
-            }
-            let excluded_count = excluded.true_count();
-            if excluded_count == 0 {
-                continue;
-            }
-            if excluded_count == n {
-                all_excluded = true;
-                combined_excluded = None;
-                continue;
-            }
-
-            match combined_excluded.take() {
-                None => {
-                    combined_excluded = Some(excluded.values().clone());
+        if self.plan.where_filter.is_some() {
+            let bound_where = bind_predicate_list(
+                &self.bound_where_filter,
+                batch.schema_ref(),
+                self.plan.where_filter.iter(),
+                #[cfg(test)]
+                &mut stats.exclude_predicate_binds,
+            )?;
+            if let Some(pred) = bound_where.predicates.first() {
+                // `evaluate_mask` collapses SQL `NULL` to `false`, so only rows where
+                // `where_filter` evaluates to `TRUE` are kept (`FALSE` and `NULL` are dropped).
+                let included = pred.evaluate_mask(batch)?;
+                let included_count = included.true_count();
+                if included_count == 0 {
+                    all_excluded = true;
+                } else if included_count < n {
+                    combined_excluded = Some(!included.values());
                 }
-                Some(prev) => {
-                    let merged = &prev | excluded.values();
-                    if merged.count_set_bits() == n {
-                        all_excluded = true;
-                    } else {
-                        combined_excluded = Some(merged);
+            }
+        }
+
+        if !self.plan.exclude_predicates.is_empty() && !all_excluded {
+            let bound_excludes = bind_predicate_list(
+                &self.bound_excludes,
+                batch.schema_ref(),
+                self.plan.exclude_predicates.iter(),
+                #[cfg(test)]
+                &mut stats.exclude_predicate_binds,
+            )?;
+
+            for pred in &bound_excludes.predicates {
+                let excluded = pred.evaluate_mask(batch)?;
+                if all_excluded {
+                    continue;
+                }
+                let excluded_count = excluded.true_count();
+                if excluded_count == 0 {
+                    continue;
+                }
+                if excluded_count == n {
+                    all_excluded = true;
+                    combined_excluded = None;
+                    continue;
+                }
+
+                match combined_excluded.take() {
+                    None => {
+                        combined_excluded = Some(excluded.values().clone());
+                    }
+                    Some(prev) => {
+                        let merged = &prev | excluded.values();
+                        if merged.count_set_bits() == n {
+                            all_excluded = true;
+                        } else {
+                            combined_excluded = Some(merged);
+                        }
                     }
                 }
             }
@@ -4399,6 +4427,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4597,6 +4626,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -4853,6 +4883,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5004,6 +5035,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5152,6 +5184,7 @@ mod tests {
                 entity_binding: None,
                 required_key_refs: BTreeSet::new(),
                 evaluation_order: vec![0],
+                where_filter: None,
             };
 
         // 1. Invalid JSONPath syntax in base column fails fast in `from_plan`.
@@ -5406,6 +5439,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5625,6 +5659,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5863,6 +5898,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6244,6 +6280,7 @@ mod tests {
             entity_binding: None,
             required_key_refs: BTreeSet::from(["k-fake".to_owned(), "k-shift".to_owned()]),
             evaluation_order: (0..7).collect(),
+            where_filter: None,
         };
 
         let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
@@ -6430,6 +6467,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6586,6 +6624,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6680,6 +6719,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6755,6 +6795,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -6846,6 +6887,7 @@ mod tests {
             entity_binding: None,
             required_key_refs: BTreeSet::new(),
             evaluation_order: vec![0],
+            where_filter: None,
         };
 
         let transform = DeidTransform::from_plan(plan, &keys)
@@ -6904,6 +6946,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -7086,6 +7129,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -7253,6 +7297,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -7793,6 +7838,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -7979,6 +8025,7 @@ mod tests {
                 ],
                 row_rules: vec![],
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -8223,6 +8270,7 @@ mod tests {
                 ],
                 row_rules: vec![],
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -8311,6 +8359,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -8405,6 +8454,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -8478,6 +8528,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -8633,6 +8684,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -8871,6 +8923,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -9370,6 +9423,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -9512,6 +9566,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -9618,6 +9673,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
         let ov_cls = BTreeMap::from([("tiny".to_owned(), ClassificationLabel::Public)]);
@@ -9702,6 +9758,7 @@ mod tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -9833,6 +9890,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -9983,6 +10041,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -10107,6 +10166,7 @@ email_domain: None,
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
 
@@ -10315,6 +10375,7 @@ email_domain: None,
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
         let classifications = BTreeMap::from([
@@ -10524,6 +10585,7 @@ email_domain: None,
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -10707,6 +10769,7 @@ email_domain: None,
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -10868,6 +10931,7 @@ email_domain: None,
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -10975,6 +11039,7 @@ email_domain: None,
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -11075,6 +11140,7 @@ email_domain: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -11261,6 +11327,7 @@ email_domain: None,
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -11399,6 +11466,7 @@ email_domain: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([
@@ -11654,5 +11722,113 @@ email_domain: None,
             ),
             "expected BudgetExceeded, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn where_filter_fallback_evaluates_with_null_semantics_and_exclude_when() {
+        let table = TableId::new("public", "orders");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "order_id".to_owned(),
+                    logical_type: LogicalType::Int64,
+                    native_type: NativeType::new("bigint"),
+                    nullable: false,
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: "status".to_owned(),
+                    logical_type: LogicalType::Utf8,
+                    native_type: NativeType::new("text"),
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+                ColumnMeta {
+                    name: "is_internal".to_owned(),
+                    logical_type: LogicalType::Boolean,
+                    native_type: NativeType::new("boolean"),
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 2,
+                },
+            ],
+            primary_key: vec!["order_id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            id: "pol-wf-fallback".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::ProdAnalytics,
+            tables: vec![TablePolicy {
+                table,
+                mode: TableMode::DeIdentify,
+                columns: vec![ColumnPolicy::new("order_id", ColumnRule::Keep)],
+                row_rules: vec![RowRule::ExcludeWhen(
+                    RowPredicate::parse("is_internal = true").unwrap(),
+                )],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+                where_filter: Some("status = 'active'".to_owned()),
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+        let cls = BTreeMap::from([
+            ("order_id".to_owned(), ClassificationLabel::Public),
+            ("status".to_owned(), ClassificationLabel::Public),
+            ("is_internal".to_owned(), ClassificationLabel::Public),
+        ]);
+        let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
+        let keys = test_keys().await;
+        let transform = DeidTransform::from_plan(compiled, &keys).await.unwrap();
+
+        // Row 0: status='active', is_internal=false -> KEEP
+        // Row 1: status='active', is_internal=NULL  -> KEEP (exclude NULL is not excluded)
+        // Row 2: status=NULL,     is_internal=false -> DROP (where_filter NULL -> dropped)
+        // Row 3: status='closed', is_internal=false -> DROP (where_filter FALSE -> dropped)
+        // Row 4: status='active', is_internal=true  -> DROP (ExcludeWhen TRUE -> dropped)
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("is_internal", DataType::Boolean, true),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            input_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10_i64, 20, 30, 40, 50])),
+                Arc::new(BooleanArray::from(vec![
+                    Some(false),
+                    None,
+                    Some(false),
+                    Some(false),
+                    Some(true),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("active"),
+                    Some("active"),
+                    None,
+                    Some("closed"),
+                    Some("active"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let out = transform.apply(batch).unwrap();
+        assert_eq!(
+            out.num_columns(),
+            1,
+            "hidden filter columns must be stripped"
+        );
+        assert_eq!(out.num_rows(), 2);
+        let ids = out.column(0).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(ids.values(), &[10_i64, 20]);
     }
 }

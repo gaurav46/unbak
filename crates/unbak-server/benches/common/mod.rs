@@ -103,6 +103,7 @@ pub async fn setup_bench_pipeline(
             locked_for_children: false,
         }],
         rows: vec![],
+        where_filter: None,
     }];
     let pv = store
         .create_policy_version(

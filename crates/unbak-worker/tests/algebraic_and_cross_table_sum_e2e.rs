@@ -602,6 +602,7 @@ async fn algebraic_rule_after_noise_produces_exact_sums_across_int64_float64_and
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         subsetting: None,
     };
@@ -756,6 +757,7 @@ async fn cross_table_sum_without_subsetting_runs_child_before_parent_and_writes_
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: tx_id.clone(),
@@ -781,6 +783,7 @@ async fn cross_table_sum_without_subsetting_runs_child_before_parent_and_writes_
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: None,
@@ -914,6 +917,7 @@ async fn subsetting_10_percent_with_cross_table_sum_uses_key_scan_only_and_singl
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: tx_id.clone(),
@@ -939,6 +943,7 @@ async fn subsetting_10_percent_with_cross_table_sum_uses_key_scan_only_and_singl
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {

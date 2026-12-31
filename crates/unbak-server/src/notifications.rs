@@ -4158,6 +4158,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -4315,6 +4316,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }

@@ -1451,6 +1451,7 @@ mod tests {
             extra_entity_keys: BTreeMap::new(),
             columns,
             row_rules: vec![],
+            where_filter: None,
         };
 
         let parent_tp = make_table_policy(parent_id, parent_cols);

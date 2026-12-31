@@ -277,6 +277,7 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 },
             ],
             rows: vec![],
+            where_filter: None,
         })
         .collect();
     let pv = store

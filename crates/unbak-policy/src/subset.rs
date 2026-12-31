@@ -1489,6 +1489,7 @@ mod tests {
             columns: Vec::new(),
             row_rules: Vec::new(),
             incremental: None,
+            where_filter: None,
         }
     }
 

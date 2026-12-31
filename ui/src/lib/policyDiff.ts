@@ -409,6 +409,19 @@ export function diffPolicyDefinitions(
       });
     }
 
+    const prevWhereFilter = prev?.where_filter?.trim() || null;
+    const nextWhereFilter = t.where_filter?.trim() || null;
+    if (prevWhereFilter !== nextWhereFilter) {
+      entries.push({
+        changeType:
+          prevWhereFilter && nextWhereFilter ? 'changed' : nextWhereFilter ? 'added' : 'removed',
+        table: name,
+        target: 'table filter (WHERE)',
+        before: prevWhereFilter,
+        after: nextWhereFilter,
+      });
+    }
+
     const prevCols = new Map((prev?.columns ?? []).map((c) => [c.column, c]));
     const nextCols = new Map(t.columns.map((c) => [c.column, c]));
     for (const [col, c] of prevCols) {

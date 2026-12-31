@@ -424,6 +424,7 @@ async fn build_deid_transform() -> Arc<dyn Transform> {
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };

@@ -136,6 +136,8 @@ pub struct CompiledTablePlan {
     pub evaluation_order: Vec<usize>,
     /// Columns projected from the source solely as transform/predicate inputs and dropped from output.
     pub hidden_columns: Vec<String>,
+    /// Optional per-table SQL `WHERE` inclusion filter; only rows evaluating to `TRUE` are kept.
+    pub where_filter: Option<RowPredicate>,
     /// Row exclusion predicates (`ExcludeWhen`); rows matching any predicate are dropped.
     pub exclude_predicates: Vec<RowPredicate>,
     /// Per-row conditional column override rules.
@@ -596,13 +598,21 @@ impl PolicyCompiler {
             (None, None)
         };
 
-        // For Truncate and PreserveDestination modes, skip row-rule/FK helper columns: the worker
-        // does not read source rows (Truncate emits an empty table; PreserveDestination skips both
-        // source reads and sink writes).
+        // For Truncate and PreserveDestination modes, reject `where_filter` and skip
+        // row-rule/FK helper columns: the worker does not read source rows (Truncate emits an
+        // empty table; PreserveDestination skips both source reads and sink writes).
         if matches!(
             table_policy.mode,
             TableMode::Truncate | TableMode::PreserveDestination
         ) {
+            if table_policy.where_filter.is_some() {
+                return Err(PolicyError::InvalidPredicate {
+                    reason: format!(
+                        "`where_filter` is only valid on row-emitting table modes (`de_identify` or `incremental`), not `{}` on table `{table_name}`",
+                        table_policy.mode
+                    ),
+                });
+            }
             let projected_cols: Vec<String> =
                 output_columns.iter().map(|c| c.name.clone()).collect();
             let output_name_by_source: BTreeMap<&str, &str> = output_columns
@@ -634,6 +644,7 @@ impl PolicyCompiler {
                 output_columns,
                 evaluation_order,
                 hidden_columns: Vec::new(),
+                where_filter: None,
                 exclude_predicates: Vec::new(),
                 conditional_rules: Vec::new(),
                 entity_binding: table_policy.entity_binding.clone(),
@@ -660,6 +671,23 @@ impl PolicyCompiler {
             }
             helper_cols.insert(helper.clone());
         }
+
+        // Parse and validate optional per-table `where_filter` inclusion predicate.
+        let where_filter = if let Some(raw_filter) = table_policy.where_filter.as_deref() {
+            let pred = RowPredicate::parse(raw_filter)?;
+            for col in pred.referenced_columns() {
+                if !catalog_cols.contains_key(col.as_str()) {
+                    return Err(PolicyError::UnknownColumn {
+                        table: table_name.clone(),
+                        column: col,
+                    });
+                }
+                helper_cols.insert(col);
+            }
+            Some(pred)
+        } else {
+            None
+        };
 
         // Validate row rules (ExcludeWhen + ConditionalColumn).
         let output_col_idx: BTreeMap<String, usize> = output_columns
@@ -887,13 +915,27 @@ impl PolicyCompiler {
         let projection =
             Projection::for_table(&catalog_table.id, projected_cols)?.resolve(catalog_table)?;
         let mut selection = Selection::new(catalog_table.id.clone(), projection);
-        if !exclude_predicates.is_empty() {
-            let combined = exclude_predicates
-                .iter()
-                .map(|p| format!("NOT COALESCE(({}), FALSE)", p.as_str()))
-                .collect::<Vec<_>>()
-                .join(" AND ");
-            selection = selection.with_row_predicate(combined);
+        match (&where_filter, exclude_predicates.is_empty()) {
+            (Some(wf), true) => {
+                selection = selection.with_row_predicate(wf.as_str().to_owned());
+            }
+            (None, false) => {
+                let combined = exclude_predicates
+                    .iter()
+                    .map(|p| format!("NOT COALESCE(({}), FALSE)", p.as_str()))
+                    .collect::<Vec<_>>()
+                    .join(" AND ");
+                selection = selection.with_row_predicate(combined);
+            }
+            (Some(wf), false) => {
+                let mut clauses = Vec::with_capacity(1 + exclude_predicates.len());
+                clauses.push(format!("({})", wf.as_str()));
+                for p in &exclude_predicates {
+                    clauses.push(format!("NOT COALESCE(({}), FALSE)", p.as_str()));
+                }
+                selection = selection.with_row_predicate(clauses.join(" AND "));
+            }
+            (None, true) => {}
         }
 
         let output_name_by_source: BTreeMap<&str, &str> = output_columns
@@ -933,6 +975,7 @@ impl PolicyCompiler {
             output_columns,
             evaluation_order,
             hidden_columns,
+            where_filter,
             exclude_predicates,
             conditional_rules,
             entity_binding: table_policy.entity_binding.clone(),
@@ -4893,6 +4936,7 @@ mod semi_structured_tests {
                 ],
                 row_rules: Vec::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -5223,6 +5267,7 @@ mod semi_structured_tests {
                         ],
                         row_rules: Vec::new(),
                         incremental: None,
+                        where_filter: None,
                     }],
                     virtual_foreign_keys: Vec::new(),
                 };
@@ -5479,6 +5524,7 @@ mod semi_structured_tests {
                 columns,
                 row_rules,
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -5761,6 +5807,7 @@ mod semi_structured_tests {
                 columns: cols,
                 row_rules: vec![],
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -5971,6 +6018,7 @@ mod semi_structured_tests {
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                where_filter: None,
             }],
         };
         let cls = BTreeMap::from([(col_name.to_owned(), label)]);
@@ -6575,6 +6623,7 @@ mod semi_structured_tests {
                     row_rules,
                     entity_binding: None,
                     extra_entity_keys: BTreeMap::new(),
+                    where_filter: None,
                 }],
             };
 
@@ -6816,6 +6865,7 @@ mod semi_structured_tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns: cols,
                 row_rules: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -6999,6 +7049,7 @@ mod semi_structured_tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns: cols,
                 row_rules: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -7156,6 +7207,7 @@ mod semi_structured_tests {
                 extra_entity_keys: BTreeMap::new(),
                 columns,
                 row_rules: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -7416,6 +7468,7 @@ mod semi_structured_tests {
                     ColumnPolicy::new("diagnosis_category", rule),
                 ],
                 row_rules: Vec::new(),
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -7611,6 +7664,7 @@ mod semi_structured_tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -7720,6 +7774,7 @@ mod semi_structured_tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
 
@@ -7885,6 +7940,7 @@ mod semi_structured_tests {
                 columns,
                 row_rules,
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: vec![],
@@ -8168,6 +8224,7 @@ mod semi_structured_tests {
                 columns,
                 row_rules: vec![],
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: vec![],
@@ -8359,6 +8416,127 @@ mod semi_structured_tests {
         assert!(matches!(
             PolicyCompiler::compile(&redact_fallback_secret, &meta, &secret_cls),
             Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn where_filter_projects_hidden_columns_and_combines_with_exclude_when() {
+        let meta = sample_table("is_test", "boolean");
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("is_test".to_owned(), ClassificationLabel::Public);
+
+        let make_policy = |mode: TableMode,
+                           where_filter: Option<&str>,
+                           row_rules: Vec<RowRule>,
+                           incremental: Option<IncrementalTableConfig>| {
+            PolicySpec {
+                id: "pol-wf".to_owned(),
+                version: 1,
+                state: PolicyState::Approved,
+                environment: EnvironmentTag::ProdAnalytics,
+                tables: vec![TablePolicy {
+                    table: meta.id.clone(),
+                    mode,
+                    columns: vec![ColumnPolicy::new("patient_id", ColumnRule::Keep)],
+                    row_rules,
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                    incremental,
+                    where_filter: where_filter.map(str::to_owned),
+                }],
+                subsetting: None,
+                virtual_foreign_keys: Vec::new(),
+            }
+        };
+
+        // 1. Standalone where_filter on DeIdentify projects un-emitted `is_test` as hidden column.
+        let p_only = make_policy(
+            TableMode::DeIdentify,
+            Some("is_test = false AND patient_id > 0"),
+            vec![],
+            None,
+        );
+        let plan_only = PolicyCompiler::compile(&p_only, &meta, &cls).expect("compile");
+        assert_eq!(
+            plan_only.where_filter.as_ref().map(RowPredicate::as_str),
+            Some("is_test = false AND patient_id > 0")
+        );
+        assert_eq!(plan_only.hidden_columns, vec!["is_test".to_owned()]);
+        assert_eq!(
+            plan_only.selection.row_predicate.as_deref(),
+            Some("is_test = false AND patient_id > 0")
+        );
+
+        // 2. Combined where_filter + ExcludeWhen wraps where_filter in parens and appends NOT COALESCE.
+        let p_both = make_policy(
+            TableMode::DeIdentify,
+            Some("patient_id > 10 OR patient_id = 1"),
+            vec![RowRule::ExcludeWhen(
+                RowPredicate::parse("is_test = true").expect("pred"),
+            )],
+            None,
+        );
+        let plan_both = PolicyCompiler::compile(&p_both, &meta, &cls).expect("compile both");
+        assert_eq!(
+            plan_both.selection.row_predicate.as_deref(),
+            Some("(patient_id > 10 OR patient_id = 1) AND NOT COALESCE((is_test = true), FALSE)")
+        );
+
+        // 3. Allowed on Incremental mode.
+        let p_inc = make_policy(
+            TableMode::Incremental,
+            Some("is_test = false"),
+            vec![],
+            Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
+                watermark_column: "patient_id".to_owned(),
+                write_strategy: IncrementalWriteStrategy::Upsert,
+                lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
+            }),
+        );
+        let plan_inc = PolicyCompiler::compile(&p_inc, &meta, &cls).expect("compile incremental");
+        assert!(plan_inc.where_filter.is_some());
+
+        // 4. Rejected on Truncate and PreserveDestination.
+        let p_trunc = make_policy(TableMode::Truncate, Some("is_test = false"), vec![], None);
+        assert!(matches!(
+            PolicyCompiler::compile(&p_trunc, &meta, &cls),
+            Err(PolicyError::InvalidPredicate { .. })
+        ));
+        let p_preserve = make_policy(
+            TableMode::PreserveDestination,
+            Some("is_test = false"),
+            vec![],
+            None,
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&p_preserve, &meta, &cls),
+            Err(PolicyError::InvalidPredicate { .. })
+        ));
+
+        // 5. Rejected on unknown column and invalid syntax.
+        let p_unknown = make_policy(
+            TableMode::DeIdentify,
+            Some("nonexistent_col = 'x'"),
+            vec![],
+            None,
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&p_unknown, &meta, &cls),
+            Err(PolicyError::UnknownColumn { ref column, .. }) if column == "nonexistent_col"
+        ));
+        let p_syntax = make_policy(
+            TableMode::DeIdentify,
+            Some("patient_id === 1"),
+            vec![],
+            None,
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&p_syntax, &meta, &cls),
+            Err(PolicyError::InvalidPredicate { .. })
         ));
     }
 }

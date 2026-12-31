@@ -13309,6 +13309,7 @@ impl InMemoryStore {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -17044,6 +17045,7 @@ impl InMemoryStore {
                 entity_key_column: Option<String>,
                 columns: DraftTableColumns,
                 rows: Vec<PolicyRowRule>,
+                where_filter: Option<String>,
             }
 
             impl IndexedDraftTable {
@@ -17057,6 +17059,7 @@ impl InMemoryStore {
                         entity_key_column: table.entity_key_column,
                         columns: DraftTableColumns::Plain(table.columns),
                         rows: table.rows,
+                        where_filter: table.where_filter,
                     }
                 }
 
@@ -17101,6 +17104,7 @@ impl InMemoryStore {
                         entity_key_column: self.entity_key_column,
                         columns: self.columns.into_vec(),
                         rows: self.rows,
+                        where_filter: self.where_filter,
                     }
                 }
             }
@@ -17146,6 +17150,7 @@ impl InMemoryStore {
                                     entity_key_column: None,
                                     columns: vec![new_rule],
                                     rows: Vec::new(),
+                                    where_filter: None,
                                 },
                             )));
                         }
@@ -17215,6 +17220,7 @@ impl InMemoryStore {
                                     entity_key_column: None,
                                     columns: new_cols,
                                     rows: Vec::new(),
+                                    where_filter: None,
                                 },
                             )));
                         }
@@ -40209,6 +40215,7 @@ mod tests {
                                 },
                             ],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -42661,6 +42668,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -42878,6 +42886,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 })
                 .collect(),
             virtual_foreign_keys: Vec::new(),
@@ -43990,6 +43999,7 @@ mod tests {
                 entity_key_column: None,
                 columns,
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -44219,6 +44229,7 @@ mod tests {
                         },
                     ],
                     rows: vec![],
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
@@ -44241,6 +44252,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 },
             ],
         )
@@ -44440,6 +44452,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         }]
     }
 
@@ -45719,6 +45732,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -48692,6 +48706,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
@@ -49165,6 +49180,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: Some("email".to_owned()),
             row_rule_index: None,
@@ -52769,6 +52785,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -53481,6 +53498,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -55526,6 +55544,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: vec![],
+                    where_filter: None,
                 }],
                 subsetting: None,
                 virtual_foreign_keys: Vec::new(),
@@ -55632,6 +55651,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -56008,6 +56028,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -56327,6 +56348,7 @@ mod tests {
                                 entity_key_column: None,
                                 columns,
                                 rows: Vec::new(),
+                                where_filter: None,
                             }
                         })
                         .collect();
@@ -56469,6 +56491,7 @@ mod tests {
                         })
                         .collect(),
                     rows: Vec::new(),
+                    where_filter: None,
                 }],
                 virtual_foreign_keys: Vec::new(),
             },
@@ -56833,6 +56856,7 @@ mod tests {
                                 when: Some("tier = 'vip'".to_owned()),
                                 column_overrides: row_overrides,
                             }],
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -56890,6 +56914,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: Vec::new(),
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -57086,6 +57111,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: Vec::new(),
+                            where_filter: None,
                         }],
                         virtual_foreign_keys: Vec::new(),
                     },
@@ -57378,6 +57404,7 @@ mod tests {
                                 when: Some("region = 'west'".to_owned()),
                                 column_overrides: row_overrides,
                             }],
+                            where_filter: None,
                         }],
 
                         virtual_foreign_keys: Vec::new(),
@@ -57756,6 +57783,7 @@ mod tests {
                                 entity_key_column: None,
                                 columns,
                                 rows: Vec::new(),
+                                where_filter: None,
                             }
                         })
                         .collect();
@@ -57878,6 +57906,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -58132,6 +58161,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -58405,6 +58435,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -62470,6 +62501,7 @@ mod tests {
                     })
                     .collect(),
                 rows: Vec::new(),
+                where_filter: None,
             })
             .collect();
         PolicyDefinition {
@@ -62571,6 +62603,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 // Duplicate (schema, table) entry with a disjoint column.
                 PolicyTableRule {
@@ -62594,6 +62627,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 // Table rule with empty columns list.
                 PolicyTableRule {
@@ -62605,6 +62639,7 @@ mod tests {
                     entity_key_column: None,
                     columns: Vec::new(),
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
             virtual_foreign_keys: Vec::new(),
@@ -63692,6 +63727,7 @@ mod tests {
                                 })
                                 .collect(),
                             rows: Vec::new(),
+                            where_filter: None,
                         })
                         .collect();
                     let pv_id = Uuid::from_u128(
@@ -64150,6 +64186,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -64644,6 +64681,7 @@ mod tests {
                             },
                         ],
                         rows: Vec::new(),
+                        where_filter: None,
                     }],
                     virtual_foreign_keys: Vec::new(),
                 },
@@ -66690,6 +66728,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
                 PolicyTableRule {
                     schema_name: "dbo".to_owned(),
@@ -66712,6 +66751,7 @@ mod tests {
                         locked_for_children: false,
                     }],
                     rows: Vec::new(),
+                    where_filter: None,
                 },
             ],
             virtual_foreign_keys: Vec::new(),
@@ -70467,6 +70507,7 @@ mod tests {
                     },
                 ],
                 rows: Vec::new(),
+                where_filter: None,
             },
             column: None,
             row_rule_index: None,
@@ -71275,6 +71316,7 @@ mod tests {
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
                                 incremental: None,
+                                where_filter: None,
                             },
                             PolicyTableRule {
                                 schema_name: "public".to_owned(),
@@ -71312,6 +71354,7 @@ mod tests {
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
                                 incremental: None,
+                                where_filter: None,
                             },
                         ],
                         subsetting: Some(PolicySubsettingConfig {
@@ -71971,6 +72014,7 @@ mod tests {
                             },
                         ],
                         rows: vec![],
+                        where_filter: None,
                     },
                     PolicyTableRule {
                         schema_name: "dbo".to_owned(),
@@ -71993,6 +72037,7 @@ mod tests {
                             locked_for_children: false,
                         }],
                         rows: vec![],
+                        where_filter: None,
                     },
                 ],
                 subsetting: None,
@@ -72148,6 +72193,7 @@ mod tests {
                 entity_key_column: None,
                 columns,
                 rows: vec![],
+                where_filter: None,
             });
         }
 
@@ -74241,6 +74287,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -74363,6 +74410,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: vec![],
+                where_filter: None,
             }],
         )
         .await;
@@ -74751,6 +74799,7 @@ mod tests {
                     },
                 ],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -75302,6 +75351,7 @@ mod tests {
                     },
                 ],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -76965,6 +77015,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         }];
 
         let approved_policy = store
@@ -77385,6 +77436,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -77655,6 +77707,7 @@ mod tests {
                                 locked_for_children: false,
                             }],
                             rows: vec![],
+                            where_filter: None,
                         }],
                         subsetting: None,
                         virtual_foreign_keys: Vec::new(),
@@ -78473,6 +78526,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),
@@ -78500,6 +78554,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         });
 
         let parent = store
@@ -78904,6 +78959,7 @@ mod tests {
                     locked_for_children: false,
                 }],
                 rows: Vec::new(),
+                where_filter: None,
             }],
             subsetting: None,
 
@@ -82882,6 +82938,7 @@ mod tests {
                 locked_for_children: false,
             }],
             rows: Vec::new(),
+            where_filter: None,
         })
         .collect();
         let pv = store

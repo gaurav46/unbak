@@ -8331,6 +8331,12 @@
           },
           "table_name": {
             "type": "string"
+          },
+          "where_filter": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [

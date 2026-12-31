@@ -115,6 +115,7 @@ async fn setup_multi_table_pipeline(
                 locked_for_children: false,
             }],
             rows: vec![],
+            where_filter: None,
         })
         .collect();
 

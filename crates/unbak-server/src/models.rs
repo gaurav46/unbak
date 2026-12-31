@@ -4942,6 +4942,10 @@ pub struct PolicyTableRule {
     /// Optional row rules.
     #[serde(default)]
     pub rows: Vec<PolicyRowRule>,
+    /// Optional per-table SQL `WHERE` inclusion filter (`RowPredicate` syntax).
+    /// Allowed only on row-emitting table modes (`de_identify` and `incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub where_filter: Option<String>,
 }
 
 /// Complete declarative policy definition persisted inside an immutable [`PolicyVersion`].

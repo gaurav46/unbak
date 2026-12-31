@@ -630,6 +630,7 @@ mod tests {
                 columns: vec![ColumnPolicy::new(col_name, rule)],
                 row_rules: vec![],
                 incremental: None,
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: Vec::new(),

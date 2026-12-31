@@ -183,6 +183,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "orders"),
@@ -196,6 +197,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "order_items"),
@@ -210,6 +212,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "products"),
@@ -222,6 +225,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "audit_logs"),
@@ -234,6 +238,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -439,6 +444,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "beta"),
@@ -451,6 +457,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -731,6 +738,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "tenant_events"),
@@ -740,6 +748,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -1034,6 +1043,7 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             })
             .collect(),
         subsetting: Some(SubsettingConfig {
@@ -1309,6 +1319,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.tables.push(TablePolicy {
         table: TableId::new("dbo", "unrelated_logs"),
@@ -1335,6 +1346,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.tables.push(TablePolicy {
         table: TableId::new("dbo", "preserved_notes"),
@@ -1351,6 +1363,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     });
     policy.subsetting.as_mut().unwrap().out_of_subset_mode = OutOfSubsetTableMode::Truncate;
 
@@ -1483,6 +1496,7 @@ fn wide_table_fixture(
         entity_binding: None,
         extra_entity_keys: BTreeMap::new(),
         incremental: None,
+        where_filter: None,
     };
     (meta, policy, cls)
 }
