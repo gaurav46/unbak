@@ -2101,6 +2101,10 @@ fn evaluate_column_privacy_rank_inner(
             "Consistent character-class scrambling",
             "Non-consistent character-class scrambling",
         ),
+        ColumnAction::CharacterSubstitution => rank_eval(
+            4,
+            "Keyed monoalphabetic substitution preserving frequency and substrings",
+        ),
         ColumnAction::Tokenize => {
             if params.is_some_and(|p| p.format_preserving == Some(true)) {
                 rank_eval(3, "Deterministic format-preserving tokenization")
@@ -2169,7 +2173,7 @@ fn evaluate_column_privacy_rank_inner(
 /// Evaluate the deterministic 1-to-6 privacy protection strength rank for any [`ColumnAction`] and
 /// its optional [`TransformParams`].
 ///
-/// Covers all 31 [`ColumnAction`] variants exhaustively without inspecting raw cell values:
+/// Covers all 32 [`ColumnAction`] variants exhaustively without inspecting raw cell values:
 /// - **Rank 1 (strongest)**: dropped, nulled, constant, or differential-privacy transforms
 /// - **Rank 2**: data-free non-consistent synthetic generators and full-field redaction
 /// - **Rank 3**: consistent full-column synthetic, tokenized, or derived generators
