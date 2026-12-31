@@ -61,10 +61,13 @@ export function WorkspaceSwitcher({
     }
     try {
       await switchWorkspace(workspace.id);
+      const active = document.activeElement;
+      const shouldRestoreFocus =
+        !active || active === document.body || (containerRef.current?.contains(active) ?? false);
       close();
       if (onWorkspaceSwitched) {
         onWorkspaceSwitched();
-      } else {
+      } else if (shouldRestoreFocus) {
         triggerRef.current?.focus();
       }
     } catch (err) {

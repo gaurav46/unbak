@@ -240,4 +240,65 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     });
     expect(screen.getByRole('button', { name: 'Open navigation' })).toHaveFocus();
   });
+
+  it('does not steal focus if the user moves focus outside while a workspace switch is in flight', async () => {
+    const user = userEvent.setup();
+    let resolveAuthMe!: () => void;
+
+    server.use(
+      http.get(`${API_BASE}/auth/me`, async ({ request }) => {
+        const workspaceId = request.headers.get('x-unbak-workspace') ?? 'ws_finance';
+        await new Promise<void>((resolve) => {
+          resolveAuthMe = resolve;
+        });
+        const session = issueMockSession('casey.admin');
+        return HttpResponse.json({
+          ...session.user,
+          active_workspace_id: workspaceId,
+        });
+      }),
+    );
+
+    const onManageWorkspaces = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <div>
+            <WorkspaceSwitcher onManageWorkspaces={onManageWorkspaces} />
+            <button type="button">Outside action</button>
+          </div>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await user.click(trigger);
+
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    const financeRadio = await within(menu).findByRole('menuitemradio', {
+      name: /finance analytics/i,
+    });
+    await user.click(financeRadio);
+
+    await waitFor(() => {
+      expect(trigger).toHaveAttribute('aria-disabled', 'true');
+    });
+
+    const outsideButton = screen.getByRole('button', { name: 'Outside action' });
+    await user.click(outsideButton);
+    expect(outsideButton).toHaveFocus();
+    expect(screen.queryByRole('menu', { name: /workspaces/i })).not.toBeInTheDocument();
+
+    resolveAuthMe();
+
+    await waitFor(() => {
+      expect(trigger).not.toHaveAttribute('aria-disabled');
+    });
+    expect(outsideButton).toHaveFocus();
+  });
 });
