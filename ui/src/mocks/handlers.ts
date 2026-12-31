@@ -17313,6 +17313,44 @@ function mockTransformSamples(
           .join('');
         return { input, output: scrambled };
       }
+      case 'character_substitution': {
+        const preserveCase = params?.preserve_case !== false;
+        const seedBase = `${policyId}|${keyName}`;
+        const permute = (alphabet: string, tag: string): string[] => {
+          const arr = Array.from(alphabet);
+          for (let i = arr.length - 1; i > 0; i -= 1) {
+            const hex = deterministicHex(`${seedBase}|${tag}|${i}`, 8);
+            const j = Number.parseInt(hex, 16) % (i + 1);
+            const tmp = arr[i]!;
+            arr[i] = arr[j]!;
+            arr[j] = tmp;
+          }
+          return arr;
+        };
+        const digitPerm = permute('0123456789', 'digit');
+        const upperPerm = preserveCase ? permute('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'upper') : null;
+        const lowerPerm = preserveCase ? permute('abcdefghijklmnopqrstuvwxyz', 'lower') : null;
+        const mixedPerm = !preserveCase
+          ? permute('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz', 'mixed')
+          : null;
+        const substituted = Array.from(input)
+          .map((ch) => {
+            if (ch >= '0' && ch <= '9') {
+              return digitPerm[ch.charCodeAt(0) - 48]!;
+            }
+            if (ch >= 'A' && ch <= 'Z') {
+              const offset = ch.charCodeAt(0) - 65;
+              return upperPerm ? upperPerm[offset]! : mixedPerm![offset]!;
+            }
+            if (ch >= 'a' && ch <= 'z') {
+              const offset = ch.charCodeAt(0) - 97;
+              return lowerPerm ? lowerPerm[offset]! : mixedPerm![26 + offset]!;
+            }
+            return ch;
+          })
+          .join('');
+        return { input, output: substituted };
+      }
       case 'noise': {
         const parsed = Number(input);
         if (!Number.isFinite(parsed)) {

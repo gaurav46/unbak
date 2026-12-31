@@ -43,6 +43,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   html_mask: true,
   csv_mask: true,
   character_scramble: true,
+  character_substitution: true,
   regex_mask: true,
   find_and_replace: true,
   noise: true,

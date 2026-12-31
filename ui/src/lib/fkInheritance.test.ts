@@ -549,6 +549,60 @@ describe('fkInheritance helpers', () => {
     }
   });
 
+  it('propagates character_substitution across FKs and detects preserve_case conflicts', () => {
+    const def: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'patients',
+          mode: 'de_identify',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'character_substitution',
+              key_name: 'customer-id-key',
+              transform_params: { preserve_case: true },
+            },
+          ],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'encounters',
+          mode: 'de_identify',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'keep',
+            },
+          ],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'claims',
+          mode: 'de_identify',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'character_substitution',
+              key_name: 'customer-id-key',
+              transform_params: { preserve_case: false },
+            },
+          ],
+        },
+      ],
+    };
+
+    const map = resolvePolicyFkInheritance(def, catalogTables);
+    expect(map.get(fkColumnKey('dbo.encounters', 'patient_id'))).toMatchObject({
+      status: 'inherited',
+      source_table_ref: 'dbo.patients',
+      source_column: 'patient_id',
+      inherited_action: 'character_substitution',
+      inherited_key_name: 'customer-id-key',
+    });
+    expect(map.get(fkColumnKey('dbo.claims', 'patient_id'))?.status).toBe('conflict');
+  });
+
   it('scales linearly on a 300-table reverse-ordered foreign-key chain', () => {
     const depth = 300;
     const chainCatalog: CatalogTable[] = [];

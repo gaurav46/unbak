@@ -2029,8 +2029,12 @@ export function validateTransformParams(
   if (hasCsvMask && action !== 'csv_mask') {
     return `${context}: csv_mask parameters (\`delimiter\`, \`quote_char\`, \`preserve_quotes\`, \`index_rules\`, \`default_rule\`) are only valid for action \`csv_mask\`, not \`${action}\``;
   }
-  if (hasCharScrambleOnly && action !== 'character_scramble') {
-    return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
+  if (
+    hasCharScrambleOnly &&
+    action !== 'character_scramble' &&
+    action !== 'character_substitution'
+  ) {
+    return `${context}: \`preserve_case\` parameter is only valid for \`character_scramble\` or \`character_substitution\`, not \`${action}\``;
   }
   if (
     hasConsistent &&

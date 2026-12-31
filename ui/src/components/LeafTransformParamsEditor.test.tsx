@@ -216,6 +216,32 @@ describe('LeafTransformParamsEditor', () => {
       expect(root?.children[0]?.tagName).toBe('LABEL');
       expect(root?.children[1]?.tagName).toBe('LABEL');
     });
+
+    it('renders Preserve case toggle and uniqueness guidance for character_substitution', async () => {
+      const user = userEvent.setup();
+      const { onChange } = renderEditor({
+        action: 'character_substitution',
+        params: null,
+      });
+
+      const preserveCase = screen.getByLabelText('Preserve case');
+      expect(preserveCase).toBeChecked();
+      expect(screen.getByText(/Safe for primary keys and unique columns/i)).toBeInTheDocument();
+
+      await user.click(preserveCase);
+      expect(onChange).toHaveBeenLastCalledWith({ preserve_case: false });
+    });
+
+    it('omits uniqueness callout in compact mode for character_substitution', () => {
+      renderEditor({
+        action: 'character_substitution',
+        compact: true,
+        params: { preserve_case: false },
+      });
+
+      expect(screen.getByLabelText('Preserve case')).not.toBeChecked();
+      expect(screen.queryByText(/Safe for primary keys and unique columns/i)).toBeNull();
+    });
   });
 
   describe('custom_categorical consistency payload semantics', () => {

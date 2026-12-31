@@ -5466,6 +5466,17 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.action.as_str()
                 )));
             }
+            if col.action == ColumnAction::CharacterSubstitution
+                && col
+                    .key_name
+                    .as_deref()
+                    .is_none_or(|key| key.trim().is_empty())
+            {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `character_substitution` requires a non-empty `key_name`",
+                    col.column,
+                )));
+            }
             if col.action == ColumnAction::ArrayMap
                 && col
                     .key_name
@@ -6379,6 +6390,7 @@ pub fn validate_transform_params(
         SemiStructured,
         CsvMask,
         CharacterScramble,
+        CharacterSubstitution,
         RegexMask,
         FindAndReplace,
         Noise,
@@ -6411,6 +6423,7 @@ pub fn validate_transform_params(
         }
         ColumnAction::CsvMask => Some(ParamGroup::CsvMask),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
+        ColumnAction::CharacterSubstitution => Some(ParamGroup::CharacterSubstitution),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
         ColumnAction::FindAndReplace => Some(ParamGroup::FindAndReplace),
         ColumnAction::Noise => Some(ParamGroup::Noise),
@@ -6449,7 +6462,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 25] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 24] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -6499,10 +6512,6 @@ pub fn validate_transform_params(
                 || params.index_rules.is_some()
                 || params.default_rule.is_some())
             .then_some("delimiter/quote_char/preserve_quotes/index_rules/default_rule"),
-        ),
-        (
-            ParamGroup::CharacterScramble,
-            params.preserve_case.is_some().then_some("preserve_case"),
         ),
         (
             ParamGroup::RegexMask,
@@ -6602,6 +6611,14 @@ pub fn validate_transform_params(
         Some(allowed) => set_groups
             .into_iter()
             .find_map(|(group, field)| if group != allowed { field } else { None })
+            .or_else(|| {
+                (params.preserve_case.is_some()
+                    && !matches!(
+                        allowed,
+                        ParamGroup::CharacterScramble | ParamGroup::CharacterSubstitution
+                    ))
+                .then_some("preserve_case")
+            })
             .or_else(|| {
                 (params.differential_privacy.is_some()
                     && !matches!(allowed, ParamGroup::Categorical | ParamGroup::Continuous))
@@ -7520,6 +7537,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::HtmlMask => SemiStructuredLeafAction::HtmlMask,
         ColumnAction::CsvMask => SemiStructuredLeafAction::CsvMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
+        ColumnAction::CharacterSubstitution => SemiStructuredLeafAction::CharacterSubstitution,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
         ColumnAction::FindAndReplace => SemiStructuredLeafAction::FindAndReplace,
         ColumnAction::Noise => SemiStructuredLeafAction::Noise,
@@ -10207,7 +10225,7 @@ pub fn is_builtin_transform_preset_name(name: &str) -> bool {
         .any(|reserved| trimmed.eq_ignore_ascii_case(reserved))
 }
 
-const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
+const KEY_NAME_SUPPORTED_ACTIONS_DESC: &str = "`tokenize`, `fake`, `date_shift`, `character_substitution`, and `character_scramble`, `noise`, `categorical`, `custom_categorical`, `random_number`, or `random_timestamp` with `consistent: true`";
 
 fn unsupported_key_name_error(target_desc: &str, action: ColumnAction) -> ServerError {
     ServerError::Validation(format!(
@@ -10227,7 +10245,10 @@ pub const fn action_supports_key_name_with_params(
     params: Option<&TransformParams>,
 ) -> bool {
     match action {
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
+        ColumnAction::Tokenize
+        | ColumnAction::Fake
+        | ColumnAction::DateShift
+        | ColumnAction::CharacterSubstitution => true,
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical

@@ -3712,6 +3712,9 @@ pub enum ColumnAction {
     CsvMask,
     /// In-place character-class scrambling (letters to letters, digits to digits, preserving punctuation).
     CharacterScramble,
+    /// Keyed monoalphabetic character substitution within each character class and Unicode block,
+    /// preserving punctuation, spaces, and uniqueness on primary keys and unique columns.
+    CharacterSubstitution,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
     /// Substring or linear-time regex find-and-replace leaving unmatched rows and `NULL`s intact.
@@ -3750,7 +3753,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -3765,6 +3768,7 @@ impl ColumnAction {
         Self::HtmlMask,
         Self::CsvMask,
         Self::CharacterScramble,
+        Self::CharacterSubstitution,
         Self::RegexMask,
         Self::FindAndReplace,
         Self::Noise,
@@ -3801,6 +3805,7 @@ impl ColumnAction {
             Self::HtmlMask => "html_mask",
             Self::CsvMask => "csv_mask",
             Self::CharacterScramble => "character_scramble",
+            Self::CharacterSubstitution => "character_substitution",
             Self::RegexMask => "regex_mask",
             Self::FindAndReplace => "find_and_replace",
             Self::Noise => "noise",
@@ -10991,23 +10996,24 @@ mod tests {
                 ColumnAction::HtmlMask => 11,
                 ColumnAction::CsvMask => 12,
                 ColumnAction::CharacterScramble => 13,
-                ColumnAction::RegexMask => 14,
-                ColumnAction::FindAndReplace => 15,
-                ColumnAction::Noise => 16,
-                ColumnAction::Constant => 17,
-                ColumnAction::Categorical => 18,
-                ColumnAction::CustomCategorical => 19,
-                ColumnAction::SequentialInteger => 20,
-                ColumnAction::RandomNumber => 21,
-                ColumnAction::RandomBoolean => 22,
-                ColumnAction::RandomTimestamp => 23,
-                ColumnAction::Template => 24,
-                ColumnAction::Algebraic => 25,
-                ColumnAction::CrossTableSum => 26,
-                ColumnAction::Continuous => 27,
-                ColumnAction::EventTimestamps => 28,
-                ColumnAction::Geo => 29,
-                ColumnAction::ArrayMap => 30,
+                ColumnAction::CharacterSubstitution => 14,
+                ColumnAction::RegexMask => 15,
+                ColumnAction::FindAndReplace => 16,
+                ColumnAction::Noise => 17,
+                ColumnAction::Constant => 18,
+                ColumnAction::Categorical => 19,
+                ColumnAction::CustomCategorical => 20,
+                ColumnAction::SequentialInteger => 21,
+                ColumnAction::RandomNumber => 22,
+                ColumnAction::RandomBoolean => 23,
+                ColumnAction::RandomTimestamp => 24,
+                ColumnAction::Template => 25,
+                ColumnAction::Algebraic => 26,
+                ColumnAction::CrossTableSum => 27,
+                ColumnAction::Continuous => 28,
+                ColumnAction::EventTimestamps => 29,
+                ColumnAction::Geo => 30,
+                ColumnAction::ArrayMap => 31,
             }
         }
 
