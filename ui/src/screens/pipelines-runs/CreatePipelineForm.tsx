@@ -334,7 +334,9 @@ export function CreatePipelineForm({
           ? 'create-pipeline-memory-budget-mib'
           : executionLimitsValidation.runTimeoutInvalid
             ? 'create-pipeline-run-timeout-mins'
-            : 'create-pipeline-partition-timeout-secs';
+            : executionLimitsValidation.partitionTimeoutInvalid
+              ? 'create-pipeline-partition-timeout-secs'
+              : 'create-pipeline-stall-timeout-secs';
       focusFieldById(targetId);
       return;
     }
@@ -387,6 +389,9 @@ export function CreatePipelineForm({
             : {}),
           ...(executionLimitsValidation.parsedPartitionTimeoutSecs !== null
             ? { partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs }
+            : {}),
+          ...(executionLimitsValidation.parsedStallTimeoutSecs !== null
+            ? { stall_timeout_secs: executionLimitsValidation.parsedStallTimeoutSecs }
             : {}),
           ...(deadLetterPolicy.mode === 'quarantine_continue'
             ? {

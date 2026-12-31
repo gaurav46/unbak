@@ -33,6 +33,8 @@ import {
   type DestinationNamingDraft,
 } from '../../lib/destinationNaming';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
+import { formatExecutionLimitsPreview } from '../../components/PipelineExecutionLimitsSection';
+import { bytesToPipelineMemoryMib } from '../../lib/workerMemory';
 import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS } from './shared';
 import {
   areDeadLetterPolicyDraftsEqual,
@@ -489,6 +491,35 @@ export function ClonePipelineModal({
             </span>
           </label>
         </div>
+
+        {source.stall_timeout_secs != null && (
+          <div
+            data-testid="clone-pipeline-inherited-limits"
+            className="sm:col-span-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900 space-y-1"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wide text-emerald-900">
+                Inherited execution limits
+              </span>
+              <span className="font-mono text-[11px] font-medium text-emerald-800">
+                {formatExecutionLimitsPreview(
+                  source.max_concurrent_partitions ?? null,
+                  source.memory_limit_bytes != null
+                    ? bytesToPipelineMemoryMib(source.memory_limit_bytes)
+                    : null,
+                  source.run_timeout_secs ?? null,
+                  source.partition_timeout_secs ?? null,
+                  source.stall_timeout_secs,
+                )}
+              </span>
+            </div>
+            <p className="text-[11px] text-emerald-800">
+              Execution limits (including the stall timeout) are copied from{' '}
+              <span className="font-mono font-medium">{source.name}</span> and can be adjusted or
+              cleared in Edit Pipeline after cloning.
+            </p>
+          </div>
+        )}
 
         <ReadOnlyTargetModeField targetMode={effectiveTargetMode} />
 

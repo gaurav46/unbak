@@ -15,6 +15,7 @@ export interface ExecutionLimitsDraft {
   memoryBudgetMibInput: string;
   runTimeoutMinsInput: string;
   partitionTimeoutSecsInput: string;
+  stallTimeoutSecsInput: string;
 }
 
 export interface ExecutionLimitsValidation {
@@ -23,14 +24,17 @@ export interface ExecutionLimitsValidation {
   parsedMemoryLimitBytes: number | null;
   parsedRunTimeoutSecs: number | null;
   parsedPartitionTimeoutSecs: number | null;
+  parsedStallTimeoutSecs: number | null;
   maxConcurrentInvalid: boolean;
   memoryBudgetInvalid: boolean;
   runTimeoutInvalid: boolean;
   partitionTimeoutInvalid: boolean;
+  stallTimeoutInvalid: boolean;
   maxConcurrentError: string | null;
   memoryBudgetError: string | null;
   runTimeoutError: string | null;
   partitionTimeoutError: string | null;
+  stallTimeoutError: string | null;
   error: string | null;
   preview: string;
 }
@@ -59,6 +63,7 @@ export function createExecutionLimitsDraft(
     | 'memory_limit_bytes'
     | 'run_timeout_secs'
     | 'partition_timeout_secs'
+    | 'stall_timeout_secs'
   > | null,
 ): ExecutionLimitsDraft {
   if (!pipeline) {
@@ -67,6 +72,7 @@ export function createExecutionLimitsDraft(
       memoryBudgetMibInput: '',
       runTimeoutMinsInput: '',
       partitionTimeoutSecsInput: '',
+      stallTimeoutSecsInput: '',
     };
   }
   return {
@@ -79,6 +85,8 @@ export function createExecutionLimitsDraft(
     runTimeoutMinsInput: runTimeoutSecsToMinsInput(pipeline.run_timeout_secs),
     partitionTimeoutSecsInput:
       pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+    stallTimeoutSecsInput:
+      pipeline.stall_timeout_secs != null ? String(pipeline.stall_timeout_secs) : '',
   };
 }
 
@@ -87,6 +95,7 @@ export function formatExecutionLimitsPreview(
   memoryBudgetMib: number | null,
   runTimeoutSecs: number | null,
   partitionTimeoutSecs: number | null,
+  stallTimeoutSecs: number | null = null,
 ): string {
   const workerPart =
     maxConcurrent !== null
@@ -95,14 +104,22 @@ export function formatExecutionLimitsPreview(
         : `Up to ${maxConcurrent} workers`
       : 'Unlimited workers';
   const memoryPart = memoryBudgetMib !== null ? `${memoryBudgetMib} MiB memory` : null;
-  let timeoutPart = 'no timeout';
-  if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
-  } else if (runTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run timeout`;
-  } else if (partitionTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
+  const timeoutSegments: string[] = [];
+  if (runTimeoutSecs !== null) {
+    timeoutSegments.push(`${formatExecutionTimeoutCompact(runTimeoutSecs)} run`);
   }
+  if (partitionTimeoutSecs !== null) {
+    timeoutSegments.push(`${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`);
+  }
+  if (stallTimeoutSecs !== null) {
+    timeoutSegments.push(`${formatExecutionTimeoutCompact(stallTimeoutSecs)} stall`);
+  }
+  const timeoutPart =
+    timeoutSegments.length === 0
+      ? 'no timeout'
+      : timeoutSegments.length === 1
+        ? `${timeoutSegments[0]} timeout`
+        : timeoutSegments.join(' / ');
   return [workerPart, memoryPart, timeoutPart]
     .filter((part): part is string => part !== null)
     .join(' · ');
@@ -168,6 +185,14 @@ export function validateExecutionLimitsDraft(
         ? Number.parseInt(trimmedPartitionTimeoutSecs, 10)
         : Number.NaN;
 
+  const trimmedStallTimeoutSecs = draft.stallTimeoutSecsInput.trim();
+  const parsedStallTimeoutSecs =
+    trimmedStallTimeoutSecs === ''
+      ? null
+      : /^\d+$/.test(trimmedStallTimeoutSecs)
+        ? Number.parseInt(trimmedStallTimeoutSecs, 10)
+        : Number.NaN;
+
   const maxConcurrentInvalid =
     parsedMaxConcurrent !== null &&
     (!Number.isInteger(parsedMaxConcurrent) ||
@@ -196,6 +221,26 @@ export function validateExecutionLimitsDraft(
     parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
   const partitionTimeoutInvalid = partitionTimeoutRangeInvalid || partitionExceedsRunTimeout;
 
+  const stallTimeoutRangeInvalid =
+    parsedStallTimeoutSecs !== null &&
+    (!Number.isInteger(parsedStallTimeoutSecs) ||
+      parsedStallTimeoutSecs < 30 ||
+      parsedStallTimeoutSecs > 86400);
+  const stallExceedsPartitionTimeout =
+    !partitionTimeoutRangeInvalid &&
+    !stallTimeoutRangeInvalid &&
+    parsedPartitionTimeoutSecs !== null &&
+    parsedStallTimeoutSecs !== null &&
+    parsedStallTimeoutSecs > parsedPartitionTimeoutSecs;
+  const stallExceedsRunTimeout =
+    !runTimeoutInvalid &&
+    !stallTimeoutRangeInvalid &&
+    parsedRunTimeoutSecs !== null &&
+    parsedStallTimeoutSecs !== null &&
+    parsedStallTimeoutSecs > parsedRunTimeoutSecs;
+  const stallTimeoutInvalid =
+    stallTimeoutRangeInvalid || stallExceedsPartitionTimeout || stallExceedsRunTimeout;
+
   const maxConcurrentError = maxConcurrentInvalid
     ? 'Max concurrent partitions must be an integer between 1 and 1000.'
     : null;
@@ -210,14 +255,27 @@ export function validateExecutionLimitsDraft(
     : partitionExceedsRunTimeout
       ? 'Partition timeout must not exceed run timeout.'
       : null;
+  const stallTimeoutError = stallTimeoutRangeInvalid
+    ? 'Stall timeout must be between 30 and 86400 seconds (24 hours).'
+    : stallExceedsPartitionTimeout
+      ? 'Stall timeout must not exceed partition timeout.'
+      : stallExceedsRunTimeout
+        ? 'Stall timeout must not exceed run timeout.'
+        : null;
 
-  const error = maxConcurrentError ?? memoryBudgetError ?? runTimeoutError ?? partitionTimeoutError;
+  const error =
+    maxConcurrentError ??
+    memoryBudgetError ??
+    runTimeoutError ??
+    partitionTimeoutError ??
+    stallTimeoutError;
 
   const preview = formatExecutionLimitsPreview(
     maxConcurrentInvalid ? null : parsedMaxConcurrent,
     memoryBudgetInvalid ? null : parsedMemoryBudgetMib,
     runTimeoutInvalid ? null : parsedRunTimeoutSecs,
     partitionTimeoutRangeInvalid ? null : parsedPartitionTimeoutSecs,
+    stallTimeoutRangeInvalid ? null : parsedStallTimeoutSecs,
   );
 
   return {
@@ -226,14 +284,17 @@ export function validateExecutionLimitsDraft(
     parsedMemoryLimitBytes: memoryBudgetInvalid ? null : parsedMemoryLimitBytes,
     parsedRunTimeoutSecs: runTimeoutInvalid ? null : parsedRunTimeoutSecs,
     parsedPartitionTimeoutSecs: partitionTimeoutInvalid ? null : parsedPartitionTimeoutSecs,
+    parsedStallTimeoutSecs: stallTimeoutInvalid ? null : parsedStallTimeoutSecs,
     maxConcurrentInvalid,
     memoryBudgetInvalid,
     runTimeoutInvalid,
     partitionTimeoutInvalid,
+    stallTimeoutInvalid,
     maxConcurrentError,
     memoryBudgetError,
     runTimeoutError,
     partitionTimeoutError,
+    stallTimeoutError,
     error,
     preview,
   };
@@ -271,6 +332,7 @@ export function PipelineExecutionLimitsSection({
   const memoryClampWarnId = `${idPrefix}-memory-clamp-warning`;
   const runTimeoutMinsId = `${idPrefix}-run-timeout-mins`;
   const partitionTimeoutSecsId = `${idPrefix}-partition-timeout-secs`;
+  const stallTimeoutSecsId = `${idPrefix}-stall-timeout-secs`;
 
   const clampState = validation.memoryBudgetInvalid
     ? { clamped: false, ceilingMib: workerMemory.lowestCeilingMib }
@@ -443,51 +505,78 @@ export function PipelineExecutionLimitsSection({
             />
           </div>
 
-          <FormField
-            id={runTimeoutMinsId}
-            label="Run timeout (min)"
-            labelClassName="mb-1 text-slate-600 font-medium"
-            error={validation.runTimeoutError}
-            errorLive="polite"
-            errorCompact
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                type="number"
-                min={1}
-                max={10080}
-                placeholder="Unlimited"
-                disabled={disabled}
-                value={draft.runTimeoutMinsInput}
-                onChange={(e) => onChange({ runTimeoutMinsInput: e.target.value })}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-              />
-            )}
-          </FormField>
+          <div className="sm:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <FormField
+              id={runTimeoutMinsId}
+              label="Run timeout (min)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={validation.runTimeoutError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={1}
+                  max={10080}
+                  placeholder="Unlimited"
+                  disabled={disabled}
+                  value={draft.runTimeoutMinsInput}
+                  onChange={(e) => onChange({ runTimeoutMinsInput: e.target.value })}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              )}
+            </FormField>
 
-          <FormField
-            id={partitionTimeoutSecsId}
-            label="Partition timeout (sec)"
-            labelClassName="mb-1 text-slate-600 font-medium"
-            error={validation.partitionTimeoutError}
-            errorLive="polite"
-            errorCompact
-          >
-            {(fieldProps) => (
-              <TextInput
-                {...fieldProps}
-                type="number"
-                min={30}
-                max={86400}
-                placeholder="Unlimited"
-                disabled={disabled}
-                value={draft.partitionTimeoutSecsInput}
-                onChange={(e) => onChange({ partitionTimeoutSecsInput: e.target.value })}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-              />
-            )}
-          </FormField>
+            <FormField
+              id={partitionTimeoutSecsId}
+              label="Partition timeout (sec)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              error={validation.partitionTimeoutError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={30}
+                  max={86400}
+                  placeholder="Unlimited"
+                  disabled={disabled}
+                  value={draft.partitionTimeoutSecsInput}
+                  onChange={(e) => onChange({ partitionTimeoutSecsInput: e.target.value })}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              )}
+            </FormField>
+
+            <FormField
+              id={stallTimeoutSecsId}
+              label="Stall timeout (sec)"
+              labelClassName="mb-1 text-slate-600 font-medium"
+              hint="30 to 86,400 sec. Must not exceed partition or run timeout."
+              hintClassName="text-[11px] text-slate-500 leading-snug"
+              error={validation.stallTimeoutError}
+              errorLive="polite"
+              errorCompact
+            >
+              {(fieldProps) => (
+                <TextInput
+                  {...fieldProps}
+                  type="number"
+                  min={30}
+                  max={86400}
+                  placeholder="Unlimited"
+                  disabled={disabled}
+                  value={draft.stallTimeoutSecsInput}
+                  onChange={(e) => onChange({ stallTimeoutSecsInput: e.target.value })}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              )}
+            </FormField>
+          </div>
         </div>
       </div>
 
