@@ -3455,7 +3455,10 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByLabelText(/key column/i)).toBeDisabled();
     expect(screen.getByRole('checkbox', { name: /allow column mrn/i })).toBeDisabled();
     expect(mrnActionSelect).toBeDisabled();
-    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /configure parameters for mrn/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(screen.queryByRole('button', { name: /add rule/i })).not.toBeInTheDocument();
 
     // Switch back to De-identify: controls unlock and saved rules remain intact.
@@ -4497,7 +4500,7 @@ describe('PolicyEditorScreen', () => {
     expect(mrnAction).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
     expect(mrnKey).toBeDisabled();
     expect(mrnKey).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
-    expect(mrnParams).toBeDisabled();
+    expect(mrnParams).toHaveAttribute('aria-disabled', 'true');
     expect(mrnParams).toHaveAttribute('title', expect.stringMatching(/preserve destination/i));
     // Preview button remains active on preserved tables.
     expect(mrnPreview).toBeEnabled();
