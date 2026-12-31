@@ -644,16 +644,15 @@ fn validate_ssh_tunnel_secret_reference(
             check.connector_kind
         )));
     }
-    let stored = guard.secrets.get(&secret_id).ok_or_else(|| {
-        ServerError::Validation(
-            "ssh_tunnel_secret_id does not reference an existing key in Keys".to_owned(),
-        )
-    })?;
-    if stored.meta.workspace_id != actor.workspace_id {
-        return Err(ServerError::Validation(
-            "ssh_tunnel_secret_id belongs to a different workspace".to_owned(),
-        ));
-    }
+    let stored = guard
+        .secrets
+        .get(&secret_id)
+        .filter(|stored| stored.meta.workspace_id == actor.workspace_id)
+        .ok_or_else(|| {
+            ServerError::Validation(
+                "ssh_tunnel_secret_id does not reference an existing key in Keys".to_owned(),
+            )
+        })?;
     if !is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose) {
         let message = if actor.has_permission(Permission::KeysRead) {
             format!(
@@ -843,16 +842,15 @@ fn validate_and_record_tls_client_secret_binding(
             "`tls_client_secret_id` is only supported on `postgres` source connections".to_owned(),
         ));
     }
-    let stored = guard.secrets.get(&tls_secret_id).ok_or_else(|| {
-        ServerError::Validation(
-            "tls_client_secret_id does not reference an existing key in Keys".to_owned(),
-        )
-    })?;
-    if stored.meta.workspace_id != actor.workspace_id {
-        return Err(ServerError::Validation(
-            "tls_client_secret_id belongs to a different workspace".to_owned(),
-        ));
-    }
+    let stored = guard
+        .secrets
+        .get(&tls_secret_id)
+        .filter(|stored| stored.meta.workspace_id == actor.workspace_id)
+        .ok_or_else(|| {
+            ServerError::Validation(
+                "tls_client_secret_id does not reference an existing key in Keys".to_owned(),
+            )
+        })?;
     if !is_allowed_tls_client_secret_purpose(&stored.meta.purpose) {
         let message = if actor.has_permission(Permission::KeysRead) {
             format!(
@@ -89100,7 +89098,7 @@ mod tests {
             assert!(matches!(
                 ssh_err,
                 ServerError::Validation(ref msg)
-                    if msg == "ssh_tunnel_secret_id belongs to a different workspace"
+                    if msg == "ssh_tunnel_secret_id does not reference an existing key in Keys"
             ));
 
             let tls_err = store
@@ -89120,7 +89118,7 @@ mod tests {
             assert!(matches!(
                 tls_err,
                 ServerError::Validation(ref msg)
-                    if msg == "tls_client_secret_id belongs to a different workspace"
+                    if msg == "tls_client_secret_id does not reference an existing key in Keys"
             ));
         }
 
