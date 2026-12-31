@@ -12166,7 +12166,7 @@ impl InMemoryStore {
         let mut guard = self.write()?;
         if let Some(inv) = guard.user_invitations.get_mut(&invitation_id) {
             inv.expires_at = Timestamp::now()
-                .checked_sub(SignedDuration::from_secs(60))
+                .checked_sub(SignedDuration::from_mins(1))
                 .unwrap_or(Timestamp::UNIX_EPOCH);
         }
         Ok(())
@@ -12182,7 +12182,7 @@ impl InMemoryStore {
         let mut guard = self.write()?;
         if let Some(reset) = guard.password_resets.get_mut(&reset_id) {
             reset.expires_at = Timestamp::now()
-                .checked_sub(SignedDuration::from_secs(60))
+                .checked_sub(SignedDuration::from_mins(1))
                 .unwrap_or(Timestamp::UNIX_EPOCH);
         }
         Ok(())
@@ -12199,7 +12199,7 @@ impl InMemoryStore {
         if let Some(tok) = guard.scim_tokens.get_mut(&token_id) {
             tok.expires_at = Some(
                 Timestamp::now()
-                    .checked_sub(SignedDuration::from_secs(60))
+                    .checked_sub(SignedDuration::from_mins(1))
                     .unwrap_or(Timestamp::UNIX_EPOCH),
             );
         }
@@ -41273,7 +41273,7 @@ mod tests {
         // Invalid date range returns BadRequest (400).
         let invalid = store
             .list_audit(AuditListParams {
-                from: Some(e3.occurred_at + SignedDuration::from_secs(60)),
+                from: Some(e3.occurred_at + SignedDuration::from_mins(1)),
                 to: Some(e1.occurred_at),
                 ..Default::default()
             })
@@ -43240,7 +43240,7 @@ mod tests {
         key_b.hash(&mut hb);
         assert_eq!(ha.finish(), hb.finish());
 
-        let expires = Timestamp::now() + SignedDuration::from_secs(3600);
+        let expires = Timestamp::now() + SignedDuration::from_hours(1);
         store
             .store_token(user.id(), valid_hash, expires)
             .await
@@ -43271,8 +43271,8 @@ mod tests {
         let other = mk_fast_user(&store, "other", vec![Role::Operator]).await;
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(60);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(1);
 
         let h1 = synthetic_token_hash(10);
         let h2 = synthetic_token_hash(11);
@@ -43341,7 +43341,7 @@ mod tests {
 
         let now = Timestamp::now();
         let past = now - SignedDuration::from_secs(30);
-        let future = now + SignedDuration::from_secs(3600);
+        let future = now + SignedDuration::from_hours(1);
 
         let expired_hash = synthetic_token_hash(20);
         store
@@ -43382,8 +43382,8 @@ mod tests {
         let u2 = mk_fast_user(&store, "u2", vec![Role::Operator]).await;
 
         let now = Timestamp::now();
-        let t1 = now + SignedDuration::from_secs(600);
-        let t2 = now + SignedDuration::from_secs(1200);
+        let t1 = now + SignedDuration::from_mins(10);
+        let t2 = now + SignedDuration::from_mins(20);
         let dup_hash = synthetic_token_hash(30);
 
         store
@@ -43469,8 +43469,8 @@ mod tests {
         }
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(300);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(5);
 
         // Seed 5,000 tokens for revoked_user and revoke them immediately.
         for i in 0..5_000u64 {
@@ -44764,7 +44764,7 @@ mod tests {
 
         // Advance past p1's renewed expiry and confirm worker-2 can still complete its
         // un-reclaimed expired lease, removing it from lease_expiries.
-        let t2 = t1 + SignedDuration::from_secs(120);
+        let t2 = t1 + SignedDuration::from_mins(2);
         let completed_p1 = store
             .complete_partition(
                 p1.id,
@@ -45059,7 +45059,7 @@ mod tests {
                         effective_memory_ceiling_bytes: None,
                         zone: None,
                     },
-                    t0 + SignedDuration::from_secs(120),
+                    t0 + SignedDuration::from_mins(2),
                 )
                 .await
                 .expect("poll after terminal failure")
@@ -45177,7 +45177,7 @@ mod tests {
                         effective_memory_ceiling_bytes: None,
                         zone: None,
                     },
-                    t0 + SignedDuration::from_secs(120),
+                    t0 + SignedDuration::from_mins(2),
                 )
                 .await
                 .expect("poll after abort")
@@ -48341,7 +48341,7 @@ mod tests {
                     lease_ttl_secs: Some(60),
                     zone: None,
                 },
-                t0 + SignedDuration::from_secs(60),
+                t0 + SignedDuration::from_mins(1),
             )
             .await
             .expect("reclaim")
@@ -48468,7 +48468,7 @@ mod tests {
         assert_eq!(leased2.attempts, 1);
 
         // At t1 = t0 + 60s, run1's lease has expired, while run2's lease is still active.
-        let t1 = t0 + SignedDuration::from_secs(60);
+        let t1 = t0 + SignedDuration::from_mins(1);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t1).await;
 
         // Case 4: Expired lease on run1 still reclaims once no reader lock blocks writes.
@@ -48502,12 +48502,12 @@ mod tests {
             )
             .await
             .expect("abort run2");
-        let t_after_run2_exp = t0 + SignedDuration::from_secs(180);
+        let t_after_run2_exp = t0 + SignedDuration::from_mins(3);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run2.id), t_after_run2_exp)
             .await;
 
         // Case 6: Lease at max_attempts uses shared read-lock fast path even after expiry.
-        let mut t_cur = t1 + SignedDuration::from_secs(60);
+        let mut t_cur = t1 + SignedDuration::from_mins(1);
         let mut final_attempt = reclaimed;
         while final_attempt.attempts < DEFAULT_MAX_ATTEMPTS {
             final_attempt = store
@@ -48527,13 +48527,13 @@ mod tests {
                 .expect("next attempt partition");
             assert_eq!(final_attempt.id, leased1.id);
             if final_attempt.attempts < DEFAULT_MAX_ATTEMPTS {
-                t_cur += SignedDuration::from_secs(60);
+                t_cur += SignedDuration::from_mins(1);
             }
         }
         assert_eq!(final_attempt.id, leased1.id);
         assert_eq!(final_attempt.attempts, DEFAULT_MAX_ATTEMPTS);
 
-        let t3 = t_cur + SignedDuration::from_secs(120);
+        let t3 = t_cur + SignedDuration::from_mins(2);
         assert_idle_poll_succeeds_under_shared_read_lock(&store, None, t3).await;
         assert_idle_poll_succeeds_under_shared_read_lock(&store, Some(run1.id), t3).await;
     }
@@ -50825,7 +50825,7 @@ mod tests {
                     effective_memory_ceiling_bytes: None,
                     zone: None,
                 },
-                t0 + SignedDuration::from_secs(60),
+                t0 + SignedDuration::from_mins(1),
             )
             .await
             .expect("reclaim p0")
@@ -51117,7 +51117,7 @@ mod tests {
             .expect("heartbeat p0");
         assert_eq!(
             renewed.lease_expires_at,
-            Some(t_hb + SignedDuration::from_secs(60))
+            Some(t_hb + SignedDuration::from_mins(1))
         );
         assert_active_leases_by_pipeline_matches_recount(&store, "final_attempt_heartbeat");
 
@@ -51359,7 +51359,7 @@ mod tests {
         let approver = mk_fast_user(&store, "app-fin", vec![Role::Approver]).await;
         let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "fin").await;
         let t0 = Timestamp::now()
-            .checked_sub(SignedDuration::from_secs(300))
+            .checked_sub(SignedDuration::from_mins(5))
             .expect("t0");
 
         let run = store
@@ -51639,7 +51639,7 @@ mod tests {
         let approver = mk_fast_user(&store, "app-hyd", vec![Role::Approver]).await;
         let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "hyd").await;
         let t0 = Timestamp::now()
-            .checked_sub(SignedDuration::from_secs(120))
+            .checked_sub(SignedDuration::from_mins(2))
             .expect("t0");
 
         let run = store
@@ -68566,14 +68566,14 @@ mod tests {
 
         // 6. Trigger freshness deferral on `created` via evaluate_scheduled_pipelines.
         let now = Timestamp::now();
-        let past = now - SignedDuration::from_secs(60);
+        let past = now - SignedDuration::from_mins(1);
         {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(created.id, |p| {
                 p.next_run_at = Some(past);
             });
             guard.mutate_pipeline(cloned.id, |p| {
-                p.next_run_at = Some(now + SignedDuration::from_secs(3600));
+                p.next_run_at = Some(now + SignedDuration::from_hours(1));
             });
             assert_pipeline_schedule_and_freshness_index_parity(&guard);
         }
@@ -68631,7 +68631,7 @@ mod tests {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(created.id, |p| {
                 p.consecutive_failures = 1;
-                p.first_failure_at = Some(now - SignedDuration::from_secs(7200));
+                p.first_failure_at = Some(now - SignedDuration::from_hours(2));
             });
         }
         let leased = store
@@ -68803,8 +68803,8 @@ mod tests {
             setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
         let now = Timestamp::now();
-        let t_earlier = now - SignedDuration::from_secs(120);
-        let t_same = now - SignedDuration::from_secs(60);
+        let t_earlier = now - SignedDuration::from_mins(2);
+        let t_same = now - SignedDuration::from_mins(1);
 
         // Controlled UUIDs so ascending order is id_1 < id_2 < id_3.
         let id_1 = Uuid::from_u128(1);
@@ -69021,8 +69021,8 @@ mod tests {
         // Make both pipelines due on the same connection so the first queues a new
         // discovery job and the second deduplicates onto it.
         let now = Timestamp::now();
-        let first_due = now - SignedDuration::from_secs(120);
-        let second_due = now - SignedDuration::from_secs(60);
+        let first_due = now - SignedDuration::from_mins(2);
+        let second_due = now - SignedDuration::from_mins(1);
         {
             let mut guard = store.write().expect("write");
             guard.mutate_pipeline(first.id, |p| {
@@ -69143,8 +69143,8 @@ mod tests {
             setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
         let now = Timestamp::now();
-        let future = now + SignedDuration::from_secs(3600);
-        let past = now - SignedDuration::from_secs(60);
+        let future = now + SignedDuration::from_hours(1);
+        let past = now - SignedDuration::from_mins(1);
 
         let due_pipeline_id = Uuid::new_v4();
         let deferred_pipeline_id = Uuid::new_v4();
@@ -69245,9 +69245,9 @@ mod tests {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
-        let t0 = Timestamp::now() - SignedDuration::from_secs(600);
-        let t1 = t0 + SignedDuration::from_secs(60);
-        let t2 = t0 + SignedDuration::from_secs(120);
+        let t0 = Timestamp::now() - SignedDuration::from_mins(10);
+        let t1 = t0 + SignedDuration::from_mins(1);
+        let t2 = t0 + SignedDuration::from_mins(2);
         let t1_fin = t0 + SignedDuration::from_secs(30);
 
         let run1_id = Uuid::new_v4();
@@ -69649,7 +69649,7 @@ mod tests {
         let store = InMemoryStore::new();
         let (op, pipeline) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
 
-        let t0 = Timestamp::now() - SignedDuration::from_secs(3600);
+        let t0 = Timestamp::now() - SignedDuration::from_hours(1);
         let num_runs = MAX_PIPELINE_SYNC_SUMMARY_LIMIT;
         let num_tables = 10usize;
         let parts_per_table = 20usize;
@@ -69659,8 +69659,7 @@ mod tests {
             let mut guard = store.write().expect("write");
             for run_idx in 0..num_runs {
                 let run_id = Uuid::new_v4();
-                let started_at =
-                    t0 + SignedDuration::from_secs(i64::try_from(run_idx * 60).unwrap());
+                let started_at = t0 + SignedDuration::from_mins(i64::try_from(run_idx).unwrap());
                 let finished_at = started_at + SignedDuration::from_secs(45);
                 let mut by_run = BTreeSet::new();
 
@@ -73183,7 +73182,7 @@ mod tests {
                 let run_id = Uuid::new_v4();
                 run_ids.push(run_id);
                 let started_at =
-                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                    base_ts + jiff::SignedDuration::from_mins(i64::try_from(r).expect("i64"));
                 let finished_at = started_at + jiff::SignedDuration::from_secs(30);
                 let mut by_run = BTreeSet::new();
                 for p in 0..PARTITIONS_PER_RUN {
@@ -73297,7 +73296,7 @@ mod tests {
             }
             for (r, run_id) in run_ids.iter().enumerate() {
                 let started_at =
-                    base_ts + jiff::SignedDuration::from_secs(i64::try_from(r * 60).expect("i64"));
+                    base_ts + jiff::SignedDuration::from_mins(i64::try_from(r).expect("i64"));
                 let finished_at = started_at + jiff::SignedDuration::from_secs(30);
                 for (occurred_at, action, metadata) in [
                     (
@@ -84189,7 +84188,7 @@ mod tests {
                 wave_index: Some(0),
                 status: PartitionStatus::Leased,
                 lease_owner: Some(format!("worker-{}", idx % 4)),
-                lease_expires_at: Some(part_started_at + SignedDuration::from_secs(3600)),
+                lease_expires_at: Some(part_started_at + SignedDuration::from_hours(1)),
                 checkpoint: None,
                 write_manifest: None,
                 attempts: 1,

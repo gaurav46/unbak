@@ -809,6 +809,7 @@ impl AppState {
     }
 
     /// Override the per-client rate limit enforced on `POST /api/auth/oauth/token`.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_oauth_token_rate_limit(mut self, max_requests: u32, window: Duration) -> Self {
         self.oauth_token_rate_limiter = OAuthClientRateLimiter::new(max_requests, window);

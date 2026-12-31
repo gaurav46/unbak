@@ -106,7 +106,7 @@ function renderModal(overrides: Partial<Parameters<typeof JsonDocumentViewModal>
       transform_params: { mask_char: '*', keep_last: 4 },
     },
   ];
-  render(
+  const result = render(
     <JsonDocumentViewModal
       open
       onClose={onClose}
@@ -126,7 +126,7 @@ function renderModal(overrides: Partial<Parameters<typeof JsonDocumentViewModal>
       {...overrides}
     />,
   );
-  return { onApplyRules, onClose };
+  return { onApplyRules, onClose, unmount: result.unmount };
 }
 
 describe('JsonDocumentViewModal', () => {
@@ -633,5 +633,114 @@ describe('JsonDocumentViewModal', () => {
     expect(compileSpy).toHaveBeenCalledTimes(1);
     expect(previewSpy).toHaveBeenCalledTimes(1);
     expect(stringifySpy).toHaveBeenCalled();
+  });
+
+  it('restores focus to Leaf transform select after removing a discovered field rule', () => {
+    renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const removeBtn = within(dialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      removeBtn.focus();
+    });
+    expect(removeBtn).toHaveFocus();
+
+    fireEvent.click(removeBtn);
+
+    expect(within(dialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('inspector-transform-select')).toHaveFocus();
+  });
+
+  it('restores focus to Manual path button after removing a manual rule, and falls back to search input when Manual path is disabled', () => {
+    const { unmount } = renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+        {
+          path: '$.custom.note',
+          action: 'fake',
+        },
+      ],
+    });
+    const dialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(dialog).getByTestId('doc-manual-rule-1'));
+    const removeBtn = within(dialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      removeBtn.focus();
+    });
+    expect(removeBtn).toHaveFocus();
+
+    fireEvent.click(removeBtn);
+
+    expect(within(dialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(dialog).getByTestId('doc-view-add-manual-rule')).toHaveFocus();
+    unmount();
+
+    // When > MAX_PATH_RULES rules exist, removing one still leaves Manual path soft-disabled,
+    // so focus falls back to the field search input inside the modal rather than escaping.
+    const sixtyFiveManualRules: PathRuleParam[] = Array.from({ length: 65 }, (_, i) => ({
+      path: `$.manual_${i}`,
+      action: 'redact',
+    }));
+    renderModal({ pathRules: sixtyFiveManualRules });
+    const overflowDialog = screen.getByRole('dialog');
+
+    fireEvent.click(within(overflowDialog).getByTestId('doc-manual-rule-0'));
+    const overflowRemoveBtn = within(overflowDialog).getByTestId('inspector-remove-rule');
+    act(() => {
+      overflowRemoveBtn.focus();
+    });
+    expect(overflowRemoveBtn).toHaveFocus();
+
+    fireEvent.click(overflowRemoveBtn);
+
+    expect(within(overflowDialog).queryByTestId('inspector-remove-rule')).not.toBeInTheDocument();
+    expect(within(overflowDialog).getByTestId('doc-view-add-manual-rule')).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(within(overflowDialog).getByTestId('doc-view-field-search')).toHaveFocus();
+  });
+
+  it('exposes keyboard-focusable vertical ScrollableRegions for Field Inspector and Live masked preview and hides decorative empty-discovery Info icon', () => {
+    const { unmount } = renderModal();
+    const dialog = screen.getByRole('dialog');
+
+    const inspectorRegion = within(dialog).getByRole('region', { name: 'Field Inspector' });
+    expect(inspectorRegion).toBe(within(dialog).getByTestId('doc-view-inspector'));
+    expect(inspectorRegion).toHaveAttribute('tabindex', '0');
+    expect(inspectorRegion).toHaveClass('overflow-y-auto');
+    const inspectorLabelledBy = inspectorRegion.getAttribute('aria-labelledby');
+    expect(inspectorLabelledBy).toBeTruthy();
+    expect(document.getElementById(inspectorLabelledBy!)).toHaveTextContent('Field Inspector');
+
+    const previewRegion = within(dialog).getByRole('region', { name: 'Live masked preview' });
+    expect(previewRegion).toHaveAttribute('tabindex', '0');
+    expect(previewRegion).toHaveClass('overflow-y-auto');
+
+    // Inner horizontal JSON scroll regions remain preserved inside the vertical preview region.
+    const originalScrollRegion = within(previewRegion).getByRole('region', {
+      name: 'Masked sample JSON',
+    });
+    const transformedScrollRegion = within(previewRegion).getByRole('region', {
+      name: 'Transformed output JSON',
+    });
+    expect(originalScrollRegion).toHaveAttribute('tabindex', '0');
+    expect(originalScrollRegion).toHaveClass('overflow-x-auto');
+    expect(transformedScrollRegion).toHaveAttribute('tabindex', '0');
+    expect(transformedScrollRegion).toHaveClass('overflow-x-auto');
+    unmount();
+
+    // Empty-discovery decorative Info icon is hidden from assistive technology.
+    renderModal({ jsonSchema: null, pathRules: [] });
+    const emptyDialog = screen.getByRole('dialog');
+    const emptyDiscovery = within(emptyDialog).getByTestId('document-view-empty-discovery');
+    const infoIcon = emptyDiscovery.querySelector('svg');
+    expect(infoIcon).not.toBeNull();
+    expect(infoIcon).toHaveAttribute('aria-hidden', 'true');
   });
 });
