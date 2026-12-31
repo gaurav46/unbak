@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref } fr
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
 import { ClearableTextInput } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
-import { validatePolicyPredicate } from '../api/client';
+import { ApiClientError, validatePolicyPredicate } from '../api/client';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 
 export interface TableFilterPanelProps {
@@ -35,6 +35,20 @@ type ActiveValidationState =
 
 function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
+}
+
+function isNetworkOrGatewayError(error: unknown): boolean {
+  if (error instanceof ApiClientError) {
+    return (
+      error.status === 0 ||
+      error.code === 'NETWORK_ERROR' ||
+      error.code === 'SERVER_UNREACHABLE' ||
+      error.status === 502 ||
+      error.status === 503 ||
+      error.status === 504
+    );
+  }
+  return true;
 }
 
 export function TableFilterPanel({
@@ -123,6 +137,23 @@ export function TableFilterPanel({
         })
         .catch((err: unknown) => {
           if (controller.signal.aborted || seq !== requestSeqRef.current || isAbortError(err)) {
+            return;
+          }
+          if (err instanceof ApiClientError && !isNetworkOrGatewayError(err)) {
+            const detail = err.message.trim() || `Request failed with HTTP ${err.status}.`;
+            if (err.status === 400 || err.status === 413 || err.status === 422) {
+              setServerValidation({
+                status: 'invalid',
+                key,
+                message: `Server rejected RLIKE predicate (HTTP ${err.status}): ${detail}`,
+              });
+              return;
+            }
+            setServerValidation({
+              status: 'warning',
+              key,
+              message: `Could not verify RLIKE pattern (HTTP ${err.status}): ${detail}`,
+            });
             return;
           }
           setServerValidation({

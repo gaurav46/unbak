@@ -7085,7 +7085,13 @@ async fn validate_policy_predicate(
         }));
     }
 
-    let parsed = match unbak_policy::RowPredicate::parse(trimmed) {
+    let trimmed_owned = trimmed.to_owned();
+    let parsed = match tokio::task::spawn_blocking(move || {
+        unbak_policy::RowPredicate::parse(&trimmed_owned)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("predicate validation task failed: {err}")))?
+    {
         Ok(parsed) => parsed,
         Err(err) => {
             return Ok(Json(crate::models::ValidatePredicateResponse {
@@ -12820,8 +12826,9 @@ mod draft_probe_mtls_binding_tests {
 
     #[tokio::test]
     async fn validate_policy_predicate_enforces_rust_regex_and_column_rules() {
+        use uuid::Uuid;
         let store = Arc::new(InMemoryStore::new());
-        let pass = "ValPred-Test-Pass-2026!".to_owned();
+        let pass = format!("Synth!ValPred{}#9", Uuid::new_v4());
         let hash = hash_password(&secret_string(&pass)).expect("hash");
         store
             .create_user(NewUser {

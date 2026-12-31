@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
-import { API_BASE, setBearerToken } from '../api/client';
+import { API_BASE, setBearerToken, validatePolicyPredicate } from '../api/client';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { TableFilterPanel } from './TableFilterPanel';
@@ -328,5 +328,80 @@ describe('TableFilterPanel', () => {
       );
     });
     expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
+  });
+
+  it('distinguishes HTTP 403 errors from network unreachability', async () => {
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () =>
+        HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Missing catalog:read permission' } },
+          { status: 403 },
+        ),
+      ),
+    );
+
+    render(<Harness sourceConnection={PG_SOURCE} />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    await waitFor(() => {
+      const banner = screen.getByTestId('table-filter-warning-banner');
+      expect(banner).toHaveTextContent(/HTTP 403/i);
+      expect(banner).toHaveTextContent(/Missing catalog:read permission/i);
+      expect(banner).not.toHaveTextContent(/Check your connection/i);
+    });
+    expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
+  });
+
+  it('surfaces HTTP 413 and 422 rejections as invalid predicate errors rather than unreachable warnings', async () => {
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () =>
+        HttpResponse.json(
+          { error: { code: 'payload_too_large', message: 'Predicate payload exceeds 128 KiB' } },
+          { status: 413 },
+        ),
+      ),
+    );
+
+    render(<Harness sourceConnection={PG_SOURCE} />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    await waitFor(() => {
+      const banner = screen.getByTestId('table-filter-error-banner');
+      expect(banner).toHaveTextContent(/HTTP 413/i);
+      expect(banner).toHaveTextContent(/Predicate payload exceeds 128 KiB/i);
+    });
+    expect(screen.queryByTestId('table-filter-warning-banner')).not.toBeInTheDocument();
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () =>
+        HttpResponse.json(
+          { error: { code: 'unprocessable_entity', message: 'Malformed predicate payload' } },
+          { status: 422 },
+        ),
+      ),
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    await waitFor(() => {
+      const banner = screen.getByTestId('table-filter-error-banner');
+      expect(banner).toHaveTextContent(/HTTP 422/i);
+      expect(banner).toHaveTextContent(/Malformed predicate payload/i);
+    });
+    expect(screen.queryByTestId('table-filter-warning-banner')).not.toBeInTheDocument();
+  });
+
+  it('returns sorted referenced_columns from the MSW handler on unknown-column errors', async () => {
+    const res = await validatePolicyPredicate({
+      predicate: "zebra = 'x' AND status = 'active' AND alpha = 1",
+      columns: ['id', 'status'],
+      table_name: 'public.patients',
+    });
+    expect(res.valid).toBe(false);
+    expect(res.error).toMatch(/Unknown columns "zebra", "alpha" in public\.patients\./);
+    expect(res.referenced_columns).toEqual(['alpha', 'status', 'zebra']);
   });
 });

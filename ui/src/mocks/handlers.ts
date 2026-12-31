@@ -11166,15 +11166,11 @@ export const handlers: HttpHandler[] = [
       return res;
     }
 
-    const localResult = validateRowPredicate(
-      trimmed,
-      body.columns && body.columns.length > 0 ? body.columns : undefined,
-      body.table_name ?? undefined,
-    );
-    if (!localResult.ok) {
+    const syntaxResult = validateRowPredicate(trimmed);
+    if (!syntaxResult.ok) {
       const res: ValidatePredicateResponse = {
         valid: false,
-        error: localResult.error,
+        error: syntaxResult.error,
         referenced_columns: [],
       };
       return res;
@@ -11210,9 +11206,26 @@ export const handlers: HttpHandler[] = [
       }
     }
 
+    const referencedColumns = [...syntaxResult.referencedColumns].sort();
+    if (body.columns && body.columns.length > 0) {
+      const columnResult = validateRowPredicate(
+        trimmed,
+        body.columns,
+        body.table_name ?? undefined,
+      );
+      if (!columnResult.ok) {
+        const res: ValidatePredicateResponse = {
+          valid: false,
+          error: columnResult.error,
+          referenced_columns: referencedColumns,
+        };
+        return res;
+      }
+    }
+
     const res: ValidatePredicateResponse = {
       valid: true,
-      referenced_columns: [...localResult.referencedColumns].sort(),
+      referenced_columns: referencedColumns,
     };
     return res;
   }),
