@@ -6891,6 +6891,10 @@ pub struct Pipeline {
     /// queues a pre-run discovery scan (`60..=86400`, default: `900` / 15 minutes).
     #[serde(default = "default_pre_run_freshness_limit_secs")]
     pub pre_run_freshness_limit_secs: u32,
+    /// Whether advancing `policy_version` automatically resets watermarks for incremental tables
+    /// that gained or renamed output columns so the next run performs a one-time full backfill.
+    #[serde(default)]
+    pub backfill_new_columns: bool,
     /// Active discovery job ID currently blocking a deferred scheduled run, if any.
     #[serde(default)]
     pub pending_freshness_discovery_job_id: Option<Uuid>,
@@ -7034,6 +7038,10 @@ pub struct CreatePipelineRequest {
     /// Optional pre-run schema freshness limit in seconds (`60..=86400`, defaults to `900` / 15 minutes).
     #[serde(default)]
     pub pre_run_freshness_limit_secs: Option<u32>,
+    /// Whether advancing `policy_version` automatically resets watermarks for incremental tables
+    /// that gained or renamed output columns (defaults to `false`).
+    #[serde(default)]
+    pub backfill_new_columns: bool,
     /// Optional 5-field cron schedule.
     pub schedule_cron: Option<String>,
     /// Optional IANA timezone identifier for evaluating `schedule_cron` (defaults to `UTC` when `None`).
@@ -7131,6 +7139,9 @@ pub struct UpdatePipelineRequest {
     /// Optional updated pre-run schema freshness limit in seconds (`60..=86400`, omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre_run_freshness_limit_secs: Option<u32>,
+    /// Optional updated automatic new-column backfill toggle (omitted leaves unchanged).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_new_columns: Option<bool>,
     /// Optional updated 5-field cron schedule (`null` clears; omitted leaves unchanged).
     #[serde(
         default,
@@ -7381,6 +7392,10 @@ pub struct PipelineExportConfig {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Whether advancing `policy_version` automatically resets watermarks for incremental tables
+    /// that gained or renamed output columns (defaults to `false`).
+    #[serde(default)]
+    pub backfill_new_columns: bool,
     /// Workspace tag IDs assigned to the pipeline.
     #[serde(default)]
     pub tag_ids: Vec<Uuid>,
@@ -7785,6 +7800,9 @@ pub struct ClonePipelineRequest {
     /// Optional override controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted inherits source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_destination_metadata_columns: Option<bool>,
+    /// Optional override controlling automatic new-column backfill on policy promotion (omitted inherits source).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backfill_new_columns: Option<bool>,
     /// Optional workspace tag IDs override (omitted inherits source pipeline tags; max 10).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag_ids: Option<Vec<Uuid>>,
@@ -8320,6 +8338,9 @@ pub struct PipelineTableFreshness {
     pub error_kind: Option<String>,
     /// Most recent run UUID that included partitions for this table.
     pub latest_run_id: Uuid,
+    /// Whether this incremental table has a cleared watermark and is queued for a one-time full backfill on the next run.
+    #[serde(default)]
+    pub backfill_queued: bool,
 }
 
 /// Response returned by `GET /api/pipelines/{id}/sync-summary`.
