@@ -531,7 +531,7 @@ async fn pre_run_freshness_defers_stale_deduplicates_and_resolves_on_completion(
     let stale_now = std::cmp::max(
         due_slot,
         initial_snapshot_at
-            .checked_add(SignedDuration::from_secs(7200))
+            .checked_add(SignedDuration::from_hours(2))
             .expect("add 2h"),
     );
 
