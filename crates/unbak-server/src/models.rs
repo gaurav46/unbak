@@ -6007,6 +6007,18 @@ pub enum PrivacyStatus {
     NotSensitive,
 }
 
+impl PrivacyStatus {
+    /// Canonical snake_case wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AtRisk => "at_risk",
+            Self::Protected => "protected",
+            Self::NotSensitive => "not_sensitive",
+        }
+    }
+}
+
 /// Resolution status of foreign-key primary-key generator propagation on a child column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -9769,6 +9781,82 @@ pub struct ComplianceReport {
     /// SHA-256 integrity digest of this compliance report.
     pub report_hash: String,
     /// Creation timestamp.
+    pub created_at: Timestamp,
+}
+
+/// Column counts grouped by 1-to-6 privacy protection strength rank (1 = strongest, 6 = weakest).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrivacyRankCounts {
+    /// Columns assigned rank 1 (strongest: dropped, nulled, constant, or differentially private).
+    pub rank_1: u32,
+    /// Columns assigned rank 2 (data-free non-consistent synthetic generators).
+    pub rank_2: u32,
+    /// Columns assigned rank 3 (consistent full-column synthetic or tokenized generators).
+    pub rank_3: u32,
+    /// Columns assigned rank 4 (distribution-preserving or perturbation generators).
+    pub rank_4: u32,
+    /// Columns assigned rank 5 (partial-field masking generators).
+    pub rank_5: u32,
+    /// Columns assigned rank 6 (weakest: kept or cast columns).
+    pub rank_6: u32,
+}
+
+/// Per-column entry inside an immutable [`RunPrivacyReport`].
+///
+/// Never contains raw or unmasked cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunPrivacyReportColumn {
+    /// Schema-qualified table name (`"schema.table"`).
+    pub table: String,
+    /// Column name.
+    pub column: String,
+    /// Effective sensitivity classification label applied at run commit (`"unclassified"` if none).
+    pub classification: String,
+    /// Evaluated privacy coverage status (`at_risk`, `protected`, or `not_sensitive`).
+    pub privacy_status: PrivacyStatus,
+    /// Policy transformation action applied during the run.
+    pub action: ColumnAction,
+    /// Deterministic protection strength rank from `1` (strongest) to `6` (weakest).
+    pub privacy_rank: u8,
+    /// Concise value-free rationale explaining the assigned rank.
+    pub rationale: String,
+}
+
+/// Immutable per-run privacy report persisted at `commit_run` with 1-to-6 column protection
+/// strength rankings and a SHA-256 integrity hash.
+///
+/// Never contains raw or unmasked cell values.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunPrivacyReport {
+    /// Unique privacy report identifier.
+    pub id: Uuid,
+    /// Associated committed run ID.
+    pub run_id: Uuid,
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Approved policy version ID used by the run.
+    pub policy_version_id: Uuid,
+    /// Monotonic policy version number (`>= 1`).
+    pub policy_version: u32,
+    /// Target policy environment (`lower-env` or `prod-analytics`).
+    pub environment: PolicyEnvironment,
+    /// Digest of source snapshot (or policy definition hash fallback).
+    pub snapshot_hash: String,
+    /// Total columns evaluated (exported and dropped) in the run policy.
+    pub total_columns: u32,
+    /// Count of sensitive columns with `at_risk` privacy status.
+    pub at_risk_columns: u32,
+    /// Count of sensitive columns with `protected` privacy status.
+    pub protected_columns: u32,
+    /// Count of public or unclassified columns with `not_sensitive` privacy status.
+    pub not_sensitive_columns: u32,
+    /// Aggregate column counts per 1-to-6 protection strength rank.
+    pub rank_counts: PrivacyRankCounts,
+    /// Deterministic per-column privacy rankings sorted by `(table, column)`.
+    pub columns: Vec<RunPrivacyReportColumn>,
+    /// Hex-encoded SHA-256 integrity digest of this immutable privacy report.
+    pub report_hash: String,
+    /// Timestamp when the report snapshot was persisted at run commit.
     pub created_at: Timestamp,
 }
 

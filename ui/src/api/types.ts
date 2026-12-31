@@ -248,6 +248,9 @@ export type RunLogMode = Schemas['RunLogMode'];
 export type RunLogEntry = Schemas['RunLogEntry'];
 export type RunLogsResponse = Schemas['RunLogsResponse'];
 export type ComplianceReport = Schemas['ComplianceReport'];
+export type PrivacyStatus = Schemas['PrivacyStatus'];
+export type RunPrivacyReportColumn = Schemas['RunPrivacyReportColumn'];
+export type RunPrivacyReport = Schemas['RunPrivacyReport'];
 export type LineageEdge = Schemas['LineageEdge'];
 
 export type Permission = Schemas['Permission'];

@@ -1088,6 +1088,17 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 
+    // Privacy report is also 404 before commit_run.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/privacy-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_FOUND);
+
     // Omitting leak_scan_passed must fail closed (422) and leave run non-committed.
     let (st, _) = send_json(
         &h.app,
@@ -1135,6 +1146,101 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     assert_eq!(report["leak_scan_passed"], true);
     assert_eq!(report["rows_out"], 1000);
     assert_eq!(report["key_versions"]["lowerenv-tok-2026"], 2);
+
+    // Privacy report returns immutable JSON with SHA-256 hash and 1-6 rankings.
+    let (st, privacy_report) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/privacy-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(privacy_report["run_id"], run_id.to_string());
+    let initial_hash = privacy_report["report_hash"]
+        .as_str()
+        .expect("report_hash string")
+        .to_owned();
+    assert_eq!(initial_hash.len(), 64);
+    assert_eq!(privacy_report["total_columns"], 2);
+    assert_eq!(
+        privacy_report["columns"].as_array().expect("columns").len(),
+        2
+    );
+
+    // CSV export returns 200 text/csv with header and column rows.
+    let csv_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/runs/{run_id}/privacy-report?format=csv"))
+        .header(header::AUTHORIZATION, format!("Bearer {}", h.viewer_tok))
+        .body(Body::empty())
+        .expect("csv request");
+    let csv_resp = h.app.clone().oneshot(csv_req).await.expect("csv oneshot");
+    assert_eq!(csv_resp.status(), StatusCode::OK);
+    assert_eq!(
+        csv_resp
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+        Some("text/csv; charset=utf-8")
+    );
+    let csv_bytes = axum::body::to_bytes(csv_resp.into_body(), 1024 * 1024)
+        .await
+        .expect("csv bytes");
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).expect("utf8 csv");
+    assert!(csv_text.starts_with(
+        "table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id\r\n"
+    ));
+    assert!(csv_text.contains(&initial_hash));
+
+    // Invalid format returns 400.
+    let (st, _) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/privacy-report?format=xml"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Creating a newer policy version after commit must NOT alter the stored privacy report or hash.
+    let policy_id_str = privacy_report["policy_id"]
+        .as_str()
+        .expect("policy_id")
+        .to_owned();
+    let (st, _) = send_json(
+        &h.app,
+        Method::POST,
+        &format!("/api/policies/{policy_id_str}/versions"),
+        Some(&h.steward_tok),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "dbo",
+                    "table_name": "patients",
+                    "columns": [
+                        { "column": "patient_id", "action": "keep", "classification": "public" }
+                    ]
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, privacy_report_after) = send_json(
+        &h.app,
+        Method::GET,
+        &format!("/api/runs/{run_id}/privacy-report"),
+        Some(&h.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(privacy_report_after["report_hash"], initial_hash);
+    assert_eq!(privacy_report_after, privacy_report);
 
     let (st, lineage) = send_json(
         &h.app,

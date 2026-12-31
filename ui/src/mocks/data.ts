@@ -16,6 +16,7 @@ import type {
   ClassificationSuggestion,
   ColumnAction,
   ComplianceReport,
+  RunPrivacyReport,
   Connection,
   DiscoveryJob,
   GroupMembershipSource,
@@ -1623,6 +1624,7 @@ export interface MockState {
     }
   >;
   reports: ComplianceReport[];
+  privacyReports: RunPrivacyReport[];
   lineage: LineageEdge[];
   notificationChannels: NotificationChannel[];
   notificationDeliveries: NotificationDelivery[];
@@ -3973,6 +3975,7 @@ export function createInitialMockState(): MockState {
     runLogs: new Map(),
     diagnosticRunLogs: new Map(),
     reports: [],
+    privacyReports: [],
     lineage: [],
     notificationChannels,
     notificationDeliveries,

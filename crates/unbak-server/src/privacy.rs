@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Arc;
 
+use jiff::Timestamp;
 use sha2::{Digest, Sha256};
 use unbak_classify::recommended_v1_action;
 use unbak_core::TableId;
@@ -27,7 +28,8 @@ use crate::models::{
     CatalogTableDto, ClassificationLabel, ClassificationRulePackRecord, ClassificationSuggestion,
     ColumnAction, ColumnFkInheritanceDto, ColumnPrivacyStatus, FkInheritanceStatus,
     PolicyColumnRule, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryResponse,
-    PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SimilarColumnGroup,
+    PrivacyRankCounts, PrivacyStatus, RecommendedColumnRule, RunPrivacyReport,
+    RunPrivacyReportColumn, SensitivityRecommendationGroup, SimilarColumnGroup,
     SimilarColumnMember, SuggestionStatus, TableMode, TablePrivacySummary, TransformParams,
     TransformPresetRecord,
 };
@@ -1967,6 +1969,391 @@ pub fn compute_similar_column_groups(
     });
 
     groups
+}
+
+/// Deterministic 1-to-6 privacy protection strength evaluation for a single column transform.
+///
+/// Rank `1` is the strongest protection (value removed, constant, or differentially private)
+/// and rank `6` is the weakest (passthrough or type cast).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrivacyRankEvaluation {
+    /// Protection strength rank in `1..=6` (`1` = strongest, `6` = weakest).
+    pub rank: u8,
+    /// Concise value-free rationale explaining why this rank was assigned.
+    pub rationale: String,
+}
+
+fn is_consistent_params(params: Option<&TransformParams>) -> bool {
+    params.is_some_and(|p| p.consistent == Some(true) || p.consistent_with.is_some())
+}
+
+fn is_dp_enabled(params: Option<&TransformParams>) -> bool {
+    params.is_some_and(|p| p.differential_privacy == Some(true))
+}
+
+fn rank_eval(rank: u8, rationale: &str) -> PrivacyRankEvaluation {
+    PrivacyRankEvaluation {
+        rank,
+        rationale: rationale.to_owned(),
+    }
+}
+
+fn eval_consistent_or_data_free(
+    consistent: bool,
+    consistent_rationale: &str,
+    data_free_rationale: &str,
+) -> PrivacyRankEvaluation {
+    if consistent {
+        rank_eval(3, consistent_rationale)
+    } else {
+        rank_eval(2, data_free_rationale)
+    }
+}
+
+fn eval_array_map(
+    params: Option<&TransformParams>,
+    is_sensitive: bool,
+    allow_array_recursion: bool,
+) -> PrivacyRankEvaluation {
+    if allow_array_recursion
+        && let Some(element_rule) = params.and_then(|p| p.element_rule.as_deref())
+    {
+        let inner = evaluate_column_privacy_rank_inner(
+            element_rule.action,
+            element_rule.transform_params.as_deref(),
+            is_sensitive,
+            false,
+        );
+        PrivacyRankEvaluation {
+            rank: inner.rank,
+            rationale: format!(
+                "Element-wise array {} ({})",
+                element_rule.action.as_str(),
+                inner.rationale.to_ascii_lowercase()
+            ),
+        }
+    } else {
+        rank_eval(5, "Element-wise array transformation")
+    }
+}
+
+fn evaluate_column_privacy_rank_inner(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+    is_sensitive: bool,
+    allow_array_recursion: bool,
+) -> PrivacyRankEvaluation {
+    match action {
+        ColumnAction::Drop => rank_eval(1, "Column removed from output"),
+        ColumnAction::Null => rank_eval(1, "All values replaced with NULL"),
+        ColumnAction::Constant => rank_eval(1, "All values replaced with a fixed constant literal"),
+        ColumnAction::Categorical if is_dp_enabled(params) => {
+            rank_eval(1, "Differentially private categorical resampling")
+        }
+        ColumnAction::Continuous if is_dp_enabled(params) => {
+            rank_eval(1, "Differentially private multivariate Gaussian synthesis")
+        }
+        ColumnAction::SequentialInteger => rank_eval(2, "Data-free sequential integer replacement"),
+        ColumnAction::Fake => eval_consistent_or_data_free(
+            is_consistent_params(params) || params.is_some_and(|p| p.link_group.is_some()),
+            "Entity-consistent synthetic value",
+            "Data-free synthetic value",
+        ),
+        ColumnAction::RandomNumber => eval_consistent_or_data_free(
+            is_consistent_params(params),
+            "Consistent synthetic bounded number",
+            "Data-free uniform random number",
+        ),
+        ColumnAction::RandomBoolean => eval_consistent_or_data_free(
+            is_consistent_params(params),
+            "Consistent synthetic boolean",
+            "Data-free random boolean",
+        ),
+        ColumnAction::RandomTimestamp => eval_consistent_or_data_free(
+            is_consistent_params(params),
+            "Consistent synthetic timestamp",
+            "Data-free uniform random timestamp",
+        ),
+        ColumnAction::CustomCategorical => eval_consistent_or_data_free(
+            is_consistent_params(params),
+            "Consistent weighted synthetic category",
+            "Data-free weighted custom categorical sampling",
+        ),
+        ColumnAction::CharacterScramble => eval_consistent_or_data_free(
+            is_consistent_params(params),
+            "Consistent character-class scrambling",
+            "Non-consistent character-class scrambling",
+        ),
+        ColumnAction::Tokenize => {
+            if params.is_some_and(|p| p.format_preserving == Some(true)) {
+                rank_eval(3, "Deterministic format-preserving tokenization")
+            } else {
+                rank_eval(3, "Deterministic keyed tokenization")
+            }
+        }
+        ColumnAction::Template => {
+            rank_eval(3, "Derived text template over transformed sibling columns")
+        }
+        ColumnAction::Algebraic => rank_eval(
+            3,
+            "Derived arithmetic expression over transformed sibling columns",
+        ),
+        ColumnAction::CrossTableSum => {
+            rank_eval(3, "Derived cross-table sum over masked child values")
+        }
+        ColumnAction::DateShift => rank_eval(4, "Consistent date perturbation"),
+        ColumnAction::Generalize => rank_eval(4, "Bucketed or truncated generalization"),
+        ColumnAction::Noise => rank_eval(4, "Numeric perturbation"),
+        ColumnAction::Categorical => rank_eval(4, "Frequency-preserving categorical resampling"),
+        ColumnAction::Continuous => {
+            rank_eval(4, "Distribution-preserving multivariate Gaussian synthesis")
+        }
+        ColumnAction::EventTimestamps => rank_eval(4, "Empirical temporal distribution synthesis"),
+        ColumnAction::Geo => rank_eval(4, "Density-aware geographic coordinate synthesis"),
+        ColumnAction::Redact => {
+            let keep_last = params.and_then(|p| p.keep_last).unwrap_or(0);
+            if keep_last > 0 {
+                PrivacyRankEvaluation {
+                    rank: 5,
+                    rationale: format!(
+                        "Partial-field redaction preserving trailing {keep_last} characters"
+                    ),
+                }
+            } else {
+                rank_eval(2, "Full-field redaction")
+            }
+        }
+        ColumnAction::JsonMask => rank_eval(5, "Partial path-targeted JSON masking"),
+        ColumnAction::XmlMask => rank_eval(5, "Partial path-targeted XML masking"),
+        ColumnAction::HtmlMask => rank_eval(5, "Partial path-targeted HTML masking"),
+        ColumnAction::CsvMask => rank_eval(5, "Partial index-targeted CSV masking"),
+        ColumnAction::RegexMask => rank_eval(5, "Partial regex capture-group masking"),
+        ColumnAction::FindAndReplace => rank_eval(5, "Partial substring or regex find-and-replace"),
+        ColumnAction::ArrayMap => eval_array_map(params, is_sensitive, allow_array_recursion),
+        ColumnAction::Keep => rank_eval(
+            6,
+            if is_sensitive {
+                "Sensitive column passed through unchanged"
+            } else {
+                "Column passed through unchanged"
+            },
+        ),
+        ColumnAction::Cast => rank_eval(
+            6,
+            if is_sensitive {
+                "Sensitive column type-cast without masking"
+            } else {
+                "Type cast preserves underlying value"
+            },
+        ),
+    }
+}
+
+/// Evaluate the deterministic 1-to-6 privacy protection strength rank for any [`ColumnAction`] and
+/// its optional [`TransformParams`].
+///
+/// Covers all 31 [`ColumnAction`] variants exhaustively without inspecting raw cell values:
+/// - **Rank 1 (strongest)**: dropped, nulled, constant, or differential-privacy transforms
+/// - **Rank 2**: data-free non-consistent synthetic generators and full-field redaction
+/// - **Rank 3**: consistent full-column synthetic, tokenized, or derived generators
+/// - **Rank 4**: distribution-preserving or perturbation generators
+/// - **Rank 5**: partial-field masking generators
+/// - **Rank 6 (weakest)**: kept or type-cast columns
+#[must_use]
+pub fn evaluate_column_privacy_rank(
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+    is_sensitive: bool,
+) -> PrivacyRankEvaluation {
+    evaluate_column_privacy_rank_inner(action, params, is_sensitive, true)
+}
+
+/// Inputs for [`build_run_privacy_report`], captured at `commit_run`.
+///
+/// Never holds raw or unmasked cell values.
+#[derive(Debug)]
+pub struct RunPrivacyReportInput<'a> {
+    /// Committed run ID.
+    pub run_id: Uuid,
+    /// Owning policy ID.
+    pub policy_id: Uuid,
+    /// Approved policy version ID.
+    pub policy_version_id: Uuid,
+    /// Monotonic policy version number (`>= 1`).
+    pub policy_version: u32,
+    /// Policy target environment.
+    pub environment: PolicyEnvironment,
+    /// Source snapshot content hash (or policy definition hash fallback).
+    pub snapshot_hash: String,
+    /// Committed policy definition.
+    pub definition: &'a PolicyDefinition,
+    /// Snapshot-time approved catalog classifications keyed by `(table_ref, column_name)`.
+    pub snapshot_classifications: &'a BTreeMap<(String, String), ClassificationLabel>,
+    /// Creation timestamp for the persisted report.
+    pub created_at: Timestamp,
+}
+
+fn hash_str(hasher: &mut Sha256, value: &str) {
+    hasher.update((value.len() as u64).to_be_bytes());
+    hasher.update(value.as_bytes());
+}
+
+fn compute_run_privacy_report_hash(
+    input: &RunPrivacyReportInput<'_>,
+    total_columns: u32,
+    at_risk_columns: u32,
+    protected_columns: u32,
+    not_sensitive_columns: u32,
+    rank_counts: &PrivacyRankCounts,
+    columns: &[RunPrivacyReportColumn],
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"unbak.run_privacy_report.v1\0");
+    hasher.update(input.run_id.as_bytes());
+    hasher.update(input.policy_id.as_bytes());
+    hasher.update(input.policy_version_id.as_bytes());
+    hasher.update(input.policy_version.to_be_bytes());
+    let env_str = match input.environment {
+        PolicyEnvironment::LowerEnv => "lower-env",
+        PolicyEnvironment::ProdAnalytics => "prod-analytics",
+    };
+    hash_str(&mut hasher, env_str);
+    hash_str(&mut hasher, &input.snapshot_hash);
+    hasher.update(total_columns.to_be_bytes());
+    hasher.update(at_risk_columns.to_be_bytes());
+    hasher.update(protected_columns.to_be_bytes());
+    hasher.update(not_sensitive_columns.to_be_bytes());
+    hasher.update(rank_counts.rank_1.to_be_bytes());
+    hasher.update(rank_counts.rank_2.to_be_bytes());
+    hasher.update(rank_counts.rank_3.to_be_bytes());
+    hasher.update(rank_counts.rank_4.to_be_bytes());
+    hasher.update(rank_counts.rank_5.to_be_bytes());
+    hasher.update(rank_counts.rank_6.to_be_bytes());
+    hasher.update((columns.len() as u64).to_be_bytes());
+    for col in columns {
+        hash_str(&mut hasher, &col.table);
+        hash_str(&mut hasher, &col.column);
+        hash_str(&mut hasher, &col.classification);
+        hash_str(&mut hasher, col.privacy_status.as_str());
+        hash_str(&mut hasher, col.action.as_str());
+        hasher.update([col.privacy_rank]);
+        hash_str(&mut hasher, &col.rationale);
+    }
+    hex::encode(hasher.finalize())
+}
+
+/// Build an immutable [`RunPrivacyReport`] snapshot for a committed run with deterministic 1-to-6
+/// column protection strength rankings and a SHA-256 `report_hash`.
+#[must_use]
+pub fn build_run_privacy_report(input: &RunPrivacyReportInput<'_>) -> RunPrivacyReport {
+    let mut columns = Vec::new();
+    let mut at_risk_columns: u32 = 0;
+    let mut protected_columns: u32 = 0;
+    let mut not_sensitive_columns: u32 = 0;
+    let mut rank_counts = PrivacyRankCounts::default();
+
+    for table in &input.definition.tables {
+        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+        let emits_source_rows = table.mode.emits_source_rows();
+        for col in &table.columns {
+            let effective_label = col.classification.or_else(|| {
+                input
+                    .snapshot_classifications
+                    .get(&(table_ref.clone(), col.column.clone()))
+                    .copied()
+            });
+            let sensitive = effective_label.is_some_and(is_sensitive_label);
+            let privacy_status = match effective_label {
+                Some(label) if is_sensitive_label(label) => {
+                    let forbidden_in_lower_env =
+                        matches!(input.environment, PolicyEnvironment::LowerEnv)
+                            && is_lower_env_action_forbidden_with_params(
+                                label,
+                                col.action,
+                                col.transform_params.as_ref(),
+                            );
+                    if emits_source_rows
+                        && (matches!(col.action, ColumnAction::Keep | ColumnAction::Cast)
+                            || forbidden_in_lower_env)
+                    {
+                        PrivacyStatus::AtRisk
+                    } else {
+                        PrivacyStatus::Protected
+                    }
+                }
+                _ => PrivacyStatus::NotSensitive,
+            };
+
+            let eval = if !emits_source_rows {
+                PrivacyRankEvaluation {
+                    rank: 1,
+                    rationale: "Table mode emits zero source rows".to_owned(),
+                }
+            } else {
+                evaluate_column_privacy_rank(col.action, col.transform_params.as_ref(), sensitive)
+            };
+
+            match privacy_status {
+                PrivacyStatus::AtRisk => at_risk_columns = at_risk_columns.saturating_add(1),
+                PrivacyStatus::Protected => {
+                    protected_columns = protected_columns.saturating_add(1);
+                }
+                PrivacyStatus::NotSensitive => {
+                    not_sensitive_columns = not_sensitive_columns.saturating_add(1);
+                }
+            }
+            match eval.rank {
+                1 => rank_counts.rank_1 = rank_counts.rank_1.saturating_add(1),
+                2 => rank_counts.rank_2 = rank_counts.rank_2.saturating_add(1),
+                3 => rank_counts.rank_3 = rank_counts.rank_3.saturating_add(1),
+                4 => rank_counts.rank_4 = rank_counts.rank_4.saturating_add(1),
+                5 => rank_counts.rank_5 = rank_counts.rank_5.saturating_add(1),
+                _ => rank_counts.rank_6 = rank_counts.rank_6.saturating_add(1),
+            }
+
+            columns.push(RunPrivacyReportColumn {
+                table: table_ref.clone(),
+                column: col.column.clone(),
+                classification: effective_label
+                    .map(|l| l.as_str().to_owned())
+                    .unwrap_or_else(|| "unclassified".to_owned()),
+                privacy_status,
+                action: col.action,
+                privacy_rank: eval.rank,
+                rationale: eval.rationale,
+            });
+        }
+    }
+
+    columns.sort_by(|a, b| a.table.cmp(&b.table).then_with(|| a.column.cmp(&b.column)));
+    let total_columns = u32::try_from(columns.len()).unwrap_or(u32::MAX);
+    let report_hash = compute_run_privacy_report_hash(
+        input,
+        total_columns,
+        at_risk_columns,
+        protected_columns,
+        not_sensitive_columns,
+        &rank_counts,
+        &columns,
+    );
+
+    RunPrivacyReport {
+        id: Uuid::new_v4(),
+        run_id: input.run_id,
+        policy_id: input.policy_id,
+        policy_version_id: input.policy_version_id,
+        policy_version: input.policy_version,
+        environment: input.environment,
+        snapshot_hash: input.snapshot_hash.clone(),
+        total_columns,
+        at_risk_columns,
+        protected_columns,
+        not_sensitive_columns,
+        rank_counts,
+        columns,
+        report_hash,
+        created_at: input.created_at,
+    }
 }
 
 #[cfg(test)]
@@ -4644,5 +5031,317 @@ mod tests {
             crate::models::FkInheritanceStatus::Inherited
         );
         assert_eq!(child_fk.inherited_transform_params, Some(expected_params));
+    }
+
+    #[test]
+    fn evaluates_all_31_column_actions_deterministically() {
+        for action in ColumnAction::ALL {
+            let eval = evaluate_column_privacy_rank(action, None, true);
+            assert!(
+                (1..=6).contains(&eval.rank),
+                "action {} returned out-of-range rank {}",
+                action.as_str(),
+                eval.rank
+            );
+            assert!(
+                !eval.rationale.trim().is_empty(),
+                "action {} returned empty rationale",
+                action.as_str()
+            );
+        }
+
+        // Rank 1: dropped, nulled, constant, or differential-privacy transforms
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Drop, None, true).rank,
+            1
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Null, None, true).rank,
+            1
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Constant, None, true).rank,
+            1
+        );
+        let dp_params = TransformParams {
+            differential_privacy: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Categorical, Some(&dp_params), true).rank,
+            1
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Continuous, Some(&dp_params), true).rank,
+            1
+        );
+
+        // Rank 2: data-free non-consistent generators & full redaction
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Fake, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::RandomNumber, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::RandomBoolean, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::RandomTimestamp, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::SequentialInteger, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::CustomCategorical, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::CharacterScramble, None, true).rank,
+            2
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Redact, None, true).rank,
+            2
+        );
+
+        // Rank 3: consistent full-column synthetic, tokenized, or derived generators
+        let consistent_params = TransformParams {
+            consistent: Some(true),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Tokenize, None, true).rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Fake, Some(&consistent_params), true).rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(
+                ColumnAction::RandomNumber,
+                Some(&consistent_params),
+                true
+            )
+            .rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(
+                ColumnAction::CharacterScramble,
+                Some(&consistent_params),
+                true
+            )
+            .rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Template, None, true).rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Algebraic, None, true).rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::CrossTableSum, None, true).rank,
+            3
+        );
+
+        // Rank 4: distribution-preserving or perturbation generators
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::DateShift, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Generalize, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Noise, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Categorical, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Continuous, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::EventTimestamps, None, true).rank,
+            4
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Geo, None, true).rank,
+            4
+        );
+
+        // Rank 5: partial-field masking
+        let partial_redact = TransformParams {
+            keep_last: Some(4),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Redact, Some(&partial_redact), true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::JsonMask, None, true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::XmlMask, None, true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::HtmlMask, None, true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::CsvMask, None, true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::RegexMask, None, true).rank,
+            5
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::FindAndReplace, None, true).rank,
+            5
+        );
+
+        // ArrayMap delegates to its inner element_rule
+        let array_tokenize = TransformParams {
+            element_rule: Some(Box::new(crate::models::ArrayElementRuleParam {
+                action: ColumnAction::Tokenize,
+                key_name: Some("k".to_owned()),
+                transform_params: None,
+            })),
+            ..Default::default()
+        };
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::ArrayMap, Some(&array_tokenize), true).rank,
+            3
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::ArrayMap, None, true).rank,
+            5
+        );
+
+        // Rank 6: keep / cast
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Keep, None, true).rank,
+            6
+        );
+        assert_eq!(
+            evaluate_column_privacy_rank(ColumnAction::Cast, None, true).rank,
+            6
+        );
+    }
+
+    #[test]
+    fn build_run_privacy_report_hashes_and_aggregates_deterministically() {
+        let definition = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: TableMode::DeIdentify,
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        output_name: None,
+                        action: ColumnAction::Drop,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    },
+                    PolicyColumnRule {
+                        column: "email".to_owned(),
+                        output_name: None,
+                        action: ColumnAction::Fake,
+                        classification: Some(ClassificationLabel::Pii),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    },
+                    PolicyColumnRule {
+                        column: "postal_code".to_owned(),
+                        output_name: None,
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    },
+                    PolicyColumnRule {
+                        column: "status_code".to_owned(),
+                        output_name: None,
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::Public),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                        locked_for_children: false,
+                    },
+                ],
+                rows: Vec::new(),
+            }],
+        };
+
+        let input = RunPrivacyReportInput {
+            run_id: Uuid::from_u128(1),
+            policy_id: Uuid::from_u128(2),
+            policy_version_id: Uuid::from_u128(3),
+            policy_version: 4,
+            environment: PolicyEnvironment::ProdAnalytics,
+            snapshot_hash: "snap-hash-1".to_owned(),
+            definition: &definition,
+            snapshot_classifications: &BTreeMap::new(),
+            created_at: Timestamp::UNIX_EPOCH,
+        };
+
+        let r1 = build_run_privacy_report(&input);
+        let r2 = build_run_privacy_report(&input);
+        assert_eq!(r1.report_hash, r2.report_hash);
+        assert_eq!(r1.report_hash.len(), 64);
+        assert_eq!(r1.total_columns, 4);
+        assert_eq!(r1.protected_columns, 2);
+        assert_eq!(r1.at_risk_columns, 1);
+        assert_eq!(r1.not_sensitive_columns, 1);
+        assert_eq!(r1.rank_counts.rank_1, 1);
+        assert_eq!(r1.rank_counts.rank_2, 1);
+        assert_eq!(r1.rank_counts.rank_6, 2);
+        // Sorted deterministically by column name
+        let names: Vec<&str> = r1.columns.iter().map(|c| c.column.as_str()).collect();
+        assert_eq!(names, vec!["email", "postal_code", "ssn", "status_code"]);
     }
 }

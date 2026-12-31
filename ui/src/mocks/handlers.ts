@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
+import { formatRunPrivacyReportCsv } from '../lib/export';
 import { fkColumnKey, resolvePolicyFkInheritance } from '../lib/fkInheritance';
 import {
   defaultNamespaceModeForSink,
@@ -55,6 +56,8 @@ import type {
   ColumnAction,
   ColumnPreviewResult,
   ComplianceReport,
+  RunPrivacyReport,
+  RunPrivacyReportColumn,
   ConfirmPasswordResetRequest,
   ConnectionTestResponse,
   CreateApiTokenRequest,
@@ -283,6 +286,7 @@ interface MockStateSyncSnapshot {
   runs: MockState['runs'];
   runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
+  privacyReports: MockState['privacyReports'];
   lineage: MockState['lineage'];
   notificationChannels: MockState['notificationChannels'];
   notificationDeliveries: MockState['notificationDeliveries'];
@@ -359,6 +363,11 @@ function serializeStateSync(): MockStateSyncSnapshot {
       },
     ]),
     reports: state.reports.map((r) => ({ ...r })),
+    privacyReports: state.privacyReports.map((r) => ({
+      ...r,
+      rank_counts: { ...r.rank_counts },
+      columns: r.columns.map((c) => ({ ...c })),
+    })),
     lineage: state.lineage.map((l) => ({ ...l })),
     notificationChannels: state.notificationChannels.map((c) => ({
       ...c,
@@ -419,6 +428,7 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
     state.runLogs = new Map(snap.runLogs);
   }
   state.reports = snap.reports;
+  state.privacyReports = snap.privacyReports;
   state.lineage = snap.lineage;
   if (Array.isArray(snap.notificationChannels)) {
     state.notificationChannels = snap.notificationChannels;
@@ -3132,6 +3142,149 @@ function advanceRun(run: Run): 'committed' | 'progressed' | 'unchanged' {
     created_at: run.finished_at,
   };
   state.reports.push(report);
+  const policyObj = state.policies.find((p) => p.id === pv.policy_id);
+  const policyEnv = policyObj?.environment ?? 'prod-analytics';
+  const privacyColumns: RunPrivacyReportColumn[] = pv.definition.tables
+    .flatMap((t) => {
+      const tableRef = `${t.schema_name}.${t.table_name}`;
+      const mode = t.mode ?? 'de_identify';
+      const emitsRows = mode === 'de_identify' || mode === 'incremental';
+      return t.columns.map((c): RunPrivacyReportColumn => {
+        const cls = c.classification ?? 'unclassified';
+        const isSensitive = cls !== 'unclassified' && cls !== 'public';
+        const params = c.transform_params;
+        const consistent =
+          params?.consistent === true ||
+          Boolean(params?.consistent_with) ||
+          Boolean(params?.link_group);
+        const dp = params?.differential_privacy === true;
+        let privacyRank = 6;
+        let rationale = isSensitive
+          ? 'Sensitive column passed through unchanged'
+          : 'Column passed through unchanged';
+        if (!emitsRows) {
+          privacyRank = 1;
+          rationale = 'Table mode emits zero source rows';
+        } else if (
+          c.action === 'drop' ||
+          c.action === 'null' ||
+          c.action === 'constant' ||
+          ((c.action === 'categorical' || c.action === 'continuous') && dp)
+        ) {
+          privacyRank = 1;
+          rationale =
+            c.action === 'drop'
+              ? 'Column removed from output'
+              : c.action === 'null'
+                ? 'All values replaced with NULL'
+                : c.action === 'constant'
+                  ? 'All values replaced with a fixed constant literal'
+                  : 'Differentially private synthesis';
+        } else if (
+          c.action === 'sequential_integer' ||
+          ((c.action === 'fake' ||
+            c.action === 'random_number' ||
+            c.action === 'random_boolean' ||
+            c.action === 'random_timestamp' ||
+            c.action === 'custom_categorical' ||
+            c.action === 'character_scramble') &&
+            !consistent) ||
+          (c.action === 'redact' && (params?.keep_last ?? 0) === 0)
+        ) {
+          privacyRank = 2;
+          rationale = c.action === 'redact' ? 'Full-field redaction' : 'Data-free synthetic value';
+        } else if (
+          c.action === 'tokenize' ||
+          c.action === 'template' ||
+          c.action === 'algebraic' ||
+          c.action === 'cross_table_sum' ||
+          ((c.action === 'fake' ||
+            c.action === 'random_number' ||
+            c.action === 'random_boolean' ||
+            c.action === 'random_timestamp' ||
+            c.action === 'custom_categorical' ||
+            c.action === 'character_scramble') &&
+            consistent)
+        ) {
+          privacyRank = 3;
+          rationale =
+            c.action === 'tokenize'
+              ? 'Deterministic keyed tokenization'
+              : 'Consistent synthetic generator';
+        } else if (
+          c.action === 'date_shift' ||
+          c.action === 'generalize' ||
+          c.action === 'noise' ||
+          c.action === 'categorical' ||
+          c.action === 'continuous' ||
+          c.action === 'event_timestamps' ||
+          c.action === 'geo'
+        ) {
+          privacyRank = 4;
+          rationale =
+            c.action === 'date_shift'
+              ? 'Consistent date perturbation'
+              : 'Distribution-preserving or perturbation transform';
+        } else if (
+          c.action === 'redact' ||
+          c.action === 'json_mask' ||
+          c.action === 'xml_mask' ||
+          c.action === 'html_mask' ||
+          c.action === 'csv_mask' ||
+          c.action === 'regex_mask' ||
+          c.action === 'find_and_replace' ||
+          c.action === 'array_map'
+        ) {
+          privacyRank = 5;
+          rationale = 'Partial path-targeted masking';
+        }
+        const privacyStatus = !isSensitive
+          ? 'not_sensitive'
+          : emitsRows && (c.action === 'keep' || c.action === 'cast')
+            ? 'at_risk'
+            : 'protected';
+        return {
+          table: tableRef,
+          column: c.column,
+          classification: cls,
+          privacy_status: privacyStatus,
+          action: c.action,
+          privacy_rank: privacyRank,
+          rationale,
+        };
+      });
+    })
+    .sort((a, b) => a.table.localeCompare(b.table) || a.column.localeCompare(b.column));
+  const rankCounts = {
+    rank_1: privacyColumns.filter((c) => c.privacy_rank === 1).length,
+    rank_2: privacyColumns.filter((c) => c.privacy_rank === 2).length,
+    rank_3: privacyColumns.filter((c) => c.privacy_rank === 3).length,
+    rank_4: privacyColumns.filter((c) => c.privacy_rank === 4).length,
+    rank_5: privacyColumns.filter((c) => c.privacy_rank === 5).length,
+    rank_6: privacyColumns.filter((c) => c.privacy_rank === 6).length,
+  };
+  const privacyReport: RunPrivacyReport = {
+    id: nextMockId(MOCK_ID_KIND.report),
+    run_id: run.id,
+    policy_id: pv.policy_id,
+    policy_version_id: pv.id,
+    policy_version: pv.version,
+    environment: policyEnv,
+    snapshot_hash: report.snapshot_hash,
+    total_columns: privacyColumns.length,
+    at_risk_columns: privacyColumns.filter((c) => c.privacy_status === 'at_risk').length,
+    protected_columns: privacyColumns.filter((c) => c.privacy_status === 'protected').length,
+    not_sensitive_columns: privacyColumns.filter((c) => c.privacy_status === 'not_sensitive')
+      .length,
+    rank_counts: rankCounts,
+    columns: privacyColumns,
+    report_hash:
+      `${definitionHash(pv.definition).replace(/^(?:sha256|fnv1a):/, '')}${run.id.replaceAll('-', '')}`
+        .padEnd(64, '0')
+        .slice(0, 64),
+    created_at: run.finished_at,
+  };
+  state.privacyReports.push(privacyReport);
   for (const t of pv.definition.tables) {
     for (const c of t.columns) {
       state.lineage.push({
@@ -15374,6 +15527,38 @@ export const handlers: HttpHandler[] = [
     const report = state.reports.find((r) => r.run_id === params.id);
     if (!report) throw notFound('compliance report', params.id ?? '');
     return report;
+  }),
+  http.get(`${API_BASE}/runs/:id/privacy-report`, ({ request, params }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'catalog:read');
+      const runId = String(params.id ?? '');
+      const url = new URL(request.url);
+      const formatRaw = (url.searchParams.get('format') ?? 'json').trim().toLowerCase();
+      if (formatRaw !== '' && formatRaw !== 'json' && formatRaw !== 'csv') {
+        throw badRequest('unsupported privacy report format; expected `json` or `csv`');
+      }
+      const report = state.privacyReports.find((r) => r.run_id === runId);
+      if (!report) throw notFound('privacy report', runId);
+      if (formatRaw === 'csv') {
+        return new HttpResponse(formatRunPrivacyReportCsv(report), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': `attachment; filename="privacy-report-${report.run_id.slice(0, 8)}.csv"`,
+          },
+        });
+      }
+      return HttpResponse.json(report);
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
   }),
   route('get', '/runs/{id}/lineage', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');

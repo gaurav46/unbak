@@ -2059,6 +2059,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/runs/{id}/privacy-report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the immutable per-run privacy report with 1-to-6 column rankings (JSON or CSV) */
+        get: operations["getRunPrivacyReport"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/runs/{id}/retry-failed": {
         parameters: {
             query?: never;
@@ -5055,6 +5072,14 @@ export interface components {
             policy_name: string;
             rows: components["schemas"]["DriftPreviewRow"][];
         };
+        PrivacyRankCounts: {
+            rank_1: number;
+            rank_2: number;
+            rank_3: number;
+            rank_4: number;
+            rank_5: number;
+            rank_6: number;
+        };
         /** @enum {string} */
         PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
         ProbeJob: {
@@ -5531,6 +5556,37 @@ export interface components {
             table_schema: string;
             wave_index?: number | null;
             write_manifest?: components["schemas"]["PartitionWriteManifest"] | null;
+        };
+        RunPrivacyReport: {
+            at_risk_columns: number;
+            columns: components["schemas"]["RunPrivacyReportColumn"][];
+            /** Format: date-time */
+            created_at: string;
+            environment: components["schemas"]["PolicyEnvironment"];
+            /** Format: uuid */
+            id: string;
+            not_sensitive_columns: number;
+            /** Format: uuid */
+            policy_id: string;
+            policy_version: number;
+            /** Format: uuid */
+            policy_version_id: string;
+            protected_columns: number;
+            rank_counts: components["schemas"]["PrivacyRankCounts"];
+            report_hash: string;
+            /** Format: uuid */
+            run_id: string;
+            snapshot_hash: string;
+            total_columns: number;
+        };
+        RunPrivacyReportColumn: {
+            action: components["schemas"]["ColumnAction"];
+            classification: string;
+            column: string;
+            privacy_rank: number;
+            privacy_status: components["schemas"]["PrivacyStatus"];
+            rationale: string;
+            table: string;
         };
         /** @enum {string} */
         RunStatus: "planned" | "running" | "committing" | "post_job" | "committed" | "failed" | "aborted";
@@ -18028,6 +18084,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getRunPrivacyReport: {
+        parameters: {
+            query?: {
+                /** @description Response format (`json` default, or `csv` attachment download) */
+                format?: "json" | "csv";
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immutable per-run privacy report with 1-to-6 column protection rankings (JSON by default, CSV when format=csv) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPrivacyReport"];
+                    "text/csv": string;
+                };
+            };
+            /** @description Unsupported privacy report format query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */
