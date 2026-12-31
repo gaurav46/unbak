@@ -17557,4 +17557,154 @@ describe('PipelinesRunsScreen', () => {
       'clone-pipeline-freshness-limit-help',
     );
   });
+
+  it('blocks create and edit pipeline submissions on invalid custom worker zones, focuses the custom input, enforces dirty save guards, and submits normalized zones', async () => {
+    const user = userEvent.setup();
+    const createPayloads: Array<Record<string, unknown>> = [];
+    const patchPayloads: Array<Record<string, unknown>> = [];
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        createPayloads.push(body);
+        return HttpResponse.json(
+          {
+            id: 'pipe-zone-created',
+            name: body.name,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            connection_id: body.connection_id,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            pre_run_freshness_check_enabled: false,
+            pre_run_freshness_limit_secs: 86400,
+            schedules: [],
+            schedule_cron: null,
+            schedule_timezone: null,
+            schedule_enabled: false,
+            post_job_scripts: [],
+            tags: [],
+            worker_zone: body.worker_zone ?? null,
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`${API_BASE}/pipelines/:id`, async ({ request, params }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        patchPayloads.push({ id: params.id, ...body });
+        return HttpResponse.json({
+          id: params.id,
+          name: body.name,
+          policy_id: 'pol-clinical',
+          policy_version: body.policy_version,
+          connection_id: 'conn-clinical',
+          sink_id: 'sink-ch',
+          target_mode: 'raw',
+          drift_policy: body.drift_policy ?? 'warn',
+          pre_run_freshness_check_enabled: false,
+          pre_run_freshness_limit_secs: 86400,
+          schedules: [],
+          schedule_cron: null,
+          schedule_timezone: null,
+          schedule_enabled: false,
+          post_job_scripts: [],
+          tags: [],
+          worker_zone: body.worker_zone ?? null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. CreatePipelineForm: invalid custom zone blocks submission, hides mismatch/zero-online warnings, and focuses custom input.
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    await within(createForm).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'vpc-zone-pipeline');
+
+    const createZoneSelect = within(createForm).getByTestId('create-pipeline-worker-zone-select');
+    await user.selectOptions(createZoneSelect, '__custom__');
+    const createCustomInput = within(createForm).getByTestId(
+      'create-pipeline-worker-zone-custom-input',
+    );
+    await user.type(createCustomInput, '-bad_zone');
+
+    expect(createCustomInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(createForm).queryByTestId('create-pipeline-worker-zone-zero-online-warning'),
+    ).not.toBeInTheDocument();
+    expect(
+      within(createForm).queryByTestId('create-pipeline-worker-zone-mismatch-warning'),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    expect(createPayloads).toHaveLength(0);
+    expect(createCustomInput).toHaveFocus();
+    expect(createCustomInput).toHaveValue('-bad_zone');
+
+    // Fix to AP-South-1 -> clears error and submits normalized ap-south-1.
+    await user.clear(createCustomInput);
+    await user.type(createCustomInput, 'AP-South-1');
+    expect(createCustomInput).not.toHaveAttribute('aria-invalid');
+
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    await waitFor(() => {
+      expect(createPayloads).toHaveLength(1);
+    });
+    expect(createPayloads[0]?.worker_zone).toBe('ap-south-1');
+
+    // 2. EditPipelineForm: invalid custom zone marks form dirty, disables Save & continue in dirty guard,
+    // blocks Save Changes, and focuses the custom input.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const editZoneSelect = within(editForm).getByTestId(
+      `edit-pipeline-worker-zone-${PIPELINE_CLINICAL}-select`,
+    );
+    await user.selectOptions(editZoneSelect, '__custom__');
+    const editCustomInput = within(editForm).getByTestId(
+      `edit-pipeline-worker-zone-${PIPELINE_CLINICAL}-custom-input`,
+    );
+    await user.clear(editCustomInput);
+    await user.type(editCustomInput, 'us-east-');
+
+    expect(editCustomInput).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      within(editForm).queryByTestId(
+        `edit-pipeline-worker-zone-${PIPELINE_CLINICAL}-mismatch-warning`,
+      ),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    expect(patchPayloads).toHaveLength(0);
+    expect(editCustomInput).toHaveFocus();
+
+    // Attempting to navigate away triggers the dirty guard with Save & continue disabled.
+    await user.click(screen.getByRole('button', { name: /connections/i }));
+    const guardDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
+    expect(within(guardDialog).getByRole('button', { name: /save & continue/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(guardDialog).toHaveTextContent(/use lowercase letters, digits, and hyphens/i);
+    await user.click(within(guardDialog).getByRole('button', { name: /stay/i }));
+
+    // Switching back to Default clears the error and submits null.
+    await user.selectOptions(editZoneSelect, '');
+    expect(
+      within(editForm).queryByTestId(`edit-pipeline-worker-zone-${PIPELINE_CLINICAL}-custom-input`),
+    ).not.toBeInTheDocument();
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(patchPayloads).toHaveLength(1);
+    });
+    expect(patchPayloads[0]?.worker_zone).toBeNull();
+  });
 });
