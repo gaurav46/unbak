@@ -11172,10 +11172,12 @@ export const handlers: HttpHandler[] = [
       body.table_name ?? undefined,
     );
     if (!localResult.ok) {
+      const syntaxOnly =
+        body.columns && body.columns.length > 0 ? validateRowPredicate(trimmed) : null;
       const res: ValidatePredicateResponse = {
         valid: false,
         error: localResult.error,
-        referenced_columns: [],
+        referenced_columns: syntaxOnly?.ok ? [...syntaxOnly.referencedColumns].sort() : [],
       };
       return res;
     }
