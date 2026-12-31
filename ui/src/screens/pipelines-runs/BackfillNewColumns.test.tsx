@@ -21,15 +21,17 @@ import { EditPipelineForm } from './EditPipelineForm';
 import { computeIncrementalBackfillPreview } from './pipelineFormShared';
 
 const WORKER_MEMORY: OnlineWorkerMemorySummary = {
+  telemetryStatus: 'ready',
   onlineWorkerCount: 1,
-  minMemoryBytes: 8 * 1024 * 1024 * 1024,
-  maxMemoryBytes: 8 * 1024 * 1024 * 1024,
-  availableBytes: 4 * 1024 * 1024 * 1024,
-  status: 'ready',
+  reportingWorkerCount: 1,
+  lowestCeilingBytes: 4 * 1024 * 1024 * 1024,
+  lowestCeilingMib: 4096,
+  defaultMinMib: 512,
+  defaultMaxMib: 4096,
+  telemetryLabel: '1 online worker (4,096 MiB ceiling)',
 };
 
 const POLICY_V1_DEF: PolicyDefinition = {
-  version: 1,
   tables: [
     {
       schema_name: 'public',
@@ -65,7 +67,6 @@ const POLICY_V1_DEF: PolicyDefinition = {
 };
 
 const POLICY_V2_DEF: PolicyDefinition = {
-  version: 1,
   tables: [
     {
       schema_name: 'public',
@@ -151,6 +152,51 @@ describe('computeIncrementalBackfillPreview', () => {
     expect(computeIncrementalBackfillPreview(2, 2, POLICY_V1_DEF, POLICY_V2_DEF)).toBeNull();
     expect(computeIncrementalBackfillPreview(3, 2, POLICY_V1_DEF, POLICY_V2_DEF)).toBeNull();
   });
+
+  it('flags source-column replacement reusing an existing output_name as an added column', () => {
+    const oldDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'public',
+          table_name: 'orders',
+          mode: 'incremental',
+          columns: [
+            { column: 'id', action: 'keep' },
+            { column: 'legacy_code', output_name: 'account_code', action: 'keep' },
+          ],
+        },
+      ],
+    };
+    const newDef: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'public',
+          table_name: 'orders',
+          mode: 'incremental',
+          columns: [
+            { column: 'id', action: 'keep' },
+            { column: 'legacy_code', action: 'drop' },
+            { column: 'new_code', output_name: 'account_code', action: 'keep' },
+          ],
+        },
+      ],
+    };
+
+    const preview = computeIncrementalBackfillPreview(1, 2, oldDef, newDef);
+    expect(preview).toEqual({
+      fromVersion: 1,
+      toVersion: 2,
+      affectedTables: [
+        {
+          schemaName: 'public',
+          tableName: 'orders',
+          addedColumns: ['account_code'],
+          renamedColumns: [],
+        },
+      ],
+      unchangedIncrementalTables: [],
+    });
+  });
 });
 
 describe('Backfill new columns controls', () => {
@@ -159,7 +205,7 @@ describe('Backfill new columns controls', () => {
     const policyId = '00000000-0000-4000-8020-000000000088';
     const connectionId = '00000000-0000-4000-8010-000000000088';
     const sinkId = '00000000-0000-4000-8015-000000000088';
-    let capturedBody: CreatePipelineRequest | null = null;
+    const capturedBodies: CreatePipelineRequest[] = [];
 
     server.use(
       http.get(`${API_BASE}/policies`, () =>
@@ -183,8 +229,8 @@ describe('Backfill new columns controls', () => {
             policy_id: policyId,
             version: 1,
             state: 'approved',
-            definition_sha256: 'sha-v1',
-            created_by: '00000000-0000-4000-8001-000000000001',
+            definition_hash: 'sha-v1',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           } satisfies PolicyVersionSummary,
         ]),
@@ -206,9 +252,9 @@ describe('Backfill new columns controls', () => {
             policy_id: policyId,
             version: 1,
             state: 'approved',
-            definition_sha256: 'sha-v1',
+            definition_hash: 'sha-v1',
             definition: POLICY_V1_DEF,
-            created_by: '00000000-0000-4000-8001-000000000001',
+            author_id: '00000000-0000-4000-8001-000000000001',
             created_at: '2026-12-20T10:00:00Z',
           },
           approvals: [],
@@ -219,20 +265,21 @@ describe('Backfill new columns controls', () => {
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
       http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
       http.post(`${API_BASE}/pipelines`, async ({ request }) => {
-        capturedBody = (await request.json()) as CreatePipelineRequest;
+        const body = (await request.json()) as CreatePipelineRequest;
+        capturedBodies.push(body);
         return HttpResponse.json(
           {
             id: '00000000-0000-4000-8030-000000009999',
-            name: capturedBody.name,
-            connection_id: capturedBody.connection_id,
-            policy_id: capturedBody.policy_id,
-            policy_version: capturedBody.policy_version,
-            sink_id: capturedBody.sink_id,
-            target_mode: capturedBody.target_mode,
-            drift_policy: capturedBody.drift_policy ?? 'warn',
-            pre_run_freshness_check_enabled: Boolean(capturedBody.pre_run_freshness_check_enabled),
-            pre_run_freshness_limit_secs: capturedBody.pre_run_freshness_limit_secs ?? 900,
-            backfill_new_columns: Boolean(capturedBody.backfill_new_columns),
+            name: body.name,
+            connection_id: body.connection_id,
+            policy_id: body.policy_id,
+            policy_version: body.policy_version,
+            sink_id: body.sink_id,
+            target_mode: body.target_mode,
+            drift_policy: body.drift_policy ?? 'warn',
+            pre_run_freshness_check_enabled: Boolean(body.pre_run_freshness_check_enabled),
+            pre_run_freshness_limit_secs: body.pre_run_freshness_limit_secs ?? 900,
+            backfill_new_columns: Boolean(body.backfill_new_columns),
             schedule_cron: null,
             schedule_timezone: null,
             schedule_enabled: false,
@@ -285,8 +332,8 @@ describe('Backfill new columns controls', () => {
     await waitFor(() => expect(submitBtn).toBeEnabled());
     await user.click(submitBtn);
 
-    await waitFor(() => expect(capturedBody).not.toBeNull());
-    expect(capturedBody?.backfill_new_columns).toBe(true);
+    await waitFor(() => expect(capturedBodies).toHaveLength(1));
+    expect(capturedBodies[0]?.backfill_new_columns).toBe(true);
     expect(onDone).toHaveBeenCalled();
   });
 
@@ -336,8 +383,8 @@ describe('Backfill new columns controls', () => {
         policy_id: policyId,
         version: 2,
         state: 'approved',
-        definition_sha256: 'sha-v2',
-        created_by: '00000000-0000-4000-8001-000000000001',
+        definition_hash: 'sha-v2',
+        author_id: '00000000-0000-4000-8001-000000000001',
         created_at: '2026-12-21T10:00:00Z',
       },
       {
@@ -345,8 +392,8 @@ describe('Backfill new columns controls', () => {
         policy_id: policyId,
         version: 1,
         state: 'approved',
-        definition_sha256: 'sha-v1',
-        created_by: '00000000-0000-4000-8001-000000000001',
+        definition_hash: 'sha-v1',
+        author_id: '00000000-0000-4000-8001-000000000001',
         created_at: '2026-12-20T10:00:00Z',
       },
     ];
@@ -360,7 +407,7 @@ describe('Backfill new columns controls', () => {
       definition: POLICY_V2_DEF,
     };
 
-    let capturedPatch: UpdatePipelineRequest | null = null;
+    const capturedPatches: UpdatePipelineRequest[] = [];
 
     server.use(
       http.get(`${API_BASE}/policies/${policyId}/versions`, () => HttpResponse.json(summaries)),
@@ -387,11 +434,12 @@ describe('Backfill new columns controls', () => {
       http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([pipeline])),
       http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
       http.patch(`${API_BASE}/pipelines/${pipelineId}`, async ({ request }) => {
-        capturedPatch = (await request.json()) as UpdatePipelineRequest;
+        const patch = (await request.json()) as UpdatePipelineRequest;
+        capturedPatches.push(patch);
         return HttpResponse.json({
           ...pipeline,
-          policy_version: capturedPatch.policy_version ?? pipeline.policy_version,
-          backfill_new_columns: Boolean(capturedPatch.backfill_new_columns),
+          policy_version: patch.policy_version ?? pipeline.policy_version,
+          backfill_new_columns: Boolean(patch.backfill_new_columns),
         } satisfies Pipeline);
       }),
     );
@@ -433,9 +481,9 @@ describe('Backfill new columns controls', () => {
     );
 
     await user.click(screen.getByRole('button', { name: /Save changes/i }));
-    await waitFor(() => expect(capturedPatch).not.toBeNull());
-    expect(capturedPatch?.policy_version).toBe(2);
-    expect(capturedPatch?.backfill_new_columns).toBe(true);
+    await waitFor(() => expect(capturedPatches).toHaveLength(1));
+    expect(capturedPatches[0]?.policy_version).toBe(2);
+    expect(capturedPatches[0]?.backfill_new_columns).toBe(true);
     expect(onDone).toHaveBeenCalled();
   });
 });

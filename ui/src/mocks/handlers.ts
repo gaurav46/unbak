@@ -13462,7 +13462,6 @@ export const handlers: HttpHandler[] = [
             const out = col.output_name?.trim() || col.column;
             oldActive.set(col.column, out);
           }
-          const oldOutputs = new Set(oldActive.values());
           const addedColumns: string[] = [];
           const renamedColumns: Array<{
             source_column: string;
@@ -13481,7 +13480,7 @@ export const handlers: HttpHandler[] = [
                   to_output_name: newOut,
                 });
               }
-            } else if (!oldOutputs.has(newOut)) {
+            } else {
               addedColumns.push(newOut);
             }
           }
@@ -13506,7 +13505,7 @@ export const handlers: HttpHandler[] = [
             });
           }
         }
-        if (affectedTables.length > 0) {
+        if (affectedTables.some((t) => t.watermark_cleared)) {
           await appendMockAuditEntry(state, {
             actor_id: caller.id,
             actor_role: primaryRoleOf(caller),

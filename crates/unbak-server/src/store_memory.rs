@@ -5093,6 +5093,89 @@ fn clear_pipeline_table_watermark(
     watermarks.remove(&(pipeline_id, schema_name.to_owned(), table_name.to_owned()))
 }
 
+fn maybe_trigger_auto_backfill_on_policy_promotion(
+    guard: &mut StoreInner,
+    actor: &AuthUser,
+    prev: &Pipeline,
+    updated: &Pipeline,
+) -> Option<AuditEvent> {
+    if !updated.backfill_new_columns
+        || updated.policy_id != prev.policy_id
+        || updated.policy_version <= prev.policy_version
+    {
+        return None;
+    }
+
+    let old_def = guard
+        .policy_versions
+        .get(&(prev.policy_id, prev.policy_version))
+        .map(|v| &v.definition);
+    let new_def = guard
+        .policy_versions
+        .get(&(updated.policy_id, updated.policy_version))
+        .map(|v| &v.definition);
+    let (Some(old_def), Some(new_def)) = (old_def, new_def) else {
+        return None;
+    };
+
+    let affected = detect_incremental_tables_needing_backfill(old_def, new_def);
+    if affected.is_empty() {
+        return None;
+    }
+
+    let mut any_watermark_cleared = false;
+    let mut affected_json = Vec::with_capacity(affected.len());
+    for change in &affected {
+        let cleared = clear_pipeline_table_watermark(
+            &mut guard.pipeline_table_watermarks,
+            updated.id,
+            &change.schema_name,
+            &change.table_name,
+        )
+        .is_some();
+        any_watermark_cleared |= cleared;
+        let renamed_json: Vec<serde_json::Value> = change
+            .renamed_columns
+            .iter()
+            .map(|r| {
+                json!({
+                    "source_column": r.source_column,
+                    "from_output_name": r.from_output_name,
+                    "to_output_name": r.to_output_name,
+                })
+            })
+            .collect();
+        affected_json.push(json!({
+            "schema_name": change.schema_name,
+            "table_name": change.table_name,
+            "added_columns": change.added_columns,
+            "renamed_columns": renamed_json,
+            "watermark_cleared": cleared,
+        }));
+    }
+
+    if !any_watermark_cleared {
+        return None;
+    }
+
+    Some(AuditEvent {
+        actor_id: Some(actor.id()),
+        actor_role: actor.primary_role_label(),
+        action: "pipeline.auto_backfill_triggered".to_owned(),
+        resource_kind: "pipeline".to_owned(),
+        resource_id: updated.id.to_string(),
+        metadata: json!({
+            "pipeline_id": updated.id,
+            "pipeline_name": updated.name,
+            "policy_id": updated.policy_id,
+            "from_policy_version": prev.policy_version,
+            "to_policy_version": updated.policy_version,
+            "affected_tables": affected_json,
+        }),
+        ..Default::default()
+    })
+}
+
 enum ScheduledSkipReason {
     ActiveRunOverlap {
         active_run_id: Uuid,
@@ -27578,76 +27661,10 @@ impl MetadataStore for InMemoryStore {
                         }
                         guard.replace_pipeline(updated.clone());
 
-                        let auto_backfill_audit_event = if next_backfill_new_columns
-                            && next_policy_id == existing.policy_id
-                            && next_policy_version > existing.policy_version
-                        {
-                            let old_def = guard
-                                .policy_versions
-                                .get(&(existing.policy_id, existing.policy_version))
-                                .map(|v| &v.definition);
-                            let new_def = guard
-                                .policy_versions
-                                .get(&(next_policy_id, next_policy_version))
-                                .map(|v| &v.definition);
-                            match (old_def, new_def) {
-                                (Some(old_def), Some(new_def)) => {
-                                    let affected =
-                                        detect_incremental_tables_needing_backfill(old_def, new_def);
-                                    if affected.is_empty() {
-                                        None
-                                    } else {
-                                        let mut affected_json = Vec::with_capacity(affected.len());
-                                        for change in &affected {
-                                            let cleared = clear_pipeline_table_watermark(
-                                                &mut guard.pipeline_table_watermarks,
-                                                pipeline_id,
-                                                &change.schema_name,
-                                                &change.table_name,
-                                            )
-                                            .is_some();
-                                            let renamed_json: Vec<serde_json::Value> = change
-                                                .renamed_columns
-                                                .iter()
-                                                .map(|r| {
-                                                    json!({
-                                                        "source_column": r.source_column,
-                                                        "from_output_name": r.from_output_name,
-                                                        "to_output_name": r.to_output_name,
-                                                    })
-                                                })
-                                                .collect();
-                                            affected_json.push(json!({
-                                                "schema_name": change.schema_name,
-                                                "table_name": change.table_name,
-                                                "added_columns": change.added_columns,
-                                                "renamed_columns": renamed_json,
-                                                "watermark_cleared": cleared,
-                                            }));
-                                        }
-                                        Some(AuditEvent {
-                                            actor_id: Some(actor.id()),
-                                            actor_role: actor.primary_role_label(),
-                                            action: "pipeline.auto_backfill_triggered".to_owned(),
-                                            resource_kind: "pipeline".to_owned(),
-                                            resource_id: updated.id.to_string(),
-                                            metadata: json!({
-                                                "pipeline_id": updated.id,
-                                                "pipeline_name": updated.name,
-                                                "policy_id": updated.policy_id,
-                                                "from_policy_version": existing.policy_version,
-                                                "to_policy_version": updated.policy_version,
-                                                "affected_tables": affected_json,
-                                            }),
-                                            ..Default::default()
-                                        })
-                                    }
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
+                        let auto_backfill_audit_event =
+                            maybe_trigger_auto_backfill_on_policy_promotion(
+                                guard, actor, &existing, &updated,
+                            );
 
                         let audit_event = AuditEvent {
                             actor_id: Some(actor.id()),
@@ -28000,7 +28017,7 @@ impl MetadataStore for InMemoryStore {
                     .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
             }
             PipelineImportMode::Update => {
-                1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
+                2 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
                     + post_job_scripts_input
                         .len()
                         .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
@@ -28182,7 +28199,7 @@ impl MetadataStore for InMemoryStore {
                             || !any_schedule_enabled
                             || !cfg_pre_run_freshness_check_enabled;
 
-                        let (pipeline, prev_scripts) = match existing {
+                        let (pipeline, prev_scripts, auto_backfill_audit_event) = match existing {
                             Some(prev) => {
                                 let mut updated = Pipeline {
                                     id: prev.id,
@@ -28270,7 +28287,11 @@ impl MetadataStore for InMemoryStore {
                                         .insert(updated.id, assigned_tag_ids);
                                 }
                                 guard.replace_pipeline(updated.clone());
-                                (updated, prev.post_job_scripts)
+                                let auto_backfill_audit_event =
+                                    maybe_trigger_auto_backfill_on_policy_promotion(
+                                        guard, actor, &prev, &updated,
+                                    );
+                                (updated, prev.post_job_scripts, auto_backfill_audit_event)
                             }
                             None => {
                                 let mut created = Pipeline {
@@ -28336,7 +28357,7 @@ impl MetadataStore for InMemoryStore {
                                         .insert(created.id, assigned_tag_ids);
                                 }
                                 guard.pipelines.insert(created.id, created.clone());
-                                (created, Vec::new())
+                                (created, Vec::new(), None)
                             }
                         };
 
@@ -28366,6 +28387,7 @@ impl MetadataStore for InMemoryStore {
                                 "policy_version": pipeline.policy_version,
                                 "target_mode": target_mode_label(pipeline.target_mode),
                                 "drift_policy": pipeline.drift_policy.as_str(),
+                                "backfill_new_columns": pipeline.backfill_new_columns,
                                 "schedule_cron": pipeline.schedule_cron,
                                 "schedule_timezone": pipeline.schedule_timezone,
                                 "schedule_enabled": pipeline.schedule_enabled,
@@ -28375,8 +28397,14 @@ impl MetadataStore for InMemoryStore {
                             }),
                             ..Default::default()
                         };
-                        let mut audit_events = Vec::with_capacity(1 + script_events.len());
+                        let mut audit_events = Vec::with_capacity(
+                            1 + script_events.len()
+                                + usize::from(auto_backfill_audit_event.is_some()),
+                        );
                         audit_events.push(audit_event);
+                        if let Some(backfill_event) = auto_backfill_audit_event {
+                            audit_events.push(backfill_event);
+                        }
                         audit_events.extend(script_events);
                         Ok((
                             PipelineCommitOutcome::Committed(Box::new(pipeline)),
@@ -85343,7 +85371,7 @@ mod tests {
                 &steward,
                 policy.id,
                 CreatePolicyVersionRequest {
-                    definition: v3_def,
+                    definition: v3_def.clone(),
                     override_patch: None,
                 },
             )
@@ -85390,6 +85418,138 @@ mod tests {
             !v3_entries
                 .iter()
                 .any(|e| e.action == "pipeline.auto_backfill_triggered")
+        );
+
+        // Create/approve v4 adding a column to order_items (which currently has NO watermark)
+        // and verify promoting with backfill_new_columns = true does NOT emit
+        // `pipeline.auto_backfill_triggered` when no watermark was cleared.
+        let mut v4_def = v3_def;
+        v4_def.tables[1]
+            .columns
+            .push(mk_col_rule("unit_cost", None, ColumnAction::Keep));
+        let pv4 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v4_def.clone(),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v4");
+        store
+            .submit_policy_version(&steward, policy.id, pv4.version)
+            .await
+            .expect("submit v4");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv4.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v4".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v4");
+
+        let audit_start_v4 = store.audit_read().expect("audit read").entries.len();
+        store
+            .update_pipeline(
+                &steward,
+                pipe.id,
+                UpdatePipelineRequest {
+                    policy_version: Some(4),
+                    backfill_new_columns: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("promote v4 without prior watermark on order_items");
+        let v4_entries = audit_entries_since(&store, audit_start_v4);
+        assert!(
+            !v4_entries
+                .iter()
+                .any(|e| e.action == "pipeline.auto_backfill_triggered"),
+            "no audit event when watermark_cleared is false for all affected tables"
+        );
+
+        // Create/approve v5 adding a column to audit_events (which HAS a watermark) and promote via
+        // `import_pipeline` (Update mode) — verify watermark clears and audit event fires.
+        let mut v5_def = v4_def;
+        v5_def.tables[2]
+            .columns
+            .push(mk_col_rule("request_id", None, ColumnAction::Keep));
+        let pv5 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v5_def,
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v5");
+        store
+            .submit_policy_version(&steward, policy.id, pv5.version)
+            .await
+            .expect("submit v5");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv5.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v5".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v5");
+
+        let mut exported = store
+            .export_pipeline(pipe.id)
+            .await
+            .expect("export pipeline");
+        exported.pipeline.policy_version = 5;
+        exported.pipeline.backfill_new_columns = true;
+
+        let audit_start_v5 = store.audit_read().expect("audit read").entries.len();
+        store
+            .import_pipeline(
+                &steward,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(pipe.id),
+                    export: exported,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect("import_pipeline update to v5");
+
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "audit_events")
+                .await
+                .expect("audit_events wm cleared by import_pipeline")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "orders")
+                .await
+                .expect("orders wm untouched by import_pipeline")
+                .is_some()
+        );
+        let v5_entries = audit_entries_since(&store, audit_start_v5);
+        assert!(
+            v5_entries
+                .iter()
+                .any(|e| e.action == "pipeline.auto_backfill_triggered"),
+            "import_pipeline (Update mode) should emit pipeline.auto_backfill_triggered"
         );
     }
 }

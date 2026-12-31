@@ -1316,7 +1316,6 @@ export function computeIncrementalBackfillPreview(
       if (col.action === 'drop') continue;
       oldActiveByColumn.set(col.column, effectiveColumnOutputName(col));
     }
-    const oldOutputNames = new Set(oldActiveByColumn.values());
 
     const addedColumns: string[] = [];
     const renamedColumns: IncrementalColumnRenamePreview[] = [];
@@ -1333,7 +1332,7 @@ export function computeIncrementalBackfillPreview(
             toOutputName: newOutput,
           });
         }
-      } else if (!oldOutputNames.has(newOutput)) {
+      } else {
         addedColumns.push(newOutput);
       }
     }

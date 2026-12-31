@@ -71,6 +71,7 @@ services:
       - ../migrations/0036_oauth_applications.up.sql:/docker-entrypoint-initdb.d/0036_oauth_applications.up.sql:ro
       - ../migrations/0037_user_groups.up.sql:/docker-entrypoint-initdb.d/0037_user_groups.up.sql:ro
       - ../migrations/0038_scim_provisioning.up.sql:/docker-entrypoint-initdb.d/0038_scim_provisioning.up.sql:ro
+      - ../migrations/0039_pipeline_backfill_new_columns.up.sql:/docker-entrypoint-initdb.d/0039_pipeline_backfill_new_columns.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s
