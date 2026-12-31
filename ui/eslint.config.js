@@ -307,6 +307,13 @@ const NO_RAW_BUTTON_DISABLED_TITLE_RULE = {
     'Do not combine native `disabled` with a hover-only `title` on a raw `<button>`; use OutlinedButton, ActionButton, or SoftDisabledButton with `disabledReason` so disabled controls remain keyboard-focusable with aria-disabled="true" and a dismissible tooltip (WCAG 2.2 SC 2.1.1 & 1.4.13).',
 };
 
+const NO_FORM_CONTROL_DISABLED_TITLE_RULE = {
+  selector:
+    'JSXOpeningElement[name.name=/^(Checkbox|Select|TextInput|ClearableTextInput|TextArea|input|select|textarea)$/]:has(> JSXAttribute[name.name="disabled"]):has(> JSXAttribute[name.name="title"])',
+  message:
+    'Do not combine native `disabled` with a hover-only `title` on Checkbox, Select, TextInput, ClearableTextInput, TextArea, <input>, <select>, or <textarea>; render persistent inline helper text or an adjacent <DetailPopover> linked with `aria-describedby` so keyboard, screen reader, and touch users can read why the control is disabled (WCAG 2.2 SC 2.1.1 & 1.4.13).',
+};
+
 const FORM_CONTROL_WITHOUT_INVALID_CLASSNAME_SELECTOR =
   'JSXOpeningElement[name.name=/^(TextInput|Select|TextArea)$/]:not(:has(> JSXAttribute[name.name="invalid"])):not(:has(> JSXAttribute[name.name="aria-invalid"])):not(:has(> JSXSpreadAttribute)) > JSXAttribute[name.name="className"]';
 
@@ -470,12 +477,12 @@ const NO_BADGE_SPAN_TITLE_RULES = [
 ];
 
 const NO_NON_INTERACTIVE_TITLE_MESSAGE =
-  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, <p>, <td>, <time>, or non-focusable <span role="group"> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
+  'Do not hide metadata in a hover-only `title` attribute on non-interactive <span>, <div>, <code>, <p>, <td>, <time>, <abbr>, <h1>–<h6>, or non-focusable <span role="group"> elements; render the text inline, expose sr-only context, or use <DetailPopover> from src/components/DetailPopover.tsx so keyboard, screen reader, and touch users can read it (WCAG 2.2 SC 2.1.1 & 1.4.13).';
 
 const NO_NON_INTERACTIVE_TITLE_RULES = [
   {
     selector:
-      'JSXOpeningElement[name.name=/^(span|div|code|p|td|time)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
+      'JSXOpeningElement[name.name=/^(span|div|code|p|td|time|abbr|h1|h2|h3|h4|h5|h6)$/]:not(:has(> JSXAttribute[name.name="role"][value.value=/^(img|button|link|tab|switch|checkbox|radio|menuitem|option)$/])) > JSXAttribute[name.name="title"]',
     message: NO_NON_INTERACTIVE_TITLE_MESSAGE,
   },
 ];
@@ -522,6 +529,7 @@ function buildRestrictedSyntaxRules({
   includeRawOverflowXAuto = true,
   includeRawPrimaryButton = true,
   includeRawButtonDisabledTitle = true,
+  includeFormControlDisabledTitle = true,
   includeUnconditionalAriaControls = true,
   includeAriaExpandedWithoutControls = true,
   includeConditionalLoadingStatus = true,
@@ -540,6 +548,7 @@ function buildRestrictedSyntaxRules({
     ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
     ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
     NO_DISABLED_TITLE_WITHOUT_REASON_RULE,
+    ...(includeFormControlDisabledTitle ? [NO_FORM_CONTROL_DISABLED_TITLE_RULE] : []),
     ...(includeRawButtonDisabledTitle ? [NO_RAW_BUTTON_DISABLED_TITLE_RULE] : []),
     ...NO_MANUAL_ERROR_BORDER_ON_FORM_CONTROLS_RULES,
     ...NO_LOW_CONTRAST_BORDER_ON_INTERACTIVE_CONTROLS_RULES,
@@ -585,6 +594,7 @@ const SCOPED_FILE_OVERRIDES = (() => {
 
   setFlag(['src/components/FormControls.tsx'], 'includeRawPrimaryButton', false);
   setFlag(['src/components/FormControls.tsx'], 'includeRawButtonDisabledTitle', false);
+  setFlag(['src/components/FormControls.tsx'], 'includeFormControlDisabledTitle', false);
   setFlag(['src/components/ScrollableRegion.tsx'], 'includeRawOverflowXAuto', false);
   setFlag(['src/components/RecommendedRulesDrawer.tsx'], 'includeUnconditionalAriaControls', false);
   setFlag(['src/components/Tabs.tsx'], 'includeUnconditionalAriaControls', false);

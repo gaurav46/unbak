@@ -2564,20 +2564,16 @@ describe('ClassificationQueueScreen', () => {
     const stewardView = renderAppAs('alex.steward', 'classifications');
     const stewardQueueBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
     await waitFor(() => {
-      expect(stewardQueueBtn).toHaveAttribute(
-        'title',
-        expect.stringMatching(/requires the operator or admin role/i),
-      );
+      expect(stewardQueueBtn).toHaveAccessibleDescription(/requires the operator or admin role/i);
     });
     expect(stewardQueueBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(stewardQueueBtn).not.toHaveAttribute('title');
 
     await user.click(screen.getByRole('tab', { name: /custom rules/i }));
     const stewardRulesBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
     expect(stewardRulesBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(stewardRulesBtn).toHaveAttribute(
-      'title',
-      expect.stringMatching(/requires the operator or admin role/i),
-    );
+    expect(stewardRulesBtn).not.toHaveAttribute('title');
+    expect(stewardRulesBtn).toHaveAccessibleDescription(/requires the operator or admin role/i);
     // Drawer does not render Save & Re-scan when scanning is not allowed.
     await user.click(screen.getByRole('button', { name: /add rule pack/i }));
     const stewardDrawer = await screen.findByRole('dialog', { name: /add rule pack/i });
@@ -2604,12 +2600,12 @@ describe('ClassificationQueueScreen', () => {
     const sampleView = renderAppAs('casey.admin', 'classifications');
     const sampleBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
     await waitFor(() => {
-      expect(sampleBtn).toHaveAttribute(
-        'title',
-        expect.stringMatching(/sample dataset snapshots are pre-populated locally/i),
+      expect(sampleBtn).toHaveAccessibleDescription(
+        /sample dataset snapshots are pre-populated locally/i,
       );
     });
     expect(sampleBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(sampleBtn).not.toHaveAttribute('title');
     sampleView.unmount();
 
     // 3. Active leased discovery job -> disabled with Scanning… label.
@@ -2658,12 +2654,10 @@ describe('ClassificationQueueScreen', () => {
     renderAppAs('casey.admin', 'classifications');
     const emptyBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
     await waitFor(() => {
-      expect(emptyBtn).toHaveAttribute(
-        'title',
-        expect.stringMatching(/no source connections available to scan/i),
-      );
+      expect(emptyBtn).toHaveAccessibleDescription(/no source connections available to scan/i);
     });
     expect(emptyBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(emptyBtn).not.toHaveAttribute('title');
   });
 
   it('auto-selects the new snapshot UUID on scan completion, clears queued notice, and resets queue selection', async () => {

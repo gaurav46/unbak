@@ -726,7 +726,8 @@ describe('RecommendedRulesDrawer', () => {
     const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
     expect(applyBtn).not.toBeDisabled();
     expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(applyBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
+    expect(applyBtn).not.toHaveAttribute('title');
+    expect(applyBtn).toHaveAccessibleDescription('Waiting for coverage to finish updating');
 
     rerenderDrawer({ isSyncing: false });
     expect(screen.queryByTestId('recommended-rules-syncing-notice')).not.toBeInTheDocument();

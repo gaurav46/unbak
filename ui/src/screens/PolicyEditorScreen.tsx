@@ -7228,6 +7228,7 @@ function TableRuleEditor({
 
   const isPreserved = rule.mode === 'preserve_destination';
   const tableModeLockReason = getTableModeLockReason(policyInheritanceByColumn, currentTableRef);
+  const tableModeLockNoteId = useId();
   const rulesEditable = editable && !isPreserved;
   const incrementalWatermarkStatus = useMemo(
     () =>
@@ -7652,7 +7653,7 @@ function TableRuleEditor({
                 <Select
                   aria-label={`Table mode for ${tableKey(rule)}`}
                   disabled={!editable || Boolean(tableModeLockReason)}
-                  title={tableModeLockReason ?? undefined}
+                  aria-describedby={tableModeLockReason ? tableModeLockNoteId : undefined}
                   value={rule.mode ?? 'de_identify'}
                   onChange={(e) => {
                     if (tableModeLockReason) return;
@@ -7688,6 +7689,7 @@ function TableRuleEditor({
               </div>
               {tableModeLockReason && (
                 <p
+                  id={tableModeLockNoteId}
                   data-testid="table-mode-parent-lock-note"
                   className="flex items-center gap-1.5 rounded-md border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs text-indigo-900"
                 >

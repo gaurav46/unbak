@@ -325,6 +325,81 @@ describe('ESLint button primitive guardrails', () => {
     expect(allowedInFormControls).toEqual([]);
   });
 
+  it('rejects combining disabled with title on form input primitives and raw input, select, and textarea elements', async () => {
+    const violations = await lintSnippet(
+      `
+      import { Checkbox, ClearableTextInput, Select, TextArea, TextInput } from './FormControls';
+
+      export function BadDisabledTitleInputs({ locked }: { locked: boolean }) {
+        return (
+          <div>
+            <Checkbox aria-label="Select row" disabled={locked} title="Locked by parent" />
+            <Select aria-label="Role" disabled={locked} title="Roles unavailable">
+              <option value="all">All</option>
+            </Select>
+            <TextInput aria-label="Key" disabled={locked} title="Read-only" />
+            <ClearableTextInput
+              aria-label="Output"
+              value=""
+              showClear={false}
+              clearLabel="Clear"
+              onClear={() => {}}
+              disabled={locked}
+              title="Read-only"
+            />
+            <TextArea aria-label="Notes" disabled={locked} title="Read-only" />
+            <input type="text" aria-label="Raw input" disabled={locked} title="Read-only" />
+            <select aria-label="Raw select" disabled={locked} title="Read-only">
+              <option value="a">A</option>
+            </select>
+            <textarea aria-label="Raw textarea" disabled={locked} title="Read-only" />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toHaveLength(8);
+    for (const v of violations) {
+      expect(v.message).toContain('aria-describedby');
+      expect(v.message).toContain('DetailPopover');
+    }
+
+    const allowedViolations = await lintSnippet(
+      `
+      import { Checkbox, ClearableTextInput, Select, TextArea, TextInput } from './FormControls';
+
+      export function GoodFormInputs({ locked }: { locked: boolean }) {
+        return (
+          <div>
+            <Checkbox aria-label="Select row" disabled={locked} aria-describedby="lock-note" />
+            <Select aria-label="Role" disabled={locked} aria-describedby="lock-note">
+              <option value="all">All</option>
+            </Select>
+            <TextInput aria-label="Key" disabled={locked} aria-describedby="lock-note" />
+            <ClearableTextInput
+              aria-label="Output"
+              value=""
+              showClear={false}
+              clearLabel="Clear"
+              onClear={() => {}}
+              disabled={locked}
+              aria-describedby="lock-note"
+            />
+            <TextArea aria-label="Notes" title="Optional notes" />
+            <input type="text" aria-label="Raw input" disabled={locked} />
+            <span id="lock-note">Locked by parent policy.</span>
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(allowedViolations).toEqual([]);
+  });
+
   it('rejects manual border-rose-600 on TextInput, Select, and TextArea without invalid, aria-invalid, or spread props', async () => {
     const violations = await lintSnippet(
       `
@@ -735,7 +810,7 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
     );
   }
 
-  it('rejects hover-only title attributes on non-interactive span, div, code, p, td, time, and role=group elements', async () => {
+  it('rejects hover-only title attributes on non-interactive span, div, code, p, td, time, abbr, h1-h6, and role=group elements', async () => {
     const violations = await lintTitleGuardrails(`
       export function BadTitleElements({ issuer, id, desc }: { issuer: string; id: string; desc: string }) {
         return (
@@ -758,6 +833,13 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
             <time dateTime="2026-04-01" title="April 1, 2026">
               Apr 1
             </time>
+            <abbr title="transform:invalid_date">Invalid date</abbr>
+            <h1 title={desc}>Heading 1</h1>
+            <h2 title={desc}>Heading 2</h2>
+            <h3 title={desc}>Heading 3</h3>
+            <h4 title={desc}>Heading 4</h4>
+            <h5 title={desc}>Heading 5</h5>
+            <h6 title={desc}>Heading 6</h6>
             <table aria-label="Sample">
               <tbody>
                 <tr>
@@ -770,9 +852,11 @@ describe('ESLint hover-only non-interactive title guardrails', () => {
       }
     `);
 
-    expect(violations).toHaveLength(7);
+    expect(violations).toHaveLength(14);
     for (const v of violations) {
       expect(v.message).toContain('DetailPopover');
+      expect(v.message).toContain('<abbr>');
+      expect(v.message).toContain('<h1>–<h6>');
       expect(v.message).toContain('WCAG 2.2 SC 2.1.1');
     }
   });

@@ -469,10 +469,23 @@ describe('Parent-child policy inheritance UI', () => {
     await screen.findByRole('heading', { name: 'Clinical QA Locked' });
     await screen.findByText('Locked by parent');
 
-    // Locked row selection checkbox is disabled with lock tooltip
+    // Locked row selection checkbox is disabled with aria-describedby lock explanation (no hover-only title)
     const ssnSelectCheckbox = screen.getByRole('checkbox', { name: /^select column ssn$/i });
     expect(ssnSelectCheckbox).toBeDisabled();
-    expect(ssnSelectCheckbox).toHaveAttribute('title', expect.stringMatching(/locked by parent/i));
+    expect(ssnSelectCheckbox).not.toHaveAttribute('title');
+    expect(ssnSelectCheckbox).toHaveAccessibleDescription(/locked by parent/i);
+
+    const lockedBadgeTrigger = screen.getByTestId('rule-source-badge-dbo.Patients-ssn');
+    expect(lockedBadgeTrigger).not.toHaveAttribute('title');
+    lockedBadgeTrigger.focus();
+    await user.keyboard('{Enter}');
+    expect(
+      screen.getByRole('dialog', { name: /parent policy lock details for ssn/i }),
+    ).toHaveTextContent(/mandatory parent rule cannot be overridden or removed/i);
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /parent policy lock details for ssn/i }),
+    ).toBeNull();
 
     // Table exclusion switch and table mode Select are disabled on locked table
     const tableIncludeSwitch = await screen.findByRole('switch', {

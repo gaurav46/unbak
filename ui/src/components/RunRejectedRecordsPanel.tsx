@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
 import type { Run } from '../api/types';
+import { DetailPopover } from './DetailPopover';
 import { EmptyState } from './EmptyState';
 import { CopyButton } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
@@ -254,9 +255,15 @@ export function RunRejectedRecordsPanel({
             <p className="text-slate-600">
               Reasons:{' '}
               {runReasonSummary.rawTitle ? (
-                <abbr title={runReasonSummary.rawTitle} className="no-underline">
+                <DetailPopover
+                  heading="Raw rejection reasons"
+                  content={runReasonSummary.rawTitle}
+                  ariaLabel={`Raw rejection reason codes for ${runReasonSummary.label}`}
+                  contentMonospace
+                  triggerClassName="inline-flex items-center rounded px-1 py-0.5 text-left text-slate-700 underline decoration-dotted underline-offset-2 hover:bg-slate-200/70 cursor-pointer"
+                >
                   {runReasonSummary.label}
-                </abbr>
+                </DetailPopover>
               ) : (
                 runReasonSummary.label
               )}

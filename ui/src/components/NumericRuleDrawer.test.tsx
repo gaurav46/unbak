@@ -212,6 +212,12 @@ describe('NumericRuleDrawer', () => {
       />,
     );
 
+    const heading = screen.getByRole('heading', {
+      level: 2,
+      name: /configure cross-table sum — customers\.total_sales/i,
+    });
+    expect(heading).not.toHaveAttribute('title');
+    expect(heading).not.toHaveClass('truncate');
     expect(screen.getByText(/Wave 1: transactions \(masked\)/i)).toBeTruthy();
     expect(screen.getByText(/Wave 2: customers \(rollup\)/i)).toBeTruthy();
 
