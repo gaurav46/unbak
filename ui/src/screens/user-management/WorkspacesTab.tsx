@@ -1,5 +1,5 @@
 import { Archive, Building2, Plus, RotateCcw, Trash, Users, UsersRound } from 'lucide-react';
-import { useMemo, useState, type SubmitEvent } from 'react';
+import { useLayoutEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../../api/client';
 import {
   useCreateWorkspace,
@@ -15,11 +15,21 @@ import {
 } from '../../api/hooks';
 import { useWorkspaces } from '../../api/shellHooks';
 import type { WorkspaceSummary } from '../../api/types';
-import { ActionButton, Heading, OutlinedButton, TextInput } from '../../components/FormControls';
+import {
+  ActionButton,
+  focusFieldById,
+  FormErrorSummary,
+  FormField,
+  Heading,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from '../../components/FormControls';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { formatRoleLabel, useCurrentUser, useSession } from '../../context/SessionContext';
+import { useDismissFocusRestore, useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 
 const DEFAULT_WORKSPACE_SLUG = 'default';
 
@@ -41,12 +51,23 @@ export function WorkspacesTab() {
   const [newSlug, setNewSlug] = useState('');
   const [slugTouched, setSlugTouched] = useState(false);
   const [newDescription, setNewDescription] = useState('');
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [createFieldErrors, setCreateFieldErrors] = useState<{
+    displayName?: string;
+    slug?: string;
+  }>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [actionNotice, setActionNotice] = useState<string | null>(null);
 
   const [editDisplayName, setEditDisplayName] = useState('');
   const [editDescription, setEditDescription] = useState('');
   const [editingMetaForId, setEditingMetaForId] = useState<string | null>(null);
+
+  const editNameInputRef = useRef<HTMLInputElement | null>(null);
+  const editMetaButtonRef = useRef<HTMLButtonElement | null>(null);
+  const editingMetaForIdRef = useRef<string | null>(null);
+  const memberUserSelectRef = useRef<HTMLSelectElement | null>(null);
+  const groupSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const [addMemberUserId, setAddMemberUserId] = useState('');
   const [addMemberRole, setAddMemberRole] = useState('operator');
@@ -83,6 +104,47 @@ export function WorkspacesTab() {
   const selectedWs: WorkspaceSummary | null =
     selectedDetail?.workspace ?? workspaces.find((w) => w.id === effectiveSelectedId) ?? null;
 
+  const isEditingSelectedMeta = Boolean(selectedWs && editingMetaForId === selectedWs.id);
+  const members = selectedDetail?.members ?? [];
+  const groupBindings = selectedDetail?.group_bindings ?? [];
+
+  const armEditMetaFocusRestore = useDismissFocusRestore({
+    isVisible: isEditingSelectedMeta,
+    returnFocusRef: editMetaButtonRef,
+  });
+
+  const memberRemovalFocus = useListRemovalFocus({
+    itemCount: members.length,
+    fallbackRef: memberUserSelectRef,
+  });
+
+  const groupRemovalFocus = useListRemovalFocus({
+    itemCount: groupBindings.length,
+    fallbackRef: groupSelectRef,
+  });
+
+  useLayoutEffect(() => {
+    editingMetaForIdRef.current = editingMetaForId;
+  }, [editingMetaForId]);
+
+  useLayoutEffect(() => {
+    if (isEditingSelectedMeta) {
+      editNameInputRef.current?.focus();
+    }
+  }, [isEditingSelectedMeta]);
+
+  const openCreateDialog = () => {
+    setCreateError(null);
+    setCreateFieldErrors({});
+    setCreateOpen(true);
+  };
+
+  const closeCreateDialog = () => {
+    setCreateOpen(false);
+    setCreateError(null);
+    setCreateFieldErrors({});
+  };
+
   const beginEditMeta = (ws: WorkspaceSummary) => {
     setEditingMetaForId(ws.id);
     setEditDisplayName(ws.display_name);
@@ -90,15 +152,29 @@ export function WorkspacesTab() {
     setFormError(null);
   };
 
+  const cancelEditMeta = () => {
+    armEditMetaFocusRestore();
+    setEditingMetaForId(null);
+  };
+
   const handleCreateSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    setFormError(null);
+    setCreateError(null);
     const trimmedName = newDisplayName.trim();
     const trimmedSlug = newSlug.trim().toLowerCase();
-    if (!trimmedName || !trimmedSlug) {
-      setFormError('Display name and slug are required.');
+    const nextFieldErrors: { displayName?: string; slug?: string } = {};
+    if (!trimmedName) {
+      nextFieldErrors.displayName = 'Display name is required.';
+    }
+    if (!trimmedSlug) {
+      nextFieldErrors.slug = 'Slug is required.';
+    }
+    if (nextFieldErrors.displayName || nextFieldErrors.slug) {
+      setCreateFieldErrors(nextFieldErrors);
+      focusFieldById(nextFieldErrors.displayName ? 'new-workspace-name' : 'new-workspace-slug');
       return;
     }
+    setCreateFieldErrors({});
     try {
       const created = await createWorkspace.mutateAsync({
         slug: trimmedSlug,
@@ -106,6 +182,8 @@ export function WorkspacesTab() {
         description: newDescription.trim(),
       });
       setCreateOpen(false);
+      setCreateError(null);
+      setCreateFieldErrors({});
       setNewDisplayName('');
       setNewSlug('');
       setSlugTouched(false);
@@ -113,7 +191,7 @@ export function WorkspacesTab() {
       setSelectedWorkspaceId(created.id);
       setActionNotice(`Created workspace "${created.display_name}".`);
     } catch (err) {
-      setFormError(errorMessage(err, 'Failed to create workspace.'));
+      setCreateError(errorMessage(err, 'Failed to create workspace.'));
     }
   };
 
@@ -127,7 +205,10 @@ export function WorkspacesTab() {
           description: editDescription.trim(),
         },
       });
-      setEditingMetaForId(null);
+      if (editingMetaForIdRef.current === ws.id) {
+        armEditMetaFocusRestore();
+        setEditingMetaForId(null);
+      }
       setActionNotice(`Updated workspace "${editDisplayName.trim()}".`);
     } catch (err) {
       setFormError(errorMessage(err, 'Failed to update workspace.'));
@@ -169,13 +250,15 @@ export function WorkspacesTab() {
     }
   };
 
-  const handleRemoveMember = async (userId: string) => {
+  const handleRemoveMember = async (userId: string, index: number) => {
     if (!effectiveSelectedId) return;
     setFormError(null);
+    memberRemovalFocus.armRemovalFocus(index);
     try {
       await removeMember.mutateAsync({ workspaceId: effectiveSelectedId, userId });
       setActionNotice('Removed direct member binding.');
     } catch (err) {
+      memberRemovalFocus.cancelRemovalFocus();
       setFormError(errorMessage(err, 'Failed to remove member binding.'));
     }
   };
@@ -197,13 +280,15 @@ export function WorkspacesTab() {
     }
   };
 
-  const handleRemoveGroup = async (groupId: string) => {
+  const handleRemoveGroup = async (groupId: string, index: number) => {
     if (!effectiveSelectedId) return;
     setFormError(null);
+    groupRemovalFocus.armRemovalFocus(index);
     try {
       await removeGroup.mutateAsync({ workspaceId: effectiveSelectedId, groupId });
       setActionNotice('Removed group binding.');
     } catch (err) {
+      groupRemovalFocus.cancelRemovalFocus();
       setFormError(errorMessage(err, 'Failed to remove group binding.'));
     }
   };
@@ -230,13 +315,7 @@ export function WorkspacesTab() {
             />
             Show archived
           </label>
-          <ActionButton
-            className="inline-flex items-center gap-1.5"
-            onClick={() => {
-              setFormError(null);
-              setCreateOpen(true);
-            }}
-          >
+          <ActionButton className="inline-flex items-center gap-1.5" onClick={openCreateDialog}>
             <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
             <span>New workspace</span>
           </ActionButton>
@@ -278,6 +357,7 @@ export function WorkspacesTab() {
               <button
                 key={ws.id}
                 type="button"
+                aria-pressed={isSelected}
                 onClick={() => {
                   setSelectedWorkspaceId(ws.id);
                   setEditingMetaForId(null);
@@ -286,7 +366,7 @@ export function WorkspacesTab() {
                 className={`w-full rounded-xl border p-3.5 text-left transition-colors ${
                   isSelected
                     ? 'border-emerald-600/60 bg-emerald-50/60'
-                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/60'
+                    : 'border-outline bg-white hover:bg-slate-50/60'
                 }`}
               >
                 <div className="flex items-start justify-between gap-2">
@@ -333,7 +413,7 @@ export function WorkspacesTab() {
             <div className="space-y-5 rounded-xl border border-slate-200 bg-white p-5">
               <div className="flex flex-wrap items-start justify-between gap-3 border-b border-slate-200 pb-4">
                 <div className="min-w-0 flex-1">
-                  {editingMetaForId === selectedWs.id ? (
+                  {isEditingSelectedMeta ? (
                     <div className="space-y-3">
                       <div>
                         <label
@@ -343,6 +423,7 @@ export function WorkspacesTab() {
                           Display name
                         </label>
                         <TextInput
+                          ref={editNameInputRef}
                           className="w-full rounded-lg px-2.5 py-1.5 text-sm"
                           id="edit-ws-name"
                           value={editDisplayName}
@@ -365,14 +446,13 @@ export function WorkspacesTab() {
                       </div>
                       <div className="flex items-center gap-2">
                         <ActionButton
-                          disabled={updateWorkspace.isPending}
+                          pending={updateWorkspace.isPending}
+                          pendingLabel="Saving…"
                           onClick={() => void handleSaveMeta(selectedWs)}
                         >
                           Save
                         </ActionButton>
-                        <OutlinedButton onClick={() => setEditingMetaForId(null)}>
-                          Cancel
-                        </OutlinedButton>
+                        <OutlinedButton onClick={cancelEditMeta}>Cancel</OutlinedButton>
                       </div>
                     </div>
                   ) : (
@@ -392,18 +472,23 @@ export function WorkspacesTab() {
                   )}
                 </div>
 
-                {editingMetaForId !== selectedWs.id && (
+                {!isEditingSelectedMeta && (
                   <div className="flex flex-wrap items-center gap-2">
                     {selectedWs.id !== currentWorkspaceId && selectedWs.status === 'active' && (
                       <OutlinedButton onClick={() => void switchWorkspace(selectedWs.id)}>
                         Switch to workspace
                       </OutlinedButton>
                     )}
-                    <OutlinedButton onClick={() => beginEditMeta(selectedWs)}>Edit</OutlinedButton>
+                    <OutlinedButton
+                      ref={editMetaButtonRef}
+                      onClick={() => beginEditMeta(selectedWs)}
+                    >
+                      Edit
+                    </OutlinedButton>
                     {selectedWs.slug !== DEFAULT_WORKSPACE_SLUG && (
                       <OutlinedButton
                         className="inline-flex items-center gap-1.5"
-                        disabled={updateWorkspace.isPending}
+                        pending={updateWorkspace.isPending}
                         onClick={() => void handleToggleArchive(selectedWs)}
                       >
                         {selectedWs.status === 'archived' ? (
@@ -440,11 +525,12 @@ export function WorkspacesTab() {
                     >
                       User
                     </label>
-                    <select
+                    <Select
+                      ref={memberUserSelectRef}
                       id="ws-member-user"
                       value={addMemberUserId}
                       onChange={(e) => setAddMemberUserId(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
                     >
                       <option value="">Select user…</option>
                       {(usersQuery.data ?? []).map((u) => (
@@ -452,7 +538,7 @@ export function WorkspacesTab() {
                           {u.display_name} ({u.username})
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
                   <div className="w-40">
                     <label
@@ -461,34 +547,35 @@ export function WorkspacesTab() {
                     >
                       Workspace role
                     </label>
-                    <select
+                    <Select
                       id="ws-member-role"
                       value={addMemberRole}
                       onChange={(e) => setAddMemberRole(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
                     >
                       {roleOptions.map((role) => (
                         <option key={role} value={role}>
                           {formatRoleLabel(role)}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
                   <OutlinedButton
                     type="submit"
-                    disabled={!addMemberUserId || setMemberRoles.isPending}
+                    disabled={!addMemberUserId}
+                    pending={setMemberRoles.isPending}
                   >
                     Assign
                   </OutlinedButton>
                 </form>
 
                 <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-                  {(selectedDetail?.members ?? []).length === 0 ? (
+                  {members.length === 0 ? (
                     <p className="px-3 py-3 text-xs text-on-surface-variant">
                       No direct user bindings in this workspace.
                     </p>
                   ) : (
-                    (selectedDetail?.members ?? []).map((m) => (
+                    members.map((m, index) => (
                       <div
                         key={m.user_id}
                         className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
@@ -507,9 +594,10 @@ export function WorkspacesTab() {
                             </span>
                           ))}
                           <button
+                            ref={memberRemovalFocus.getItemRef(index)}
                             type="button"
                             aria-label={`Remove ${m.username} from workspace`}
-                            onClick={() => void handleRemoveMember(m.user_id)}
+                            onClick={() => void handleRemoveMember(m.user_id, index)}
                             className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
@@ -538,11 +626,12 @@ export function WorkspacesTab() {
                     >
                       Group
                     </label>
-                    <select
+                    <Select
+                      ref={groupSelectRef}
                       id="ws-group-select"
                       value={addGroupId}
                       onChange={(e) => setAddGroupId(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
                     >
                       <option value="">Select group…</option>
                       {(groupsQuery.data ?? []).map((g) => (
@@ -550,7 +639,7 @@ export function WorkspacesTab() {
                           {g.display_name} ({g.slug})
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
                   <div className="w-40">
                     <label
@@ -559,31 +648,35 @@ export function WorkspacesTab() {
                     >
                       Workspace role
                     </label>
-                    <select
+                    <Select
                       id="ws-group-role"
                       value={addGroupRole}
                       onChange={(e) => setAddGroupRole(e.target.value)}
-                      className="w-full rounded-lg border border-outline-variant bg-white px-2.5 py-1.5 text-sm text-on-surface"
+                      className="w-full rounded-lg px-2.5 py-1.5 text-sm"
                     >
                       {roleOptions.map((role) => (
                         <option key={role} value={role}>
                           {formatRoleLabel(role)}
                         </option>
                       ))}
-                    </select>
+                    </Select>
                   </div>
-                  <OutlinedButton type="submit" disabled={!addGroupId || setGroupRoles.isPending}>
+                  <OutlinedButton
+                    type="submit"
+                    disabled={!addGroupId}
+                    pending={setGroupRoles.isPending}
+                  >
                     Bind group
                   </OutlinedButton>
                 </form>
 
                 <div className="divide-y divide-slate-200 rounded-lg border border-slate-200">
-                  {(selectedDetail?.group_bindings ?? []).length === 0 ? (
+                  {groupBindings.length === 0 ? (
                     <p className="px-3 py-3 text-xs text-on-surface-variant">
                       No group role bindings configured for this workspace.
                     </p>
                   ) : (
-                    (selectedDetail?.group_bindings ?? []).map((g) => (
+                    groupBindings.map((g, index) => (
                       <div
                         key={g.group_id}
                         className="flex items-center justify-between gap-2 px-3 py-2 text-xs"
@@ -605,9 +698,10 @@ export function WorkspacesTab() {
                             </span>
                           ))}
                           <button
+                            ref={groupRemovalFocus.getItemRef(index)}
                             type="button"
                             aria-label={`Remove group ${g.group_slug} from workspace`}
-                            onClick={() => void handleRemoveGroup(g.group_id)}
+                            onClick={() => void handleRemoveGroup(g.group_id, index)}
                             className="rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
@@ -629,12 +723,12 @@ export function WorkspacesTab() {
 
       <ModalDialog
         open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        onClose={closeCreateDialog}
         dialogId="create-workspace-dialog"
         labelledBy="create-workspace-title"
         className="w-full max-w-md rounded-2xl border border-slate-200 bg-white p-6 shadow-xl"
       >
-        <form onSubmit={(e) => void handleCreateSubmit(e)} className="space-y-4">
+        <form onSubmit={(e) => void handleCreateSubmit(e)} noValidate className="space-y-4">
           <Heading as="h3" id="create-workspace-title" level="section">
             New workspace
           </Heading>
@@ -642,46 +736,61 @@ export function WorkspacesTab() {
             Create an isolated tenant boundary with its own connections, policies, pipelines, and
             RBAC bindings.
           </p>
-          <div>
-            <label
-              className="mb-1 block text-xs font-medium text-on-surface-variant"
-              htmlFor="new-workspace-name"
-            >
-              Display name
-            </label>
-            <TextInput
-              className="w-full rounded-lg px-2.5 py-1.5 text-sm"
-              id="new-workspace-name"
-              required
-              placeholder="Finance Analytics"
-              value={newDisplayName}
-              onChange={(e) => {
-                setNewDisplayName(e.target.value);
-                if (!slugTouched) {
-                  setNewSlug(slugifyWorkspaceName(e.target.value));
-                }
-              }}
-            />
-          </div>
-          <div>
-            <label
-              className="mb-1 block text-xs font-medium text-on-surface-variant"
-              htmlFor="new-workspace-slug"
-            >
-              Slug
-            </label>
-            <TextInput
-              className="w-full rounded-lg px-2.5 py-1.5 text-sm"
-              id="new-workspace-slug"
-              required
-              placeholder="finance-analytics"
-              value={newSlug}
-              onChange={(e) => {
-                setSlugTouched(true);
-                setNewSlug(e.target.value);
-              }}
-            />
-          </div>
+          <FormErrorSummary error={createError} />
+          <FormField
+            id="new-workspace-name"
+            label="Display name"
+            labelClassName="mb-1 text-on-surface-variant"
+            error={createFieldErrors.displayName}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                className="w-full rounded-lg px-2.5 py-1.5 text-sm"
+                required
+                placeholder="Finance Analytics"
+                value={newDisplayName}
+                onChange={(e) => {
+                  const nextName = e.target.value;
+                  setNewDisplayName(nextName);
+                  if (createFieldErrors.displayName && nextName.trim()) {
+                    setCreateFieldErrors((prev) => ({ ...prev, displayName: undefined }));
+                  }
+                  if (!slugTouched) {
+                    const nextSlug = slugifyWorkspaceName(nextName);
+                    setNewSlug(nextSlug);
+                    if (createFieldErrors.slug && nextSlug) {
+                      setCreateFieldErrors((prev) => ({ ...prev, slug: undefined }));
+                    }
+                  }
+                }}
+              />
+            )}
+          </FormField>
+          <FormField
+            id="new-workspace-slug"
+            label="Slug"
+            labelClassName="mb-1 text-on-surface-variant"
+            error={createFieldErrors.slug}
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                className="w-full rounded-lg px-2.5 py-1.5 text-sm"
+                required
+                placeholder="finance-analytics"
+                value={newSlug}
+                onChange={(e) => {
+                  const nextSlug = e.target.value;
+                  setSlugTouched(true);
+                  setNewSlug(nextSlug);
+                  if (createFieldErrors.slug && nextSlug.trim()) {
+                    setCreateFieldErrors((prev) => ({ ...prev, slug: undefined }));
+                  }
+                }}
+              />
+            )}
+          </FormField>
           <div>
             <label
               className="mb-1 block text-xs font-medium text-on-surface-variant"
@@ -698,11 +807,15 @@ export function WorkspacesTab() {
             />
           </div>
           <div className="flex justify-end gap-2 pt-2">
-            <OutlinedButton type="button" onClick={() => setCreateOpen(false)}>
+            <OutlinedButton type="button" onClick={closeCreateDialog}>
               Cancel
             </OutlinedButton>
-            <ActionButton type="submit" disabled={createWorkspace.isPending}>
-              {createWorkspace.isPending ? 'Creating…' : 'Create workspace'}
+            <ActionButton
+              type="submit"
+              pending={createWorkspace.isPending}
+              pendingLabel="Creating…"
+            >
+              Create workspace
             </ActionButton>
           </div>
         </form>
