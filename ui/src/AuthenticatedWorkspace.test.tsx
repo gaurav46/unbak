@@ -1,9 +1,12 @@
 import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from './api/client';
 import { readHistoryIndex } from './lib/historyState';
 import { loadPolicyDraft } from './lib/policyDraftStorage';
 import { MOCK_USERS } from './mocks/data';
+import { server } from './mocks/server';
 import { renderAppAs } from './test/renderApp';
 
 const POLICY_CLINICAL_ID = '00000000-0000-4000-8008-000000000001';
@@ -496,9 +499,11 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
         'Workspace: Default Workspace',
       );
 
-      // Choosing Stay aborts the switch and preserves local edits.
+      // Choosing Stay aborts the switch, preserves local edits, and returns focus to the switcher trigger.
       await user.click(within(guardDialog).getByRole('button', { name: /^stay$/i }));
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.queryByRole('menu', { name: /workspaces/i })).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
       expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
         'Workspace: Default Workspace',
       );
@@ -548,6 +553,61 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       });
       expect(window.location.pathname).toBe('/connections');
       expect(window.location.search).toBe('');
+    });
+
+    it('keeps WorkspaceSwitcher popover open to surface post-guard switchWorkspace() errors after Discard', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get(`${API_BASE}/auth/me`, ({ request }) => {
+          if (request.headers.get('x-unbak-workspace') === '00000000-0000-0000-0000-000000000002') {
+            return HttpResponse.json(
+              { error: { code: 'FORBIDDEN', message: 'Workspace access revoked.' } },
+              { status: 403 },
+            );
+          }
+          return undefined;
+        }),
+      );
+
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('region', { name: /source connections/i });
+      expect(await screen.findByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+
+      // Make the screen dirty so UnsavedChangesDialog intercepts the switch.
+      await user.click(screen.getByRole('button', { name: /add source/i }));
+      const nameInput = await screen.findByLabelText(/connection name/i);
+      await user.type(nameInput, 'unsaved-error-conn');
+
+      const trigger = screen.getByRole('button', { name: /switch workspace/i });
+      await user.click(trigger);
+      const menu = await screen.findByRole('menu', { name: /workspaces/i });
+      await user.click(within(menu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+      await screen.findByRole('dialog', { name: /unsaved/i });
+      // Pressing Escape dismisses UnsavedChangesDialog (not the underlying menu) and restores focus to trigger.
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(screen.queryByRole('menu', { name: /workspaces/i })).not.toBeInTheDocument();
+      expect(trigger).toHaveFocus();
+
+      // Re-open, select Finance Analytics, and confirm Discard -> switchWorkspace fails and alert stays visible.
+      await user.click(trigger);
+      const retryMenu = await screen.findByRole('menu', { name: /workspaces/i });
+      await user.click(
+        within(retryMenu).getByRole('menuitemradio', { name: /finance analytics/i }),
+      );
+      const secondDialog = await screen.findByRole('dialog', { name: /unsaved/i });
+      await user.click(within(secondDialog).getByRole('button', { name: /discard/i }));
+
+      const openMenu = await screen.findByRole('menu', { name: /workspaces/i });
+      const alert = await within(openMenu).findByRole('alert');
+      expect(alert).toHaveTextContent('Workspace access revoked.');
+      expect(openMenu).toHaveFocus();
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
     });
   });
 });

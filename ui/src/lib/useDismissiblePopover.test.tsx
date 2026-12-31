@@ -282,4 +282,69 @@ describe('useDismissiblePopover', () => {
     expect(screen.queryByRole('dialog', { name: 'Detached popover' })).not.toBeInTheDocument();
     expect(document.getElementById('main-content')).toHaveFocus();
   });
+
+  it('suspends outside mousedown, Escape, and focusin dismissal while suspendDismiss is true', async () => {
+    const user = userEvent.setup();
+    const onDismissSpy = vi.fn();
+    const onOpenFocusSpy = vi.fn();
+
+    function SuspendableHarness({ suspendDismiss }: { suspendDismiss: boolean }) {
+      const [open, setOpen] = useState(true);
+      const containerRef = useRef<HTMLDivElement | null>(null);
+      const triggerRef = useRef<HTMLButtonElement | null>(null);
+      const panelRef = useRef<HTMLDivElement | null>(null);
+
+      useDismissiblePopover({
+        open,
+        onDismiss: () => {
+          onDismissSpy();
+          setOpen(false);
+        },
+        containerRef,
+        triggerRef,
+        suspendDismiss,
+        onOpenFocus: () => {
+          onOpenFocusSpy();
+          panelRef.current?.focus();
+        },
+      });
+
+      return (
+        <div>
+          <button type="button">Outside button</button>
+          <div ref={containerRef}>
+            <button ref={triggerRef} type="button" onClick={() => setOpen((prev) => !prev)}>
+              Toggle
+            </button>
+            {open && (
+              <div ref={panelRef} role="dialog" aria-label="Suspendable popover" tabIndex={-1}>
+                <button type="button">Popover action</button>
+              </div>
+            )}
+          </div>
+        </div>
+      );
+    }
+
+    const { rerender } = render(<SuspendableHarness suspendDismiss={true} />);
+    expect(onOpenFocusSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('dialog', { name: 'Suspendable popover' })).toBeInTheDocument();
+
+    // Outside mousedown, Escape, and outside focusin are all ignored while suspended.
+    const outsideButton = screen.getByRole('button', { name: 'Outside button' });
+    fireEvent.mouseDown(outsideButton);
+    act(() => {
+      outsideButton.focus();
+    });
+    await user.keyboard('{Escape}');
+    expect(onDismissSpy).not.toHaveBeenCalled();
+    expect(screen.getByRole('dialog', { name: 'Suspendable popover' })).toBeInTheDocument();
+
+    // Resuming dismissal does not re-run onOpenFocus, and Escape now dismisses normally.
+    rerender(<SuspendableHarness suspendDismiss={false} />);
+    expect(onOpenFocusSpy).toHaveBeenCalledTimes(1);
+    await user.keyboard('{Escape}');
+    expect(onDismissSpy).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: 'Suspendable popover' })).not.toBeInTheDocument();
+  });
 });

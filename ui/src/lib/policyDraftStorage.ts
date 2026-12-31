@@ -29,9 +29,13 @@ export function subscribePolicyDrafts(listener: () => void): () => void {
 
 const DEFAULT_DRAFT_WORKSPACE_SCOPE = 'default';
 
-function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
+function trimWorkspaceScope(workspaceId: string | null | undefined): string | null {
   const trimmed = workspaceId?.trim();
-  return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_DRAFT_WORKSPACE_SCOPE;
+  return trimmed && trimmed.length > 0 ? trimmed : null;
+}
+
+function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
+  return trimWorkspaceScope(workspaceId) ?? DEFAULT_DRAFT_WORKSPACE_SCOPE;
 }
 
 function draftKey(
@@ -149,12 +153,14 @@ export function transferPolicyDraft(
  * Remove all persisted policy drafts from `sessionStorage`, optionally scoped to a single `userId`
  * and/or `workspaceId`.
  */
-export function clearAllPolicyDrafts(userId?: string, workspaceId?: string): void {
+export function clearAllPolicyDrafts(userId?: string, workspaceId?: string | null): void {
   try {
-    const prefix = userId
-      ? workspaceId
-        ? `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}:`
-        : `${POLICY_DRAFT_STORAGE_PREFIX}${userId}:`
+    const normalizedUserId = userId?.trim();
+    const normalizedWorkspaceId = trimWorkspaceScope(workspaceId);
+    const prefix = normalizedUserId
+      ? normalizedWorkspaceId
+        ? `${POLICY_DRAFT_STORAGE_PREFIX}${normalizedUserId}:${normalizedWorkspaceId}:`
+        : `${POLICY_DRAFT_STORAGE_PREFIX}${normalizedUserId}:`
       : POLICY_DRAFT_STORAGE_PREFIX;
     const keysToRemove: string[] = [];
     for (let i = 0; i < window.sessionStorage.length; i += 1) {

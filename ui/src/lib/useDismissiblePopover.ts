@@ -1,4 +1,4 @@
-import { useEffect, useRef, type RefObject } from 'react';
+import { useEffect, useLayoutEffect, useRef, type RefObject } from 'react';
 import { restoreFocusOrFallback } from './useDismissFocusRestore';
 
 export interface UseDismissiblePopoverOptions {
@@ -17,6 +17,11 @@ export interface UseDismissiblePopoverOptions {
   focusContainRefs?: readonly Readonly<RefObject<HTMLElement | null>>[];
   /** Optional callback invoked once when `open` transitions to `true` to set initial focus. */
   onOpenFocus?: () => void;
+  /**
+   * When true, temporarily ignores outside mousedown, Escape, and outside focusin dismissal
+   * (for example, while a confirmation modal triggered from the popover is open).
+   */
+  suspendDismiss?: boolean;
 }
 
 /**
@@ -33,10 +38,16 @@ export function useDismissiblePopover({
   triggerRef,
   focusContainRefs,
   onOpenFocus,
+  suspendDismiss = false,
 }: UseDismissiblePopoverOptions): void {
   const onDismissRef = useRef(onDismiss);
   const onOpenFocusRef = useRef(onOpenFocus);
   const focusContainRefsRef = useRef(focusContainRefs);
+  const suspendDismissRef = useRef(suspendDismiss);
+
+  useLayoutEffect(() => {
+    suspendDismissRef.current = suspendDismiss;
+  }, [suspendDismiss]);
 
   useEffect(() => {
     onDismissRef.current = onDismiss;
@@ -50,6 +61,7 @@ export function useDismissiblePopover({
     onOpenFocusRef.current?.();
 
     const handlePointerDown = (ev: MouseEvent) => {
+      if (suspendDismissRef.current) return;
       const target = ev.target;
       if (!(target instanceof Node)) return;
       if (triggerRef.current?.contains(target)) return;
@@ -59,6 +71,7 @@ export function useDismissiblePopover({
     };
 
     const handleKeyDown = (ev: KeyboardEvent) => {
+      if (suspendDismissRef.current) return;
       if (ev.key === 'Escape') {
         ev.preventDefault();
         ev.stopPropagation();
@@ -68,6 +81,7 @@ export function useDismissiblePopover({
     };
 
     const handleFocusIn = (ev: FocusEvent) => {
+      if (suspendDismissRef.current) return;
       const target = ev.target;
       if (!(target instanceof Node)) return;
       const containRefs =

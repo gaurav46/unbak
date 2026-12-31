@@ -90,8 +90,24 @@ describe('policyDraftStorage', () => {
     expect(loadPolicyDraft('user-a', 'ws-a', 'pol-1')).toBeNull();
     expect(loadPolicyDraft('user-a', 'ws-b', 'pol-1')).not.toBeNull();
 
-    clearAllPolicyDrafts();
+    // Padded workspaceId trims to match the scoped workspace.
+    savePolicyDraft('user-a', 'ws-a', sampleDraft('pol-1'));
+    clearAllPolicyDrafts('user-a', '  ws-a  ');
+    expect(loadPolicyDraft('user-a', 'ws-a', 'pol-1')).toBeNull();
+    expect(loadPolicyDraft('user-a', 'ws-b', 'pol-1')).not.toBeNull();
+
+    // Whitespace-only workspaceId is treated as unscoped (clears all workspaces for user-a, not just default).
+    savePolicyDraft('user-a', 'default', sampleDraft('pol-default'));
+    savePolicyDraft('user-a', 'ws-c', sampleDraft('pol-2'));
+    savePolicyDraft('user-b', 'ws-b', sampleDraft('pol-1'));
+    clearAllPolicyDrafts('user-a', '   ');
+    expect(loadPolicyDraft('user-a', 'default', 'pol-default')).toBeNull();
     expect(loadPolicyDraft('user-a', 'ws-b', 'pol-1')).toBeNull();
+    expect(loadPolicyDraft('user-a', 'ws-c', 'pol-2')).toBeNull();
+    expect(loadPolicyDraft('user-b', 'ws-b', 'pol-1')).not.toBeNull();
+
+    clearAllPolicyDrafts();
+    expect(loadPolicyDraft('user-b', 'ws-b', 'pol-1')).toBeNull();
     expect(window.sessionStorage.getItem('unrelated-key')).toBe('keep-me');
   });
 

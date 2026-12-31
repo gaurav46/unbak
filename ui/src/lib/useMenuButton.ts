@@ -19,6 +19,8 @@ const ARIA_DISABLED_MENU_ITEM_SELECTOR =
 export interface UseMenuButtonOptions {
   /** Optional external ref callback forwarded whenever the trigger element mounts or unmounts. */
   onTriggerRef?: (el: HTMLButtonElement | null) => void;
+  /** When true, suspends outside click, Escape, and focusin dismissal while the menu stays open. */
+  suspendDismiss?: boolean;
 }
 
 export interface UseMenuButtonResult {
@@ -41,7 +43,7 @@ export interface UseMenuButtonResult {
  * `focusin` containment, and initial open focus to `useDismissiblePopover`.
  */
 export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButtonResult {
-  const { onTriggerRef } = options;
+  const { onTriggerRef, suspendDismiss = false } = options;
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -92,6 +94,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     onDismiss: close,
     containerRef,
     triggerRef,
+    suspendDismiss,
     onOpenFocus: () => {
       const items = getFocusableItems();
       if (items.length > 0) {

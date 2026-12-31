@@ -30,6 +30,7 @@ export function WorkspaceSwitcher({
   const user = useCurrentUser();
   const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, hasAnyRole } = useSession();
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
+  const [isSwitchPending, setIsSwitchPending] = useState(false);
   const {
     open,
     close,
@@ -40,7 +41,7 @@ export function WorkspaceSwitcher({
     handleTriggerClick,
     handleTriggerKeyDown,
     handleMenuKeyDown,
-  } = useMenuButton();
+  } = useMenuButton({ suspendDismiss: isSwitchPending });
   const [switchError, setSwitchError] = useState<string | null>(null);
   const menuId = useId();
 
@@ -56,19 +57,21 @@ export function WorkspaceSwitcher({
   const isPlatformAdmin = Boolean(user.is_platform_admin || hasAnyRole('admin'));
 
   const handleSelectWorkspace = async (workspace: WorkspaceSummary) => {
-    if (isSwitchingWorkspace) return;
+    if (isSwitchingWorkspace || isSwitchPending) return;
     setSwitchError(null);
     if (workspace.id === effectiveActiveId) {
       close();
       triggerRef.current?.focus();
       return;
     }
+    setIsSwitchPending(true);
     try {
       const switched = onRequestWorkspaceSwitch
         ? await onRequestWorkspaceSwitch(workspace.id)
         : (await switchWorkspace(workspace.id), true);
       if (!switched) {
         close();
+        triggerRef.current?.focus();
         return;
       }
       const active = document.activeElement;
@@ -82,6 +85,11 @@ export function WorkspaceSwitcher({
       }
     } catch (err) {
       setSwitchError(errorMessage(err, 'Failed to switch workspace.'));
+      if (!containerRef.current?.contains(document.activeElement)) {
+        menuRef.current?.focus();
+      }
+    } finally {
+      setIsSwitchPending(false);
     }
   };
 
