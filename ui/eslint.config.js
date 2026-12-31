@@ -408,13 +408,6 @@ const NO_BUTTON_INSIDE_ROLE_ALERT_RULE = {
 
 // Pre-existing alert banners that still nest recovery/retry buttons inside role="alert".
 // Keep this list shrinking over time; do not add new files.
-const LEGACY_RAW_BUTTON_DISABLED_TITLE_FILES = [
-  'src/components/IncrementalTableModeConfig.tsx',
-  'src/components/RealtimeNotifications.tsx',
-  'src/components/SubsettingPanelBody.tsx',
-  'src/screens/PolicyColumnGrid.tsx',
-];
-
 const LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES = [
   'src/components/ApplyDriftToDraftDrawer.tsx',
   'src/components/CreateSecretDialog.tsx',
@@ -573,7 +566,6 @@ const SCOPED_FILE_OVERRIDES = (() => {
 
   setFlag(LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS, 'broadenNonInteractiveTitle', false);
   setFlag(LEGACY_CLIPBOARD_WRITE_EXEMPTIONS, 'forbidDirectClipboardWrite', false);
-  setFlag(LEGACY_RAW_BUTTON_DISABLED_TITLE_FILES, 'includeRawButtonDisabledTitle', false);
   setFlag(LEGACY_BUTTON_INSIDE_ROLE_ALERT_FILES, 'includeButtonInsideRoleAlert', false);
 
   setFlag(['src/components/FormControls.tsx'], 'includeRawPrimaryButton', false);

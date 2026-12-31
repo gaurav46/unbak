@@ -60,6 +60,7 @@ import {
   FieldError,
   focusFieldById,
   Select,
+  SoftDisabledButton,
   TextInput,
 } from './FormControls';
 import { LazyInlineSection } from './LazyInlineSection';
@@ -1052,11 +1053,10 @@ function CascadePreviewBody({
               >
                 Graph
               </button>
-              <button
+              <SoftDisabledButton
                 type="button"
                 disabled={hasCycle}
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
-                title={
+                disabledReason={
                   hasCycle
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
@@ -1066,16 +1066,17 @@ function CascadePreviewBody({
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   activeViewMode === 'waves'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 enabled:hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-50`}
+                    : hasCycle
+                      ? 'text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
                 Waves
-              </button>
-              <button
+              </SoftDisabledButton>
+              <SoftDisabledButton
                 type="button"
                 disabled={hasCycle}
-                aria-describedby={hasCycle ? cycleViewHintId : undefined}
-                title={
+                disabledReason={
                   hasCycle
                     ? 'Resolve the foreign-key cycle to view execution waves and table estimates.'
                     : undefined
@@ -1085,11 +1086,13 @@ function CascadePreviewBody({
                 className={`rounded px-2 py-0.5 font-medium transition-colors ${
                   activeViewMode === 'table'
                     ? 'bg-indigo-50 text-indigo-900'
-                    : 'text-slate-600 enabled:hover:text-slate-900'
-                } disabled:cursor-not-allowed disabled:opacity-50`}
+                    : hasCycle
+                      ? 'text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900'
+                }`}
               >
                 Table
-              </button>
+              </SoftDisabledButton>
             </div>
             {preview.valid && (
               <span className="text-[11px] text-slate-500">

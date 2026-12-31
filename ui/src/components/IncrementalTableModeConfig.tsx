@@ -28,7 +28,14 @@ import { formatBytes, formatNumber } from '../lib/format';
 import { asLabel } from '../lib/policyColumnRows';
 import { formatClassificationLabel } from '../lib/presentation';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { ActionButton, FieldError, OutlinedButton, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  FieldError,
+  OutlinedButton,
+  Select,
+  SoftDisabledButton,
+  TextInput,
+} from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus, type LiveStatusRegionProps } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -1151,24 +1158,28 @@ export function IncrementalTableModeConfig({
           >
             Watermark column
           </button>
-          <button
+          <SoftDisabledButton
             type="button"
             disabled={!editable || !isPostgresSource}
-            aria-pressed={isWalCdc}
-            title={
+            disabledReason={
               !isPostgresSource
                 ? 'WAL CDC (pgoutput) requires a PostgreSQL source connection.'
-                : undefined
+                : !editable
+                  ? 'Policy version is read-only.'
+                  : undefined
             }
+            aria-pressed={isWalCdc}
             onClick={() => handleMethodChange('wal_cdc')}
             className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
               isWalCdc
                 ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                : 'text-slate-600 hover:text-slate-900'
-            } disabled:cursor-not-allowed disabled:opacity-60`}
+                : !editable || !isPostgresSource
+                  ? 'text-slate-600'
+                  : 'text-slate-600 hover:text-slate-900'
+            }`}
           >
             WAL CDC (pgoutput)
-          </button>
+          </SoftDisabledButton>
         </div>
       </div>
 

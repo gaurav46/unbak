@@ -29,7 +29,7 @@ import { routeFromRealtimeEvent, type AppRoute } from '../lib/router';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import type { NavigateOptions, ScreenId } from './AppShell';
-import { ActionButton } from './FormControls';
+import { ActionButton, SoftDisabledButton } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -513,20 +513,23 @@ export function RealtimeHeaderControls({
               </button>
               {feed.length > 0 && (
                 <>
-                  <button
+                  <SoftDisabledButton
                     type="button"
                     disabled={unreadCount === 0}
+                    disabledReason={
+                      unreadCount === 0 ? 'All notifications are already read.' : undefined
+                    }
                     onClick={handleMarkAllRead}
-                    title="Mark all read"
+                    title={unreadCount > 0 ? 'Mark all read' : undefined}
                     aria-label="Mark all notifications read"
                     className={`inline-flex h-8 w-8 items-center justify-center rounded-full transition-colors ${
                       unreadCount > 0
                         ? 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                        : 'cursor-not-allowed text-slate-500 opacity-50'
+                        : 'text-slate-500'
                     }`}
                   >
                     <CheckCheck className="h-4 w-4" aria-hidden="true" />
-                  </button>
+                  </SoftDisabledButton>
                   <button
                     ref={clearButtonRef}
                     type="button"

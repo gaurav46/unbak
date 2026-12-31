@@ -600,7 +600,8 @@ describe('RealtimeHeaderControls keyboard focus and dismissal', () => {
     markAllButton.focus();
     await user.keyboard('{Enter}');
 
-    expect(markAllButton).toBeDisabled();
+    expect(markAllButton).not.toBeDisabled();
+    expect(markAllButton).toHaveAttribute('aria-disabled', 'true');
     expect(
       screen.getByRole('dialog', { name: /live activity notifications/i }),
     ).toBeInTheDocument();
@@ -860,9 +861,11 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     await user.click(within(dialog).getByRole('button', { name: /mark all notifications read/i }));
     expect(markAllReadSpy).toHaveBeenCalledTimes(1);
     expect(within(dialog).queryByText(/unread/i)).not.toBeInTheDocument();
-    expect(
-      within(dialog).getByRole('button', { name: /mark all notifications read/i }),
-    ).toBeDisabled();
+    const markAllAfterClick = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+    expect(markAllAfterClick).not.toBeDisabled();
+    expect(markAllAfterClick).toHaveAttribute('aria-disabled', 'true');
     expect(pqcRow).toHaveClass('bg-white');
   });
 
@@ -1259,5 +1262,52 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     expect(within(dialog).queryByRole('button', { name: /refresh now/i })).not.toBeInTheDocument();
     expect(keepToastsButton).toHaveFocus();
     expect(liveStatus).toHaveTextContent(/live sync restored/i);
+  });
+
+  it('keeps Mark all notifications read focusable with SoftDisabledButton tooltip and blocks activation when all items are read', async () => {
+    const user = userEvent.setup();
+    const markAllReadSpy = vi.fn();
+
+    render(
+      <RealtimeTestProviders
+        connectionState="connected"
+        feedOverrides={{
+          feed: [{ event: SAMPLE_EVENT, read: true }],
+          unreadCount: 0,
+        }}
+        actionOverrides={{ markAllRead: markAllReadSpy }}
+      >
+        <RealtimeHeaderControls onNavigate={vi.fn()} />
+      </RealtimeTestProviders>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /live notifications/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const markAllButton = within(dialog).getByRole('button', {
+      name: /mark all notifications read/i,
+    });
+
+    expect(markAllButton).not.toBeDisabled();
+    expect(markAllButton).toHaveAttribute('aria-disabled', 'true');
+    expect(markAllButton).toHaveAttribute('aria-describedby');
+    expect(markAllButton).toHaveAccessibleDescription('All notifications are already read.');
+
+    act(() => {
+      markAllButton.focus();
+    });
+    expect(markAllButton).toHaveFocus();
+    expect(screen.getByRole('tooltip')).toHaveTextContent('All notifications are already read.');
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(markAllButton).toHaveFocus();
+    expect(
+      screen.getByRole('dialog', { name: /live activity notifications/i }),
+    ).toBeInTheDocument();
+
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(markAllButton);
+    expect(markAllReadSpy).not.toHaveBeenCalled();
   });
 });
