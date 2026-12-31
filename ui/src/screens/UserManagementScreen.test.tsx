@@ -470,18 +470,20 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     renderAppAs('casey.admin', 'users');
 
     const tabs = await screen.findAllByRole('tab');
-    expect(tabs).toHaveLength(5);
+    expect(tabs).toHaveLength(6);
     const usersTab = screen.getByRole('tab', { name: /^users$/i });
     const groupsTab = screen.getByRole('tab', { name: /^groups$/i });
     const rolesTab = screen.getByRole('tab', { name: /roles & permissions/i });
     const appsTab = screen.getByRole('tab', { name: /^applications$/i });
     const scimTab = screen.getByRole('tab', { name: /scim provisioning/i });
+    const workspacesTab = screen.getByRole('tab', { name: /^workspaces$/i });
 
     expect(usersTab).toHaveAttribute('aria-selected', 'true');
     expect(usersTab).toHaveAttribute('tabindex', '0');
     expect(groupsTab).toHaveAttribute('tabindex', '-1');
     expect(rolesTab).toHaveAttribute('tabindex', '-1');
     expect(scimTab).toHaveAttribute('tabindex', '-1');
+    expect(workspacesTab).toHaveAttribute('tabindex', '-1');
 
     // UsersTab: sr-only h2 precedes card h3 and CreateUserForm h3, and User accounts is a region.
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
@@ -520,7 +522,10 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       within(rolesPanel).getByRole('group', { name: /permission matrix/i }),
     ).toBeInTheDocument();
 
-    // ArrowRight advances to Applications, then SCIM Provisioning, then wraps back to Users; End jumps to SCIM Provisioning; Home jumps to Users.
+    // ArrowRight advances to Workspaces, Applications, SCIM Provisioning, then wraps back to Users; End jumps to SCIM Provisioning; Home jumps to Users.
+    await user.keyboard('{ArrowRight}');
+    expect(workspacesTab).toHaveFocus();
+    expect(workspacesTab).toHaveAttribute('aria-selected', 'true');
     await user.keyboard('{ArrowRight}');
     expect(appsTab).toHaveFocus();
     expect(appsTab).toHaveAttribute('aria-selected', 'true');

@@ -15,7 +15,8 @@ export type RealtimeConnectionState =
 export type RealtimeTransportKind = 'shared-worker' | 'direct-ws' | 'mock-bus';
 
 /** Client-to-server WebSocket JSON text frames (`GET /api/events/ws`). */
-export type WsClientFrame = { type: 'auth'; token: string } | { type: 'ping' };
+export type WsClientFrame =
+  { type: 'auth'; token: string; workspace_id?: string } | { type: 'ping' };
 
 /** Server-to-client WebSocket JSON text frames (`GET /api/events/ws`). */
 export type WsServerFrame =
@@ -60,6 +61,7 @@ export type TabToWorkerMessage =
       wsUrl: string;
       token: string;
       sessionKey: string;
+      workspaceId?: string | null;
     }
   | { type: 'retry' }
   | { type: 'disconnect' }

@@ -1968,6 +1968,7 @@ mod tests {
         };
         let conn = Connection {
             id: Uuid::new_v4(),
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             name: "wide-test-conn".to_owned(),
             kind: "mssql-bak".to_owned(),
             config: serde_json::json!({"path": "wide.bak"}),
@@ -2219,6 +2220,7 @@ mod tests {
             },
             connection: Connection {
                 id: conn_id,
+                workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
                 name: "synthetic-hb-conn".to_owned(),
                 kind: "postgres".to_owned(),
                 config: json!({ "host": "db.example.invalid" }),

@@ -3417,6 +3417,7 @@ async fn audit_status_filter_and_export_sanitization() {
             resource_kind: "run".to_owned(),
             resource_id: "run-fail-1".to_owned(),
             metadata: json!({"reason": "checksum mismatch"}),
+            ..Default::default()
         })
         .await
         .expect("append failed entry 1");
@@ -3431,6 +3432,7 @@ async fn audit_status_filter_and_export_sanitization() {
             resource_kind: "probe_job".to_owned(),
             resource_id: "probe-fail-2".to_owned(),
             metadata: json!({"timeout_ms": 5000}),
+            ..Default::default()
         })
         .await
         .expect("append failed entry 2");

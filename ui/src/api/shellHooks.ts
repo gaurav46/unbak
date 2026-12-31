@@ -64,3 +64,17 @@ export function useSchemaChangesSummary(params: SchemaChangesSummaryParams = {})
       }),
   });
 }
+
+export function useWorkspaces(options?: { includeArchived?: boolean; enabled?: boolean }) {
+  const includeArchived = options?.includeArchived ?? false;
+  return useQuery({
+    queryKey: ['workspaces', { includeArchived }],
+    enabled: options?.enabled ?? true,
+    staleTime: 15_000,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/workspaces', {
+        query: includeArchived ? { include_archived: true } : undefined,
+        signal,
+      }),
+  });
+}
