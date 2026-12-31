@@ -87,6 +87,7 @@ import {
   formatColumnActionLabel,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
+  getIntegerKeyValidationError,
   LEAF_COLUMN_ACTIONS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
@@ -837,6 +838,13 @@ export function TransformPresetsScreen({
     (draftAction === 'continuous' ? continuousDraftError : null);
   const hasInvalidContinuous = continuousValidationError !== null;
 
+  const [integerKeyDraftError, setIntegerKeyDraftError] = useState<string | null>(null);
+  const integerKeyValidationError =
+    draftAction === 'integer_key'
+      ? (integerKeyDraftError ?? getIntegerKeyValidationError(draftAction, draftParams))
+      : null;
+  const hasInvalidIntegerKey = integerKeyValidationError !== null;
+
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (createPreset.isPending || updatePreset.isPending) return;
@@ -858,6 +866,10 @@ export function TransformPresetsScreen({
     }
     if (hasInvalidContinuous) {
       setEditorSubmitError(continuousValidationError);
+      return;
+    }
+    if (hasInvalidIntegerKey) {
+      setEditorSubmitError(integerKeyValidationError);
       return;
     }
     const flushedParams =
@@ -1825,7 +1837,7 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
-              disabled={hasInvalidFindAndReplace || hasInvalidContinuous}
+              disabled={hasInvalidFindAndReplace || hasInvalidContinuous || hasInvalidIntegerKey}
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending
@@ -1944,6 +1956,7 @@ export function TransformPresetsScreen({
               draftSourceKey={`${editorMode ?? 'closed'}:${editingPresetId ?? 'new'}:${draftAction}`}
               onChange={setDraftParams}
               onContinuousDraftErrorChange={setContinuousDraftError}
+              onIntegerKeyDraftErrorChange={setIntegerKeyDraftError}
               flushRef={flushParamsRef}
               extraLinkGroupContent={
                 linkGroupAction ? (

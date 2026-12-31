@@ -33,6 +33,8 @@ import {
   formatTransformParamsForDiff,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
+  getIntegerKeyValidationError,
+  getIntegerKeyNativeRange,
   inspectRegexPattern,
   isCompositeLeafActionSupported,
   isEmailFakeKind,
@@ -51,6 +53,7 @@ import {
   validateCsvQuoteChar,
   validateEmailDomain,
   validateFindAndReplaceParams,
+  validateIntegerKeyBounds,
   validateLinkGroupName,
   validateRustRegexPattern,
   validateTableLinkGroupConflicts,
@@ -3159,5 +3162,162 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(
       allowedRegexGroupActions({ environment: 'lower-env', classification: 'public' }),
     ).not.toContain('integer_key');
+  });
+
+  describe('validateIntegerKeyBounds and getIntegerKeyValidationError', () => {
+    it('resolves native ranges for Int8, Int16, Int32, Int64, and UInt8 case-insensitively', () => {
+      expect(getIntegerKeyNativeRange('Int8')).toEqual({ type: 'Int8', min: -128n, max: 127n });
+      expect(getIntegerKeyNativeRange('int16')).toEqual({
+        type: 'Int16',
+        min: -32768n,
+        max: 32767n,
+      });
+      expect(getIntegerKeyNativeRange('Int32')).toEqual({
+        type: 'Int32',
+        min: -2147483648n,
+        max: 2147483647n,
+      });
+      expect(getIntegerKeyNativeRange('Int64')).toEqual({
+        type: 'Int64',
+        min: -9223372036854775808n,
+        max: 9223372036854775807n,
+      });
+      expect(getIntegerKeyNativeRange('uint8')).toEqual({ type: 'UInt8', min: 0n, max: 255n });
+      expect(getIntegerKeyNativeRange('Utf8')).toBeNull();
+      expect(getIntegerKeyNativeRange(null)).toBeNull();
+    });
+
+    it('validates whole-integer syntax, blank min defaulting to 1, and effMin <= max', () => {
+      expect(validateIntegerKeyBounds({ minDraft: '', maxDraft: '' }).error).toBeNull();
+      expect(validateIntegerKeyBounds({ minDraft: '1.5', maxDraft: '10' }).error).toBe(
+        'Minimum value must be a whole integer.',
+      );
+      expect(validateIntegerKeyBounds({ minDraft: '1', maxDraft: '10.2' }).error).toBe(
+        'Maximum value must be a whole integer.',
+      );
+      expect(validateIntegerKeyBounds({ minDraft: '50', maxDraft: '10' }).error).toBe(
+        'Minimum value must be less than or equal to maximum value.',
+      );
+      expect(validateIntegerKeyBounds({ minDraft: '', maxDraft: '0' }).error).toBe(
+        'Blank minimum defaults to 1, so maximum value must be at least 1.',
+      );
+      expect(validateIntegerKeyBounds({ minDraft: '', maxDraft: '-5' }).error).toBe(
+        'Blank minimum defaults to 1, so maximum value must be at least 1.',
+      );
+      expect(validateIntegerKeyBounds({ minDraft: '-10', maxDraft: '0' }).error).toBeNull();
+    });
+
+    it('enforces native bit-width bounds using BigInt without Int64 precision loss', () => {
+      // UInt8: [0, 255]
+      expect(
+        validateIntegerKeyBounds({ minDraft: '0', maxDraft: '255', columnLogicalType: 'UInt8' })
+          .error,
+      ).toBeNull();
+      expect(
+        validateIntegerKeyBounds({ minDraft: '-1', maxDraft: '10', columnLogicalType: 'UInt8' })
+          .error,
+      ).toContain('outside native UInt8 range [0, 255]');
+      expect(
+        validateIntegerKeyBounds({ minDraft: '1', maxDraft: '300', columnLogicalType: 'UInt8' })
+          .error,
+      ).toContain('outside native UInt8 range [0, 255]');
+
+      // Int8: [-128, 127]
+      expect(
+        validateIntegerKeyBounds({ minDraft: '-128', maxDraft: '127', columnLogicalType: 'Int8' })
+          .error,
+      ).toBeNull();
+      expect(
+        validateIntegerKeyBounds({ minDraft: '-129', maxDraft: '10', columnLogicalType: 'Int8' })
+          .error,
+      ).toContain('outside native Int8 range [-128, 127]');
+      expect(
+        validateIntegerKeyBounds({ minDraft: '1', maxDraft: '128', columnLogicalType: 'Int8' })
+          .error,
+      ).toContain('outside native Int8 range [-128, 127]');
+
+      // Int16: [-32768, 32767]
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '-32768',
+          maxDraft: '32767',
+          columnLogicalType: 'Int16',
+        }).error,
+      ).toBeNull();
+      expect(
+        validateIntegerKeyBounds({ minDraft: '1', maxDraft: '32768', columnLogicalType: 'Int16' })
+          .error,
+      ).toContain('outside native Int16 range [-32768, 32767]');
+
+      // Int32: [-2147483648, 2147483647]
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '-2147483648',
+          maxDraft: '2147483647',
+          columnLogicalType: 'Int32',
+        }).error,
+      ).toBeNull();
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '1',
+          maxDraft: '2147483648',
+          columnLogicalType: 'Int32',
+        }).error,
+      ).toContain('outside native Int32 range [-2147483648, 2147483647]');
+
+      // Int64: [-9223372036854775808, 9223372036854775807] (beyond JS MAX_SAFE_INTEGER)
+      const int64Valid = validateIntegerKeyBounds({
+        minDraft: '-9223372036854775808',
+        maxDraft: '9223372036854775807',
+        columnLogicalType: 'Int64',
+      });
+      expect(int64Valid.error).toBeNull();
+      expect(int64Valid.parsedMin).toBe(-9223372036854775808n);
+      expect(int64Valid.parsedMax).toBe(9223372036854775807n);
+
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '-9223372036854775809',
+          maxDraft: '10',
+          columnLogicalType: 'Int64',
+        }).error,
+      ).toContain('outside native Int64 range [-9223372036854775808, 9223372036854775807]');
+      expect(
+        validateIntegerKeyBounds({
+          minDraft: '1',
+          maxDraft: '9223372036854775808',
+          columnLogicalType: 'Int64',
+        }).error,
+      ).toContain('outside native Int64 range [-9223372036854775808, 9223372036854775807]');
+    });
+
+    it('emits a columnTypeWarning for unsupported column types and skips column checks when omitted', () => {
+      const utf8Result = validateIntegerKeyBounds({
+        minDraft: '1',
+        maxDraft: '100',
+        columnLogicalType: 'Utf8',
+      });
+      expect(utf8Result.error).toBeNull();
+      expect(utf8Result.nativeRange).toBeNull();
+      expect(utf8Result.columnTypeWarning).toContain('Column type Utf8 is not supported');
+
+      const presetResult = validateIntegerKeyBounds({
+        minDraft: '1',
+        maxDraft: '300',
+      });
+      expect(presetResult.error).toBeNull();
+      expect(presetResult.columnTypeWarning).toBeNull();
+      expect(presetResult.nativeRange).toBeNull();
+    });
+
+    it('validates committed params via getIntegerKeyValidationError', () => {
+      expect(getIntegerKeyValidationError('tokenize', { min_int: 50, max_int: 10 })).toBeNull();
+      expect(getIntegerKeyValidationError('integer_key', { min_int: 50, max_int: 10 })).toBe(
+        'Minimum value must be less than or equal to maximum value.',
+      );
+      expect(getIntegerKeyValidationError('integer_key', { max_int: 300 }, 'UInt8')).toContain(
+        'outside native UInt8 range [0, 255]',
+      );
+    });
   });
 });

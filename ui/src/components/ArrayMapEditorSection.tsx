@@ -1,4 +1,4 @@
-import { useId } from 'react';
+import { useEffect, useId } from 'react';
 import { ArrowRight, ListTree, TriangleExclamationPoint } from 'lucide-react';
 import type {
   ArrayElementRuleParam,
@@ -53,6 +53,7 @@ export interface ArrayMapEditorSectionProps {
   availableKeys?: readonly SecretRef[];
   canReadKeys?: boolean;
   keysQueryStatus?: PickerQueryStatus;
+  onIntegerKeyDraftErrorChange?: (error: string | null) => void;
   onChange: (next: TransformParams) => void;
 }
 
@@ -67,6 +68,7 @@ export function ArrayMapEditorSection({
   availableKeys = [],
   canReadKeys = false,
   keysQueryStatus,
+  onIntegerKeyDraftErrorChange,
   onChange,
 }: ArrayMapEditorSectionProps) {
   const preserveNullsId = useId();
@@ -89,6 +91,18 @@ export function ArrayMapEditorSection({
   const isElemCsv = elemAction === 'csv_mask';
   const isElemLeaf = !isElemSemiStructured && !isElemRegex && !isElemCsv;
   const elemSupportsKey = actionSupportsKeyName(elemAction, elemParams);
+
+  useEffect(() => {
+    if (!isElemLeaf || elemAction !== 'integer_key') {
+      onIntegerKeyDraftErrorChange?.(null);
+    }
+  }, [isElemLeaf, elemAction, onIntegerKeyDraftErrorChange]);
+
+  useEffect(() => {
+    return () => {
+      onIntegerKeyDraftErrorChange?.(null);
+    };
+  }, [onIntegerKeyDraftErrorChange]);
 
   const onErrorForbidden = isLowerEnvOnElementErrorForbidden(
     environment,
@@ -277,6 +291,8 @@ export function ArrayMapEditorSection({
             isLowerEnvPhiDirect={isLowerEnvPhiDirect}
             environment={environment}
             draftSourceKey={`${draftSourceKey}:array_map:${elemAction}`}
+            columnLogicalType={null}
+            onIntegerKeyDraftErrorChange={onIntegerKeyDraftErrorChange}
             onChange={handleElementParamsChange}
           />
         )}

@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { useRef, useState } from 'react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { SecretRef, TransformParams } from '../api/types';
@@ -2072,10 +2072,13 @@ describe('LeafTransformParamsEditor', () => {
 
       const minInput = screen.getByLabelText(/minimum value/i);
       const maxInput = screen.getByLabelText(/maximum value/i);
-      expect(minInput).toHaveAttribute('placeholder', 'Column min');
+      expect(minInput).toHaveAttribute('placeholder', 'Default: 1');
       expect(maxInput).toHaveAttribute('placeholder', 'Column max');
       expect(
         screen.getByText(/bijective feistel fpe guarantees unique integers within bounds/i),
+      ).toBeInTheDocument();
+      expect(
+        screen.getByText(/\[-9223372036854775808, 9223372036854775807\]/i),
       ).toBeInTheDocument();
 
       await user.type(minInput, '1000');
@@ -2095,15 +2098,19 @@ describe('LeafTransformParamsEditor', () => {
       expect(minInput).toHaveFocus();
     });
 
-    it('shows polite inline validation error when min_int > max_int and does not commit invalid bounds', async () => {
+    it('shows alert inline validation error when min_int > max_int, reports it to parent, and preserves invalid draft on flush', async () => {
       const user = userEvent.setup();
       const onChange = vi.fn();
+      const onIntegerKeyDraftErrorChange = vi.fn();
+      const flushHolder: { current: (() => TransformParams | null) | null } = { current: null };
 
       function ControlledHarness() {
         const [params, setParams] = useState<TransformParams | null>({
           min_int: 100,
           max_int: 500,
         });
+        const flushRef = useRef<(() => TransformParams | null) | null>(null);
+        flushHolder.current = () => (flushRef.current ? flushRef.current() : params);
         return (
           <LeafTransformParamsEditor
             action="integer_key"
@@ -2113,6 +2120,8 @@ describe('LeafTransformParamsEditor', () => {
             draftSourceKey="int-key-invalid"
             tableColumns={SAMPLE_COLUMNS}
             currentColumnName="patient_id"
+            onIntegerKeyDraftErrorChange={onIntegerKeyDraftErrorChange}
+            flushRef={flushRef}
             onChange={(next) => {
               onChange(next);
               setParams(next);
@@ -2132,14 +2141,9 @@ describe('LeafTransformParamsEditor', () => {
       onChange.mockClear();
       await user.type(minInput, '900');
 
-      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-      const errorText = screen.getByText(
-        /minimum value must be less than or equal to maximum value/i,
-      );
-      const liveRegion = errorText.closest('[aria-live="polite"]');
-      expect(liveRegion).not.toBeNull();
-      expect(liveRegion).toHaveAttribute('aria-atomic', 'true');
-      const errorId = liveRegion?.getAttribute('id');
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(/minimum value must be less than or equal to maximum value/i);
+      const errorId = alert.getAttribute('id');
       expect(errorId).toBeTruthy();
 
       expect(minInput).toHaveAttribute('aria-invalid', 'true');
@@ -2147,6 +2151,86 @@ describe('LeafTransformParamsEditor', () => {
       expect(minInput).toHaveAttribute('aria-describedby', errorId);
       expect(maxInput).toHaveAttribute('aria-describedby', errorId);
       expect(onChange).not.toHaveBeenCalledWith({ min_int: 900, max_int: 500 });
+      expect(onIntegerKeyDraftErrorChange).toHaveBeenLastCalledWith(
+        'Minimum value must be less than or equal to maximum value.',
+      );
+
+      // Flushing while invalid must preserve the invalid draft text in the input.
+      act(() => {
+        flushHolder.current?.();
+      });
+      expect(minInput).toHaveValue(900);
+    });
+
+    it('explains blank minimum defaults to 1 when maximum is non-positive', async () => {
+      const user = userEvent.setup();
+      const onIntegerKeyDraftErrorChange = vi.fn();
+
+      renderEditor({
+        action: 'integer_key',
+        params: null,
+        currentColumnName: 'patient_id',
+        onIntegerKeyDraftErrorChange,
+      });
+
+      const maxInput = screen.getByLabelText(/maximum value/i);
+      await user.type(maxInput, '0');
+
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveTextContent(/blank minimum defaults to 1/i);
+      expect(onIntegerKeyDraftErrorChange).toHaveBeenLastCalledWith(
+        'Blank minimum defaults to 1, so maximum value must be at least 1.',
+      );
+    });
+
+    it.each([
+      { type: 'UInt8', invalidMax: '300', rangeText: '[0, 255]' },
+      { type: 'Int8', invalidMax: '128', rangeText: '[-128, 127]' },
+      { type: 'Int16', invalidMax: '32768', rangeText: '[-32768, 32767]' },
+      { type: 'Int32', invalidMax: '2147483648', rangeText: '[-2147483648, 2147483647]' },
+      {
+        type: 'Int64',
+        invalidMax: '9223372036854775808',
+        rangeText: '[-9223372036854775808, 9223372036854775807]',
+      },
+    ])(
+      'enforces native $type bounds ($rangeText) and reports live draft error',
+      async ({ type, invalidMax, rangeText }) => {
+        const user = userEvent.setup();
+        const onIntegerKeyDraftErrorChange = vi.fn();
+
+        renderEditor({
+          action: 'integer_key',
+          params: null,
+          columnLogicalType: type,
+          onIntegerKeyDraftErrorChange,
+        });
+
+        expect(screen.getByText(rangeText)).toBeInTheDocument();
+
+        const maxInput = screen.getByLabelText(/maximum value/i);
+        await user.type(maxInput, invalidMax);
+
+        const alert = screen.getByRole('alert');
+        expect(alert).toHaveTextContent(
+          `Maximum value (${invalidMax}) is outside native ${type} range ${rangeText}.`,
+        );
+        expect(onIntegerKeyDraftErrorChange).toHaveBeenLastCalledWith(
+          `Maximum value (${invalidMax}) is outside native ${type} range ${rangeText}.`,
+        );
+      },
+    );
+
+    it('displays a column-type warning when integer_key is used on a non-integer column', () => {
+      renderEditor({
+        action: 'integer_key',
+        params: null,
+        columnLogicalType: 'Utf8',
+      });
+
+      const warning = screen.getByTestId('integer-key-column-type-warning');
+      expect(warning).toHaveAttribute('role', 'alert');
+      expect(warning).toHaveTextContent(/column type utf8 is not supported by integer_key/i);
     });
   });
 
