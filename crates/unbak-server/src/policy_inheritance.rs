@@ -540,6 +540,9 @@ pub fn resolve_child_definition(
                     cleaned_ov.mode = None;
                 } else {
                     merged_table.mode = mode;
+                    if matches!(mode, TableMode::Truncate | TableMode::PreserveDestination) {
+                        merged_table.where_filter = None;
+                    }
                 }
             }
             if let Some(ref inc) = ov.incremental {
@@ -756,6 +759,7 @@ pub fn resolve_child_definition(
             entity_key_column: t_ov.entity_key_column.clone().flatten(),
             columns: child_cols,
             rows: child_rows,
+            where_filter: None,
         });
     }
 
@@ -970,6 +974,7 @@ mod tests {
                 entity_key_column: None,
                 columns: cols,
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: vec![],
@@ -1160,6 +1165,7 @@ mod tests {
                     col("Deprecated_Code", ColumnAction::Redact, false),
                 ],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: vec![],
@@ -1176,6 +1182,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![col("customer_id", ColumnAction::Keep, false)],
                 rows: vec![],
+                where_filter: None,
             }],
             subsetting: None,
             virtual_foreign_keys: vec![],

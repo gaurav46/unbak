@@ -846,6 +846,7 @@ fn compiled_policy_populates_excluded_columns_when_allowed_columns_non_empty() {
         primary_key: vec!["id".to_owned()],
         incremental: None,
         watermark_column_type: None,
+        where_filter: None,
     };
 
     // Empty allowed_columns -> metadata-only DLQ, empty excluded set.

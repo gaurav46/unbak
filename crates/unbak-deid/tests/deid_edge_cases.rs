@@ -800,6 +800,7 @@ async fn deid_transform_covers_null_cast_empty_batch_conditional_entity_and_erro
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -1398,6 +1399,7 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -1728,6 +1730,7 @@ async fn generalize_temporal_granularities_arrow_and_semi_structured() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
         };
         let tbl = TableMeta {

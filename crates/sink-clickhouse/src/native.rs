@@ -376,7 +376,7 @@ fn resolve_column_schema(
     } else {
         match mode {
             WriteMode::Raw => field.is_nullable(),
-            WriteMode::Lake | WriteMode::Incremental => {
+            WriteMode::Lake | WriteMode::Incremental | WriteMode::FullRefreshAppend => {
                 if pk_set.contains(name.as_str()) {
                     field.is_nullable()
                 } else {

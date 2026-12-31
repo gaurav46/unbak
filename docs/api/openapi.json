@@ -1426,6 +1426,7 @@
           "html_mask",
           "csv_mask",
           "character_scramble",
+          "character_substitution",
           "regex_mask",
           "find_and_replace",
           "noise",
@@ -2731,6 +2732,14 @@
           "sink_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "tag_ids": {
             "items": {
@@ -6234,6 +6243,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tags": {
             "items": {
               "$ref": "#/components/schemas/PipelineTag"
@@ -6466,6 +6483,14 @@
           "sink_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "tag_ids": {
             "items": {
@@ -8367,6 +8392,12 @@
           },
           "table_name": {
             "type": "string"
+          },
+          "where_filter": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -9016,6 +9047,43 @@
           "environment",
           "base_version",
           "rows"
+        ],
+        "type": "object"
+      },
+      "PrivacyRankCounts": {
+        "properties": {
+          "rank_1": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_2": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_3": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_4": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_5": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_6": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "rank_1",
+          "rank_2",
+          "rank_3",
+          "rank_4",
+          "rank_5",
+          "rank_6"
         ],
         "type": "object"
       },
@@ -11074,6 +11142,123 @@
         ],
         "type": "object"
       },
+      "RunPrivacyReport": {
+        "properties": {
+          "at_risk_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "columns": {
+            "items": {
+              "$ref": "#/components/schemas/RunPrivacyReportColumn"
+            },
+            "type": "array"
+          },
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "environment": {
+            "$ref": "#/components/schemas/PolicyEnvironment"
+          },
+          "id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "not_sensitive_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "policy_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "policy_version": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "policy_version_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "protected_columns": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rank_counts": {
+            "$ref": "#/components/schemas/PrivacyRankCounts"
+          },
+          "report_hash": {
+            "type": "string"
+          },
+          "run_id": {
+            "format": "uuid",
+            "type": "string"
+          },
+          "snapshot_hash": {
+            "type": "string"
+          },
+          "total_columns": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "run_id",
+          "policy_id",
+          "policy_version_id",
+          "policy_version",
+          "environment",
+          "snapshot_hash",
+          "total_columns",
+          "at_risk_columns",
+          "protected_columns",
+          "not_sensitive_columns",
+          "rank_counts",
+          "columns",
+          "report_hash",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "RunPrivacyReportColumn": {
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "classification": {
+            "type": "string"
+          },
+          "column": {
+            "type": "string"
+          },
+          "privacy_rank": {
+            "maximum": 6,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "privacy_status": {
+            "$ref": "#/components/schemas/PrivacyStatus"
+          },
+          "rationale": {
+            "type": "string"
+          },
+          "table": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table",
+          "column",
+          "classification",
+          "privacy_status",
+          "action",
+          "privacy_rank",
+          "rationale"
+        ],
+        "type": "object"
+      },
       "RunStatus": {
         "enum": [
           "planned",
@@ -12224,6 +12409,7 @@
       "TableMode": {
         "enum": [
           "de_identify",
+          "full_refresh_append",
           "truncate",
           "preserve_destination",
           "incremental"
@@ -14033,6 +14219,14 @@
             "format": "uuid",
             "type": "string"
           },
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tag_ids": {
             "items": {
               "format": "uuid",
@@ -14152,6 +14346,14 @@
             },
             "maxItems": 10,
             "type": "array"
+          },
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "worker_zone": {
             "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",
@@ -20546,6 +20748,30 @@
         "summary": "Rotate active ML-KEM-768 and/or ML-DSA-65 keypairs (keys:manage)",
         "tags": [
           "crypto"
+        ]
+      }
+    },
+    "/api/docs": {
+      "get": {
+        "operationId": "getApiDocs",
+        "responses": {
+          "200": {
+            "content": {
+              "text/html": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Interactive HTML API documentation explorer"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          }
+        },
+        "summary": "Serve self-hosted interactive OpenAPI 3.1.0 explorer",
+        "tags": [
+          "system"
         ]
       }
     },
@@ -29924,6 +30150,124 @@
           }
         ],
         "summary": "Record a sanitized post-job SQL script execution result and audit entry (runs:execute)",
+        "tags": [
+          "runs"
+        ]
+      }
+    },
+    "/api/runs/{id}/privacy-report": {
+      "get": {
+        "operationId": "getRunPrivacyReport",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Response format (`json` default, or `csv` attachment download)",
+            "in": "query",
+            "name": "format",
+            "required": false,
+            "schema": {
+              "enum": [
+                "json",
+                "csv"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunPrivacyReport"
+                }
+              },
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Immutable per-run privacy report with 1-to-6 column protection rankings (JSON by default, CSV when format=csv)"
+          },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unsupported privacy report format query parameter"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Get the immutable per-run privacy report with 1-to-6 column rankings (JSON or CSV)",
         "tags": [
           "runs"
         ]

@@ -228,6 +228,7 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
                 },
             ],
             rows: vec![],
+            where_filter: None,
         }],
         subsetting: None,
         virtual_foreign_keys: Vec::new(),
@@ -628,6 +629,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                     keep_col("admit_date", ClassificationLabel::PhiQuasi),
                 ],
                 rows: vec![],
+                where_filter: None,
             },
             PolicyTableRule {
                 schema_name: "dbo".to_owned(),
@@ -644,6 +646,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 entity_key_column: None,
                 columns: vec![keep_col("seq_id", ClassificationLabel::Public)],
                 rows: vec![],
+                where_filter: None,
             },
             PolicyTableRule {
                 schema_name: "dbo".to_owned(),
@@ -660,6 +663,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 entity_key_column: None,
                 columns: vec![keep_col("rollup_date", ClassificationLabel::Public)],
                 rows: vec![],
+                where_filter: None,
             },
             PolicyTableRule {
                 schema_name: "dbo".to_owned(),
@@ -670,6 +674,7 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 entity_key_column: None,
                 columns: vec![keep_col("code_id", ClassificationLabel::Public)],
                 rows: vec![],
+                where_filter: None,
             },
         ],
         subsetting: None,
@@ -1039,6 +1044,7 @@ async fn postgres_wal_watermark_preserves_connection_slot_and_publication() {
                 },
             ],
             rows: vec![],
+            where_filter: None,
         }],
         subsetting: None,
         virtual_foreign_keys: Vec::new(),

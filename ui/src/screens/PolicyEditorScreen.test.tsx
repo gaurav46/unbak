@@ -7742,4 +7742,29 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-mrn')).toBeNull();
     expect(mrnOutputInput).not.toHaveAttribute('aria-invalid');
   });
+
+  it('supports selecting full_refresh_append, renders Append badge and metadata callout, and filters via Full refresh append chip', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    const modeSelect = screen.getByRole('combobox', { name: /table mode for dbo\.patients/i });
+    await user.selectOptions(modeSelect, 'full_refresh_append');
+
+    expect(screen.getByTestId('table-mode-full-refresh-append-badge')).toHaveTextContent(
+      'Appends snapshot each run',
+    );
+    const notice = screen.getByTestId('full-refresh-append-notice');
+    expect(notice).toHaveTextContent('_unbak_run_id');
+    expect(notice).toHaveTextContent('_unbak_extracted_at');
+
+    // Table list renders the Append badge for dbo.Patients.
+    expect(screen.getByText('Append')).toBeInTheDocument();
+
+    // Filter chip filters to full_refresh_append tables.
+    const filterChip = screen.getByRole('button', { name: /^full refresh append$/i });
+    await user.click(filterChip);
+    expect(screen.getByRole('button', { name: 'dbo.Patients' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'dbo.Encounters' })).not.toBeInTheDocument();
+  });
 });

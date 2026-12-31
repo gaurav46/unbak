@@ -209,6 +209,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 entity_key_column: None,
                 columns,
                 rows,
+                where_filter: None,
             });
         }
 

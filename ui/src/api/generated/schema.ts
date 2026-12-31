@@ -777,6 +777,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/docs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Serve self-hosted interactive OpenAPI 3.1.0 explorer */
+        get: operations["getApiDocs"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/events/ws": {
         parameters: {
             query?: never;
@@ -2036,6 +2053,23 @@ export interface paths {
         put?: never;
         /** Record a sanitized post-job SQL script execution result and audit entry (runs:execute) */
         post: operations["recordRunPostJobResult"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/runs/{id}/privacy-report": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get the immutable per-run privacy report with 1-to-6 column rankings (JSON or CSV) */
+        get: operations["getRunPrivacyReport"];
+        put?: never;
+        post?: never;
         delete?: never;
         options?: never;
         head?: never;
@@ -3390,7 +3424,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "character_substitution" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3679,6 +3713,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4487,6 +4522,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntry"][];
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4532,6 +4568,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][] | null;
             /** Format: uuid */
             sink_id: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4957,6 +4994,7 @@ export interface components {
             rows?: components["schemas"]["PolicyRowRule"][];
             schema_name: string;
             table_name: string;
+            where_filter?: string | null;
         };
         PolicyVersion: {
             author_display_name?: string | null;
@@ -5118,6 +5156,14 @@ export interface components {
             policy_id: string;
             policy_name: string;
             rows: components["schemas"]["DriftPreviewRow"][];
+        };
+        PrivacyRankCounts: {
+            rank_1: number;
+            rank_2: number;
+            rank_3: number;
+            rank_4: number;
+            rank_5: number;
+            rank_6: number;
         };
         /** @enum {string} */
         PrivacyStatus: "at_risk" | "protected" | "not_sensitive";
@@ -5603,6 +5649,37 @@ export interface components {
             wave_index?: number | null;
             write_manifest?: components["schemas"]["PartitionWriteManifest"] | null;
         };
+        RunPrivacyReport: {
+            at_risk_columns: number;
+            columns: components["schemas"]["RunPrivacyReportColumn"][];
+            /** Format: date-time */
+            created_at: string;
+            environment: components["schemas"]["PolicyEnvironment"];
+            /** Format: uuid */
+            id: string;
+            not_sensitive_columns: number;
+            /** Format: uuid */
+            policy_id: string;
+            policy_version: number;
+            /** Format: uuid */
+            policy_version_id: string;
+            protected_columns: number;
+            rank_counts: components["schemas"]["PrivacyRankCounts"];
+            report_hash: string;
+            /** Format: uuid */
+            run_id: string;
+            snapshot_hash: string;
+            total_columns: number;
+        };
+        RunPrivacyReportColumn: {
+            action: components["schemas"]["ColumnAction"];
+            classification: string;
+            column: string;
+            privacy_rank: number;
+            privacy_status: components["schemas"]["PrivacyStatus"];
+            rationale: string;
+            table: string;
+        };
         /** @enum {string} */
         RunStatus: "planned" | "running" | "committing" | "post_job" | "committed" | "failed" | "aborted";
         /** @enum {string} */
@@ -5884,7 +5961,7 @@ export interface components {
             storage_mode: string;
         };
         /** @enum {string} */
-        TableMode: "de_identify" | "truncate" | "preserve_destination" | "incremental";
+        TableMode: "de_identify" | "full_refresh_append" | "truncate" | "preserve_destination" | "incremental";
         TablePrivacySummary: {
             at_risk_column_names: string[];
             at_risk_columns: number;
@@ -6236,6 +6313,7 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -6258,6 +6336,7 @@ export interface components {
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
+            stall_timeout_secs?: number | null;
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
             worker_zone?: string | null;
         };
@@ -10674,6 +10753,33 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["ErrorEnvelope"];
                 };
+            };
+        };
+    };
+    getApiDocs: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Interactive HTML API documentation explorer */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "text/html": string;
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
@@ -18149,6 +18255,94 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Run"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    getRunPrivacyReport: {
+        parameters: {
+            query?: {
+                /** @description Response format (`json` default, or `csv` attachment download) */
+                format?: "json" | "csv";
+            };
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Immutable per-run privacy report with 1-to-6 column protection rankings (JSON by default, CSV when format=csv) */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RunPrivacyReport"];
+                    "text/csv": string;
+                };
+            };
+            /** @description Unsupported privacy report format query parameter */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Unauthorized */

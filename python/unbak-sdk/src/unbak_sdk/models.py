@@ -313,6 +313,7 @@ class Pipeline(_ResponseModel):
     retry_max_delay_secs: int = Field(ge=1, le=86400)
     retry_backoff_multiplier: float = Field(ge=1.0, le=10.0)
     partition_timeout_secs: int | None = Field(default=None, ge=30, le=86400)
+    stall_timeout_secs: int | None = Field(default=None, ge=30, le=86400)
     run_timeout_secs: int | None = Field(default=None, ge=60, le=604800)
     max_concurrent_partitions: int | None = Field(default=None, ge=1, le=1000)
     memory_limit_bytes: int | None = Field(default=None, ge=1048576, le=4294967295)

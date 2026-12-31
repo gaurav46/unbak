@@ -560,6 +560,19 @@ describe('diffPolicyDefinitions', () => {
       },
     ]);
 
+    const fullRefreshAppend: PolicyDefinition = {
+      tables: [{ ...base.tables[0]!, mode: 'full_refresh_append' }],
+    };
+    expect(diffPolicyDefinitions(base, fullRefreshAppend)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'table mode',
+        before: 'De-identify',
+        after: 'Full refresh append',
+      },
+    ]);
+
     const incrementalV1: PolicyDefinition = {
       tables: [
         {

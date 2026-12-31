@@ -162,7 +162,9 @@ export function buildCatalogKeyRoleMap(
 
 function emitsSourceRows(mode: TableMode | undefined): boolean {
   const resolved = mode ?? 'de_identify';
-  return resolved === 'de_identify' || resolved === 'incremental';
+  return (
+    resolved === 'de_identify' || resolved === 'full_refresh_append' || resolved === 'incremental'
+  );
 }
 
 function normalizeOptionalString(value: string | null | undefined): string | null {
@@ -304,6 +306,11 @@ type CanonicalGenerator =
       readonly action: 'character_scramble';
       readonly keyName: string;
       readonly preserveCase: boolean;
+    }
+  | {
+      readonly action: 'character_substitution';
+      readonly keyName: string;
+      readonly preserveCase: boolean;
     };
 
 function toCanonicalGenerator(rule: PolicyColumnRule): CanonicalGenerator | null {
@@ -326,6 +333,15 @@ function toCanonicalGenerator(rule: PolicyColumnRule): CanonicalGenerator | null
       preserveCase: params.preserve_case !== false,
     };
   }
+  if (rule.action === 'character_substitution') {
+    const keyName = normalizeOptionalString(rule.key_name);
+    if (!keyName) return null;
+    return {
+      action: 'character_substitution',
+      keyName,
+      preserveCase: rule.transform_params?.preserve_case !== false,
+    };
+  }
   return null;
 }
 
@@ -334,6 +350,9 @@ function canonicalGeneratorsEqual(a: CanonicalGenerator, b: CanonicalGenerator):
     return a.keyName === b.keyName && a.formatPreserving === b.formatPreserving;
   }
   if (a.action === 'character_scramble' && b.action === 'character_scramble') {
+    return a.keyName === b.keyName && a.preserveCase === b.preserveCase;
+  }
+  if (a.action === 'character_substitution' && b.action === 'character_substitution') {
     return a.keyName === b.keyName && a.preserveCase === b.preserveCase;
   }
   return false;

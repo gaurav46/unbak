@@ -104,6 +104,7 @@ proptest! {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -165,6 +166,7 @@ fn deny_by_default_excludes_unlisted_tables_and_columns_and_tracks_hidden_helper
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -223,6 +225,7 @@ fn requires_approved_state_and_classifications_and_blocks_conditional_keep_in_lo
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -343,6 +346,7 @@ fn policy_spec_round_trips_json() {
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -466,6 +470,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -496,6 +501,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -529,6 +535,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -560,6 +567,7 @@ fn lower_env_rejects_cast_on_phi_direct_and_secret_and_redact_on_secret() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -610,6 +618,7 @@ fn conditional_null_propagates_nullability_and_3vl_coalesce_and_entity_binding_c
             }),
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -691,6 +700,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };
@@ -713,6 +723,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -964,6 +975,7 @@ fn lower_env_rejects_identity_bucket_generalize_on_sensitive_and_unbounded_redac
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -1006,6 +1018,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
             incremental: None,
+            where_filter: None,
         }],
         virtual_foreign_keys: Vec::new(),
     };
@@ -1057,6 +1070,7 @@ fn lower_env_forbids_unsafe_rules_on_free_text_possible_phi() {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
                 incremental: None,
+                where_filter: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };

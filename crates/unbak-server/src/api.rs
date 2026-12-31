@@ -27,6 +27,7 @@ use tower_http::trace::TraceLayer;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
+use crate::api_docs::{get_api_docs, get_api_docs_css, get_api_docs_js};
 use crate::audit::AuditEvent;
 use crate::auth::{
     Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
@@ -87,8 +88,8 @@ use crate::models::{
     RevokeOAuthApplicationResponse, RevokeSessionResponse, RevokeSessionsResponse,
     RevokeUserInvitationResponse, RoleRecord, RotateOAuthApplicationSecretRequest,
     RotateOAuthApplicationSecretResponse, RotatePqcKeysRequest, RotateSecretRequest, Run,
-    RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition, RunStatus,
-    RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
+    RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition, RunPrivacyReport,
+    RunStatus, RuntimeEnvironmentSettingCategory, RuntimeEnvironmentSettingEntry,
     RuntimeEnvironmentSettingOverride, RuntimeEnvironmentSettingReloadMode,
     RuntimeEnvironmentSettingSource, RuntimeEnvironmentSettingValueType,
     RuntimeEnvironmentSettings, RuntimeEnvironmentSettingsResponse,
@@ -1208,6 +1209,9 @@ pub fn build_router(mut state: AppState) -> Router {
     let http_routes = Router::new()
         .route("/healthz", get(healthz))
         .route("/api/openapi.json", get(get_openapi))
+        .route("/api/docs", get(get_api_docs))
+        .route("/api/docs/explorer.css", get(get_api_docs_css))
+        .route("/api/docs/explorer.js", get(get_api_docs_js))
         .route("/api/system/status", get(get_system_status))
         .route("/api/system/workers", get(list_system_workers))
         .route("/api/system/settings", get(list_system_settings))
@@ -1483,6 +1487,7 @@ pub fn build_router(mut state: AppState) -> Router {
             "/api/runs/{id}/compliance-report",
             get(get_compliance_report),
         )
+        .route("/api/runs/{id}/privacy-report", get(get_privacy_report))
         .route("/api/runs/{id}/lineage", get(get_run_lineage))
         .route("/api/runs/{id}/logs", get(list_run_logs))
         .route("/api/runs/{id}/logs/download", get(download_run_logs))
@@ -7883,6 +7888,93 @@ async fn get_compliance_report(
     Ok(Json(state.store.get_compliance_report(run_id).await?))
 }
 
+#[derive(Debug, Deserialize)]
+struct PrivacyReportQuery {
+    format: Option<String>,
+}
+
+const PRIVACY_REPORT_CSV_HEADER: &str = "table,column,classification,privacy_status,action,privacy_rank,rationale,report_hash,policy_version,run_id\r\n";
+
+fn render_privacy_report_csv(report: &RunPrivacyReport) -> String {
+    let run_id_str = report.run_id.to_string();
+    let policy_version_str = report.policy_version.to_string();
+    let mut out = String::with_capacity(
+        PRIVACY_REPORT_CSV_HEADER
+            .len()
+            .saturating_add(report.columns.len().saturating_mul(160)),
+    );
+    out.push_str(PRIVACY_REPORT_CSV_HEADER);
+    for col in &report.columns {
+        let rank_str = col.privacy_rank.to_string();
+        let fields = [
+            col.table.as_str(),
+            col.column.as_str(),
+            col.classification.as_str(),
+            col.privacy_status.as_str(),
+            col.action.as_str(),
+            rank_str.as_str(),
+            col.rationale.as_str(),
+            report.report_hash.as_str(),
+            policy_version_str.as_str(),
+            run_id_str.as_str(),
+        ];
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            push_sanitized_csv_cell(&mut out, field);
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+async fn get_privacy_report(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath(run_id): ApiPath<Uuid>,
+    ApiQuery(query): ApiQuery<PrivacyReportQuery>,
+) -> Result<Response> {
+    user.require_permission(Permission::CatalogRead)?;
+    let format_raw = query.format.as_deref().unwrap_or("json").trim();
+    let format = match format_raw.to_ascii_lowercase().as_str() {
+        "" | "json" => "json",
+        "csv" => "csv",
+        _ => {
+            return Err(ServerError::BadRequest(
+                "unsupported privacy report format; expected `json` or `csv`".to_owned(),
+            ));
+        }
+    };
+
+    let run = state.store.get_run(run_id).await?;
+    if run.workspace_id != user.workspace_id {
+        return Err(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        });
+    }
+
+    let report = state.store.get_privacy_report(run_id).await?;
+    if format == "csv" {
+        let csv = render_privacy_report_csv(&report);
+        let short_id = &run_id.to_string()[..8];
+        let disposition = format!("attachment; filename=\"privacy-report-{short_id}.csv\"");
+        let mut resp = csv.into_response();
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/csv; charset=utf-8"),
+        );
+        if let Ok(val) = HeaderValue::from_str(&disposition) {
+            resp.headers_mut().insert(header::CONTENT_DISPOSITION, val);
+        }
+        return Ok(resp);
+    }
+
+    Ok(Json(report).into_response())
+}
+
 async fn get_run_lineage(
     user: AuthUser,
     State(state): State<AppState>,
@@ -12319,5 +12411,165 @@ mod draft_probe_mtls_binding_tests {
         assert_eq!(cap.try_claim_audit_slot("10.0.0.1", "bad_grant"), Some(4));
         // Key C emits: 0 remaining suppressions.
         assert_eq!(cap.try_claim_audit_slot("10.0.0.3", "bad_grant"), Some(0));
+    }
+
+    #[tokio::test]
+    async fn api_docs_serves_self_hosted_html_and_assets_without_external_cdns() {
+        use crate::api_docs::API_DOCS_CSP;
+
+        let store = Arc::new(InMemoryStore::new());
+        let app = build_router(AppState::new(store));
+
+        // 1. HTML shell at GET /api/docs
+        let html_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs")
+                    .body(Body::empty())
+                    .expect("docs request"),
+            )
+            .await
+            .expect("docs response");
+        assert_eq!(html_resp.status(), StatusCode::OK);
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/html; charset=utf-8")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert_eq!(
+            html_resp
+                .headers()
+                .get(header::CONTENT_SECURITY_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some(API_DOCS_CSP)
+        );
+        let html = String::from_utf8(
+            axum::body::to_bytes(html_resp.into_body(), usize::MAX)
+                .await
+                .expect("html body")
+                .to_vec(),
+        )
+        .expect("utf8 html");
+        assert!(html.contains("/api/openapi.json"));
+        assert!(html.contains("/api/docs/explorer.css"));
+        assert!(html.contains("/api/docs/explorer.js"));
+        assert!(html.contains("bearerAuth"));
+        let html_without_svg_ns = html.replace("http://www.w3.org/2000/svg", "");
+        for forbidden in [
+            "https://",
+            "http://",
+            "//cdn.",
+            "unpkg.com",
+            "jsdelivr.net",
+            "fonts.googleapis.com",
+            "cdn.tailwindcss.com",
+        ] {
+            assert!(
+                !html_without_svg_ns.contains(forbidden),
+                "/api/docs HTML must not reference external CDN/URL {forbidden:?}"
+            );
+        }
+
+        // 2. Companion CSS asset at GET /api/docs/explorer.css
+        let css_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs/explorer.css")
+                    .body(Body::empty())
+                    .expect("css request"),
+            )
+            .await
+            .expect("css response");
+        assert_eq!(css_resp.status(), StatusCode::OK);
+        assert_eq!(
+            css_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("text/css; charset=utf-8")
+        );
+        assert_eq!(
+            css_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let css = String::from_utf8(
+            axum::body::to_bytes(css_resp.into_body(), usize::MAX)
+                .await
+                .expect("css body")
+                .to_vec(),
+        )
+        .expect("utf8 css");
+        assert!(!css.contains("https://") && !css.contains("http://"));
+
+        // 3. Companion JS asset at GET /api/docs/explorer.js
+        let js_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/docs/explorer.js")
+                    .body(Body::empty())
+                    .expect("js request"),
+            )
+            .await
+            .expect("js response");
+        assert_eq!(js_resp.status(), StatusCode::OK);
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        assert_eq!(
+            js_resp
+                .headers()
+                .get(header::X_CONTENT_TYPE_OPTIONS)
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        let js = String::from_utf8(
+            axum::body::to_bytes(js_resp.into_body(), usize::MAX)
+                .await
+                .expect("js body")
+                .to_vec(),
+        )
+        .expect("utf8 js");
+        assert!(js.contains("/api/openapi.json"));
+        assert!(js.contains("Authorization"));
+        let js_without_svg_ns = js.replace("http://www.w3.org/2000/svg", "");
+        assert!(
+            !js_without_svg_ns.contains("https://") && !js_without_svg_ns.contains("http://"),
+            "/api/docs/explorer.js must not reference external URLs"
+        );
+
+        // 4. Serving /api/docs does not weaken bearerAuth on protected API routes.
+        let unauth_resp = app
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/connections")
+                    .body(Body::empty())
+                    .expect("connections request"),
+            )
+            .await
+            .expect("connections response");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

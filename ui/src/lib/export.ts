@@ -1,4 +1,9 @@
-import type { ComplianceReport, LineageEdge, PolicyPrivacySummaryResponse } from '../api/types';
+import type {
+  ComplianceReport,
+  LineageEdge,
+  PolicyPrivacySummaryResponse,
+  RunPrivacyReport,
+} from '../api/types';
 
 export type CsvCellValue = string | number | boolean | null | undefined;
 
@@ -112,6 +117,45 @@ export function formatComplianceReportCsv(report: ComplianceReport): string {
 }
 
 export function formatComplianceReportJson(report: ComplianceReport): string {
+  return `${JSON.stringify(report, null, 2)}\n`;
+}
+
+/**
+ * Format an immutable per-run `RunPrivacyReport` as RFC 4180 CSV matching the backend
+ * `GET /api/runs/{id}/privacy-report?format=csv` columns.
+ */
+export function formatRunPrivacyReportCsv(report: RunPrivacyReport): string {
+  const headers = [
+    'table',
+    'column',
+    'classification',
+    'privacy_status',
+    'action',
+    'privacy_rank',
+    'rationale',
+    'report_hash',
+    'policy_version',
+    'run_id',
+  ];
+  const rows = report.columns.map((col) => [
+    col.table,
+    col.column,
+    col.classification,
+    col.privacy_status,
+    col.action,
+    col.privacy_rank,
+    col.rationale,
+    report.report_hash,
+    report.policy_version,
+    report.run_id,
+  ]);
+  return toCsv(headers, rows);
+}
+
+/**
+ * Format an immutable per-run `RunPrivacyReport` as pretty-printed JSON.
+ */
+export function formatRunPrivacyReportJson(report: RunPrivacyReport): string {
   return `${JSON.stringify(report, null, 2)}\n`;
 }
 
