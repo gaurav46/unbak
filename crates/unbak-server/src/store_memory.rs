@@ -649,6 +649,11 @@ fn validate_ssh_tunnel_secret_reference(
             "ssh_tunnel_secret_id does not reference an existing key in Keys".to_owned(),
         )
     })?;
+    if stored.meta.workspace_id != actor.workspace_id {
+        return Err(ServerError::Validation(
+            "ssh_tunnel_secret_id belongs to a different workspace".to_owned(),
+        ));
+    }
     if !is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose) {
         let message = if actor.has_permission(Permission::KeysRead) {
             format!(
@@ -843,6 +848,11 @@ fn validate_and_record_tls_client_secret_binding(
             "tls_client_secret_id does not reference an existing key in Keys".to_owned(),
         )
     })?;
+    if stored.meta.workspace_id != actor.workspace_id {
+        return Err(ServerError::Validation(
+            "tls_client_secret_id belongs to a different workspace".to_owned(),
+        ));
+    }
     if !is_allowed_tls_client_secret_purpose(&stored.meta.purpose) {
         let message = if actor.has_permission(Permission::KeysRead) {
             format!(
@@ -10245,6 +10255,7 @@ impl StoreInner {
         let mut external_secret = None;
         if let Some(sid) = target.secret_id
             && let Some(stored) = self.secrets.get(&sid)
+            && stored.meta.workspace_id == job.workspace_id
             && is_allowed_credential_secret_purpose_for_target(
                 target.target_kind,
                 &target.connector_kind,
@@ -10280,6 +10291,7 @@ impl StoreInner {
         let mut external_ssh_tunnel_secret = None;
         if let Some(sid) = target.ssh_tunnel_secret_id
             && let Some(stored) = self.secrets.get(&sid)
+            && stored.meta.workspace_id == job.workspace_id
             && is_allowed_ssh_tunnel_secret_purpose(&stored.meta.purpose)
         {
             match &stored.material {
@@ -10312,6 +10324,7 @@ impl StoreInner {
                 .eq_ignore_ascii_case("postgres")
             && let Ok(Some(tls_sid)) = extract_tls_client_secret_id(&target.config)
             && let Some(stored) = self.secrets.get(&tls_sid)
+            && stored.meta.workspace_id == job.workspace_id
             && is_allowed_tls_client_secret_purpose(&stored.meta.purpose)
         {
             match &stored.material {
@@ -88995,6 +89008,248 @@ mod tests {
                 .iter()
                 .any(|e| e.action == "pipeline.auto_backfill_triggered")
         );
+    }
+
+    async fn make_ws_actor(
+        store: &InMemoryStore,
+        username: &str,
+        role: Role,
+        workspace_id: Uuid,
+    ) -> AuthUser {
+        let profile = store
+            .create_user(NewUser {
+                username: username.to_owned(),
+                display_name: username.to_owned(),
+                password_hash: "not-used".to_owned(),
+                roles: vec![role],
+            })
+            .await
+            .expect("create actor user");
+        let mut actor = AuthUser::interactive(profile);
+        actor.workspace_id = workspace_id;
+        actor
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_ssh_and_tls_validation_rejects_and_preserves_binding() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+
+        let ws_a_admin = make_ws_actor(&store, "ws-a-admin", Role::Admin, ws_a).await;
+        let ws_b_operator = make_ws_actor(&store, "ws-b-op", Role::Operator, ws_b).await;
+        let ws_b_admin = make_ws_actor(&store, "ws-b-admin", Role::Admin, ws_b).await;
+
+        let make_key = |name: &str, purpose: &str| CreateSecretRequest {
+            storage_backend: SecretStorageBackend::InternalEnvelope,
+            external_ref: None,
+            name: name.to_owned(),
+            purpose: purpose.to_owned(),
+            kek_id: Some("kek-synthetic-01".to_owned()),
+            ciphertext_hex: Some("deadbeef".to_owned()),
+            wrapped_dek_hex: Some("cafebabe".to_owned()),
+            pqc_encrypted_secret: None,
+        };
+        let ssh_key_id = store
+            .create_secret(&ws_a_admin, make_key("ws-a-ssh", "ssh_tunnel_credential"))
+            .await
+            .expect("create ws_a ssh key")
+            .id;
+        let tls_key_id = store
+            .create_secret(&ws_a_admin, make_key("ws-a-tls", "tls_client_cert"))
+            .await
+            .expect("create ws_a tls key")
+            .id;
+
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let ssh_cfg = json!({
+            "host": "db.synthetic.example",
+            "port": 5432,
+            "database": "app",
+            "sslmode": "require",
+            "ssh_tunnel_method": "ssh_key",
+            "ssh_tunnel_host": "bastion.synthetic.example",
+            "ssh_tunnel_port": 22,
+            "ssh_tunnel_user": "tunnel",
+            "ssh_tunnel_host_key_fingerprint": fp
+        });
+        let tls_cfg = json!({
+            "host": "db.synthetic.example",
+            "port": 5432,
+            "database": "app",
+            "sslmode": "require",
+            "tls_client_secret_id": tls_key_id
+        });
+
+        // Both operator and keys:manage admin in ws_b must be rejected with Validation.
+        for actor in [&ws_b_operator, &ws_b_admin] {
+            let ssh_err = store
+                .create_connection(
+                    actor,
+                    CreateConnectionRequest {
+                        name: format!("cross-ssh-{}", actor.profile.username),
+                        kind: "postgres".to_owned(),
+                        config: ssh_cfg.clone(),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: Some(ssh_key_id),
+                        worker_zone: None,
+                    },
+                )
+                .await
+                .expect_err("cross-workspace ssh_tunnel_secret_id must fail");
+            assert!(matches!(
+                ssh_err,
+                ServerError::Validation(ref msg)
+                    if msg == "ssh_tunnel_secret_id belongs to a different workspace"
+            ));
+
+            let tls_err = store
+                .create_connection(
+                    actor,
+                    CreateConnectionRequest {
+                        name: format!("cross-tls-{}", actor.profile.username),
+                        kind: "postgres".to_owned(),
+                        config: tls_cfg.clone(),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        worker_zone: None,
+                    },
+                )
+                .await
+                .expect_err("cross-workspace tls_client_secret_id must fail");
+            assert!(matches!(
+                tls_err,
+                ServerError::Validation(ref msg)
+                    if msg == "tls_client_secret_id belongs to a different workspace"
+            ));
+        }
+
+        // Confirm Workspace A keys' bound_target remained untouched (None).
+        let guard = store.read().expect("read lock");
+        assert!(
+            guard
+                .secrets
+                .get(&ssh_key_id)
+                .expect("ssh key present")
+                .bound_target
+                .is_none()
+        );
+        assert!(
+            guard
+                .secrets
+                .get(&tls_key_id)
+                .expect("tls key present")
+                .bound_target
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn lease_next_probe_job_omits_cross_workspace_secrets() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+
+        let ws_a_admin = make_ws_actor(&store, "ws-a-admin", Role::Admin, ws_a).await;
+        let ws_b_admin = make_ws_actor(&store, "ws-b-admin", Role::Admin, ws_b).await;
+
+        let make_ext_key = |name: &str, purpose: &str, ext_ref: &str| CreateSecretRequest {
+            storage_backend: SecretStorageBackend::AwsSecretsManager,
+            external_ref: Some(ext_ref.to_owned()),
+            name: name.to_owned(),
+            purpose: purpose.to_owned(),
+            kek_id: None,
+            ciphertext_hex: None,
+            wrapped_dek_hex: None,
+            pqc_encrypted_secret: None,
+        };
+        let a_cred_id = store
+            .create_secret(
+                &ws_a_admin,
+                make_ext_key("a-cred", "connection_credential", "alpha/cred"),
+            )
+            .await
+            .expect("create a cred")
+            .id;
+        let a_ssh_id = store
+            .create_secret(
+                &ws_a_admin,
+                make_ext_key("a-ssh", "ssh_tunnel_credential", "alpha/ssh"),
+            )
+            .await
+            .expect("create a ssh")
+            .id;
+        let a_tls_id = store
+            .create_secret(
+                &ws_a_admin,
+                make_ext_key("a-tls", "tls_client_cert", "alpha/tls"),
+            )
+            .await
+            .expect("create a tls")
+            .id;
+
+        let now = Timestamp::now();
+        let target = ProbeJobTargetSpec {
+            target_kind: ProbeJobTargetKind::Connection,
+            target_id: None,
+            connector_kind: "postgres".to_owned(),
+            config: json!({
+                "host": "db.synthetic.example",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "require",
+                "tls_client_secret_id": a_tls_id
+            }),
+            object_store_url: None,
+            secret_id: Some(a_cred_id),
+            ssh_tunnel_secret_id: Some(a_ssh_id),
+            worker_zone: None,
+        };
+
+        // Enqueue a Workspace B probe job that references Workspace A keys.
+        let _ws_b_job = store
+            .enqueue_probe_job(&ws_b_admin, target.clone(), Vec::new())
+            .await
+            .expect("enqueue ws_b probe job");
+        let leased_b = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-test-1".to_owned(),
+                    zone: None,
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease ws_b probe job")
+            .expect("ws_b probe job leased");
+        assert!(leased_b.wrapped_secret.is_none());
+        assert!(leased_b.external_secret.is_none());
+        assert!(leased_b.wrapped_ssh_tunnel_secret.is_none());
+        assert!(leased_b.external_ssh_tunnel_secret.is_none());
+        assert!(leased_b.wrapped_tls_secret.is_none());
+        assert!(leased_b.external_tls_secret.is_none());
+
+        // Same-workspace probe job still receives its external key references.
+        let _ws_a_job = store
+            .enqueue_probe_job(&ws_a_admin, target, Vec::new())
+            .await
+            .expect("enqueue ws_a probe job");
+        let leased_a = store
+            .lease_next_probe_job(
+                LeaseProbeJobRequest {
+                    worker_id: "worker-test-2".to_owned(),
+                    zone: None,
+                    lease_ttl_secs: Some(30),
+                },
+                now,
+            )
+            .await
+            .expect("lease ws_a probe job")
+            .expect("ws_a probe job leased");
+        assert!(leased_a.external_secret.is_some());
+        assert!(leased_a.external_ssh_tunnel_secret.is_some());
+        assert!(leased_a.external_tls_secret.is_some());
     }
 }
 

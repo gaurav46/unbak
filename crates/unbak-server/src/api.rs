@@ -5317,6 +5317,7 @@ async fn execute_probe(
                 state.store.as_ref(),
                 &req,
                 state.effective_probe_policy(),
+                user.workspace_id,
                 can_read_keys,
             )
             .await;
@@ -5346,6 +5347,7 @@ async fn execute_probe(
                 state.store.as_ref(),
                 &req,
                 state.effective_probe_policy(),
+                user.workspace_id,
                 can_read_keys,
             )
             .await;
@@ -12731,5 +12733,348 @@ mod draft_probe_mtls_binding_tests {
             .await
             .expect("connections response");
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn send_ws_json(
+        app: &Router,
+        method: Method,
+        uri: &str,
+        token: Option<&str>,
+        workspace: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, Value) {
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(tok) = token {
+            builder = builder.header(header::AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        if let Some(ws) = workspace {
+            builder = builder.header(crate::auth::WORKSPACE_HEADER, ws);
+        }
+        let req = builder.body(Body::from(body.to_string())).expect("request");
+        let resp = app.clone().oneshot(req).await.expect("oneshot");
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .expect("body");
+        let json_val = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, json_val)
+    }
+
+    struct CrossWorkspaceKeyFixture {
+        app: Router,
+        admin_tok: String,
+        op_tok: String,
+        wsb_admin_tok: String,
+        ws_a_ssh_id: String,
+        ws_a_tls_id: String,
+        base_conn_id: String,
+        base_sink_id: String,
+    }
+
+    async fn setup_cross_workspace_key_fixture() -> CrossWorkspaceKeyFixture {
+        use crate::auth::{hash_password, secret_string};
+        use crate::store::NewUser;
+        use uuid::Uuid;
+
+        let store = Arc::new(InMemoryStore::new());
+        let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+        let op_pw = format!("Pw-{}!", Uuid::new_v4());
+        let wsb_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+
+        for (user, pw, role) in [
+            ("platform_admin", &admin_pw, Role::Admin),
+            ("ws_b_operator", &op_pw, Role::Viewer),
+            ("ws_b_admin", &wsb_admin_pw, Role::Viewer),
+        ] {
+            store
+                .create_user(NewUser {
+                    username: user.to_owned(),
+                    display_name: user.to_owned(),
+                    password_hash: hash_password(&secret_string(pw)).expect("hash"),
+                    roles: vec![role],
+                })
+                .await
+                .expect("create user");
+        }
+        let op_uid = store
+            .list_users()
+            .await
+            .expect("users")
+            .into_iter()
+            .find(|u| u.username == "ws_b_operator")
+            .expect("op")
+            .id;
+        let wsb_admin_uid = store
+            .list_users()
+            .await
+            .expect("users")
+            .into_iter()
+            .find(|u| u.username == "ws_b_admin")
+            .expect("wsb_admin")
+            .id;
+
+        let app = build_router(AppState::new(store));
+        let login = |u: &'static str, p: String| {
+            let r = app.clone();
+            async move {
+                let (st, body) = send_ws_json(
+                    &r,
+                    Method::POST,
+                    "/api/auth/login",
+                    None,
+                    None,
+                    json!({ "username": u, "password": p }),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+                body["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+        let admin_tok = login("platform_admin", admin_pw).await;
+        let op_tok = login("ws_b_operator", op_pw).await;
+        let wsb_admin_tok = login("ws_b_admin", wsb_admin_pw).await;
+
+        let (st, _) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/workspaces",
+            Some(&admin_tok),
+            None,
+            json!({ "slug": "ws-alpha", "display_name": "Workspace Alpha" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, ws_b) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/workspaces",
+            Some(&admin_tok),
+            None,
+            json!({ "slug": "ws-beta", "display_name": "Workspace Beta" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let ws_b_id = ws_b["id"].as_str().expect("ws_b id");
+
+        for (uid, role) in [(op_uid, "operator"), (wsb_admin_uid, "admin")] {
+            let (st, _) = send_ws_json(
+                &app,
+                Method::PUT,
+                &format!("/api/workspaces/{ws_b_id}/members/{uid}"),
+                Some(&admin_tok),
+                None,
+                json!({ "roles": [role] }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        let (st, ssh_key) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-alpha-ssh",
+                "purpose": "ssh_tunnel_credential",
+                "storage_backend": "aws_secrets_manager",
+                "external_ref": "alpha/ssh"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, tls_key) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/keys",
+            Some(&admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-alpha-tls",
+                "purpose": "tls_client_cert",
+                "storage_backend": "aws_secrets_manager",
+                "external_ref": "alpha/tls"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        let (st, base_conn) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/connections",
+            Some(&op_tok),
+            Some("ws-beta"),
+            json!({
+                "name": "ws-b-pg-base",
+                "kind": "postgres",
+                "config": { "host": "db.synthetic.example", "port": 5432, "database": "beta", "sslmode": "require" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, base_sink) = send_ws_json(
+            &app,
+            Method::POST,
+            "/api/sinks",
+            Some(&op_tok),
+            Some("ws-beta"),
+            json!({
+                "name": "ws-b-ch-base",
+                "kind": "clickhouse",
+                "config": { "endpoint": "https://ch.synthetic.example:8443", "database": "beta" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        CrossWorkspaceKeyFixture {
+            app,
+            admin_tok,
+            op_tok,
+            wsb_admin_tok,
+            ws_a_ssh_id: ssh_key["id"].as_str().expect("ssh id").to_owned(),
+            ws_a_tls_id: tls_key["id"].as_str().expect("tls id").to_owned(),
+            base_conn_id: base_conn["id"].as_str().expect("conn id").to_owned(),
+            base_sink_id: base_sink["id"].as_str().expect("sink id").to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn cross_workspace_ssh_and_tls_secret_attachment_returns_422_and_preserves_binding() {
+        let fx = setup_cross_workspace_key_fixture().await;
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        for (idx, tok) in [fx.op_tok.as_str(), fx.wsb_admin_tok.as_str()]
+            .into_iter()
+            .enumerate()
+        {
+            let ssh_conn = json!({
+                "name": format!("ws-b-ssh-conn-{idx}"),
+                "kind": "postgres",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "host": "db.synthetic.example",
+                    "port": 5432,
+                    "database": "beta",
+                    "sslmode": "require",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/connections".to_owned()),
+                (
+                    Method::PATCH,
+                    format!("/api/connections/{}", fx.base_conn_id),
+                ),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    ssh_conn.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+
+            let tls_conn = json!({
+                "name": format!("ws-b-tls-conn-{idx}"),
+                "kind": "postgres",
+                "config": {
+                    "host": "db.synthetic.example",
+                    "port": 5432,
+                    "database": "beta",
+                    "sslmode": "require",
+                    "tls_client_secret_id": fx.ws_a_tls_id
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/connections".to_owned()),
+                (
+                    Method::PATCH,
+                    format!("/api/connections/{}", fx.base_conn_id),
+                ),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    tls_conn.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+
+            let ssh_sink = json!({
+                "name": format!("ws-b-ssh-sink-{idx}"),
+                "kind": "clickhouse",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "endpoint": "https://ch.synthetic.example:8443",
+                    "database": "beta",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            });
+            for (method, uri) in [
+                (Method::POST, "/api/sinks".to_owned()),
+                (Method::PATCH, format!("/api/sinks/{}", fx.base_sink_id)),
+            ] {
+                let (st, _) = send_ws_json(
+                    &fx.app,
+                    method,
+                    &uri,
+                    Some(tok),
+                    Some("ws-beta"),
+                    ssh_sink.clone(),
+                )
+                .await;
+                assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+            }
+        }
+
+        // Workspace A can still bind its untouched keys to its own connection.
+        let (st, _) = send_ws_json(
+            &fx.app,
+            Method::POST,
+            "/api/connections",
+            Some(&fx.admin_tok),
+            Some("ws-alpha"),
+            json!({
+                "name": "ws-a-pg-valid",
+                "kind": "postgres",
+                "ssh_tunnel_secret_id": fx.ws_a_ssh_id,
+                "config": {
+                    "host": "alpha-db.synthetic.example",
+                    "port": 5432,
+                    "database": "alpha",
+                    "sslmode": "require",
+                    "tls_client_secret_id": fx.ws_a_tls_id,
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "alpha-bastion.synthetic.example",
+                    "ssh_tunnel_port": 22,
+                    "ssh_tunnel_user": "tunnel",
+                    "ssh_tunnel_host_key_fingerprint": fp
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
     }
 }

@@ -108,6 +108,7 @@ struct PreflightInput<'a> {
     ssh_tunnel_secret_id: Option<Uuid>,
     tls_client_secret_id: Option<Uuid>,
     policy: ProbePolicy,
+    workspace_id: Uuid,
     can_read_keys: bool,
     config_step: ProbeStepResult,
     discovery_step: Option<ProbeStepResult>,
@@ -126,6 +127,7 @@ async fn run_preflight_probe(
         ssh_tunnel_secret_id,
         tls_client_secret_id,
         policy,
+        workspace_id,
         can_read_keys,
         mut config_step,
         discovery_step,
@@ -202,6 +204,7 @@ async fn run_preflight_probe(
         store,
         secret_id,
         SecretReferenceCheck::Credential { target_kind, kind },
+        workspace_id,
         can_read_keys,
     )
     .await
@@ -216,6 +219,7 @@ async fn run_preflight_probe(
         store,
         tls_client_secret_id,
         SecretReferenceCheck::TlsClientCert,
+        workspace_id,
         can_read_keys,
     )
     .await
@@ -237,6 +241,7 @@ async fn run_preflight_probe(
             store,
             ssh_tunnel_secret_id,
             SecretReferenceCheck::SshTunnel,
+            workspace_id,
             can_read_keys,
         )
         .await
@@ -313,6 +318,7 @@ pub async fn preflight_connection_probe_for_user(
     store: &dyn MetadataStore,
     req: &TestConnectionRequest,
     policy: ProbePolicy,
+    workspace_id: Uuid,
     can_read_keys: bool,
 ) -> PreflightOutcome {
     let (config_step, discovery_step, target) =
@@ -332,6 +338,7 @@ pub async fn preflight_connection_probe_for_user(
             ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             tls_client_secret_id,
             policy,
+            workspace_id,
             can_read_keys,
             config_step,
             discovery_step,
@@ -352,6 +359,7 @@ pub async fn preflight_sink_probe_for_user(
     store: &dyn MetadataStore,
     req: &TestSinkRequest,
     policy: ProbePolicy,
+    workspace_id: Uuid,
     can_read_keys: bool,
 ) -> PreflightOutcome {
     let (config_step, target) =
@@ -366,6 +374,7 @@ pub async fn preflight_sink_probe_for_user(
             ssh_tunnel_secret_id: req.ssh_tunnel_secret_id,
             tls_client_secret_id: None,
             policy,
+            workspace_id,
             can_read_keys,
             config_step,
             discovery_step: None,
@@ -1388,6 +1397,7 @@ async fn check_secret_reference(
     store: &dyn MetadataStore,
     secret_id: Option<Uuid>,
     check: SecretReferenceCheck<'_>,
+    workspace_id: Uuid,
     can_read_keys: bool,
 ) -> Option<ProbeStepResult> {
     let step_start = Instant::now();
@@ -1395,7 +1405,7 @@ async fn check_secret_reference(
         return check.missing_id_step(step_start);
     };
     match store.get_secret_metadata(id).await {
-        Ok(Some(found)) => {
+        Ok(Some(found)) if found.workspace_id == workspace_id => {
             if !check.is_allowed_purpose(&found.purpose) {
                 let (message, hint) = check.purpose_mismatch(&found, can_read_keys);
                 return Some(ProbeStepResult {
@@ -1416,7 +1426,7 @@ async fn check_secret_reference(
                     latency_ms: Some(elapsed_ms(step_start)),
                 })
         }
-        Ok(None) => Some(ProbeStepResult {
+        Ok(Some(_) | None) => Some(ProbeStepResult {
             name: check.step_name().to_owned(),
             status: ProbeStepStatus::Fatal,
             message: check.not_found_message().to_owned(),
@@ -1956,6 +1966,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::models::DEFAULT_WORKSPACE_ID;
     use crate::store_memory::InMemoryStore;
 
     #[tokio::test]
@@ -1975,9 +1986,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let pg_pre =
-            preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), false)
-                .await;
+        let pg_pre = preflight_connection_probe_for_user(
+            &store,
+            &pg_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(!pg_pre.has_fatal);
         let pg_disc = pg_pre
             .steps
@@ -1996,9 +2012,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let cloud_pre =
-            preflight_connection_probe_for_user(&store, &cloud_req, ProbePolicy::strict(), false)
-                .await;
+        let cloud_pre = preflight_connection_probe_for_user(
+            &store,
+            &cloud_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(!cloud_pre.has_fatal);
         let cloud_disc = cloud_pre
             .steps
@@ -2017,9 +2038,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let local_pre =
-            preflight_connection_probe_for_user(&store, &local_req, ProbePolicy::strict(), false)
-                .await;
+        let local_pre = preflight_connection_probe_for_user(
+            &store,
+            &local_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(!local_pre.has_fatal);
         let local_disc = local_pre
             .steps
@@ -2205,7 +2231,7 @@ mod tests {
         };
 
         // Credential: None -> Warning
-        let none_res = check_secret_reference(&store, None, cred_check, true)
+        let none_res = check_secret_reference(&store, None, cred_check, DEFAULT_WORKSPACE_ID, true)
             .await
             .expect("credential warning step");
         assert_eq!(none_res.name, "Secret reference");
@@ -2213,9 +2239,15 @@ mod tests {
         assert_eq!(none_res.message, "No Secret Key attached for `postgres`");
 
         // Credential: Unknown UUID -> Fatal missing message
-        let missing_res = check_secret_reference(&store, Some(Uuid::new_v4()), cred_check, true)
-            .await
-            .expect("credential missing step");
+        let missing_res = check_secret_reference(
+            &store,
+            Some(Uuid::new_v4()),
+            cred_check,
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await
+        .expect("credential missing step");
         assert_eq!(missing_res.name, "Secret reference");
         assert_eq!(missing_res.status, ProbeStepStatus::Fatal);
         assert_eq!(
@@ -2224,9 +2256,15 @@ mod tests {
         );
 
         // Credential: Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
-        let wrong_admin = check_secret_reference(&store, Some(tok_secret.id), cred_check, true)
-            .await
-            .expect("credential wrong purpose admin step");
+        let wrong_admin = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            cred_check,
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await
+        .expect("credential wrong purpose admin step");
         assert_eq!(wrong_admin.name, "Secret reference");
         assert_eq!(wrong_admin.status, ProbeStepStatus::Fatal);
         assert!(wrong_admin.message.contains("tok-non-cred"));
@@ -2234,9 +2272,15 @@ mod tests {
         assert!(wrong_admin.message.contains("tokenization"));
 
         // Credential: Wrong purpose with can_read_keys = false -> Fatal redacted
-        let wrong_redacted = check_secret_reference(&store, Some(tok_secret.id), cred_check, false)
-            .await
-            .expect("credential wrong purpose redacted step");
+        let wrong_redacted = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            cred_check,
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await
+        .expect("credential wrong purpose redacted step");
         assert_eq!(wrong_redacted.name, "Secret reference");
         assert_eq!(wrong_redacted.status, ProbeStepStatus::Fatal);
         assert!(!wrong_redacted.message.contains("tok-non-cred"));
@@ -2249,9 +2293,15 @@ mod tests {
         );
 
         // Credential: Valid purpose with can_read_keys = true -> Pass with name/version
-        let ok_admin = check_secret_reference(&store, Some(cred_secret.id), cred_check, true)
-            .await
-            .expect("credential pass admin step");
+        let ok_admin = check_secret_reference(
+            &store,
+            Some(cred_secret.id),
+            cred_check,
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await
+        .expect("credential pass admin step");
         assert_eq!(ok_admin.name, "Secret reference");
         assert_eq!(ok_admin.status, ProbeStepStatus::Pass);
         assert_eq!(
@@ -2260,9 +2310,15 @@ mod tests {
         );
 
         // Credential: Valid purpose with can_read_keys = false -> Pass redacted
-        let ok_redacted = check_secret_reference(&store, Some(cred_secret.id), cred_check, false)
-            .await
-            .expect("credential pass redacted step");
+        let ok_redacted = check_secret_reference(
+            &store,
+            Some(cred_secret.id),
+            cred_check,
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await
+        .expect("credential pass redacted step");
         assert_eq!(ok_redacted.name, "Secret reference");
         assert_eq!(ok_redacted.status, ProbeStepStatus::Pass);
         assert!(!ok_redacted.message.contains("pg-cred-secret"));
@@ -2273,9 +2329,15 @@ mod tests {
         );
 
         // SSH Tunnel: None -> Fatal
-        let ssh_none = check_secret_reference(&store, None, SecretReferenceCheck::SshTunnel, true)
-            .await
-            .expect("ssh missing id step");
+        let ssh_none = check_secret_reference(
+            &store,
+            None,
+            SecretReferenceCheck::SshTunnel,
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await
+        .expect("ssh missing id step");
         assert_eq!(ssh_none.name, "SSH Tunnel");
         assert_eq!(ssh_none.status, ProbeStepStatus::Fatal);
         assert_eq!(
@@ -2288,6 +2350,7 @@ mod tests {
             &store,
             Some(Uuid::new_v4()),
             SecretReferenceCheck::SshTunnel,
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await
@@ -2304,6 +2367,7 @@ mod tests {
             &store,
             Some(tok_secret.id),
             SecretReferenceCheck::SshTunnel,
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await
@@ -2320,6 +2384,7 @@ mod tests {
             &store,
             Some(tok_secret.id),
             SecretReferenceCheck::SshTunnel,
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await
@@ -2340,6 +2405,7 @@ mod tests {
                 &store,
                 Some(ssh_secret.id),
                 SecretReferenceCheck::SshTunnel,
+                DEFAULT_WORKSPACE_ID,
                 true,
             )
             .await
@@ -2350,6 +2416,7 @@ mod tests {
                 &store,
                 Some(ssh_secret.id),
                 SecretReferenceCheck::SshTunnel,
+                DEFAULT_WORKSPACE_ID,
                 false,
             )
             .await
@@ -2358,9 +2425,15 @@ mod tests {
 
         // TLS Client Certificate: None -> None (skipped)
         assert!(
-            check_secret_reference(&store, None, SecretReferenceCheck::TlsClientCert, true)
-                .await
-                .is_none()
+            check_secret_reference(
+                &store,
+                None,
+                SecretReferenceCheck::TlsClientCert,
+                DEFAULT_WORKSPACE_ID,
+                true
+            )
+            .await
+            .is_none()
         );
 
         // TLS Client Certificate: Unknown UUID -> Fatal missing message
@@ -2368,6 +2441,7 @@ mod tests {
             &store,
             Some(Uuid::new_v4()),
             SecretReferenceCheck::TlsClientCert,
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await
@@ -2384,6 +2458,7 @@ mod tests {
             &store,
             Some(tok_secret.id),
             SecretReferenceCheck::TlsClientCert,
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await
@@ -2400,6 +2475,7 @@ mod tests {
             &store,
             Some(tok_secret.id),
             SecretReferenceCheck::TlsClientCert,
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await
@@ -2419,6 +2495,7 @@ mod tests {
             &store,
             Some(tls_secret.id),
             SecretReferenceCheck::TlsClientCert,
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await
@@ -2435,6 +2512,7 @@ mod tests {
             &store,
             Some(tls_secret.id),
             SecretReferenceCheck::TlsClientCert,
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await
@@ -2465,8 +2543,14 @@ mod tests {
             worker_zone: None,
         };
 
-        let outcome =
-            preflight_sink_probe_for_user(&store, &req, ProbePolicy::strict(), false).await;
+        let outcome = preflight_sink_probe_for_user(
+            &store,
+            &req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(outcome.has_fatal);
         assert_eq!(outcome.steps.len(), 3);
         assert_eq!(outcome.steps[0].name, "Configuration");
@@ -2500,8 +2584,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let sink_outcome =
-            preflight_sink_probe_for_user(&store, &sink_req, ProbePolicy::strict(), false).await;
+        let sink_outcome = preflight_sink_probe_for_user(
+            &store,
+            &sink_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(sink_outcome.has_fatal);
         assert_eq!(sink_outcome.steps[0].name, "Configuration");
         assert_eq!(sink_outcome.steps[0].status, ProbeStepStatus::Fatal);
@@ -2525,9 +2615,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let conn_outcome =
-            preflight_connection_probe_for_user(&store, &conn_req, ProbePolicy::strict(), false)
-                .await;
+        let conn_outcome = preflight_connection_probe_for_user(
+            &store,
+            &conn_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(conn_outcome.has_fatal);
         assert_eq!(conn_outcome.steps[0].name, "Configuration");
         assert_eq!(conn_outcome.steps[0].status, ProbeStepStatus::Fatal);
@@ -2561,6 +2656,7 @@ mod tests {
             &store,
             &conn_primary,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await;
@@ -2588,6 +2684,7 @@ mod tests {
             &store,
             &conn_empty_primary,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await;
@@ -2605,9 +2702,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let res =
-            preflight_connection_probe_for_user(&store, &conn_alias, ProbePolicy::strict(), false)
-                .await;
+        let res = preflight_connection_probe_for_user(
+            &store,
+            &conn_alias,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(res.has_fatal);
         assert!(
             res.steps
@@ -2633,6 +2735,7 @@ mod tests {
             &store,
             &iceberg_short_circuit,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await;
@@ -2658,6 +2761,7 @@ mod tests {
             &store,
             &iceberg_empty_catalog,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             false,
         )
         .await;
@@ -2686,9 +2790,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let mssql_res =
-            preflight_connection_probe_for_user(&store, &mssql_req, ProbePolicy::strict(), false)
-                .await;
+        let mssql_res = preflight_connection_probe_for_user(
+            &store,
+            &mssql_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(mssql_res.has_fatal);
         assert_eq!(mssql_res.steps[0].name, "Configuration");
         assert_eq!(mssql_res.steps[0].status, ProbeStepStatus::Fatal);
@@ -2716,9 +2825,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let iceberg_cat_res =
-            preflight_sink_probe_for_user(&store, &iceberg_cat_req, ProbePolicy::strict(), false)
-                .await;
+        let iceberg_cat_res = preflight_sink_probe_for_user(
+            &store,
+            &iceberg_cat_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(iceberg_cat_res.has_fatal);
         assert_eq!(iceberg_cat_res.steps[0].name, "Configuration");
         assert_eq!(iceberg_cat_res.steps[0].status, ProbeStepStatus::Fatal);
@@ -2746,9 +2860,14 @@ mod tests {
             ssh_tunnel_secret_id: None,
             worker_zone: None,
         };
-        let iceberg_ep_res =
-            preflight_sink_probe_for_user(&store, &iceberg_ep_req, ProbePolicy::strict(), false)
-                .await;
+        let iceberg_ep_res = preflight_sink_probe_for_user(
+            &store,
+            &iceberg_ep_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            false,
+        )
+        .await;
         assert!(iceberg_ep_res.has_fatal);
         assert_eq!(iceberg_ep_res.steps[0].name, "Configuration");
         assert_eq!(iceberg_ep_res.steps[0].status, ProbeStepStatus::Fatal);
@@ -2834,8 +2953,14 @@ mod tests {
             ssh_tunnel_secret_id: Some(ssh_secret.id),
             worker_zone: None,
         };
-        let ok_res =
-            preflight_connection_probe_for_user(&store, &ok_req, ProbePolicy::strict(), true).await;
+        let ok_res = preflight_connection_probe_for_user(
+            &store,
+            &ok_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await;
         assert!(
             !ok_res.has_fatal,
             "expected tunneled RFC 1918 target to pass preflight, got {:?}",
@@ -2864,6 +2989,7 @@ mod tests {
             &store,
             &blocked_bastion_req,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await;
@@ -2895,8 +3021,14 @@ mod tests {
             ssh_tunnel_secret_id: Some(ssh_secret.id),
             worker_zone: None,
         };
-        let metadata_res =
-            preflight_sink_probe_for_user(&store, &metadata_req, ProbePolicy::strict(), true).await;
+        let metadata_res = preflight_sink_probe_for_user(
+            &store,
+            &metadata_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await;
         assert!(metadata_res.has_fatal);
         assert!(
             metadata_res
@@ -2930,6 +3062,7 @@ mod tests {
             &store,
             &plaintext_req,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await;
@@ -2946,6 +3079,7 @@ mod tests {
             &store,
             &bad_purpose_req,
             ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
             true,
         )
         .await;
@@ -3166,9 +3300,14 @@ mod tests {
                 ssh_tunnel_secret_id: Some(ssh_secret.id),
                 worker_zone: None,
             };
-            let pg_res =
-                preflight_connection_probe_for_user(&store, &pg_req, ProbePolicy::strict(), true)
-                    .await;
+            let pg_res = preflight_connection_probe_for_user(
+                &store,
+                &pg_req,
+                ProbePolicy::strict(),
+                DEFAULT_WORKSPACE_ID,
+                true,
+            )
+            .await;
             assert!(
                 pg_res.has_fatal,
                 "expected tunneled postgres host `{host}` to fail preflight"
@@ -3200,8 +3339,14 @@ mod tests {
                 ssh_tunnel_secret_id: Some(ssh_secret.id),
                 worker_zone: None,
             };
-            let ch_res =
-                preflight_sink_probe_for_user(&store, &ch_req, ProbePolicy::strict(), true).await;
+            let ch_res = preflight_sink_probe_for_user(
+                &store,
+                &ch_req,
+                ProbePolicy::strict(),
+                DEFAULT_WORKSPACE_ID,
+                true,
+            )
+            .await;
             assert!(
                 ch_res.has_fatal,
                 "expected tunneled clickhouse host `{host}` to fail preflight"
@@ -3235,8 +3380,14 @@ mod tests {
             ssh_tunnel_secret_id: Some(ssh_secret.id),
             worker_zone: None,
         };
-        let ch_ok_res =
-            preflight_sink_probe_for_user(&store, &ch_ok_req, ProbePolicy::strict(), true).await;
+        let ch_ok_res = preflight_sink_probe_for_user(
+            &store,
+            &ch_ok_req,
+            ProbePolicy::strict(),
+            DEFAULT_WORKSPACE_ID,
+            true,
+        )
+        .await;
         assert!(
             !ch_ok_res.has_fatal,
             "expected canonical RFC 1918 clickhouse tunneled target to pass, got {:?}",
@@ -3307,5 +3458,150 @@ mod tests {
             }),
         );
         assert_eq!(azurite_sink.status, ProbeStepStatus::Pass);
+    }
+
+    #[tokio::test]
+    async fn preflight_hides_cross_workspace_ssh_and_tls_secrets() {
+        use crate::auth::AuthUser;
+        use crate::models::{CreateSecretRequest, Role, SecretStorageBackend};
+        use crate::store::NewUser;
+
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let profile = store
+            .create_user(NewUser {
+                username: "ws_a_admin".to_owned(),
+                display_name: "WS A Admin".to_owned(),
+                password_hash: "not-used".to_owned(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create ws_a_admin");
+        let mut ws_a_admin = AuthUser::interactive(profile);
+        ws_a_admin.workspace_id = ws_a;
+
+        let make_key = |name: &str, purpose: &str| CreateSecretRequest {
+            storage_backend: SecretStorageBackend::InternalEnvelope,
+            external_ref: None,
+            name: name.to_owned(),
+            purpose: purpose.to_owned(),
+            kek_id: Some("kek-synthetic-01".to_owned()),
+            ciphertext_hex: Some("deadbeef".to_owned()),
+            wrapped_dek_hex: Some("cafebabe".to_owned()),
+            pqc_encrypted_secret: None,
+        };
+        let cred_id = store
+            .create_secret(
+                &ws_a_admin,
+                make_key("ws-a-db-key", "connection_credential"),
+            )
+            .await
+            .expect("create cred key")
+            .id;
+        let ssh_id = store
+            .create_secret(
+                &ws_a_admin,
+                make_key("ws-a-ssh-key", "ssh_tunnel_credential"),
+            )
+            .await
+            .expect("create ssh key")
+            .id;
+        let tls_id = store
+            .create_secret(&ws_a_admin, make_key("ws-a-tls-key", "tls_client_cert"))
+            .await
+            .expect("create tls key")
+            .id;
+
+        let fp = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let conn_req = TestConnectionRequest {
+            name: None,
+            kind: "postgres".to_owned(),
+            config: json!({
+                "host": "10.42.9.15",
+                "port": 5432,
+                "database": "app",
+                "sslmode": "require",
+                "tls_client_secret_id": tls_id,
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion.synthetic.example",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp
+            }),
+            secret_id: Some(cred_id),
+            ssh_tunnel_secret_id: Some(ssh_id),
+            worker_zone: None,
+        };
+
+        // Cross-workspace caller with can_read_keys=true must see not-found and zero metadata.
+        let cross_conn = preflight_connection_probe_for_user(
+            &store,
+            &conn_req,
+            ProbePolicy::strict(),
+            ws_b,
+            true,
+        )
+        .await;
+        assert!(cross_conn.has_fatal);
+        for step in &cross_conn.steps {
+            assert!(!step.message.contains("ws-a-"));
+        }
+        assert!(cross_conn.steps.iter().any(|s| s.name == "Secret reference"
+            && s.status == ProbeStepStatus::Fatal
+            && s.message == "Secret reference was not found in Keys"));
+        assert!(cross_conn.steps.iter().any(|s| {
+            s.name == "TLS Client Certificate"
+                && s.status == ProbeStepStatus::Fatal
+                && s.message == "mTLS client certificate secret reference was not found in Keys"
+        }));
+        assert!(cross_conn.steps.iter().any(|s| {
+            s.name == "SSH Tunnel"
+                && s.status == ProbeStepStatus::Fatal
+                && s.message == "SSH tunnel secret reference was not found in Keys"
+        }));
+
+        // Cross-workspace sink preflight also hides ws_a SSH tunnel key.
+        let sink_req = TestSinkRequest {
+            name: None,
+            kind: "clickhouse".to_owned(),
+            object_store_url: None,
+            config: json!({
+                "endpoint": "https://ch.synthetic.example:8443",
+                "database": "analytics",
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "bastion.synthetic.example",
+                "ssh_tunnel_port": 22,
+                "ssh_tunnel_user": "tunnel",
+                "ssh_tunnel_host_key_fingerprint": fp
+            }),
+            secret_id: None,
+            ssh_tunnel_secret_id: Some(ssh_id),
+            worker_zone: None,
+        };
+        let cross_sink =
+            preflight_sink_probe_for_user(&store, &sink_req, ProbePolicy::strict(), ws_b, true)
+                .await;
+        assert!(cross_sink.has_fatal);
+        assert!(cross_sink.steps.iter().any(|s| {
+            s.name == "SSH Tunnel"
+                && s.status == ProbeStepStatus::Fatal
+                && s.message == "SSH tunnel secret reference was not found in Keys"
+        }));
+
+        // Same-workspace caller still succeeds.
+        let same_conn = preflight_connection_probe_for_user(
+            &store,
+            &conn_req,
+            ProbePolicy::strict(),
+            ws_a,
+            true,
+        )
+        .await;
+        assert!(
+            !same_conn.has_fatal,
+            "same-workspace preflight should pass, got steps: {:?}",
+            same_conn.steps
+        );
     }
 }
