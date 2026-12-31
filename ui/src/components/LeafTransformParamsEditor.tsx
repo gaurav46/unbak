@@ -182,6 +182,8 @@ export interface KeyReferenceFieldProps {
   keysQueryStatus?: PickerQueryStatus;
   editable: boolean;
   compact?: boolean;
+  required?: boolean;
+  error?: string | null;
   showUnregisteredBadge?: boolean;
   /** Optional helper text rendered below the control and linked via `aria-describedby`. */
   hint?: ReactNode;
@@ -203,6 +205,8 @@ export function KeyReferenceField({
   keysQueryStatus,
   editable,
   compact = false,
+  required = false,
+  error,
   showUnregisteredBadge = false,
   hint,
   hintClassName,
@@ -217,9 +221,15 @@ export function KeyReferenceField({
     useSelect && trimmedValue.length > 0 && !tokenizationKeys.some((k) => k.name === trimmedValue);
   const hasHint = hint !== undefined && hint !== null && hint !== false && hint !== '';
   const hintId = `${controlId}-hint`;
+  const hasValidationError = Boolean(error?.trim());
+  const validationErrorId = `${controlId}-validation-error`;
   const hasKeysQueryError = Boolean(!keysQueryStatus?.isLoading && keysQueryStatus?.error);
   const errorBannerId = hasKeysQueryError ? `${controlId}-error` : undefined;
-  const describedBy = mergeDescribedBy(ariaDescribedBy, hasHint && hintId);
+  const describedBy = mergeDescribedBy(
+    ariaDescribedBy,
+    hasHint && hintId,
+    hasValidationError && validationErrorId,
+  );
   const fallbackDescribedBy = mergeDescribedBy(describedBy, errorBannerId);
 
   return (
@@ -234,6 +244,14 @@ export function KeyReferenceField({
           }
         >
           {label}
+          {required && (
+            <>
+              <span className="ml-0.5 text-rose-600" aria-hidden="true">
+                *
+              </span>
+              <span className="sr-only"> (required)</span>
+            </>
+          )}
         </label>
         {showUnregisteredBadge && isUnregistered && (
           <span className="inline-flex items-center rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-medium text-amber-700">
@@ -246,6 +264,9 @@ export function KeyReferenceField({
           id={controlId}
           data-testid={testId}
           aria-describedby={describedBy}
+          required={required}
+          aria-required={required || undefined}
+          invalid={hasValidationError}
           errorId={errorBannerId}
           isLoading={keysQueryStatus?.isLoading}
           error={keysQueryStatus?.error}
@@ -258,6 +279,9 @@ export function KeyReferenceField({
               id={controlId}
               data-testid={testId}
               aria-describedby={fallbackDescribedBy}
+              required={required}
+              aria-required={required || undefined}
+              invalid={hasValidationError}
               disabled={!editable}
               value={value ?? ''}
               onChange={(e) => onChange(e.target.value || null)}
@@ -291,6 +315,9 @@ export function KeyReferenceField({
           id={controlId}
           data-testid={testId}
           aria-describedby={describedBy}
+          required={required}
+          aria-required={required || undefined}
+          invalid={hasValidationError}
           disabled={!editable}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || null)}
@@ -302,6 +329,7 @@ export function KeyReferenceField({
           }
         />
       )}
+      {hasValidationError && <FieldError id={validationErrorId} error={error} compact={compact} />}
       {hasHint && (
         <p id={hintId} className={`text-[11px] text-slate-500 ${hintClassName ?? ''}`.trim()}>
           {hint}

@@ -11,6 +11,7 @@ import { validateTransformParams } from '../mocks/data';
 import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson, POLICY_COLUMN_ACTIONS } from './policyJson';
 import {
+  actionRequiresKeyName,
   actionSupportsConsistentWith,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
@@ -3318,6 +3319,16 @@ describe('policyJson and policyDiff with transform_params', () => {
       expect(getIntegerKeyValidationError('integer_key', { max_int: 300 }, 'UInt8')).toContain(
         'outside native UInt8 range [0, 255]',
       );
+    });
+
+    it('identifies key-required actions via actionRequiresKeyName', () => {
+      expect(actionRequiresKeyName('character_substitution')).toBe(true);
+      expect(actionRequiresKeyName('integer_key')).toBe(true);
+      expect(actionRequiresKeyName('tokenize')).toBe(false);
+      expect(actionRequiresKeyName('fake')).toBe(false);
+      expect(actionRequiresKeyName('date_shift')).toBe(false);
+      expect(actionRequiresKeyName('redact')).toBe(false);
+      expect(actionRequiresKeyName('keep')).toBe(false);
     });
   });
 });

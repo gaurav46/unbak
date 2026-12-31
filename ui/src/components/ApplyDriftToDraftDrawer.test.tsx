@@ -1117,4 +1117,137 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
       'true',
     );
   });
+
+  it('offers character_substitution on editable rows, gates integer_key to integer type_hints, requires a key, and submits key_name', async () => {
+    const user = userEvent.setup();
+    const intChange = makeChange(
+      'ch-account-id',
+      'patients',
+      'account_id',
+      'column_added',
+      'Int64',
+    );
+    const strChange = makeChange(
+      'ch-mrn-code',
+      'patients',
+      'mrn_code',
+      'column_added',
+      'varchar(32)',
+    );
+    let capturedApplyBody: ApplySchemaChangesToDraftRequest | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/schema-changes/preview-draft`, () =>
+        HttpResponse.json<PreviewSchemaChangesForDraftResponse>({
+          policy_id: PROD_POLICY.id,
+          policy_name: PROD_POLICY.name,
+          environment: 'prod-analytics',
+          base_version: 2,
+          rows: [
+            {
+              schema_change_id: intChange.id,
+              schema_name: 'public',
+              table_name: 'patients',
+              column_name: 'account_id',
+              type_hint: 'Int64',
+              change_kind: 'column_added',
+              classification: 'public',
+              default_action: 'keep',
+              forbidden_actions: [],
+              existing_rule: null,
+              editable: true,
+            },
+            {
+              schema_change_id: strChange.id,
+              schema_name: 'public',
+              table_name: 'patients',
+              column_name: 'mrn_code',
+              type_hint: 'varchar(32)',
+              change_kind: 'column_added',
+              classification: 'phi.direct',
+              default_action: 'redact',
+              forbidden_actions: [],
+              existing_rule: null,
+              editable: true,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/schema-changes/apply-to-draft`, async ({ request }) => {
+        capturedApplyBody = (await request.json()) as ApplySchemaChangesToDraftRequest;
+        return HttpResponse.json(makeDraftResponse(capturedApplyBody));
+      }),
+    );
+
+    const onStaged = vi.fn();
+    renderDrawer({
+      changes: [intChange, strChange],
+      policies: [PROD_POLICY],
+      defaultPolicyId: PROD_POLICY.id,
+      onStaged,
+    });
+
+    const dialog = await screen.findByRole('dialog', { name: /apply drift to draft policy/i });
+    const intRow = await within(dialog).findByTestId('apply-drift-row-account_id');
+    const strRow = await within(dialog).findByTestId('apply-drift-row-mrn_code');
+
+    const intSelect = within(intRow).getByRole<HTMLSelectElement>('combobox', {
+      name: /default transform for public\.patients\.account_id/i,
+    });
+    const strSelect = within(strRow).getByRole<HTMLSelectElement>('combobox', {
+      name: /default transform for public\.patients\.mrn_code/i,
+    });
+
+    const intOptions = Array.from(intSelect.options).map((o) => o.value);
+    const strOptions = Array.from(strSelect.options).map((o) => o.value);
+
+    // Both rows offer character_substitution; only Int64 row offers integer_key.
+    expect(intOptions).toContain('character_substitution');
+    expect(intOptions).toContain('integer_key');
+    expect(strOptions).toContain('character_substitution');
+    expect(strOptions).not.toContain('integer_key');
+
+    // Selecting integer_key on account_id and character_substitution on mrn_code reveals required inline key inputs and blocks submit.
+    await user.selectOptions(intSelect, 'integer_key');
+    await user.selectOptions(strSelect, 'character_substitution');
+
+    const intKeyInput = within(intRow).getByTestId('apply-drift-key-input-account_id');
+    const strKeyInput = within(strRow).getByTestId('apply-drift-key-input-mrn_code');
+    expect(intKeyInput).toHaveAttribute('aria-invalid', 'true');
+    expect(strKeyInput).toHaveAttribute('aria-invalid', 'true');
+
+    const stageBtn = within(dialog).getByRole('button', { name: /stage draft v3/i });
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Manual key-name entry works when session lacks keys:read.
+    await user.type(intKeyInput, 'acct-int-key');
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
+
+    await user.type(strKeyInput, 'mrn-sub-key');
+    expect(stageBtn).not.toHaveAttribute('aria-disabled', 'true');
+
+    await user.click(stageBtn);
+    await waitFor(() => {
+      expect(onStaged).toHaveBeenCalledTimes(1);
+    });
+    expect(capturedApplyBody).not.toBeNull();
+    expect(capturedApplyBody!.column_overrides).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'account_id',
+          action: 'integer_key',
+          key_name: 'acct-int-key',
+        }),
+        expect.objectContaining({
+          schema_name: 'public',
+          table_name: 'patients',
+          column_name: 'mrn_code',
+          action: 'character_substitution',
+          key_name: 'mrn-sub-key',
+        }),
+      ]),
+    );
+  });
 });

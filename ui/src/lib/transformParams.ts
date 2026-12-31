@@ -1488,6 +1488,10 @@ export function actionSupportsKeyName(
   return false;
 }
 
+export function actionRequiresKeyName(action: ColumnAction): boolean {
+  return action === 'character_substitution' || action === 'integer_key';
+}
+
 export function formatFakeKind(kind: FakeKind): string {
   switch (kind) {
     case 'first_name':

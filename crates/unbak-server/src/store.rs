@@ -5631,15 +5631,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.action.as_str()
                 )));
             }
-            if col.action == ColumnAction::CharacterSubstitution
+            if action_requires_key_name(col.action)
                 && col
                     .key_name
                     .as_deref()
                     .is_none_or(|key| key.trim().is_empty())
             {
                 return Err(ServerError::Validation(format!(
-                    "column `{table_key}.{}` action `character_substitution` requires a non-empty `key_name`",
+                    "column `{table_key}.{}` action `{}` requires a non-empty `key_name`",
                     col.column,
+                    col.action.as_str(),
                 )));
             }
             if col.action == ColumnAction::ArrayMap
@@ -5923,6 +5924,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
                         override_action.as_str(),
                         label.as_str()
+                    )));
+                }
+                if action_requires_key_name(override_action)
+                    && override_spec
+                        .key_name()
+                        .is_none_or(|key| key.trim().is_empty())
+                {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `{}` requires a non-empty `key_name`",
+                        override_action.as_str(),
                     )));
                 }
                 if let Some(key) = override_spec.key_name() {
@@ -10444,6 +10455,15 @@ pub const fn action_supports_key_name_with_params(
         },
         _ => false,
     }
+}
+
+/// Whether `action` requires a non-empty `key_name` reference.
+#[must_use]
+pub const fn action_requires_key_name(action: ColumnAction) -> bool {
+    matches!(
+        action,
+        ColumnAction::CharacterSubstitution | ColumnAction::IntegerKey
+    )
 }
 
 /// Build the read-only built-in [`TransformPresetRecord`] entries returned alongside custom
@@ -16111,5 +16131,62 @@ mod tests {
         )
         .expect_err("oversized elem.key_name must be rejected");
         assert!(err.to_string().contains("exceeds maximum"));
+    }
+
+    #[test]
+    fn action_requires_key_name_and_policy_validation_rejects_blank_keys() {
+        assert!(action_requires_key_name(
+            ColumnAction::CharacterSubstitution
+        ));
+        assert!(action_requires_key_name(ColumnAction::IntegerKey));
+        assert!(!action_requires_key_name(ColumnAction::Tokenize));
+        assert!(!action_requires_key_name(ColumnAction::Redact));
+
+        for action in [
+            ColumnAction::CharacterSubstitution,
+            ColumnAction::IntegerKey,
+        ] {
+            for blank_key in [None, Some(String::new()), Some("   ".to_owned())] {
+                let mut def = single_col_policy(Some(ClassificationLabel::PhiDirect), action);
+                def.tables[0].columns[0].key_name = blank_key;
+                let err = validate_policy_definition(PolicyEnvironment::ProdAnalytics, &def)
+                    .expect_err("blank key_name must be rejected");
+                assert!(
+                    err.to_string().contains(&format!(
+                        "action `{}` requires a non-empty `key_name`",
+                        action.as_str()
+                    )),
+                    "unexpected error: {err}"
+                );
+            }
+
+            // Row rule override with blank key_name must also be rejected.
+            let mut overrides = std::collections::BTreeMap::new();
+            overrides.insert(
+                "col_a".to_owned(),
+                RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                    action,
+                    key_name: Some("  ".to_owned()),
+                    transform_params: None,
+                    preset_id: None,
+                })),
+            );
+            let mut row_def =
+                single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Redact);
+            row_def.tables[0].rows.push(PolicyRowRule {
+                exclude_when: None,
+                when: Some("status = 1".to_owned()),
+                column_overrides: overrides,
+            });
+            let err = validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_def)
+                .expect_err("blank row override key_name must be rejected");
+            assert!(
+                err.to_string().contains(&format!(
+                    "action `{}` requires a non-empty `key_name`",
+                    action.as_str()
+                )),
+                "unexpected row override error: {err}"
+            );
+        }
     }
 }

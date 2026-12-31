@@ -189,7 +189,7 @@ use crate::store::{
     RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
     SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
     TransformPresetUsageParams, UsageQueryParams, WORKER_EVICTION_TTL_SECS,
-    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS, action_requires_key_name,
     allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
     builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
     connector_supports_ssh_tunnel, email_domain, extract_secret_target_binding,
@@ -18188,7 +18188,7 @@ impl InMemoryStore {
 
         let mut overrides_by_col: BTreeMap<(String, String, String), ApplyDriftColumnOverride> =
             BTreeMap::new();
-        for item in req.column_overrides {
+        for mut item in req.column_overrides {
             let schema = item.schema_name.trim().to_owned();
             let table = item.table_name.trim().to_owned();
             let column = item.column_name.trim().to_owned();
@@ -18197,6 +18197,18 @@ impl InMemoryStore {
                     "column_overrides entries must have non-empty schema_name, table_name, and column_name"
                         .to_owned(),
                 ));
+            }
+            item.key_name = item
+                .key_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|k| !k.is_empty())
+                .map(str::to_owned);
+            if action_requires_key_name(item.action) && item.key_name.is_none() {
+                return Err(ServerError::Validation(format!(
+                    "column `{schema}.{table}.{column}` action `{}` requires a non-empty `key_name`",
+                    item.action.as_str(),
+                )));
             }
             let key = (schema, table, column);
             match overrides_by_col.entry(key) {
@@ -81255,6 +81267,204 @@ mod tests {
                 .policy_version_targets
                 .contains_key(&resp.draft_version.id)
         );
+    }
+
+    async fn seed_drift_snapshot_for_test(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        conn_id: Uuid,
+        snap_key: &str,
+        cols: &[(&str, &str, &str)],
+    ) -> Uuid {
+        let job = store.enqueue_discovery_job(op, conn_id).await.expect("enq");
+        store
+            .lease_next_discovery_job(
+                LeaseDiscoveryJobRequest {
+                    worker_id: "req-key-disc".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease")
+            .expect("leased");
+        let table = CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            primary_key: vec!["id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: cols
+                .iter()
+                .enumerate()
+                .map(
+                    |(i, (name, native_type, logical_type))| crate::models::CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: u32::try_from(i + 1).expect("ord"),
+                        name: (*name).to_owned(),
+                        native_type: (*native_type).to_owned(),
+                        logical_type: (*logical_type).to_owned(),
+                        nullable: true,
+                        is_primary_key: i == 0,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    },
+                )
+                .collect(),
+            foreign_keys: Vec::new(),
+        };
+        store
+            .complete_discovery_job(
+                op,
+                job.id,
+                CompleteDiscoveryJobRequest {
+                    worker_id: "req-key-disc".to_owned(),
+                    snapshot_key: snap_key.to_owned(),
+                    database_name: Some("synth".to_owned()),
+                    backup_lsn: None,
+                    tables: vec![table],
+                    suggestions: Vec::new(),
+                    table_samples: Vec::new(),
+                    json_schemas: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete")
+            .snapshot
+            .id
+    }
+
+    #[tokio::test]
+    async fn apply_schema_changes_to_draft_enforces_required_key_name_and_persists_it() {
+        let store = Arc::new(InMemoryStore::new());
+        let (op, steward, _approver, policy, _leased_part, _run_id) =
+            setup_policy_offload_worker_fixture(&store, "apply-req-key").await;
+
+        seed_drift_snapshot_for_test(
+            &store,
+            &op,
+            policy.connection_id,
+            "rk1.bak",
+            &[("id", "bigint", "Int64")],
+        )
+        .await;
+        let snap2_id = seed_drift_snapshot_for_test(
+            &store,
+            &op,
+            policy.connection_id,
+            "rk2.bak",
+            &[
+                ("id", "bigint", "Int64"),
+                ("account_num", "bigint", "Int64"),
+                ("mrn_code", "varchar(32)", "Utf8"),
+            ],
+        )
+        .await;
+        let changes = store
+            .list_schema_changes(
+                DEFAULT_WORKSPACE_ID,
+                SchemaChangeListParams {
+                    connection_id: Some(policy.connection_id),
+                    snapshot_id: Some(snap2_id),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("list changes");
+        let change_ids: Vec<Uuid> = changes.into_iter().map(|c| c.id).collect();
+        assert_eq!(change_ids.len(), 2);
+
+        for (col, action, key_name) in [
+            ("account_num", ColumnAction::IntegerKey, None),
+            (
+                "mrn_code",
+                ColumnAction::CharacterSubstitution,
+                Some("  ".to_owned()),
+            ),
+        ] {
+            let err = store
+                .apply_schema_changes_to_draft(
+                    &steward,
+                    ApplySchemaChangesToDraftRequest {
+                        policy_id: policy.id,
+                        schema_change_ids: change_ids.clone(),
+                        column_overrides: vec![ApplyDriftColumnOverride {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            column_name: col.to_owned(),
+                            action,
+                            classification: Some(ClassificationLabel::Public),
+                            key_name,
+                            transform_params: None,
+                        }],
+                    },
+                )
+                .await
+                .expect_err("blank key_name must be rejected in drift staging");
+            assert!(
+                err.to_string().contains(&format!(
+                    "action `{}` requires a non-empty `key_name`",
+                    action.as_str()
+                )),
+                "unexpected error: {err}"
+            );
+        }
+
+        let resp = store
+            .apply_schema_changes_to_draft(
+                &steward,
+                ApplySchemaChangesToDraftRequest {
+                    policy_id: policy.id,
+                    schema_change_ids: change_ids,
+                    column_overrides: vec![
+                        ApplyDriftColumnOverride {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            column_name: "account_num".to_owned(),
+                            action: ColumnAction::IntegerKey,
+                            classification: Some(ClassificationLabel::Public),
+                            key_name: Some("  acct-int-key  ".to_owned()),
+                            transform_params: None,
+                        },
+                        ApplyDriftColumnOverride {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            column_name: "mrn_code".to_owned(),
+                            action: ColumnAction::CharacterSubstitution,
+                            classification: Some(ClassificationLabel::Public),
+                            key_name: Some("mrn-sub-key".to_owned()),
+                            transform_params: None,
+                        },
+                    ],
+                },
+            )
+            .await
+            .expect("valid key_name drift staging succeeds");
+        let table = resp
+            .draft_version
+            .definition
+            .tables
+            .iter()
+            .find(|t| t.schema_name == "dbo" && t.table_name == "patients")
+            .expect("patients table");
+        let acct = table
+            .columns
+            .iter()
+            .find(|c| c.column == "account_num")
+            .expect("account_num");
+        let mrn = table
+            .columns
+            .iter()
+            .find(|c| c.column == "mrn_code")
+            .expect("mrn_code");
+        assert_eq!(acct.action, ColumnAction::IntegerKey);
+        assert_eq!(acct.key_name.as_deref(), Some("acct-int-key"));
+        assert_eq!(mrn.action, ColumnAction::CharacterSubstitution);
+        assert_eq!(mrn.key_name.as_deref(), Some("mrn-sub-key"));
     }
 
     #[tokio::test]

@@ -247,6 +247,7 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
+  actionRequiresKeyName,
   actionSupportsKeyName,
   applyPresetTransformParams,
   applyRuleActionChange,
@@ -3651,12 +3652,47 @@ function PolicyVersionEditor({
     cancelPendingDraftSave,
   ]);
 
+  const missingRequiredKeyIssues = useMemo(() => {
+    const issues: string[] = [];
+    for (const t of draft.tables) {
+      if (t.mode === 'preserve_destination') continue;
+      const tKey = `${t.schema_name}.${t.table_name}`;
+      for (const col of t.columns) {
+        if (actionRequiresKeyName(col.action) && !col.key_name?.trim()) {
+          issues.push(`${tKey}.${col.column}`);
+        }
+      }
+      for (const row of t.rows ?? []) {
+        for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
+          const spec = normalizeRowOverride(rawOverride);
+          if (actionRequiresKeyName(spec.action) && !spec.key_name?.trim()) {
+            issues.push(`${tKey}.${colName} (row override)`);
+          }
+        }
+      }
+    }
+    return issues;
+  }, [draft.tables]);
+
+  const missingRequiredKeyReason =
+    missingRequiredKeyIssues.length === 0
+      ? undefined
+      : missingRequiredKeyIssues.length === 1
+        ? `Select a tokenization key for ${missingRequiredKeyIssues[0]} before saving.`
+        : `Select a tokenization key for ${missingRequiredKeyIssues.length} rules before saving (for example, ${missingRequiredKeyIssues[0]}).`;
+
   const saveVersionAsync = useCallback(
     async (options?: {
       restoreFocusOnSuccess?: boolean;
       silent?: boolean;
     }): Promise<PolicyVersion | undefined> =>
       runSaveVersion(async () => {
+        if (missingRequiredKeyReason) {
+          if (!options?.silent) {
+            setMessage({ tone: 'error', text: missingRequiredKeyReason });
+          }
+          return undefined;
+        }
         const normalizedDraft = draft.subsetting
           ? {
               ...draft,
@@ -3686,6 +3722,7 @@ function PolicyVersionEditor({
       }),
     [
       runSaveVersion,
+      missingRequiredKeyReason,
       createVersion,
       draft,
       armSaveFocusRestore,
@@ -4074,9 +4111,11 @@ function PolicyVersionEditor({
       ? 'Archived policies are read-only. Restore the policy to save new versions.'
       : inheritanceBlockedReason
         ? inheritanceBlockedReason
-        : !dirty
-          ? 'Make edits to the policy before saving a new draft version.'
-          : undefined;
+        : missingRequiredKeyReason
+          ? missingRequiredKeyReason
+          : !dirty
+            ? 'Make edits to the policy before saving a new draft version.'
+            : undefined;
 
   const submitDisabledReason = !canAuthor
     ? 'Submitting policy versions for approval requires the Data Steward or Admin role.'
@@ -4705,7 +4744,7 @@ function PolicyVersionEditor({
               ) : (
                 <>
                   <ActionButton
-                    disabled={!editable || !dirty}
+                    disabled={!editable || !dirty || missingRequiredKeyIssues.length > 0}
                     disabledReason={saveDisabledReason}
                     pending={saveVersionLock.isPending || createVersion.isPending}
                     pendingLabel="Saving…"

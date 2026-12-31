@@ -1339,6 +1339,74 @@ describe('LeafTransformParamsEditor', () => {
       expect(plainSelect).not.toHaveAttribute('aria-describedby');
       expect(document.getElementById('preset-key-hint')).toBeNull();
     });
+
+    it('renders required indicator, aria-invalid, and inline error when required and error are provided', () => {
+      const sampleKeys: SecretRef[] = [
+        {
+          id: 'k1',
+          name: 'patient-token-key',
+          purpose: 'tokenization',
+          algorithm: 'aes-256-gcm',
+          kek_id: 'kek-1',
+          storage_backend: 'internal_envelope',
+          used_by: [],
+          version: 1,
+          created_at: '2026-01-01T00:00:00Z',
+        },
+      ];
+
+      const { rerender } = render(
+        <KeyReferenceField
+          id="req-key"
+          label="Key name"
+          emptyOptionLabel="Select key…"
+          placeholder="patient-token-key"
+          value={null}
+          tokenizationKeys={sampleKeys}
+          canReadKeys={true}
+          editable={true}
+          required
+          error="Select a tokenization key for Character Substitution."
+          onChange={vi.fn()}
+        />,
+      );
+
+      const select = screen.getByLabelText(/Key name\*\s*\(required\)/i);
+      expect(select).toHaveAttribute('required');
+      expect(select).toHaveAttribute('aria-required', 'true');
+      expect(select).toHaveAttribute('aria-invalid', 'true');
+      expect(select).toHaveAttribute('aria-describedby', 'req-key-validation-error');
+      const errNode = document.getElementById('req-key-validation-error');
+      expect(errNode).not.toBeNull();
+      expect(errNode).toHaveAttribute('role', 'alert');
+      expect(errNode).toHaveTextContent('Select a tokenization key for Character Substitution.');
+
+      // Also works in manual text input mode when user lacks keys:read.
+      rerender(
+        <KeyReferenceField
+          id="req-key"
+          label="Key name"
+          emptyOptionLabel="Select key…"
+          placeholder="patient-token-key"
+          value={null}
+          tokenizationKeys={[]}
+          canReadKeys={false}
+          editable={true}
+          required
+          error="Select a tokenization key for Integer Key."
+          onChange={vi.fn()}
+        />,
+      );
+
+      const input = screen.getByLabelText(/Key name\*\s*\(required\)/i);
+      expect(input.tagName).toBe('INPUT');
+      expect(input).toHaveAttribute('required');
+      expect(input).toHaveAttribute('aria-invalid', 'true');
+      expect(input).toHaveAttribute('aria-describedby', 'req-key-validation-error');
+      expect(document.getElementById('req-key-validation-error')).toHaveTextContent(
+        'Select a tokenization key for Integer Key.',
+      );
+    });
   });
 
   describe('event_timestamps sequence linking, ordered chain, partitioning, and determinism', () => {
