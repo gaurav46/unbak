@@ -565,6 +565,64 @@ class WorkflowWiringContractTest(unittest.TestCase):
         self.assertNotIn("needs", jobs["dco"])
         self.assertNotIn("needs", jobs["internal-terms"])
 
+    def test_rust_and_deny_gate_scripts_enforce_fuzz_only_prs(self) -> None:
+        ci_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        )
+        jobs = ci_doc["jobs"]
+
+        gate_specs = (
+            ("rust-gate", "RUST_RESULT"),
+            ("deny-gate", "DENY_RESULT"),
+        )
+        cases = (
+            # (label, detect_result, rust_enabled, fuzz_enabled, worker_result, expected_rc)
+            ("fuzz_only_success", "success", "false", "true", "success", 0),
+            ("fuzz_only_failure", "success", "false", "true", "failure", 1),
+            ("fuzz_only_skipped", "success", "false", "true", "skipped", 1),
+            ("fuzz_only_cancelled", "success", "false", "true", "cancelled", 1),
+            ("neither_enabled_skipped", "success", "false", "false", "skipped", 0),
+            ("rust_only_success", "success", "true", "false", "success", 0),
+            ("rust_only_failure", "success", "true", "false", "failure", 1),
+            ("detect_failed_blocks_skip", "failure", "false", "false", "skipped", 1),
+            ("detect_failed_blocks_fuzz_only", "failure", "false", "true", "success", 1),
+        )
+
+        for gate_id, result_env_var in gate_specs:
+            gate_script = jobs[gate_id]["steps"][0]["run"]
+            for (
+                label,
+                detect_result,
+                rust_enabled,
+                fuzz_enabled,
+                worker_result,
+                expected_rc,
+            ) in cases:
+                with self.subTest(gate=gate_id, case=label):
+                    proc = subprocess.run(
+                        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", gate_script],
+                        env={
+                            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+                            "DETECT_RESULT": detect_result,
+                            "RUST_ENABLED": rust_enabled,
+                            "FUZZ_ENABLED": fuzz_enabled,
+                            result_env_var: worker_result,
+                        },
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        expected_rc,
+                        msg=(
+                            f"{gate_id} ({label}) returned {proc.returncode}, expected {expected_rc}; "
+                            f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                        ),
+                    )
+                    if label == "fuzz_only_success":
+                        self.assertNotIn("skipping", proc.stdout.lower())
+
     def test_codeql_workflow_wires_scope_classifier_and_gates_languages(self) -> None:
         codeql_doc = yaml.safe_load(
             (REPO_ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
