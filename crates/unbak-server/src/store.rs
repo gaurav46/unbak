@@ -3267,8 +3267,8 @@ pub trait MetadataStore: Send + Sync {
         params: ConnectionsOverviewParams,
     ) -> Result<Vec<ConnectionOverview>>;
 
-    /// Return lightweight O(1) governance readiness booleans for connections and snapshots.
-    async fn governance_readiness(&self) -> Result<GovernanceReadiness>;
+    /// Return lightweight O(1) governance readiness booleans scoped to `workspace_id`.
+    async fn governance_readiness(&self, workspace_id: Uuid) -> Result<GovernanceReadiness>;
 
     /// Fetch a single source connection by ID.
     async fn get_connection(&self, connection_id: Uuid) -> Result<Connection>;
@@ -3320,10 +3320,14 @@ pub trait MetadataStore: Send + Sync {
     async fn delete_sink(&self, actor: &AuthUser, sink_id: Uuid) -> Result<DeleteSinkResponse>;
 
     /// List deduplicated `(policy_id, policy_version)` table-name projections for all pipelines
-    /// targeting `sink_id`.
+    /// targeting `sink_id` within `workspace_id`.
     ///
-    /// Returns [`ServerError::NotFound`] if `sink_id` does not exist.
-    async fn list_sink_policy_tables(&self, sink_id: Uuid) -> Result<Vec<SinkPolicyTablesEntry>>;
+    /// Returns [`ServerError::NotFound`] if `sink_id` does not exist in `workspace_id`.
+    async fn list_sink_policy_tables(
+        &self,
+        workspace_id: Uuid,
+        sink_id: Uuid,
+    ) -> Result<Vec<SinkPolicyTablesEntry>>;
 
     /// Idempotently seed the built-in synthetic healthcare sample dataset (source connection,
     /// target sink, snapshot, 4 catalog tables, and 5 masked classification suggestions) and
@@ -3410,8 +3414,12 @@ pub trait MetadataStore: Send + Sync {
         req: RotateSecretRequest,
     ) -> Result<SecretRef>;
 
-    /// List snapshots discovered for a connection.
-    async fn list_snapshots(&self, connection_id: Uuid) -> Result<Vec<SourceSnapshot>>;
+    /// List snapshots discovered for a connection owned by `workspace_id`.
+    async fn list_snapshots(
+        &self,
+        workspace_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<Vec<SourceSnapshot>>;
 
     /// Enqueue an asynchronous snapshot discovery job for `connection_id` and append an audit entry.
     async fn enqueue_discovery_job(
@@ -3420,8 +3428,12 @@ pub trait MetadataStore: Send + Sync {
         connection_id: Uuid,
     ) -> Result<DiscoveryJob>;
 
-    /// List snapshot discovery jobs for `connection_id` ordered newest-first.
-    async fn list_discovery_jobs(&self, connection_id: Uuid) -> Result<Vec<DiscoveryJob>>;
+    /// List snapshot discovery jobs for `connection_id` owned by `workspace_id`, ordered newest-first.
+    async fn list_discovery_jobs(
+        &self,
+        workspace_id: Uuid,
+        connection_id: Uuid,
+    ) -> Result<Vec<DiscoveryJob>>;
 
     /// Cancel an active (`pending` or `leased`) snapshot discovery job for `connection_id` and
     /// append an audit entry.
@@ -3558,8 +3570,8 @@ pub trait MetadataStore: Send + Sync {
         initial_steps: Vec<ProbeStepResult>,
     ) -> Result<ProbeJob>;
 
-    /// Fetch the current state of a worker-dispatched probe job.
-    async fn get_probe_job(&self, job_id: Uuid) -> Result<ProbeJob>;
+    /// Fetch the current state of a worker-dispatched probe job owned by `workspace_id`.
+    async fn get_probe_job(&self, workspace_id: Uuid, job_id: Uuid) -> Result<ProbeJob>;
 
     /// Atomically lease the next pending or expired-lease probe job for a worker, attaching only
     /// the KEK-wrapped secret payload (never plaintext; ADR 0008).
@@ -3593,18 +3605,20 @@ pub trait MetadataStore: Send + Sync {
         req: FailProbeJobRequest,
     ) -> Result<ProbeJob>;
 
-    /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot.
-    async fn get_catalog(&self, snapshot_id: Uuid) -> Result<CatalogResponse>;
+    /// Fetch the catalog (tables, columns, FKs, classifications, docs) for a snapshot owned by `workspace_id`.
+    async fn get_catalog(&self, workspace_id: Uuid, snapshot_id: Uuid) -> Result<CatalogResponse>;
 
-    /// List persisted schema drift records matching the optional filters.
+    /// List persisted schema drift records in `workspace_id` matching the optional filters.
     async fn list_schema_changes(
         &self,
+        workspace_id: Uuid,
         params: SchemaChangeListParams,
     ) -> Result<Vec<SchemaChange>>;
 
-    /// Return lightweight unresolved schema drift counts matching the optional filters.
+    /// Return lightweight unresolved schema drift counts in `workspace_id` matching the optional filters.
     async fn get_schema_changes_summary(
         &self,
+        workspace_id: Uuid,
         params: SchemaChangesSummaryParams,
     ) -> Result<SchemaChangesSummary>;
 
@@ -3622,6 +3636,7 @@ pub trait MetadataStore: Send + Sync {
     /// schema drift changes to a target policy draft without mutating any state or audit logs.
     async fn preview_schema_changes_for_draft(
         &self,
+        workspace_id: Uuid,
         req: PreviewSchemaChangesForDraftRequest,
     ) -> Result<PreviewSchemaChangesForDraftResponse>;
 
@@ -3638,12 +3653,13 @@ pub trait MetadataStore: Send + Sync {
     /// Upsert a data-dictionary entry and append an audit entry.
     async fn upsert_doc(&self, actor: &AuthUser, req: UpsertDocRequest) -> Result<DocEntry>;
 
-    /// List paginated, server-filtered classification suggestions for a snapshot.
+    /// List paginated, server-filtered classification suggestions for a snapshot owned by `workspace_id`.
     ///
     /// When `include_masked_samples` is `false` (for example for `Viewer` callers),
     /// `masked_samples` is always returned empty.
     async fn list_classifications(
         &self,
+        workspace_id: Uuid,
         snapshot_id: Uuid,
         include_masked_samples: bool,
         params: ClassificationListParams,
@@ -4293,8 +4309,8 @@ pub trait MetadataStore: Send + Sync {
     /// the audit log.
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse>;
 
-    /// Render a DuckDB SQL view script for a lake sink (`docs/plan/02-architecture.md` §2.7).
-    async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String>;
+    /// Render a DuckDB SQL view script for a lake sink in `workspace_id` (`docs/plan/02-architecture.md` §2.7).
+    async fn render_duckdb_views(&self, workspace_id: Uuid, sink_ref: &str) -> Result<String>;
 
     /// Return active and retired public Post-Quantum Cryptography keys (`ML-KEM-768` + `ML-DSA-65`).
     async fn pqc_public_keys(&self) -> Result<PqcPublicKeysResponse>;

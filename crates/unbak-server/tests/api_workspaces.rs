@@ -1368,6 +1368,19 @@ async fn policy_governance_and_preset_cross_workspace_isolation() {
     let wsa_author_pw = format!("Pw-{}!", Uuid::new_v4());
     let wsa_approver_pw = format!("Pw-{}!", Uuid::new_v4());
     let wsb_actor_pw = format!("Pw-{}!", Uuid::new_v4());
+#[tokio::test]
+async fn catalog_discovery_schema_drift_classification_sample_and_sink_workspace_isolation() {
+    use unbak_server::models::{
+        CatalogColumnDto, CatalogTableDto, ClassificationLabel, CompleteDiscoveryJobRequest,
+        ProbeJobTargetKind, ProbeJobTargetSpec, ReportedClassificationSuggestion,
+    };
+
+    let store = Arc::new(InMemoryStore::new());
+    let events = EventHub::new();
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsa_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsb_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsc_pw = format!("Pw-{}!", Uuid::new_v4());
 
     store
         .create_user(NewUser {
@@ -1446,6 +1459,12 @@ async fn policy_governance_and_preset_cross_workspace_isolation() {
             display_name: "Workspace A Approver".to_owned(),
             password_hash: hash_password(&secret_string(&wsa_approver_pw)).expect("hash"),
             roles: vec![Role::Viewer],
+    let wsa_user = store
+        .create_user(NewUser {
+            username: "wsa_approver".to_owned(),
+            display_name: "Workspace A Approver".to_owned(),
+            password_hash: hash_password(&secret_string(&wsa_pw)).expect("hash"),
+            roles: vec![Role::Approver, Role::DataSteward, Role::Operator],
         })
         .await
         .expect("insert wsa_approver");
@@ -2795,6 +2814,459 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         (
             Method::GET,
             format!("/api/policies/{pol_child_id}/inheritance"),
+    let wsb_user = store
+        .create_user(NewUser {
+            username: "wsb_approver".to_owned(),
+            display_name: "Workspace B Approver".to_owned(),
+            password_hash: hash_password(&secret_string(&wsb_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsb_approver");
+
+    let wsc_user = store
+        .create_user(NewUser {
+            username: "wsc_viewer".to_owned(),
+            display_name: "Workspace C Viewer".to_owned(),
+            password_hash: hash_password(&secret_string(&wsc_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsc_viewer");
+
+    // Seed synthetic sample dataset in Default Workspace (Workspace A).
+    let seeded = store
+        .seed_sample_dataset(None)
+        .await
+        .expect("seed sample dataset");
+    let conn_a_sample_id = seeded.connection.id;
+    let sink_a_id = seeded.sink.id;
+    let sink_a_name = seeded.sink.name.clone();
+    let snap_a_sample_id = seeded.snapshot.id;
+
+    let store_dyn: Arc<dyn MetadataStore> = store.clone();
+    let state = AppState::new(store_dyn).with_events(events.clone());
+    let app = build_router(state);
+
+    let admin_tok = login(&app, "admin", &admin_pw).await;
+    let wsa_tok = login(&app, "wsa_approver", &wsa_pw).await;
+    let wsb_tok = login(&app, "wsb_approver", &wsb_pw).await;
+    let wsc_tok = login(&app, "wsc_viewer", &wsc_pw).await;
+
+    // Create Workspace B and Workspace C.
+    let (status, ws_b_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "slug": "ws-b-iso", "display_name": "Workspace B" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create ws-b: {ws_b_val}");
+    let ws_b_id = ws_b_val["id"].as_str().expect("ws_b_id").to_owned();
+
+    let (status, ws_c_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({ "slug": "ws-c-iso", "display_name": "Workspace C" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create ws-c: {ws_c_val}");
+    let ws_c_id = ws_c_val["id"].as_str().expect("ws_c_id").to_owned();
+
+    // Grant wsb_user Approver + Steward + Operator ONLY in Workspace B (remove from Default Workspace).
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", wsb_user.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["approver", "data_steward", "operator"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!(
+            "/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{}",
+            wsb_user.id
+        ),
+        Some(&admin_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Grant wsc_user Viewer ONLY in Workspace C (no approver, no connections, no snapshots).
+    let (status, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_c_id}/members/{}", wsc_user.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["viewer"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = send_json(
+        &app,
+        Method::DELETE,
+        &format!(
+            "/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{}",
+            wsc_user.id
+        ),
+        Some(&admin_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // Look up a seeded classification suggestion ID in Workspace A.
+    let (status, cls_a_val) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/snapshots/{snap_a_sample_id}/classifications"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "list ws-a classifications: {cls_a_val}"
+    );
+    let sugg_a_id = cls_a_val["items"][0]["id"]
+        .as_str()
+        .expect("sugg_a_id")
+        .to_owned();
+
+    // Create a non-sample connection in Workspace A, discover two snapshots to produce schema drift,
+    // enqueue a third pending discovery job, enqueue a probe job, and create a policy + version.
+    let (status, conn_a2_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({
+            "name": "wsa-drift-src",
+            "kind": "postgres",
+            "config": { "host": "pg-a.internal", "port": 5432, "database": "app", "username": "ro" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "conn_a2: {conn_a2_val}");
+    let conn_a2_id = conn_a2_val["id"].as_str().expect("conn_a2_id").to_owned();
+
+    // Helper to enqueue, lease, and complete a discovery scan with a given table column list.
+    let complete_scan = |tables: Vec<CatalogTableDto>, key: &str| {
+        let app = app.clone();
+        let wsa_tok = wsa_tok.clone();
+        let conn_a2_id = conn_a2_id.clone();
+        let key = key.to_owned();
+        async move {
+            let (status, job_val) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/connections/{conn_a2_id}/discover"),
+                Some(&wsa_tok),
+                Some(&DEFAULT_WORKSPACE_ID.to_string()),
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::ACCEPTED, "discover: {job_val}");
+            let job_id = job_val["id"].as_str().expect("job_id").to_owned();
+
+            let (status, lease_val) = send_json(
+                &app,
+                Method::POST,
+                "/api/worker/discovery/lease",
+                Some(&wsa_tok),
+                Some(&DEFAULT_WORKSPACE_ID.to_string()),
+                Some(json!({ "worker_id": "worker-iso-1", "lease_ttl_secs": 60 })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "lease: {lease_val}");
+
+            let req = CompleteDiscoveryJobRequest {
+                worker_id: "worker-iso-1".to_owned(),
+                snapshot_key: key,
+                database_name: Some("app".to_owned()),
+                backup_lsn: None,
+                tables,
+                suggestions: vec![ReportedClassificationSuggestion {
+                    table_ref: "public.orders".to_owned(),
+                    column_name: "order_id".to_owned(),
+                    suggested_label: ClassificationLabel::Public,
+                    detector: "builtin".to_owned(),
+                    score: 0.9,
+                    match_rate: Some(1.0),
+                    masked_samples: vec![],
+                }],
+                table_samples: Vec::new(),
+                json_schemas: Vec::new(),
+            };
+            let (status, done_val) = send_json(
+                &app,
+                Method::POST,
+                &format!("/api/worker/discovery/{job_id}/complete"),
+                Some(&wsa_tok),
+                Some(&DEFAULT_WORKSPACE_ID.to_string()),
+                Some(serde_json::to_value(&req).expect("serialize")),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "complete: {done_val}");
+            done_val["snapshot"]["id"]
+                .as_str()
+                .expect("snap_id")
+                .to_owned()
+        }
+    };
+
+    let col_order_id = CatalogColumnDto {
+        id: Uuid::new_v4(),
+        ordinal: 0,
+        name: "order_id".to_owned(),
+        native_type: "bigint".to_owned(),
+        logical_type: "Int64".to_owned(),
+        nullable: false,
+        is_primary_key: true,
+        unsupported_reason: None,
+        classification_label: None,
+        description: None,
+    };
+    let col_email = CatalogColumnDto {
+        id: Uuid::new_v4(),
+        ordinal: 1,
+        name: "customer_email".to_owned(),
+        native_type: "text".to_owned(),
+        logical_type: "String".to_owned(),
+        nullable: true,
+        is_primary_key: false,
+        unsupported_reason: None,
+        classification_label: None,
+        description: None,
+    };
+
+    let _snap_a2_v1 = complete_scan(
+        vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "public".to_owned(),
+            table_name: "orders".to_owned(),
+            primary_key: vec!["order_id".to_owned()],
+            estimated_rows: Some(10),
+            estimated_bytes: Some(1024),
+            description: None,
+            columns: vec![col_order_id.clone()],
+            foreign_keys: Vec::new(),
+        }],
+        "snap-v1",
+    )
+    .await;
+
+    let snap_a2_v2 = complete_scan(
+        vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "public".to_owned(),
+            table_name: "orders".to_owned(),
+            primary_key: vec!["order_id".to_owned()],
+            estimated_rows: Some(20),
+            estimated_bytes: Some(2048),
+            description: None,
+            columns: vec![col_order_id, col_email],
+            foreign_keys: Vec::new(),
+        }],
+        "snap-v2",
+    )
+    .await;
+
+    // Enqueue a pending discovery job in Workspace A (for list/cancel tests).
+    let (status, pending_job_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{conn_a2_id}/discover"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::ACCEPTED,
+        "pending job: {pending_job_val}"
+    );
+    let pending_job_a_id = pending_job_val["id"].as_str().expect("job_id").to_owned();
+
+    // Enqueue a probe job in Workspace A via the store (scoped to DEFAULT_WORKSPACE_ID).
+    let wsa_actor = unbak_server::auth::AuthUser::interactive(wsa_user);
+    let probe_job_a = store
+        .enqueue_probe_job(
+            &wsa_actor,
+            ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Connection,
+                target_id: Some(Uuid::parse_str(&conn_a2_id).expect("uuid")),
+                connector_kind: "postgres".to_owned(),
+                object_store_url: None,
+                config: json!({ "host": "pg-a.internal", "port": 5432, "database": "app", "username": "ro" }),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                worker_zone: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("enqueue probe job");
+
+    // Fetch the schema change created in Workspace A.
+    let (status, changes_a_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/schema-changes",
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ws-a schema changes: {changes_a_val}"
+    );
+    let changes_a = changes_a_val.as_array().expect("array");
+    assert!(
+        !changes_a.is_empty(),
+        "expected schema drift in Workspace A"
+    );
+    let change_a_id = changes_a[0]["id"].as_str().expect("change_a_id").to_owned();
+
+    // Create a policy with v1 in Workspace A targeting conn_a2 and sink_a.
+    let (status, pol_a_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({
+            "name": "pol-a-drift",
+            "environment": "lower-env",
+            "connection_id": conn_a2_id,
+            "sink_id": sink_a_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pol_a: {pol_a_val}");
+    let pol_a_id = pol_a_val["id"].as_str().expect("pol_a_id").to_owned();
+
+    let (status, pv_a_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_a_id}/versions"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "public",
+                    "table_name": "orders",
+                    "columns": [{ "column": "order_id", "action": "keep", "classification": "public" }],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pv_a: {pv_a_val}");
+
+    // Also create a connection, sink, and policy in Workspace B so we can test cross-workspace
+    // schema_change_ids passed with a same-workspace policy_id.
+    let (status, conn_b_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&wsb_tok),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-src",
+            "kind": "postgres",
+            "config": { "host": "pg-b.internal", "port": 5432, "database": "app", "username": "ro" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "conn_b: {conn_b_val}");
+    let conn_b_id = conn_b_val["id"].as_str().expect("conn_b_id").to_owned();
+
+    let (status, sink_b_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&wsb_tok),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "wsb-sink",
+            "kind": "postgres",
+            "config": { "host": "dw-b.internal", "port": 5432, "database": "dw", "username": "svc" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "sink_b: {sink_b_val}");
+    let sink_b_id = sink_b_val["id"].as_str().expect("sink_b_id").to_owned();
+
+    let (status, pol_b_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&wsb_tok),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "pol-b",
+            "environment": "lower-env",
+            "connection_id": conn_b_id,
+            "sink_id": sink_b_id,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pol_b: {pol_b_val}");
+    let pol_b_id = pol_b_val["id"].as_str().expect("pol_b_id").to_owned();
+
+    let (status, pv_b_val) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{pol_b_id}/versions"),
+        Some(&wsb_tok),
+        Some(&ws_b_id),
+        Some(json!({
+            "definition": {
+                "tables": [{
+                    "schema_name": "public",
+                    "table_name": "orders",
+                    "columns": [{ "column": "order_id", "action": "keep", "classification": "public" }],
+                    "row_rules": []
+                }]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "pv_b: {pv_b_val}");
+
+    // Subscribe to realtime events before running cross-workspace probes to assert zero leakage.
+    let mut rx = events.subscribe();
+
+    // All single-resource cross-workspace reads and writes from Workspace B targeting Workspace A
+    // MUST return 404 Not Found.
+    let cross_ws_not_found_cases: Vec<(Method, String, Option<Value>)> = vec![
+        (
+            Method::GET,
+            format!("/api/connections/{conn_a_sample_id}/snapshots"),
             None,
         ),
         (
@@ -2840,6 +3312,7 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         (
             Method::POST,
             format!("/api/pipelines/{pipeline_id}/dry-run"),
+            format!("/api/connections/{conn_a2_id}/discover"),
             None,
         ),
         (
@@ -2873,6 +3346,7 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         (
             Method::DELETE,
             format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Claims"),
+            format!("/api/connections/{conn_a2_id}/discovery-jobs"),
             None,
         ),
         (
@@ -2894,11 +3368,68 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         (
             Method::POST,
             format!("/api/runs/{active_run_id}/partitions/{partition_row_id}/reset-checkpoint"),
+            format!("/api/connections/{conn_a2_id}/discovery-jobs/{pending_job_a_id}/cancel"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/probe-jobs/{}", probe_job_a.id),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/snapshots/{snap_a_sample_id}/catalog"),
+            None,
+        ),
+        (
+            Method::GET,
+            format!("/api/snapshots/{snap_a_sample_id}/classifications"),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/classifications/{sugg_a_id}/review"),
+            Some(json!({ "decision": "accept", "rationale": "cross-ws probe" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/samples/{sugg_a_id}/unmask"),
+            Some(json!({ "reason": "cross-ws probe" })),
+        ),
+        (
+            Method::POST,
+            format!("/api/schema-changes/{change_a_id}/resolve"),
+            Some(json!({ "status": "acknowledged", "note": "cross-ws probe" })),
+        ),
+        (
+            Method::POST,
+            "/api/schema-changes/preview-draft".to_owned(),
+            Some(json!({ "policy_id": pol_a_id, "schema_change_ids": [change_a_id] })),
+        ),
+        (
+            Method::POST,
+            "/api/schema-changes/preview-draft".to_owned(),
+            Some(json!({ "policy_id": pol_b_id, "schema_change_ids": [change_a_id] })),
+        ),
+        (
+            Method::POST,
+            "/api/schema-changes/apply-to-draft".to_owned(),
+            Some(json!({ "policy_id": pol_a_id, "schema_change_ids": [change_a_id] })),
+        ),
+        (
+            Method::POST,
+            "/api/schema-changes/apply-to-draft".to_owned(),
+            Some(json!({ "policy_id": pol_b_id, "schema_change_ids": [change_a_id] })),
+        ),
+        (
+            Method::GET,
+            format!("/api/sinks/{sink_a_id}/policy-tables"),
             None,
         ),
         (
             Method::GET,
             format!("/api/runs/{committed_run_id}/compliance-report"),
+            format!("/api/lake/{sink_a_id}/duckdb.sql"),
             None,
         ),
         (
@@ -2924,11 +3455,13 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         (
             Method::GET,
             format!("/api/runs/{committed_run_id}/logs/download"),
+            format!("/api/lake/{sink_a_name}/duckdb.sql"),
             None,
         ),
     ];
 
     for (method, path, body) in cross_ws_probes {
+    for (method, path, body) in cross_ws_not_found_cases {
         let (status, resp) = send_json(
             &app,
             method.clone(),
@@ -2953,6 +3486,7 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
             method,
             &path,
             Some(&wsb_actor_token),
+            Some(&wsb_tok),
             Some(&ws_b_id),
             body,
         )
@@ -3158,6 +3692,143 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         &format!("/api/sinks/{ws_a_sink_id}/test"),
         Some(&admin_token),
         Some(&ws_a_id),
+    // Verify no realtime event was emitted by any of the rejected cross-workspace requests.
+    assert!(
+        rx.try_recv().is_err(),
+        "rejected cross-workspace requests must not emit realtime events"
+    );
+
+    // List and summary endpoints in Workspace B must exclude Workspace A resources even when
+    // optional filters are omitted or pointed at Workspace A IDs.
+    for path in [
+        "/api/schema-changes".to_owned(),
+        format!("/api/schema-changes?connection_id={conn_a2_id}"),
+        format!("/api/schema-changes?snapshot_id={snap_a2_v2}"),
+    ] {
+        let (status, val) = send_json(
+            &app,
+            Method::GET,
+            &path,
+            Some(&wsb_tok),
+            Some(&ws_b_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {val}");
+        assert_eq!(
+            val.as_array().expect("array").len(),
+            0,
+            "Workspace B must not see Workspace A schema changes via {path}"
+        );
+    }
+
+    for path in [
+        "/api/schema-changes/summary".to_owned(),
+        format!("/api/schema-changes/summary?connection_id={conn_a2_id}"),
+    ] {
+        let (status, val) = send_json(
+            &app,
+            Method::GET,
+            &path,
+            Some(&wsb_tok),
+            Some(&ws_b_id),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{path}: {val}");
+        assert_eq!(val["unresolved_count"], 0, "{path}: {val}");
+        assert_eq!(val["unresolved_breaking_count"], 0, "{path}: {val}");
+    }
+
+    // Governance readiness is strictly workspace-scoped.
+    let (status, ready_a) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ready_a["has_connections"], true);
+    assert_eq!(ready_a["has_snapshots"], true);
+    assert_eq!(ready_a["has_approver"], true);
+
+    let (status, ready_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&wsb_tok),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ready_b["has_connections"], true);
+    assert_eq!(ready_b["has_snapshots"], false);
+    assert_eq!(ready_b["has_approver"], true);
+
+    let (status, ready_c) = send_json(
+        &app,
+        Method::GET,
+        "/api/governance/readiness",
+        Some(&wsc_tok),
+        Some(&ws_c_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ready_c["has_connections"], false);
+    assert_eq!(ready_c["has_snapshots"], false);
+    assert_eq!(ready_c["has_approver"], false);
+
+    // Same-workspace workflows in Workspace A continue to succeed and record workspace_id on audits.
+    let (status, unmask_ok) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/samples/{sugg_a_id}/unmask"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({ "reason": "same-workspace verification" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws unmask: {unmask_ok}");
+    assert!(
+        !unmask_ok["unmasked_samples"]
+            .as_array()
+            .expect("samples")
+            .is_empty()
+    );
+
+    let (status, review_ok) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/classifications/{sugg_a_id}/review"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({ "decision": "accept", "rationale": "same-workspace verification" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws review: {review_ok}");
+
+    let (status, resolve_ok) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/schema-changes/{change_a_id}/resolve"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        Some(json!({ "status": "acknowledged", "note": "same-workspace verification" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws resolve: {resolve_ok}");
+
+    let (status, sink_tables_ok) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/sinks/{sink_a_id}/policy-tables"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
         None,
     )
     .await;
@@ -3307,6 +3978,42 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
     assert_eq!(resp["updated"].as_array().expect("updated").len(), 1);
 
     // Verify all mutation audit events are recorded under Workspace A's workspace_id.
+        "same-ws sink policy tables: {sink_tables_ok}"
+    );
+
+    let (status, duckdb_ok) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/lake/{sink_a_id}/duckdb.sql"),
+        Some(&wsa_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws duckdb views: {duckdb_ok}");
+
+    // Verify audit events for unmask, review, and resolve are NOT present in Workspace B and ARE
+    // recorded with Workspace A's workspace_id.
+    let (status, audit_b) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=100",
+        Some(&admin_tok),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let actions_b: Vec<&str> = audit_b["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(!actions_b.contains(&"sample.unmask"));
+    assert!(!actions_b.contains(&"classification.review"));
+    assert!(!actions_b.contains(&"schema_change.acknowledge"));
+
     let (status, audit_a) = send_json(
         &app,
         Method::GET,
@@ -3602,6 +4309,12 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "audit ws_a: {audit_a}");
+        Some(&admin_tok),
+        Some(&DEFAULT_WORKSPACE_ID.to_string()),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
     let actions_a: Vec<&str> = audit_a["entries"]
         .as_array()
         .expect("entries")
@@ -3706,4 +4419,9 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         0,
         "Workspace A audit events leaked into Workspace B"
     );
+        .filter_map(|e| e["action"].as_str())
+        .collect();
+    assert!(actions_a.contains(&"sample.unmask"));
+    assert!(actions_a.contains(&"classification.review"));
+    assert!(actions_a.contains(&"schema_change.acknowledge"));
 }

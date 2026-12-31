@@ -4790,7 +4790,9 @@ async fn get_governance_readiness(
     State(state): State<AppState>,
 ) -> Result<Json<GovernanceReadiness>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.governance_readiness().await?))
+    Ok(Json(
+        state.store.governance_readiness(user.workspace_id).await?,
+    ))
 }
 
 async fn create_connection(
@@ -4913,7 +4915,7 @@ async fn dispatch_and_wait_probe(
         tokio::time::Instant::now() + state.runtime_settings_snapshot().probe_long_poll_timeout;
     let mut latest_job: Option<ProbeJob> = None;
     'poll: loop {
-        if let Ok(current) = state.store.get_probe_job(job_id).await {
+        if let Ok(current) = state.store.get_probe_job(user.workspace_id, job_id).await {
             if matches!(
                 current.status,
                 ProbeJobStatus::Completed | ProbeJobStatus::Failed
@@ -4943,7 +4945,12 @@ async fn dispatch_and_wait_probe(
         .ok()
         .flatten()
         .is_some();
-    let current_job = state.store.get_probe_job(job_id).await.ok().or(latest_job);
+    let current_job = state
+        .store
+        .get_probe_job(user.workspace_id, job_id)
+        .await
+        .ok()
+        .or(latest_job);
     if let Some(current) = current_job {
         if matches!(
             current.status,
@@ -5506,7 +5513,12 @@ async fn list_sink_policy_tables(
     ApiPath(sink_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<SinkPolicyTablesEntry>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_sink_policy_tables(sink_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_sink_policy_tables(user.workspace_id, sink_id)
+            .await?,
+    ))
 }
 
 async fn seed_sample_dataset(
@@ -5665,14 +5677,9 @@ async fn get_probe_job(
     ApiPath(job_id): ApiPath<Uuid>,
 ) -> Result<Json<ProbeJob>> {
     user.require_permission(Permission::ConnectionsManage)?;
-    let job = state.store.get_probe_job(job_id).await?;
-    if job.workspace_id != user.workspace_id {
-        return Err(ServerError::NotFound {
-            resource: "probe_job",
-            id: job_id.to_string(),
-        });
-    }
-    Ok(Json(job))
+    Ok(Json(
+        state.store.get_probe_job(user.workspace_id, job_id).await?,
+    ))
 }
 
 async fn list_snapshots(
@@ -5681,7 +5688,12 @@ async fn list_snapshots(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<SourceSnapshot>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_snapshots(connection_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_snapshots(user.workspace_id, connection_id)
+            .await?,
+    ))
 }
 
 async fn enqueue_discovery_job(
@@ -5714,7 +5726,12 @@ async fn list_discovery_jobs(
     ApiPath(connection_id): ApiPath<Uuid>,
 ) -> Result<Json<Vec<DiscoveryJob>>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.list_discovery_jobs(connection_id).await?))
+    Ok(Json(
+        state
+            .store
+            .list_discovery_jobs(user.workspace_id, connection_id)
+            .await?,
+    ))
 }
 
 async fn cancel_discovery_job(
@@ -5755,7 +5772,12 @@ async fn get_catalog(
     ApiPath(snapshot_id): ApiPath<Uuid>,
 ) -> Result<Json<CatalogResponse>> {
     user.require_permission(Permission::CatalogRead)?;
-    Ok(Json(state.store.get_catalog(snapshot_id).await?))
+    Ok(Json(
+        state
+            .store
+            .get_catalog(user.workspace_id, snapshot_id)
+            .await?,
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -5777,14 +5799,17 @@ async fn list_schema_changes(
     Ok(Json(
         state
             .store
-            .list_schema_changes(SchemaChangeListParams {
-                connection_id: query.connection_id,
-                snapshot_id: query.snapshot_id,
-                status: query.status,
-                severity: query.severity,
-                limit: query.limit,
-                offset: query.offset,
-            })
+            .list_schema_changes(
+                user.workspace_id,
+                SchemaChangeListParams {
+                    connection_id: query.connection_id,
+                    snapshot_id: query.snapshot_id,
+                    status: query.status,
+                    severity: query.severity,
+                    limit: query.limit,
+                    offset: query.offset,
+                },
+            )
             .await?,
     ))
 }
@@ -5803,9 +5828,12 @@ async fn get_schema_changes_summary(
     Ok(Json(
         state
             .store
-            .get_schema_changes_summary(SchemaChangesSummaryParams {
-                connection_id: query.connection_id,
-            })
+            .get_schema_changes_summary(
+                user.workspace_id,
+                SchemaChangesSummaryParams {
+                    connection_id: query.connection_id,
+                },
+            )
             .await?,
     ))
 }
@@ -5830,7 +5858,10 @@ async fn preview_schema_changes_for_draft(
     ApiJson(req): ApiJson<PreviewSchemaChangesForDraftRequest>,
 ) -> Result<Json<PreviewSchemaChangesForDraftResponse>> {
     user.require_permission(Permission::PoliciesAuthor)?;
-    let preview = state.store.preview_schema_changes_for_draft(req).await?;
+    let preview = state
+        .store
+        .preview_schema_changes_for_draft(user.workspace_id, req)
+        .await?;
     Ok(Json(preview))
 }
 
@@ -5918,6 +5949,7 @@ async fn list_classifications(
         state
             .store
             .list_classifications(
+                user.workspace_id,
                 snapshot_id,
                 include_masked_samples,
                 ClassificationListParams {
@@ -9158,7 +9190,10 @@ async fn get_lake_duckdb_views(
     ApiPath(sink_ref): ApiPath<String>,
 ) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
-    let sql = state.store.render_duckdb_views(&sink_ref).await?;
+    let sql = state
+        .store
+        .render_duckdb_views(user.workspace_id, &sink_ref)
+        .await?;
     Ok((
         StatusCode::OK,
         [(
