@@ -37,6 +37,7 @@ import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS } from './shared';
 import {
   areDeadLetterPolicyDraftsEqual,
   areScheduleInputsEqual,
+  BackfillNewColumnsField,
   createDeadLetterPolicyDraft,
   DestinationNamingSection,
   EMPTY_PIPELINES,
@@ -89,6 +90,9 @@ export function ClonePipelineModal({
   );
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     () => source?.pre_run_freshness_limit_secs ?? DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+  );
+  const [backfillNewColumns, setBackfillNewColumns] = useState<boolean>(() =>
+    Boolean(source?.backfill_new_columns),
   );
   const [initialDeadLetterPolicy] = useState<DeadLetterPolicyDraft>(() =>
     createDeadLetterPolicyDraft(source?.dead_letter_policy),
@@ -254,7 +258,7 @@ export function ClonePipelineModal({
           drift_policy: driftPolicy,
           pre_run_freshness_check_enabled: preRunFreshnessEnabled,
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
-          backfill_new_columns: Boolean(source.backfill_new_columns),
+          backfill_new_columns: backfillNewColumns,
           ...(shouldSendSchedules ? { schedules: currentSerializedSchedules } : {}),
           schedule_enabled: hasAnyEnabledSchedule,
           ...(deadLetterPolicyChanged || deadLetterPolicy.mode === 'quarantine_continue'
@@ -523,6 +527,18 @@ export function ClonePipelineModal({
             limitSecs={preRunFreshnessLimitSecs}
             onEnabledChange={setPreRunFreshnessEnabled}
             onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+
+        <div className="sm:col-span-2">
+          <BackfillNewColumnsField
+            idPrefix="clone-pipeline"
+            enabled={backfillNewColumns}
+            disabled={clonePipeline.isPending}
+            onEnabledChange={(next) => {
+              setBackfillNewColumns(next);
+              setError(null);
+            }}
           />
         </div>
 

@@ -5,6 +5,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../../api/client';
 import type {
+  ClonePipelineRequest,
   CreatePipelineRequest,
   Pipeline,
   PolicyDefinition,
@@ -16,6 +17,7 @@ import { SessionProvider } from '../../context/SessionContext';
 import { LiveAnnouncerProvider } from '../../context/LiveAnnouncerContext';
 import type { OnlineWorkerMemorySummary } from '../../lib/workerMemory';
 import { server } from '../../mocks/server';
+import { ClonePipelineModal } from './ClonePipelineModal';
 import { CreatePipelineForm } from './CreatePipelineForm';
 import { EditPipelineForm } from './EditPipelineForm';
 import { computeIncrementalBackfillPreview } from './pipelineFormShared';
@@ -438,5 +440,542 @@ describe('Backfill new columns controls', () => {
     expect((capturedPatch as UpdatePipelineRequest | null)?.policy_version).toBe(2);
     expect((capturedPatch as UpdatePipelineRequest | null)?.backfill_new_columns).toBe(true);
     expect(onDone).toHaveBeenCalled();
+  });
+
+  it('shows a loading skeleton and disables Save Changes while backfill preview queries are pending', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8020-000000000101';
+    const pipelineId = '00000000-0000-4000-8030-000000000101';
+
+    const pipeline: Pipeline = {
+      id: pipelineId,
+      name: 'prod_orders_loading',
+      connection_id: '00000000-0000-4000-8010-000000000001',
+      policy_id: policyId,
+      policy_version: 1,
+      sink_id: '00000000-0000-4000-8015-000000000001',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: false,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      last_scheduled_at: null,
+      schedules: [],
+      consecutive_failures: 0,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'destination_defined',
+      include_destination_metadata_columns: false,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T10:00:00Z',
+    };
+
+    const summaries: PolicyVersionSummary[] = [
+      {
+        id: '00000000-0000-4000-8021-000000000102',
+        policy_id: policyId,
+        version: 2,
+        state: 'approved',
+        definition_hash: 'sha-v2',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-21T10:00:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8021-000000000101',
+        policy_id: policyId,
+        version: 1,
+        state: 'approved',
+        definition_hash: 'sha-v1',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-20T10:00:00Z',
+      },
+    ];
+
+    let resolveV2: (() => void) | undefined;
+    const v2Deferred = new Promise<void>((resolve) => {
+      resolveV2 = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/versions`, () => HttpResponse.json(summaries)),
+      http.get(`${API_BASE}/policies/${policyId}/export`, async ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version');
+        if (versionParam === '2') {
+          await v2Deferred;
+        }
+        const selected: PolicyVersion =
+          versionParam === '1'
+            ? { ...summaries[1]!, definition: POLICY_V1_DEF }
+            : { ...summaries[0]!, definition: POLICY_V2_DEF };
+        return HttpResponse.json({
+          policy: {
+            id: policyId,
+            name: 'orders-incremental-policy',
+            connection_id: pipeline.connection_id,
+            sink_id: pipeline.sink_id,
+            target_mode: 'lake',
+            environment: 'analytics',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+          version: selected,
+          approvals: [],
+        });
+      }),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([pipeline])),
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+    );
+
+    renderWithProviders(
+      <EditPipelineForm
+        pipeline={pipeline}
+        workerMemory={WORKER_MEMORY}
+        onRetryWorkerMemory={vi.fn()}
+        isRetryingWorkerMemory={false}
+        workspaceTags={[]}
+        workspaceTagsReady={true}
+        onDone={vi.fn()}
+      />,
+    );
+
+    const versionSelect = await screen.findByLabelText(/Policy version \(approved\)/i);
+    await waitFor(() => expect(versionSelect).toBeEnabled());
+
+    await user.selectOptions(versionSelect, '2');
+    await user.click(screen.getByRole('switch', { name: 'Backfill new columns' }));
+
+    const loadingBox = await screen.findByTestId(
+      `edit-pipeline-${pipelineId}-backfill-preview-loading`,
+    );
+    expect(loadingBox).toHaveAttribute('aria-busy', 'true');
+    expect(loadingBox).toHaveTextContent('Checking incremental table impact (v1 -> v2)');
+    expect(screen.getByRole('button', { name: /Save changes/i })).toBeDisabled();
+
+    resolveV2?.();
+
+    const previewBox = await screen.findByTestId(`edit-pipeline-${pipelineId}-backfill-preview`);
+    expect(previewBox).toHaveTextContent('One-time full backfill queued on save (v1 -> v2)');
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: /Save changes/i })).toBeEnabled(),
+    );
+  });
+
+  it('shows a retryable error banner when backfill preview fails, refetches on Retry, and unblocks immediately when backfill is toggled off', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8020-000000000102';
+    const pipelineId = '00000000-0000-4000-8030-000000000102';
+
+    const pipeline: Pipeline = {
+      id: pipelineId,
+      name: 'prod_orders_error_retry',
+      connection_id: '00000000-0000-4000-8010-000000000001',
+      policy_id: policyId,
+      policy_version: 1,
+      sink_id: '00000000-0000-4000-8015-000000000001',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: true,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      last_scheduled_at: null,
+      schedules: [],
+      consecutive_failures: 0,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'destination_defined',
+      include_destination_metadata_columns: false,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T10:00:00Z',
+    };
+
+    const summaries: PolicyVersionSummary[] = [
+      {
+        id: '00000000-0000-4000-8021-000000000202',
+        policy_id: policyId,
+        version: 2,
+        state: 'approved',
+        definition_hash: 'sha-v2',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-21T10:00:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8021-000000000201',
+        policy_id: policyId,
+        version: 1,
+        state: 'approved',
+        definition_hash: 'sha-v1',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-20T10:00:00Z',
+      },
+    ];
+
+    let failV2 = true;
+    let v2Attempts = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/versions`, () => HttpResponse.json(summaries)),
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version');
+        if (versionParam === '2') {
+          v2Attempts += 1;
+          if (failV2) {
+            return HttpResponse.json(
+              { error: { code: 'INTERNAL', message: 'Policy v2 export unavailable' } },
+              { status: 500 },
+            );
+          }
+        }
+        const selected: PolicyVersion =
+          versionParam === '1'
+            ? { ...summaries[1]!, definition: POLICY_V1_DEF }
+            : { ...summaries[0]!, definition: POLICY_V2_DEF };
+        return HttpResponse.json({
+          policy: {
+            id: policyId,
+            name: 'orders-incremental-policy',
+            connection_id: pipeline.connection_id,
+            sink_id: pipeline.sink_id,
+            target_mode: 'lake',
+            environment: 'analytics',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+          version: selected,
+          approvals: [],
+        });
+      }),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([pipeline])),
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+    );
+
+    renderWithProviders(
+      <EditPipelineForm
+        pipeline={pipeline}
+        workerMemory={WORKER_MEMORY}
+        onRetryWorkerMemory={vi.fn()}
+        isRetryingWorkerMemory={false}
+        workspaceTags={[]}
+        workspaceTagsReady={true}
+        onDone={vi.fn()}
+      />,
+    );
+
+    const versionSelect = await screen.findByLabelText(/Policy version \(approved\)/i);
+    await waitFor(() => expect(versionSelect).toBeEnabled());
+
+    await user.selectOptions(versionSelect, '2');
+
+    const errorBanner = await screen.findByTestId(
+      `edit-pipeline-${pipelineId}-backfill-preview-error`,
+    );
+    expect(errorBanner).toHaveTextContent(/Unable to load policy versions for backfill preview/i);
+    expect(errorBanner).toHaveTextContent('Policy v2 export unavailable');
+    const saveBtn = screen.getByRole('button', { name: /Save changes/i });
+    expect(saveBtn).toBeDisabled();
+
+    // Turning off Backfill new columns immediately unblocks Save Changes even while v2 query failed
+    const toggle = screen.getByRole('switch', { name: 'Backfill new columns' });
+    await user.click(toggle);
+    expect(
+      screen.queryByTestId(`edit-pipeline-${pipelineId}-backfill-preview-error`),
+    ).not.toBeInTheDocument();
+    expect(saveBtn).toBeEnabled();
+
+    // Turning Backfill new columns back on restores the error state and blocks Save Changes again
+    await user.click(toggle);
+    const restoredBanner = await screen.findByTestId(
+      `edit-pipeline-${pipelineId}-backfill-preview-error`,
+    );
+    expect(saveBtn).toBeDisabled();
+
+    // Clicking Retry refetches the failed v2 query and recovers to affected tables preview
+    const attemptsBeforeRetry = v2Attempts;
+    failV2 = false;
+    await user.click(within(restoredBanner).getByRole('button', { name: /Retry/i }));
+
+    const previewBox = await screen.findByTestId(`edit-pipeline-${pipelineId}-backfill-preview`);
+    expect(v2Attempts).toBeGreaterThan(attemptsBeforeRetry);
+    expect(previewBox).toHaveTextContent('One-time full backfill queued on save (v1 -> v2)');
+    await waitFor(() => expect(saveBtn).toBeEnabled());
+  });
+
+  it('shows an explicit zero-impact confirmation when preview succeeds with no affected incremental tables', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8020-000000000103';
+    const pipelineId = '00000000-0000-4000-8030-000000000103';
+
+    const pipeline: Pipeline = {
+      id: pipelineId,
+      name: 'prod_orders_zero_impact',
+      connection_id: '00000000-0000-4000-8010-000000000001',
+      policy_id: policyId,
+      policy_version: 1,
+      sink_id: '00000000-0000-4000-8015-000000000001',
+      target_mode: 'lake',
+      drift_policy: 'block_breaking',
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: true,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      last_scheduled_at: null,
+      schedules: [],
+      consecutive_failures: 0,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'destination_defined',
+      include_destination_metadata_columns: false,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T10:00:00Z',
+    };
+
+    const summaries: PolicyVersionSummary[] = [
+      {
+        id: '00000000-0000-4000-8021-000000000302',
+        policy_id: policyId,
+        version: 2,
+        state: 'approved',
+        definition_hash: 'sha-v2-same',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-21T10:00:00Z',
+      },
+      {
+        id: '00000000-0000-4000-8021-000000000301',
+        policy_id: policyId,
+        version: 1,
+        state: 'approved',
+        definition_hash: 'sha-v1',
+        author_id: '00000000-0000-4000-8001-000000000001',
+        created_at: '2026-12-20T10:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/versions`, () => HttpResponse.json(summaries)),
+      http.get(`${API_BASE}/policies/${policyId}/export`, ({ request }) => {
+        const versionParam = new URL(request.url).searchParams.get('version');
+        const selected: PolicyVersion =
+          versionParam === '1'
+            ? { ...summaries[1]!, definition: POLICY_V1_DEF }
+            : { ...summaries[0]!, definition: POLICY_V1_DEF };
+        return HttpResponse.json({
+          policy: {
+            id: policyId,
+            name: 'orders-incremental-policy',
+            connection_id: pipeline.connection_id,
+            sink_id: pipeline.sink_id,
+            target_mode: 'lake',
+            environment: 'analytics',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+          version: selected,
+          approvals: [],
+        });
+      }),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([pipeline])),
+      http.get(`${API_BASE}/system/workers`, () => HttpResponse.json([])),
+    );
+
+    renderWithProviders(
+      <EditPipelineForm
+        pipeline={pipeline}
+        workerMemory={WORKER_MEMORY}
+        onRetryWorkerMemory={vi.fn()}
+        isRetryingWorkerMemory={false}
+        workspaceTags={[]}
+        workspaceTagsReady={true}
+        onDone={vi.fn()}
+      />,
+    );
+
+    const versionSelect = await screen.findByLabelText(/Policy version \(approved\)/i);
+    await waitFor(() => expect(versionSelect).toBeEnabled());
+
+    await user.selectOptions(versionSelect, '2');
+
+    const emptyPreview = await screen.findByTestId(
+      `edit-pipeline-${pipelineId}-backfill-preview-empty`,
+    );
+    expect(emptyPreview).toHaveTextContent('No incremental watermark resets required (v1 -> v2)');
+    expect(emptyPreview).toHaveTextContent(/Existing watermarks stay intact/i);
+    expect(emptyPreview).toHaveTextContent('public.orders');
+    expect(screen.getByRole('button', { name: /Save changes/i })).toBeEnabled();
+  });
+
+  it('initializes Backfill new columns from source pipeline in ClonePipelineModal and submits the selected value', async () => {
+    const user = userEvent.setup();
+    const policyId = '00000000-0000-4000-8020-000000000104';
+    const pipelineId = '00000000-0000-4000-8030-000000000104';
+    const source: Pipeline = {
+      id: pipelineId,
+      name: 'prod_orders_source',
+      connection_id: '00000000-0000-4000-8010-000000000001',
+      policy_id: policyId,
+      policy_version: 1,
+      sink_id: '00000000-0000-4000-8015-000000000001',
+      target_mode: 'lake',
+      drift_policy: 'warn',
+      pre_run_freshness_check_enabled: false,
+      pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: true,
+      schedule_cron: null,
+      schedule_timezone: null,
+      schedule_enabled: false,
+      next_run_at: null,
+      last_scheduled_at: null,
+      schedules: [],
+      consecutive_failures: 0,
+      failure_warning_count: 20,
+      failure_warning_window_hours: 96,
+      failure_auto_disable_count: 30,
+      failure_auto_disable_window_hours: 168,
+      post_job_scripts: [],
+      retry_max_attempts: 5,
+      retry_initial_delay_secs: 10,
+      retry_max_delay_secs: 300,
+      retry_backoff_multiplier: 2,
+      destination_namespace_mode: 'destination_defined',
+      include_destination_metadata_columns: false,
+      tags: [],
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T10:00:00Z',
+    };
+
+    let capturedCloneBody: ClonePipelineRequest | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: policyId,
+            name: 'orders-incremental-policy',
+            connection_id: source.connection_id,
+            sink_id: source.sink_id,
+            target_mode: 'lake',
+            environment: 'analytics',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyId}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8021-000000000401',
+            policy_id: policyId,
+            version: 1,
+            state: 'approved',
+            definition_hash: 'sha-v1',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          } satisfies PolicyVersionSummary,
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${policyId}/export`, () =>
+        HttpResponse.json({
+          policy: {
+            id: policyId,
+            name: 'orders-incremental-policy',
+            connection_id: source.connection_id,
+            sink_id: source.sink_id,
+            target_mode: 'lake',
+            environment: 'analytics',
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+          version: {
+            id: '00000000-0000-4000-8021-000000000401',
+            policy_id: policyId,
+            version: 1,
+            state: 'approved',
+            definition_hash: 'sha-v1',
+            definition: POLICY_V1_DEF,
+            author_id: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T10:00:00Z',
+          },
+          approvals: [],
+        }),
+      ),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([source])),
+      http.post(`${API_BASE}/pipelines/${pipelineId}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.json()) as ClonePipelineRequest;
+        return HttpResponse.json(
+          {
+            ...source,
+            id: '00000000-0000-4000-8030-000000000999',
+            name: capturedCloneBody.name ?? `${source.name} (Copy)`,
+            backfill_new_columns: Boolean(capturedCloneBody.backfill_new_columns),
+          } satisfies Pipeline,
+          { status: 201 },
+        );
+      }),
+    );
+
+    const onCloned = vi.fn();
+    renderWithProviders(
+      <ClonePipelineModal
+        source={source}
+        workspaceTags={[]}
+        workspaceTagsReady={true}
+        onClose={vi.fn()}
+        onCloned={onCloned}
+      />,
+    );
+
+    const toggle = await screen.findByRole('switch', { name: 'Backfill new columns' });
+    expect(toggle).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-checked', 'false');
+
+    const submitBtn = screen.getByRole('button', { name: /^Clone Pipeline$/i });
+    await waitFor(() => expect(submitBtn).toBeEnabled());
+    await user.click(submitBtn);
+
+    await waitFor(() => expect(capturedCloneBody).not.toBeNull());
+    expect((capturedCloneBody as ClonePipelineRequest | null)?.backfill_new_columns).toBe(false);
+    expect(onCloned).toHaveBeenCalled();
   });
 });

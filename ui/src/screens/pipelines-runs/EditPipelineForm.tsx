@@ -252,6 +252,22 @@ export function EditPipelineForm({
     pipeline.policy_id,
     shouldComparePolicyVersions ? pipeline.policy_version : null,
   );
+  const backfillPreviewError = shouldComparePolicyVersions
+    ? (baselinePolicyVersionQuery.error ?? policyVersionQuery.error ?? null)
+    : null;
+  const isBackfillPreviewLoading =
+    shouldComparePolicyVersions &&
+    !backfillPreviewError &&
+    (baselinePolicyVersionQuery.isPending || policyVersionQuery.isPending);
+  const isBackfillPreviewBlocked =
+    shouldComparePolicyVersions && (isBackfillPreviewLoading || Boolean(backfillPreviewError));
+  const isRetryingBackfillPreview =
+    shouldComparePolicyVersions &&
+    (baselinePolicyVersionQuery.isFetching || policyVersionQuery.isFetching);
+  const handleRetryBackfillPreview = useCallback(() => {
+    if (baselinePolicyVersionQuery.error) void baselinePolicyVersionQuery.refetch();
+    if (policyVersionQuery.error) void policyVersionQuery.refetch();
+  }, [baselinePolicyVersionQuery, policyVersionQuery]);
   const backfillPreview = useMemo(() => {
     if (!shouldComparePolicyVersions) return null;
     return computeIncrementalBackfillPreview(
@@ -365,6 +381,11 @@ export function EditPipelineForm({
     saveDisabledReason = 'Approved policy versions failed to load.';
   } else if (!isSelectedVersionApproved) {
     saveDisabledReason = 'Select an approved policy version before saving.';
+  } else if (isBackfillPreviewLoading) {
+    saveDisabledReason = 'Checking incremental table backfill impact…';
+  } else if (backfillPreviewError) {
+    saveDisabledReason =
+      'Backfill preview failed to load. Retry or disable Backfill new columns before saving.';
   } else if (!name.trim()) {
     saveDisabledReason = 'Pipeline name is required.';
   } else if (isScheduleInvalid) {
@@ -444,6 +465,9 @@ export function EditPipelineForm({
     if (!isSelectedVersionApproved) {
       throw new Error('Select an approved policy version before saving.');
     }
+    if (isBackfillPreviewBlocked) {
+      throw new Error(saveDisabledReason ?? 'Backfill preview is not ready yet.');
+    }
     setError(null);
     try {
       await update.mutateAsync({
@@ -503,6 +527,7 @@ export function EditPipelineForm({
     approvedVersionsQuery.isLoading,
     approvedVersionsQuery.error,
     isSelectedVersionApproved,
+    isBackfillPreviewBlocked,
     update,
     policyVersion,
     driftPolicy,
@@ -703,6 +728,16 @@ export function EditPipelineForm({
               setError(null);
             }}
             preview={backfillPreview}
+            isPreviewComparisonActive={shouldComparePolicyVersions}
+            comparisonVersions={
+              shouldComparePolicyVersions
+                ? { fromVersion: pipeline.policy_version, toVersion: policyVersion }
+                : null
+            }
+            isPreviewLoading={isBackfillPreviewLoading}
+            previewError={backfillPreviewError}
+            onRetryPreview={handleRetryBackfillPreview}
+            isRetryingPreview={isRetryingBackfillPreview}
           />
         </div>
         <div className="sm:col-span-2">
@@ -902,6 +937,7 @@ export function EditPipelineForm({
             approvedVersionsQuery.isLoading ||
             Boolean(approvedVersionsQuery.error) ||
             !isSelectedVersionApproved ||
+            isBackfillPreviewBlocked ||
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
