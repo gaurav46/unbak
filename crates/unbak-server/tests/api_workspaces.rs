@@ -1025,7 +1025,7 @@ async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
     assert_eq!(
         status,
         StatusCode::CREATED,
-        "ws_a_tok_secret: {ws_a_tok_secret}"
+        "failed to create ws_a tokenization key"
     );
     let ws_a_tok_secret_id = ws_a_tok_secret["id"].as_str().expect("id").to_owned();
     let ws_a_tok_kek_id = ws_a_tok_secret["kek_id"]
@@ -1050,7 +1050,7 @@ async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
     assert_eq!(
         status,
         StatusCode::CREATED,
-        "ws_a_cred_secret: {ws_a_cred_secret}"
+        "failed to create ws_a connection credential"
     );
     let ws_a_cred_secret_id = ws_a_cred_secret["id"].as_str().expect("id").to_owned();
 
@@ -1071,7 +1071,7 @@ async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
     assert_eq!(
         status,
         StatusCode::CREATED,
-        "ws_a_ssh_secret: {ws_a_ssh_secret}"
+        "failed to create ws_a ssh tunnel credential"
     );
     let ws_a_ssh_secret_id = ws_a_ssh_secret["id"].as_str().expect("id").to_owned();
 
@@ -1092,7 +1092,7 @@ async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
     assert_eq!(
         status,
         StatusCode::CREATED,
-        "ws_a_tls_secret: {ws_a_tls_secret}"
+        "failed to create ws_a tls client cert"
     );
     let ws_a_tls_secret_id = ws_a_tls_secret["id"].as_str().expect("id").to_owned();
 
@@ -1202,7 +1202,11 @@ async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "{fetched_secret}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "failed to fetch ws_a tokenization key"
+    );
     assert_eq!(fetched_secret["name"], "ws-a-token-key");
     assert_eq!(fetched_secret["version"], 1);
 
