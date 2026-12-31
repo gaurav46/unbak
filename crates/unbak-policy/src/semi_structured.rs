@@ -70,6 +70,8 @@ pub enum SemiStructuredLeafAction {
     CharacterSubstitution,
     /// Deterministic tokenization.
     Tokenize,
+    /// Bijective Feistel FPE integer key generator.
+    IntegerKey,
     /// Deterministic synthetic fake value generation.
     Fake,
     /// Entity-consistent date/timestamp shift.
@@ -134,6 +136,7 @@ impl SemiStructuredLeafAction {
             Self::CharacterScramble => "character_scramble",
             Self::CharacterSubstitution => "character_substitution",
             Self::Tokenize => "tokenize",
+            Self::IntegerKey => "integer_key",
             Self::Fake => "fake",
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
@@ -188,6 +191,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CharacterScramble { .. } => Self::CharacterScramble,
             ColumnRule::CharacterSubstitution { .. } => Self::CharacterSubstitution,
             ColumnRule::Tokenize { .. } => Self::Tokenize,
+            ColumnRule::IntegerKey { .. } => Self::IntegerKey,
             ColumnRule::Fake { .. } => Self::Fake,
             ColumnRule::DateShift { .. } => Self::DateShift,
             ColumnRule::Generalize { .. } => Self::Generalize,
@@ -296,6 +300,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to use `array_map` inside a semi-structured mask.
     NestedArrayMapForbidden {
+        /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use `integer_key` inside a semi-structured mask.
+    NestedIntegerKeyForbidden {
         /// Outer semi-structured format (`Json`, `Xml`, `Html`, or `Csv`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -461,6 +472,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `array_map` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedIntegerKeyForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `integer_key` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -663,6 +684,12 @@ pub const fn validate_semi_structured_leaf_nesting(
     }
     if matches!(action, SemiStructuredLeafAction::ArrayMap) {
         return Err(SemiStructuredValidationError::NestedArrayMapForbidden {
+            outer_format: format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::IntegerKey) {
+        return Err(SemiStructuredValidationError::NestedIntegerKeyForbidden {
             outer_format: format,
             index,
         });

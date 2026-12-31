@@ -11605,7 +11605,8 @@ mod draft_probe_mtls_binding_tests {
                 "policy_id": pol_a,
                 "policy_version": 1,
                 "sink_id": sink_a_id,
-                "target_mode": "raw"
+                "target_mode": "raw",
+                "destination_table_prefix": "paused_"
             }),
         )
         .await;
@@ -12183,7 +12184,8 @@ mod draft_probe_mtls_binding_tests {
                 "policy_id": policy_id,
                 "policy_version": 1,
                 "sink_id": sink_id,
-                "target_mode": "raw"
+                "target_mode": "raw",
+                "destination_table_prefix": "p2_"
             }),
         )
         .await;

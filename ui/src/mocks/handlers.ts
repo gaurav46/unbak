@@ -10246,6 +10246,7 @@ export const handlers: HttpHandler[] = [
         const logicalType = catCol?.logical_type ?? 'utf8';
         const effectiveKeyName =
           effectiveColRule.action === 'tokenize' ||
+          effectiveColRule.action === 'integer_key' ||
           effectiveColRule.action === 'fake' ||
           effectiveColRule.action === 'date_shift'
             ? effectiveColRule.key_name?.trim() || 'ephemeral-preview-key'
@@ -12870,6 +12871,7 @@ export const handlers: HttpHandler[] = [
         drift_policy: pipe.drift_policy,
         pre_run_freshness_check_enabled: pipe.pre_run_freshness_check_enabled,
         pre_run_freshness_limit_secs: pipe.pre_run_freshness_limit_secs,
+        backfill_new_columns: Boolean(pipe.backfill_new_columns),
         schedule_cron: pipe.schedule_cron ?? null,
         schedule_timezone: pipe.schedule_timezone ?? null,
         schedule_enabled: pipe.schedule_enabled,
@@ -13102,6 +13104,7 @@ export const handlers: HttpHandler[] = [
         drift_policy: driftPolicy,
         pre_run_freshness_check_enabled: cfg.pre_run_freshness_check_enabled ?? false,
         pre_run_freshness_limit_secs: cfg.pre_run_freshness_limit_secs ?? 900,
+        backfill_new_columns: cfg.backfill_new_columns ?? false,
         pending_freshness_discovery_job_id: null,
         pending_freshness_scheduled_for: null,
         pending_freshness_snapshot_at: null,
@@ -13337,6 +13340,7 @@ export const handlers: HttpHandler[] = [
       }
       const preRunFreshnessCheckEnabled =
         body.pre_run_freshness_check_enabled ?? source.pre_run_freshness_check_enabled;
+      const backfillNewColumns = body.backfill_new_columns ?? Boolean(source.backfill_new_columns);
       const sink = state.sinks.find((s) => s.id === sinkId);
       const nextDestMode = body.destination_namespace_mode ?? source.destination_namespace_mode;
       const nextDestFormat = Object.hasOwn(body, 'destination_namespace_format')
@@ -13378,6 +13382,7 @@ export const handlers: HttpHandler[] = [
         drift_policy: driftPolicy,
         pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        backfill_new_columns: backfillNewColumns,
         pending_freshness_discovery_job_id: null,
         pending_freshness_scheduled_for: null,
         pending_freshness_snapshot_at: null,
@@ -13573,6 +13578,7 @@ export const handlers: HttpHandler[] = [
       }
       const preRunFreshnessCheckEnabled =
         body.pre_run_freshness_check_enabled ?? driftPolicy !== 'warn';
+      const backfillNewColumns = body.backfill_new_columns ?? false;
       const sink = state.sinks.find((s) => s.id === body.sink_id);
       const destMode =
         body.destination_namespace_mode ??
@@ -13613,6 +13619,7 @@ export const handlers: HttpHandler[] = [
         drift_policy: driftPolicy,
         pre_run_freshness_check_enabled: preRunFreshnessCheckEnabled,
         pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+        backfill_new_columns: backfillNewColumns,
         pending_freshness_discovery_job_id: null,
         pending_freshness_scheduled_for: null,
         pending_freshness_snapshot_at: null,
@@ -13703,6 +13710,8 @@ export const handlers: HttpHandler[] = [
       body.pre_run_freshness_check_enabled ?? existing.pre_run_freshness_check_enabled;
     const nextPreRunFreshnessLimitSecs =
       body.pre_run_freshness_limit_secs ?? existing.pre_run_freshness_limit_secs;
+    const nextBackfillNewColumns =
+      body.backfill_new_columns ?? Boolean(existing.backfill_new_columns);
     if (
       !Number.isInteger(nextPreRunFreshnessLimitSecs) ||
       nextPreRunFreshnessLimitSecs < 60 ||
@@ -13963,6 +13972,9 @@ export const handlers: HttpHandler[] = [
       );
     }
 
+    const previousPolicyId = existing.policy_id;
+    const previousPolicyVersion = existing.policy_version;
+
     existing.name = nextName;
     existing.connection_id = nextConnectionId;
     existing.sink_id = nextSinkId;
@@ -13972,6 +13984,7 @@ export const handlers: HttpHandler[] = [
     existing.drift_policy = nextDriftPolicy;
     existing.pre_run_freshness_check_enabled = nextPreRunFreshnessCheckEnabled;
     existing.pre_run_freshness_limit_secs = nextPreRunFreshnessLimitSecs;
+    existing.backfill_new_columns = nextBackfillNewColumns;
     existing.schedule_cron = nextScheduleCron;
     existing.schedule_timezone = nextScheduleTimezone;
     existing.schedule_enabled = nextScheduleEnabled;
@@ -14004,6 +14017,100 @@ export const handlers: HttpHandler[] = [
     }
     if ('worker_zone' in body) {
       existing.worker_zone = body.worker_zone?.trim().toLowerCase() || null;
+    }
+
+    if (
+      nextBackfillNewColumns &&
+      nextPolicyId === previousPolicyId &&
+      nextPolicyVersion > previousPolicyVersion
+    ) {
+      const oldPv = state.policyVersions.find(
+        (v) => v.policy_id === previousPolicyId && v.version === previousPolicyVersion,
+      );
+      if (oldPv) {
+        const oldTables = new Map(
+          oldPv.definition.tables.map((t) => [`${t.schema_name}\u0000${t.table_name}`, t]),
+        );
+        const affectedTables: Array<{
+          schema_name: string;
+          table_name: string;
+          added_columns: string[];
+          renamed_columns: Array<{
+            source_column: string;
+            from_output_name: string;
+            to_output_name: string;
+          }>;
+          watermark_cleared: boolean;
+        }> = [];
+        for (const newTable of pv.definition.tables) {
+          if (newTable.mode !== 'incremental') continue;
+          const oldTable = oldTables.get(`${newTable.schema_name}\u0000${newTable.table_name}`);
+          if (!oldTable || oldTable.mode !== 'incremental') continue;
+          const oldActive = new Map<string, string>();
+          for (const col of oldTable.columns) {
+            if (col.action === 'drop') continue;
+            const out = col.output_name?.trim() || col.column;
+            oldActive.set(col.column, out);
+          }
+          const oldOutputs = new Set(oldActive.values());
+          const addedColumns: string[] = [];
+          const renamedColumns: Array<{
+            source_column: string;
+            from_output_name: string;
+            to_output_name: string;
+          }> = [];
+          for (const col of newTable.columns) {
+            if (col.action === 'drop') continue;
+            const newOut = col.output_name?.trim() || col.column;
+            const prevOut = oldActive.get(col.column);
+            if (prevOut !== undefined) {
+              if (prevOut !== newOut) {
+                renamedColumns.push({
+                  source_column: col.column,
+                  from_output_name: prevOut,
+                  to_output_name: newOut,
+                });
+              }
+            } else if (!oldOutputs.has(newOut)) {
+              addedColumns.push(newOut);
+            }
+          }
+          if (addedColumns.length > 0 || renamedColumns.length > 0) {
+            const before = state.tableWatermarks.length;
+            state.tableWatermarks = state.tableWatermarks.filter(
+              (w) =>
+                !(
+                  w.pipeline_id === existing.id &&
+                  w.schema_name === newTable.schema_name &&
+                  w.table_name === newTable.table_name
+                ),
+            );
+            affectedTables.push({
+              schema_name: newTable.schema_name,
+              table_name: newTable.table_name,
+              added_columns: addedColumns.sort(),
+              renamed_columns: renamedColumns.sort((a, b) =>
+                a.source_column.localeCompare(b.source_column),
+              ),
+              watermark_cleared: state.tableWatermarks.length < before,
+            });
+          }
+        }
+        if (affectedTables.length > 0) {
+          await appendMockAuditEntry(state, {
+            actor_id: caller.id,
+            actor_role: primaryRoleOf(caller),
+            action: 'pipeline.auto_backfill_triggered',
+            resource_kind: 'pipeline',
+            resource_id: existing.id,
+            metadata: {
+              from_policy_version: previousPolicyVersion,
+              to_policy_version: nextPolicyVersion,
+              affected_tables: affectedTables,
+            },
+          });
+        }
+      }
     }
 
     await appendMockAuditEntry(state, {
@@ -14741,6 +14848,19 @@ export const handlers: HttpHandler[] = [
 
     const runPoints: PipelineSyncRunPoint[] = [];
     const tableFreshness = new Map<string, PipelineTableFreshness>();
+    const currentPolicyVersion = state.policyVersions.find(
+      (v) => v.policy_id === pipeline.policy_id && v.version === pipeline.policy_version,
+    );
+    const incrementalTableKeys = new Set(
+      (currentPolicyVersion?.definition.tables ?? [])
+        .filter((t) => t.mode === 'incremental')
+        .map((t) => `${t.schema_name}\u0000${t.table_name}`),
+    );
+    const watermarkKeys = new Set(
+      state.tableWatermarks
+        .filter((w) => w.pipeline_id === pipeline.id)
+        .map((w) => `${w.schema_name}\u0000${w.table_name}`),
+    );
 
     for (const run of pipelineRuns) {
       const perTable = new Map<
@@ -14857,6 +14977,7 @@ export const handlers: HttpHandler[] = [
             bytes_written: stats.bytesWritten,
             error_kind: stats.errorKind,
             latest_run_id: run.id,
+            backfill_queued: incrementalTableKeys.has(key) && !watermarkKeys.has(key),
           });
         }
       }
@@ -16862,6 +16983,7 @@ function mockPreviewWarnings(
 
   if (
     (colRule.action === 'tokenize' ||
+      colRule.action === 'integer_key' ||
       colRule.action === 'fake' ||
       colRule.action === 'date_shift') &&
     !colRule.key_name?.trim()
@@ -17364,6 +17486,18 @@ function mockTransformSamples(
           return { input, output: preserved };
         }
         return { input, output: `tok_${digest}` };
+      }
+      case 'integer_key': {
+        const digest = deterministicHex(
+          `${policyId}|${keyName}|${tableRef}|${column}|integer_key|${input}`,
+          12,
+        );
+        const effMin = params?.min_int ?? 1;
+        const effMax = params?.max_int ?? 2_147_483_647;
+        const span = Math.max(1, effMax - effMin + 1);
+        const hashVal = Number.parseInt(digest.slice(0, 12), 16);
+        const mapped = effMin + (hashVal % span);
+        return { input, output: String(mapped) };
       }
       case 'date_shift': {
         const maxDays = params?.max_days ?? 180;

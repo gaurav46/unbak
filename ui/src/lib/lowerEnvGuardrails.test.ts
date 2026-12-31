@@ -34,6 +34,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   null: true,
   redact: true,
   tokenize: true,
+  integer_key: true,
   fake: true,
   date_shift: true,
   generalize: true,

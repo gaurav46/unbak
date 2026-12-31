@@ -52,6 +52,7 @@ import { formatRbacRequirement } from '../../lib/rbacGuidance';
 import type { AppRoute } from '../../lib/router';
 import { DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS, formatDriftPolicy } from './shared';
 import {
+  BackfillNewColumnsField,
   createDeadLetterPolicyDraft,
   createExecutionLimitsDraft,
   DestinationNamingSection,
@@ -154,6 +155,7 @@ export function CreatePipelineForm({
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
+  const [backfillNewColumns, setBackfillNewColumns] = useState<boolean>(false);
   const [workerZone, setWorkerZone] = useState<string | null>(null);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
   const workerZoneError = workerZoneValidation.ok ? null : workerZoneValidation.error;
@@ -370,6 +372,7 @@ export function CreatePipelineForm({
             ? effectivePreRunFreshnessEnabled
             : false,
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+          backfill_new_columns: backfillNewColumns,
           schedules: currentSerializedSchedules,
           schedule_cron: primaryProjected ? primaryProjected.cron : null,
           schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
@@ -600,6 +603,17 @@ export function CreatePipelineForm({
           limitSecs={preRunFreshnessLimitSecs}
           onEnabledChange={setPreRunFreshnessEnabledOverride}
           onLimitSecsChange={setPreRunFreshnessLimitSecs}
+        />
+      </div>
+      <div className="sm:col-span-2">
+        <BackfillNewColumnsField
+          idPrefix="create-pipeline"
+          enabled={backfillNewColumns}
+          disabled={create.isPending}
+          onEnabledChange={(next) => {
+            setBackfillNewColumns(next);
+            setError(null);
+          }}
         />
       </div>
       <div className="sm:col-span-2 space-y-2">

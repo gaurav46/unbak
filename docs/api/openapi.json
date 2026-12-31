@@ -1253,6 +1253,9 @@
       },
       "ClonePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -1417,6 +1420,7 @@
           "null",
           "redact",
           "tokenize",
+          "integer_key",
           "fake",
           "date_shift",
           "generalize",
@@ -2598,6 +2602,9 @@
       },
       "CreatePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -6005,6 +6012,9 @@
               "null"
             ]
           },
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -6321,6 +6331,9 @@
       "PipelineExportConfig": {
         "additionalProperties": false,
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"
@@ -6900,6 +6913,9 @@
       "PipelineTableFreshness": {
         "additionalProperties": false,
         "properties": {
+          "backfill_queued": {
+            "type": "boolean"
+          },
           "bytes_written": {
             "minimum": 0,
             "type": "integer"
@@ -13271,6 +13287,13 @@
               "null"
             ]
           },
+          "max_int": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_partitions": {
             "maximum": 10000,
             "minimum": 1,
@@ -13288,6 +13311,13 @@
           "min_cell_count": {
             "maximum": 100000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_int": {
+            "format": "int64",
             "type": [
               "integer",
               "null"
@@ -14084,6 +14114,9 @@
       },
       "UpdatePipelineRequest": {
         "properties": {
+          "backfill_new_columns": {
+            "type": "boolean"
+          },
           "connection_id": {
             "format": "uuid",
             "type": "string"

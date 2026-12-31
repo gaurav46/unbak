@@ -10,6 +10,7 @@ import type { OnlineWorkerMemorySummary } from '../../lib/workerMemory';
 import {
   useConnections,
   usePipelines,
+  usePolicyVersion,
   usePolicyVersionSummaries,
   useSinks,
   useSystemWorkers,
@@ -46,7 +47,9 @@ import { sameStringSet, type RegisterDirtyGuard } from '../../lib/dirtyGuard';
 import {
   areDeadLetterPolicyDraftsEqual,
   areScheduleInputsEqual,
+  BackfillNewColumnsField,
   ClearSchedulesConfirmation,
+  computeIncrementalBackfillPreview,
   createDeadLetterPolicyDraft,
   createExecutionLimitsDraft,
   DestinationNamingSection,
@@ -135,6 +138,7 @@ export function EditPipelineForm({
     driftPolicy: pipeline.drift_policy,
     preRunFreshnessEnabled: pipeline.pre_run_freshness_check_enabled,
     preRunFreshnessLimitSecs: pipeline.pre_run_freshness_limit_secs,
+    backfillNewColumns: Boolean(pipeline.backfill_new_columns),
     workerZone: normalizeWorkerZoneOrNull(pipeline.worker_zone),
     executionLimits: createExecutionLimitsDraft(pipeline),
     deadLetterPolicy: createDeadLetterPolicyDraft(pipeline.dead_letter_policy),
@@ -156,6 +160,9 @@ export function EditPipelineForm({
   );
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     initialBaseline.preRunFreshnessLimitSecs,
+  );
+  const [backfillNewColumns, setBackfillNewColumns] = useState<boolean>(
+    initialBaseline.backfillNewColumns,
   );
   const [workerZone, setWorkerZone] = useState<string | null>(initialBaseline.workerZone);
   const workerZoneValidation = useMemo(() => validateWorkerZone(workerZone ?? ''), [workerZone]);
@@ -240,6 +247,27 @@ export function EditPipelineForm({
     excludePipelineId: pipeline.id,
   });
 
+  const shouldComparePolicyVersions = backfillNewColumns && policyVersion > pipeline.policy_version;
+  const baselinePolicyVersionQuery = usePolicyVersion(
+    pipeline.policy_id,
+    shouldComparePolicyVersions ? pipeline.policy_version : null,
+  );
+  const backfillPreview = useMemo(() => {
+    if (!shouldComparePolicyVersions) return null;
+    return computeIncrementalBackfillPreview(
+      pipeline.policy_version,
+      policyVersion,
+      baselinePolicyVersionQuery.data?.version.definition,
+      policyVersionQuery.data?.version.definition,
+    );
+  }, [
+    shouldComparePolicyVersions,
+    pipeline.policy_version,
+    policyVersion,
+    baselinePolicyVersionQuery.data?.version.definition,
+    policyVersionQuery.data?.version.definition,
+  ]);
+
   const isApprovedVersionsReady = !approvedVersionsQuery.isLoading && !approvedVersionsQuery.error;
   const approvedVersionOptions = approvedVersions.map((pv) => ({
     id: pv.id,
@@ -307,6 +335,7 @@ export function EditPipelineForm({
     driftPolicy !== initialBaseline.driftPolicy ||
     preRunFreshnessEnabled !== initialBaseline.preRunFreshnessEnabled ||
     preRunFreshnessLimitSecs !== initialBaseline.preRunFreshnessLimitSecs ||
+    backfillNewColumns !== initialBaseline.backfillNewColumns ||
     !workerZoneValidation.ok ||
     workerZoneValidation.value !== initialBaseline.workerZone ||
     executionLimits.maxConcurrentInput !== initialBaseline.executionLimits.maxConcurrentInput ||
@@ -425,6 +454,7 @@ export function EditPipelineForm({
           drift_policy: driftPolicy,
           pre_run_freshness_check_enabled: preRunFreshnessEnabled,
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+          backfill_new_columns: backfillNewColumns,
           ...(schedulesChanged ? { schedules: currentSerializedSchedules } : {}),
           max_concurrent_partitions: executionLimitsValidation.parsedMaxConcurrent,
           memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
@@ -478,6 +508,7 @@ export function EditPipelineForm({
     driftPolicy,
     preRunFreshnessEnabled,
     preRunFreshnessLimitSecs,
+    backfillNewColumns,
     schedulesChanged,
     currentSerializedSchedules,
     namingDraft,
@@ -660,6 +691,18 @@ export function EditPipelineForm({
             limitSecs={preRunFreshnessLimitSecs}
             onEnabledChange={setPreRunFreshnessEnabled}
             onLimitSecsChange={setPreRunFreshnessLimitSecs}
+          />
+        </div>
+        <div className="sm:col-span-2">
+          <BackfillNewColumnsField
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            enabled={backfillNewColumns}
+            disabled={update.isPending}
+            onEnabledChange={(next) => {
+              setBackfillNewColumns(next);
+              setError(null);
+            }}
+            preview={backfillPreview}
           />
         </div>
         <div className="sm:col-span-2">

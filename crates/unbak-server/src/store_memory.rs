@@ -1673,10 +1673,16 @@ enum PipelineCommitOutcome<T> {
     Retry,
 }
 
+struct ValidatedPipelineNaming {
+    naming: DestinationNamingConfig,
+    resolved_targets: BTreeSet<(String, String)>,
+}
+
 struct PrecomputedUpdatePipeline {
     resolved_schedule: ResolvedSchedule,
     validated_incoming_scripts: Option<Vec<PostJobScript>>,
     naming: DestinationNamingConfig,
+    resolved_targets: BTreeSet<(String, String)>,
     next_schedules: Vec<PipelineScheduleEntry>,
     cleared_to_manual: bool,
     clear_pending_freshness: bool,
@@ -1741,7 +1747,10 @@ fn precompute_update_pipeline_from_snapshot(
         }
     };
 
-    let naming = validate_and_normalize_pipeline_naming_from_snapshot(
+    let ValidatedPipelineNaming {
+        naming,
+        resolved_targets,
+    } = validate_and_normalize_pipeline_naming_from_snapshot(
         input.sink,
         input.tables,
         Some(input.next_mode),
@@ -1783,6 +1792,7 @@ fn precompute_update_pipeline_from_snapshot(
         resolved_schedule,
         validated_incoming_scripts,
         naming,
+        resolved_targets,
         next_schedules,
         cleared_to_manual,
         clear_pending_freshness,
@@ -2057,7 +2067,7 @@ fn validate_and_normalize_pipeline_naming_from_snapshot(
     mode: Option<DestinationNamespaceMode>,
     format: Option<String>,
     prefix: Option<String>,
-) -> Result<DestinationNamingConfig> {
+) -> Result<ValidatedPipelineNaming> {
     let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
     let namespace_mode =
         mode.unwrap_or_else(|| DestinationNamespaceMode::default_for_sink_kind(&sink.kind));
@@ -2076,13 +2086,19 @@ fn validate_and_normalize_pipeline_naming_from_snapshot(
     validate_destination_naming_config(&naming)
         .map_err(|err| ServerError::BadRequest(err.to_string()))?;
 
+    let mut resolved_targets = BTreeSet::new();
     for (schema_name, table_name) in tables {
         let source = TableId::new(schema_name.clone(), table_name.clone());
-        resolve_destination_target(&source, Some(&naming), &sink.default_namespace, sink_kind)
-            .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        let resolved =
+            resolve_destination_target(&source, Some(&naming), &sink.default_namespace, sink_kind)
+                .map_err(|err| ServerError::BadRequest(err.to_string()))?;
+        resolved_targets.insert((resolved.namespace, resolved.table));
     }
 
-    Ok(naming)
+    Ok(ValidatedPipelineNaming {
+        naming,
+        resolved_targets,
+    })
 }
 
 fn validate_and_normalize_pipeline_naming(
@@ -2091,7 +2107,7 @@ fn validate_and_normalize_pipeline_naming(
     mode: Option<DestinationNamespaceMode>,
     format: Option<String>,
     prefix: Option<String>,
-) -> Result<DestinationNamingConfig> {
+) -> Result<ValidatedPipelineNaming> {
     let sink_snapshot = PipelineSinkValidationSnapshot::from_sink(sink);
     let tables: Vec<(String, String)> = pv
         .definition
@@ -5065,6 +5081,103 @@ fn validate_pre_run_freshness_limit_secs(secs: u32) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalColumnRename {
+    source_column: String,
+    from_output_name: String,
+    to_output_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct IncrementalTableBackfillChange {
+    schema_name: String,
+    table_name: String,
+    added_columns: Vec<String>,
+    renamed_columns: Vec<IncrementalColumnRename>,
+}
+
+fn effective_column_output_name(col: &PolicyColumnRule) -> &str {
+    col.output_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .unwrap_or(col.column.as_str())
+}
+
+fn detect_incremental_tables_needing_backfill(
+    old_def: &PolicyDefinition,
+    new_def: &PolicyDefinition,
+) -> Vec<IncrementalTableBackfillChange> {
+    let old_incremental_tables: BTreeMap<(&str, &str), &PolicyTableRule> = old_def
+        .tables
+        .iter()
+        .filter(|t| t.mode == TableMode::Incremental)
+        .map(|t| ((t.schema_name.as_str(), t.table_name.as_str()), t))
+        .collect();
+
+    let mut affected = Vec::new();
+    for new_table in new_def
+        .tables
+        .iter()
+        .filter(|t| t.mode == TableMode::Incremental)
+    {
+        let Some(old_table) = old_incremental_tables.get(&(
+            new_table.schema_name.as_str(),
+            new_table.table_name.as_str(),
+        )) else {
+            continue;
+        };
+
+        let old_emitted: BTreeMap<&str, &str> = old_table
+            .columns
+            .iter()
+            .filter(|c| c.action != ColumnAction::Drop)
+            .map(|c| (c.column.as_str(), effective_column_output_name(c)))
+            .collect();
+
+        let mut added_columns = Vec::new();
+        let mut renamed_columns = Vec::new();
+        for new_col in new_table
+            .columns
+            .iter()
+            .filter(|c| c.action != ColumnAction::Drop)
+        {
+            let new_out = effective_column_output_name(new_col);
+            match old_emitted.get(new_col.column.as_str()) {
+                None => added_columns.push(new_out.to_owned()),
+                Some(&old_out) if old_out != new_out => {
+                    renamed_columns.push(IncrementalColumnRename {
+                        source_column: new_col.column.clone(),
+                        from_output_name: old_out.to_owned(),
+                        to_output_name: new_out.to_owned(),
+                    });
+                }
+                Some(_) => {}
+            }
+        }
+
+        if !added_columns.is_empty() || !renamed_columns.is_empty() {
+            affected.push(IncrementalTableBackfillChange {
+                schema_name: new_table.schema_name.clone(),
+                table_name: new_table.table_name.clone(),
+                added_columns,
+                renamed_columns,
+            });
+        }
+    }
+    affected.sort_by(|a, b| (&a.schema_name, &a.table_name).cmp(&(&b.schema_name, &b.table_name)));
+    affected
+}
+
+fn clear_pipeline_table_watermark(
+    watermarks: &mut BTreeMap<(Uuid, String, String), TableWatermark>,
+    pipeline_id: Uuid,
+    schema_name: &str,
+    table_name: &str,
+) -> Option<TableWatermark> {
+    watermarks.remove(&(pipeline_id, schema_name.to_owned(), table_name.to_owned()))
 }
 
 enum ScheduledSkipReason {
@@ -8349,6 +8462,64 @@ impl StoreInner {
                 id: format!("{policy_id}:v{policy_version}"),
             })?;
         Ok((sink, pv))
+    }
+
+    fn check_sink_destination_target_collisions(
+        &self,
+        sink: &SinkRecord,
+        candidate_targets: &BTreeSet<(String, String)>,
+        exclude_pipeline_id: Option<Uuid>,
+    ) -> Result<()> {
+        if candidate_targets.is_empty() {
+            return Ok(());
+        }
+
+        let sink_kind = DestinationSinkKind::from_kind_str(&sink.kind);
+        let default_namespace = sink_default_namespace(sink);
+
+        let mut siblings: Vec<&Pipeline> = self
+            .pipelines
+            .values()
+            .filter(|p| p.sink_id == sink.id && Some(p.id) != exclude_pipeline_id)
+            .collect();
+        siblings.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+
+        for sibling in siblings {
+            let Some(sibling_pv) = self
+                .policy_versions
+                .get(&(sibling.policy_id, sibling.policy_version))
+            else {
+                continue;
+            };
+            let sibling_naming = DestinationNamingConfig {
+                namespace_mode: sibling.destination_namespace_mode,
+                namespace_format: sibling.destination_namespace_format.clone(),
+                table_prefix: sibling.destination_table_prefix.clone(),
+            };
+            let mut overlapping = BTreeSet::new();
+            for table in &sibling_pv.definition.tables {
+                let source = TableId::new(table.schema_name.clone(), table.table_name.clone());
+                if let Ok(resolved) = resolve_destination_target(
+                    &source,
+                    Some(&sibling_naming),
+                    default_namespace,
+                    sink_kind,
+                ) && candidate_targets
+                    .contains(&(resolved.namespace.clone(), resolved.table.clone()))
+                {
+                    overlapping.insert(format!("{}.{}", resolved.namespace, resolved.table));
+                }
+            }
+            if !overlapping.is_empty() {
+                let overlapping_list = overlapping.into_iter().collect::<Vec<_>>().join(", ");
+                return Err(ServerError::Conflict(format!(
+                    "destination target collision on sink `{}` with pipeline `{}` ({}): {}",
+                    sink.id, sibling.name, sibling.id, overlapping_list,
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     fn resolve_pipeline_execution_context(
@@ -13741,6 +13912,7 @@ impl InMemoryStore {
                 drift_policy: DriftPolicy::Warn,
                 pre_run_freshness_check_enabled: false,
                 pre_run_freshness_limit_secs: DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
+                backfill_new_columns: false,
                 pending_freshness_discovery_job_id: None,
                 pending_freshness_scheduled_for: None,
                 pending_freshness_snapshot_at: None,
@@ -26841,6 +27013,7 @@ impl MetadataStore for InMemoryStore {
         let req_drift_policy = req.drift_policy;
         let req_pre_run_freshness_check_enabled = req.pre_run_freshness_check_enabled;
         let req_pre_run_freshness_limit_secs = req.pre_run_freshness_limit_secs;
+        let req_backfill_new_columns = req.backfill_new_columns;
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
@@ -26971,7 +27144,15 @@ impl MetadataStore for InMemoryStore {
                             .unwrap_or(DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS);
                         validate_pre_run_freshness_limit_secs(pre_run_freshness_limit_secs)?;
 
-                        let naming = naming_result?;
+                        let ValidatedPipelineNaming {
+                            naming,
+                            resolved_targets,
+                        } = naming_result?;
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &resolved_targets,
+                            None,
+                        )?;
                         let (assigned_tag_ids, resolved_tags) =
                             validate_and_resolve_pipeline_tags(guard, req_tag_ids)?;
 
@@ -26987,6 +27168,7 @@ impl MetadataStore for InMemoryStore {
                             drift_policy,
                             pre_run_freshness_check_enabled,
                             pre_run_freshness_limit_secs,
+                            backfill_new_columns: req_backfill_new_columns,
                             pending_freshness_discovery_job_id: None,
                             pending_freshness_scheduled_for: None,
                             pending_freshness_snapshot_at: None,
@@ -27144,6 +27326,7 @@ impl MetadataStore for InMemoryStore {
         let req_drift_policy = req.drift_policy;
         let req_pre_run_freshness_check_enabled = req.pre_run_freshness_check_enabled;
         let req_pre_run_freshness_limit_secs = req.pre_run_freshness_limit_secs;
+        let req_backfill_new_columns = req.backfill_new_columns;
         let req_destination_namespace_mode = req.destination_namespace_mode;
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
@@ -27328,7 +27511,13 @@ impl MetadataStore for InMemoryStore {
                         && PipelineScalarScheduleSnapshot::from_pipeline(&source)
                             == snapshot.source_scalar;
 
-                    let (naming, cloned_schedules) = if is_fresh {
+                    let (
+                        ValidatedPipelineNaming {
+                            naming,
+                            resolved_targets,
+                        },
+                        cloned_schedules,
+                    ) = if is_fresh {
                         if guard
                             .pipelines
                             .values()
@@ -27384,6 +27573,12 @@ impl MetadataStore for InMemoryStore {
                         (naming, cloned_schedules)
                     };
 
+                    guard.check_sink_destination_target_collisions(
+                        sink,
+                        &resolved_targets,
+                        None,
+                    )?;
+
                     let next_tag_ids: Vec<Uuid> = match req_tag_ids {
                         Some(ids) => ids.clone(),
                         None => source.tags.iter().map(|t| t.id).collect(),
@@ -27403,6 +27598,8 @@ impl MetadataStore for InMemoryStore {
                         drift_policy,
                         pre_run_freshness_check_enabled,
                         pre_run_freshness_limit_secs,
+                        backfill_new_columns: req_backfill_new_columns
+                            .unwrap_or(source.backfill_new_columns),
                         pending_freshness_discovery_job_id: None,
                         pending_freshness_scheduled_for: None,
                         pending_freshness_snapshot_at: None,
@@ -27518,6 +27715,7 @@ impl MetadataStore for InMemoryStore {
         let req_drift_policy = req.drift_policy;
         let req_pre_run_freshness_check_enabled = req.pre_run_freshness_check_enabled;
         let req_pre_run_freshness_limit_secs = req.pre_run_freshness_limit_secs;
+        let req_backfill_new_columns = req.backfill_new_columns;
         let req_retry_max_attempts = req.retry_max_attempts;
         let req_retry_initial_delay_secs = req.retry_initial_delay_secs;
         let req_retry_max_delay_secs = req.retry_max_delay_secs;
@@ -27565,10 +27763,10 @@ impl MetadataStore for InMemoryStore {
 
         let max_audit_events = match incoming_post_job_scripts.as_ref() {
             Some(scripts) => {
-                1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
+                2 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
                     + scripts.len().min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
             }
-            None => 1,
+            None => 2,
         };
 
         let incoming_schedules_ref = &incoming_schedules;
@@ -27802,6 +28000,8 @@ impl MetadataStore for InMemoryStore {
                         let next_pre_run_freshness_limit_secs = req_pre_run_freshness_limit_secs
                             .unwrap_or(existing.pre_run_freshness_limit_secs);
                         validate_pre_run_freshness_limit_secs(next_pre_run_freshness_limit_secs)?;
+                        let next_backfill_new_columns =
+                            req_backfill_new_columns.unwrap_or(existing.backfill_new_columns);
 
                         guard.validate_pipeline_write_bindings(
                             next_connection_id,
@@ -27924,6 +28124,12 @@ impl MetadataStore for InMemoryStore {
                             )?
                         };
 
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &ready.resolved_targets,
+                            Some(pipeline_id),
+                        )?;
+
                         let next_post_job_scripts = ready
                             .validated_incoming_scripts
                             .clone()
@@ -27959,6 +28165,7 @@ impl MetadataStore for InMemoryStore {
                             drift_policy: next_drift_policy,
                             pre_run_freshness_check_enabled: next_pre_run_freshness_check_enabled,
                             pre_run_freshness_limit_secs: next_pre_run_freshness_limit_secs,
+                            backfill_new_columns: next_backfill_new_columns,
                             pending_freshness_discovery_job_id: if ready.clear_pending_freshness {
                                 None
                             } else {
@@ -28037,6 +28244,78 @@ impl MetadataStore for InMemoryStore {
                             }
                         }
                         guard.replace_pipeline(updated.clone());
+
+                        let auto_backfill_audit_event = if next_backfill_new_columns
+                            && next_policy_id == existing.policy_id
+                            && next_policy_version > existing.policy_version
+                        {
+                            let old_def = guard
+                                .policy_versions
+                                .get(&(existing.policy_id, existing.policy_version))
+                                .map(|v| &v.definition);
+                            let new_def = guard
+                                .policy_versions
+                                .get(&(next_policy_id, next_policy_version))
+                                .map(|v| &v.definition);
+                            match (old_def, new_def) {
+                                (Some(old_def), Some(new_def)) => {
+                                    let affected =
+                                        detect_incremental_tables_needing_backfill(old_def, new_def);
+                                    if affected.is_empty() {
+                                        None
+                                    } else {
+                                        let mut affected_json = Vec::with_capacity(affected.len());
+                                        for change in &affected {
+                                            let cleared = clear_pipeline_table_watermark(
+                                                &mut guard.pipeline_table_watermarks,
+                                                pipeline_id,
+                                                &change.schema_name,
+                                                &change.table_name,
+                                            )
+                                            .is_some();
+                                            let renamed_json: Vec<serde_json::Value> = change
+                                                .renamed_columns
+                                                .iter()
+                                                .map(|r| {
+                                                    json!({
+                                                        "source_column": r.source_column,
+                                                        "from_output_name": r.from_output_name,
+                                                        "to_output_name": r.to_output_name,
+                                                    })
+                                                })
+                                                .collect();
+                                            affected_json.push(json!({
+                                                "schema_name": change.schema_name,
+                                                "table_name": change.table_name,
+                                                "added_columns": change.added_columns,
+                                                "renamed_columns": renamed_json,
+                                                "watermark_cleared": cleared,
+                                            }));
+                                        }
+                                        Some(AuditEvent {
+                                            actor_id: Some(actor.id()),
+                                            actor_role: actor.primary_role_label(),
+                                            action: "pipeline.auto_backfill_triggered".to_owned(),
+                                            resource_kind: "pipeline".to_owned(),
+                                            resource_id: updated.id.to_string(),
+                                            metadata: json!({
+                                                "pipeline_id": updated.id,
+                                                "pipeline_name": updated.name,
+                                                "policy_id": updated.policy_id,
+                                                "from_policy_version": existing.policy_version,
+                                                "to_policy_version": updated.policy_version,
+                                                "affected_tables": affected_json,
+                                            }),
+                                            ..Default::default()
+                                        })
+                                    }
+                                }
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+
                         let audit_event = AuditEvent {
                             workspace_id: actor.workspace_id,
                             actor_id: Some(actor.id()),
@@ -28052,6 +28331,7 @@ impl MetadataStore for InMemoryStore {
                                 "sink_id": updated.sink_id,
                                 "target_mode": target_mode_label(updated.target_mode),
                                 "drift_policy": updated.drift_policy.as_str(),
+                                "backfill_new_columns": updated.backfill_new_columns,
                                 "schedule_cron": updated.schedule_cron,
                                 "schedule_timezone": updated.schedule_timezone,
                                 "schedule_enabled": updated.schedule_enabled,
@@ -28070,8 +28350,14 @@ impl MetadataStore for InMemoryStore {
                             }),
                             ..Default::default()
                         };
-                        let mut audit_events = Vec::with_capacity(1 + script_audit_events.len());
+                        let mut audit_events = Vec::with_capacity(
+                            1 + script_audit_events.len()
+                                + usize::from(auto_backfill_audit_event.is_some()),
+                        );
                         audit_events.push(audit_event);
+                        if let Some(backfill_event) = auto_backfill_audit_event {
+                            audit_events.push(backfill_event);
+                        }
                         audit_events.extend(script_audit_events);
                         Ok((
                             PipelineCommitOutcome::Committed(Box::new(updated)),
@@ -28173,6 +28459,7 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
                 include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
+                backfill_new_columns: pipeline.backfill_new_columns,
                 tag_ids,
             },
             references: PipelineExportReferences {
@@ -28370,6 +28657,7 @@ impl MetadataStore for InMemoryStore {
         let cfg_destination_namespace_format = &cfg.destination_namespace_format;
         let cfg_destination_table_prefix = &cfg.destination_table_prefix;
         let cfg_include_destination_metadata_columns = cfg.include_destination_metadata_columns;
+        let cfg_backfill_new_columns = cfg.backfill_new_columns;
         let post_job_scripts_ref = &post_job_scripts_input;
         let next_name_ref = &next_name;
         let next_tag_ids_ref = &next_tag_ids;
@@ -28532,7 +28820,13 @@ impl MetadataStore for InMemoryStore {
                             == sink_snapshot
                             && pv_snapshot.matches_policy_version(pv);
 
-                        let (post_job_scripts, naming) = if is_fresh {
+                        let (
+                            post_job_scripts,
+                            ValidatedPipelineNaming {
+                                naming,
+                                resolved_targets,
+                            },
+                        ) = if is_fresh {
                             precomputed_slot.take().ok_or_else(|| {
                                 ServerError::Internal(
                                     "missing precomputed import_pipeline validation".to_owned(),
@@ -28554,6 +28848,12 @@ impl MetadataStore for InMemoryStore {
                             )?;
                             (scripts, naming)
                         };
+
+                        guard.check_sink_destination_target_collisions(
+                            sink,
+                            &resolved_targets,
+                            exclude_id,
+                        )?;
 
                         let (assigned_tag_ids, resolved_tags) =
                             validate_and_resolve_pipeline_tags(guard, next_tag_ids_ref)?;
@@ -28580,6 +28880,7 @@ impl MetadataStore for InMemoryStore {
                                     pre_run_freshness_check_enabled:
                                         cfg_pre_run_freshness_check_enabled,
                                     pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
+                                    backfill_new_columns: cfg_backfill_new_columns,
                                     pending_freshness_discovery_job_id: if clear_pending_freshness {
                                         None
                                     } else {
@@ -28670,6 +28971,7 @@ impl MetadataStore for InMemoryStore {
                                     pre_run_freshness_check_enabled:
                                         cfg_pre_run_freshness_check_enabled,
                                     pre_run_freshness_limit_secs: cfg_pre_run_freshness_limit_secs,
+                                    backfill_new_columns: cfg_backfill_new_columns,
                                     pending_freshness_discovery_job_id: None,
                                     pending_freshness_scheduled_for: None,
                                     pending_freshness_snapshot_at: None,
@@ -29468,12 +29770,24 @@ impl MetadataStore for InMemoryStore {
             .unwrap_or(DEFAULT_PIPELINE_SYNC_SUMMARY_LIMIT)
             .clamp(1, MAX_PIPELINE_SYNC_SUMMARY_LIMIT);
         let guard = self.read()?;
-        if !guard.pipelines.contains_key(&pipeline_id) {
+        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
             return Err(ServerError::NotFound {
                 resource: "pipeline",
                 id: pipeline_id.to_string(),
             });
-        }
+        };
+        let incremental_tables: BTreeSet<(&str, &str)> = guard
+            .policy_versions
+            .get(&(pipeline.policy_id, pipeline.policy_version))
+            .map(|pv| {
+                pv.definition
+                    .tables
+                    .iter()
+                    .filter(|t| t.mode == TableMode::Incremental)
+                    .map(|t| (t.schema_name.as_str(), t.table_name.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
 
         let Some(index) = guard.runs_by_pipeline.get(&pipeline_id) else {
             return Ok(PipelineSyncSummaryResponse {
@@ -29586,6 +29900,12 @@ impl MetadataStore for InMemoryStore {
                     } else {
                         TableSyncStatus::Pending
                     };
+                    let backfill_queued = incremental_tables.contains(&(table_schema, table_name))
+                        && !guard.pipeline_table_watermarks.contains_key(&(
+                            pipeline_id,
+                            table_schema.to_owned(),
+                            table_name.to_owned(),
+                        ));
                     table_freshness.insert(
                         key,
                         PipelineTableFreshness {
@@ -29597,6 +29917,7 @@ impl MetadataStore for InMemoryStore {
                             bytes_written: stats.bytes_written,
                             error_kind: stats.error_kind.map(str::to_owned),
                             latest_run_id: run.id,
+                            backfill_queued,
                         },
                     );
                 }
@@ -29924,6 +30245,7 @@ impl MetadataStore for InMemoryStore {
                     "pipeline.create"
                     | "pipeline.clone"
                     | "pipeline.update"
+                    | "pipeline.auto_backfill_triggered"
                     | "pipeline.schedule.update"
                     | "pipeline.schedule.deferred"
                     | "pipeline.schedule.skipped"
@@ -30830,11 +31152,12 @@ impl MetadataStore for InMemoryStore {
                 });
             };
             let pipeline_name = pipeline.name.clone();
-            let removed = guard.pipeline_table_watermarks.remove(&(
+            let removed = clear_pipeline_table_watermark(
+                &mut guard.pipeline_table_watermarks,
                 pipeline_id,
-                schema_owned.clone(),
-                table_owned.clone(),
-            ));
+                &schema_owned,
+                &table_owned,
+            );
             let reset_at = Timestamp::now();
             let cleared = removed.is_some();
             let audit_event = AuditEvent {
@@ -40490,6 +40813,30 @@ fn summarize_pipeline_config_audit(
             };
             (summary, serde_json::Value::Object(safe))
         }
+        "pipeline.auto_backfill_triggered" => {
+            let table_count = metadata
+                .get("affected_tables")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len);
+            if let Some(from_v) = metadata
+                .get("from_policy_version")
+                .and_then(serde_json::Value::as_u64)
+            {
+                safe.insert("from_policy_version".to_owned(), json!(from_v));
+            }
+            if let Some(to_v) = metadata
+                .get("to_policy_version")
+                .and_then(serde_json::Value::as_u64)
+            {
+                safe.insert("to_policy_version".to_owned(), json!(to_v));
+            }
+            safe.insert("affected_table_count".to_owned(), json!(table_count));
+            let summary = format!(
+                "Automatic new-column backfill queued for {table_count} incremental table{}",
+                if table_count == 1 { "" } else { "s" }
+            );
+            (summary, serde_json::Value::Object(safe))
+        }
         "pipeline.schedule.update" => {
             let cron = metadata
                 .get("schedule_cron")
@@ -41635,6 +41982,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -44094,6 +44442,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -44183,6 +44532,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -45339,6 +45689,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -51398,6 +51749,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -55072,6 +55424,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -56325,6 +56678,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -63096,6 +63450,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -63155,6 +63510,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -63269,6 +63625,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -63488,6 +63845,7 @@ mod tests {
                         drift_policy: Some(DriftPolicy::Warn),
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
+                        backfill_new_columns: false,
                         schedule_cron: None,
                         schedule_timezone: None,
                         schedules: None,
@@ -63543,6 +63901,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -64542,6 +64901,7 @@ mod tests {
                         drift_policy: Some(drift_policy),
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
+                        backfill_new_columns: false,
                         post_job_scripts: Vec::new(),
                         retry_max_attempts: None,
                         retry_initial_delay_secs: None,
@@ -64549,7 +64909,7 @@ mod tests {
                         retry_backoff_multiplier: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
-                        destination_table_prefix: None,
+                        destination_table_prefix: Some(format!("parity_{idx}_")),
                         include_destination_metadata_columns: false,
                         dead_letter_policy: None,
                         tag_ids: Vec::new(),
@@ -64678,6 +65038,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -64908,6 +65269,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -64945,6 +65307,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::BlockBreaking),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     post_job_scripts: Vec::new(),
                     retry_max_attempts: None,
                     retry_initial_delay_secs: None,
@@ -64952,7 +65315,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("large_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -67050,6 +67413,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -67427,6 +67791,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -67616,6 +67981,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -67830,6 +68196,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(false),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: None,
                     schedules: None,
@@ -68012,6 +68379,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(true),
                     pre_run_freshness_limit_secs: Some(60),
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: None,
                     schedules: None,
@@ -68259,6 +68627,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -68560,6 +68929,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(false),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: None,
                     schedules: None,
@@ -69971,6 +70341,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(true),
                     pre_run_freshness_limit_secs: Some(60),
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
                     schedules: None,
@@ -69981,7 +70352,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("parity_sched_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -70015,6 +70386,7 @@ mod tests {
                 ClonePipelineRequest {
                     name: "parity-cloned".to_owned(),
                     schedule_enabled: Some(true),
+                    destination_table_prefix: Some(Some("parity_cloned_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -70041,6 +70413,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(true),
                     pre_run_freshness_limit_secs: Some(120),
+                    backfill_new_columns: None,
                     schedule_cron: Some(Some("*/15 * * * *".to_owned())),
                     schedule_timezone: Some(Some("America/New_York".to_owned())),
                     schedules: None,
@@ -70306,6 +70679,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
                     schedules: None,
@@ -70316,7 +70690,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("timeout_sched_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -70565,6 +70939,7 @@ mod tests {
             drift_policy: None,
             pre_run_freshness_check_enabled: Some(true),
             pre_run_freshness_limit_secs: Some(60),
+            backfill_new_columns: false,
             schedule_cron: Some("0 * * * *".to_owned()),
             schedule_timezone: Some("UTC".to_owned()),
             schedules: None,
@@ -70575,7 +70950,7 @@ mod tests {
             retry_backoff_multiplier: None,
             destination_namespace_mode: None,
             destination_namespace_format: None,
-            destination_table_prefix: None,
+            destination_table_prefix: Some(format!("{}_", name.replace('-', "_"))),
             include_destination_metadata_columns: false,
             dead_letter_policy: None,
             tag_ids: Vec::new(),
@@ -73031,6 +73406,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: Some(false),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -73867,6 +74243,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -75035,6 +75412,7 @@ mod tests {
                 drift_policy: None,
                 pre_run_freshness_check_enabled: Some(false),
                 pre_run_freshness_limit_secs: None,
+                backfill_new_columns: false,
                 schedule_cron: None,
                 schedule_timezone: None,
                 schedules,
@@ -75045,7 +75423,7 @@ mod tests {
                 retry_backoff_multiplier: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
-                destination_table_prefix: None,
+                destination_table_prefix: Some(format!("{}_", name.replace('-', "_"))),
                 include_destination_metadata_columns: false,
                 dead_letter_policy: None,
                 tag_ids: Vec::new(),
@@ -75193,6 +75571,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(false),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 2 * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
                     schedules: None,
@@ -75203,7 +75582,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("ms_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -76552,6 +76931,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -77264,6 +77644,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(true),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 0 * * 0".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
                     schedules: None,
@@ -77274,7 +77655,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("claims_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -77509,6 +77890,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-default".to_owned(),
+                    destination_table_prefix: Some(Some("claims_default_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -77535,6 +77917,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-override".to_owned(),
+                    destination_table_prefix: Some(Some("claims_override_".to_owned())),
                     schedules: Some(vec![
                         PipelineScheduleEntryInput {
                             id: Some(weekly_id),
@@ -77576,6 +77959,7 @@ mod tests {
                 pipeline.id,
                 ClonePipelineRequest {
                     name: "claims-staging-active".to_owned(),
+                    destination_table_prefix: Some(Some("claims_active_".to_owned())),
                     schedule_enabled: Some(true),
                     schedules: Some(vec![
                         PipelineScheduleEntryInput {
@@ -78017,6 +78401,7 @@ mod tests {
                 p1.id,
                 ClonePipelineRequest {
                     name: "second-scoped-pipeline".to_owned(),
+                    destination_table_prefix: Some(Some("second_scoped_".to_owned())),
                     ..ClonePipelineRequest::default()
                 },
             )
@@ -78221,6 +78606,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -78384,6 +78770,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -78755,6 +79142,7 @@ mod tests {
 
         let create_pipe =
             |name: String, policy_id: Uuid, policy_version: u32, freshness_enabled: bool| {
+                let table_prefix = format!("{}_", name.replace('-', "_"));
                 CreatePipelineRequest {
                     name,
                     connection_id: conn.id,
@@ -78765,6 +79153,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(freshness_enabled),
                     pre_run_freshness_limit_secs: Some(60),
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: None,
                     schedules: None,
@@ -78775,7 +79164,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some(table_prefix),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -79124,6 +79513,7 @@ mod tests {
                         drift_policy: None,
                         pre_run_freshness_check_enabled: Some(true),
                         pre_run_freshness_limit_secs: Some(60),
+                        backfill_new_columns: false,
                         schedule_cron: Some("0 * * * *".to_owned()),
                         schedule_timezone: None,
                         schedules: None,
@@ -79134,7 +79524,7 @@ mod tests {
                         retry_backoff_multiplier: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
-                        destination_table_prefix: None,
+                        destination_table_prefix: Some(format!("batch_def_{idx}_")),
                         include_destination_metadata_columns: false,
                         dead_letter_policy: None,
                         tag_ids: Vec::new(),
@@ -79397,6 +79787,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: Some(false),
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: None,
                     schedules: None,
@@ -79567,6 +79958,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81082,6 +81474,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81141,6 +81534,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81376,6 +81770,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81416,6 +81811,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81425,7 +81821,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("conc32_b_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
@@ -81460,6 +81856,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81576,6 +81973,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81616,6 +82014,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81625,7 +82024,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("cancel32_run_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
@@ -81683,6 +82082,7 @@ mod tests {
                         drift_policy: None,
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
+                        backfill_new_columns: None,
                         schedule_cron: None,
                         schedule_timezone: None,
                         schedules: None,
@@ -81815,6 +82215,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81855,6 +82256,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -81864,7 +82266,7 @@ mod tests {
                     retry_backoff_multiplier: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("bench32_run_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     post_job_scripts: Vec::new(),
@@ -81938,6 +82340,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: None,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -82114,6 +82517,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: Some("0 * * * *".to_owned()),
                     schedule_timezone: Some("UTC".to_owned()),
                     schedules: None,
@@ -82152,6 +82556,7 @@ mod tests {
                     drift_policy: None,
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -82167,7 +82572,7 @@ mod tests {
                     memory_limit_bytes: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
-                    destination_table_prefix: None,
+                    destination_table_prefix: Some("worker_".to_owned()),
                     include_destination_metadata_columns: false,
                     dead_letter_policy: None,
                     tag_ids: Vec::new(),
@@ -82270,6 +82675,7 @@ mod tests {
                         drift_policy: None,
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
+                        backfill_new_columns: false,
                         schedule_cron: None,
                         schedule_timezone: None,
                         schedules: Some(vec![mk_schedule_input(
@@ -82507,6 +82913,7 @@ mod tests {
             .await
             .expect("export base pipeline");
         exported.pipeline.name = "imp-offload-imported".to_owned();
+        exported.pipeline.destination_table_prefix = Some("imp_".to_owned());
         exported.pipeline.post_job_scripts = vec![mk_clickhouse_script_input("opt", "ch_alpha")];
         exported.pipeline.schedules = Some(vec![mk_schedule_input(
             "sydney",
@@ -82670,6 +83077,7 @@ mod tests {
                         drift_policy: None,
                         pre_run_freshness_check_enabled: None,
                         pre_run_freshness_limit_secs: None,
+                        backfill_new_columns: false,
                         schedule_cron: None,
                         schedule_timezone: None,
                         schedules: None,
@@ -82991,6 +83399,7 @@ mod tests {
                     base_id,
                     ClonePipelineRequest {
                         name: "pipe-retry-cloned".to_owned(),
+                        destination_table_prefix: Some(Some("retry_clone_".to_owned())),
                         ..Default::default()
                     },
                 )
@@ -84648,6 +85057,7 @@ mod tests {
                     drift_policy: Some(DriftPolicy::Warn),
                     pre_run_freshness_check_enabled: None,
                     pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
                     schedule_cron: None,
                     schedule_timezone: None,
                     schedules: None,
@@ -86319,6 +86729,1118 @@ mod tests {
             .await
             .expect("clear stall_timeout_secs");
         assert_eq!(cleared.stall_timeout_secs, None);
+    }
+
+    fn mk_uniq_create_req(
+        name: &str,
+        connection_id: Uuid,
+        sink_id: Uuid,
+        policy_id: Uuid,
+        destination_table_prefix: Option<String>,
+    ) -> CreatePipelineRequest {
+        CreatePipelineRequest {
+            name: name.to_owned(),
+            connection_id,
+            sink_id,
+            policy_id,
+            policy_version: 1,
+            target_mode: TargetMode::Lake,
+            drift_policy: None,
+            pre_run_freshness_check_enabled: None,
+            pre_run_freshness_limit_secs: None,
+            backfill_new_columns: false,
+            schedule_cron: None,
+            schedule_timezone: None,
+            schedules: None,
+            post_job_scripts: Vec::new(),
+            retry_max_attempts: None,
+            retry_initial_delay_secs: None,
+            retry_max_delay_secs: None,
+            retry_backoff_multiplier: None,
+            max_concurrent_partitions: None,
+            run_timeout_secs: None,
+            partition_timeout_secs: None,
+            stall_timeout_secs: None,
+            memory_limit_bytes: None,
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix,
+            include_destination_metadata_columns: false,
+            dead_letter_policy: None,
+            tag_ids: Vec::new(),
+            worker_zone: None,
+        }
+    }
+
+    async fn setup_sink_target_uniqueness_fixture(
+        store: &InMemoryStore,
+    ) -> (
+        AuthUser,
+        Connection,
+        SinkRecord,
+        SinkRecord,
+        Policy,
+        Policy,
+        Pipeline,
+    ) {
+        let op = mk_fast_user(store, "uniq-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(store, "uniq-steward", vec![Role::DataSteward]).await;
+        let approver = mk_fast_user(store, "uniq-approver", vec![Role::Approver]).await;
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "uniq-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink_a = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "uniq-sink-a".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "database": "ch_uniq" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink a");
+        let sink_b = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "uniq-sink-b".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "database": "ch_uniq" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink b");
+
+        let mut policies = Vec::new();
+        for (name, sink_id) in [("uniq-pol-a", sink_a.id), ("uniq-pol-b", sink_b.id)] {
+            let pol = store
+                .create_policy(
+                    &steward,
+                    CreatePolicyRequest {
+                        name: name.to_owned(),
+                        description: "sink target uniqueness test policy".to_owned(),
+                        environment: PolicyEnvironment::ProdAnalytics,
+                        connection_id: conn.id,
+                        sink_id,
+                        target_mode: TargetMode::Lake,
+                    },
+                )
+                .await
+                .expect("create policy");
+            let v1 = store
+                .create_policy_version(
+                    &steward,
+                    pol.id,
+                    CreatePolicyVersionRequest {
+                        definition: mk_table_policy_def(&[("dbo", "patients"), ("dbo", "orders")]),
+                        override_patch: None,
+                    },
+                )
+                .await
+                .expect("create v1");
+            store
+                .submit_policy_version(&steward, pol.id, v1.version)
+                .await
+                .expect("submit policy");
+            store
+                .approve_policy_version(
+                    &approver,
+                    pol.id,
+                    v1.version,
+                    ApprovalDecisionRequest {
+                        comment: "approved".to_owned(),
+                    },
+                )
+                .await
+                .expect("approve policy");
+            policies.push(pol);
+        }
+        let pol_b = policies.pop().expect("pol_b");
+        let pol_a = policies.pop().expect("pol_a");
+
+        let base_pipe = store
+            .create_pipeline(
+                &op,
+                mk_uniq_create_req("uniq-base-pipe", conn.id, sink_a.id, pol_a.id, None),
+            )
+            .await
+            .expect("create base pipeline");
+
+        (op, conn, sink_a, sink_b, pol_a, pol_b, base_pipe)
+    }
+
+    fn assert_sink_collision_conflict(
+        res: Result<Pipeline>,
+        colliding: &Pipeline,
+        expected_targets: &str,
+    ) {
+        match res {
+            Err(ServerError::Conflict(msg)) => {
+                assert!(
+                    msg.contains(&colliding.id.to_string()),
+                    "conflict message should contain colliding pipeline id `{}`: {msg}",
+                    colliding.id
+                );
+                assert!(
+                    msg.contains(&colliding.name),
+                    "conflict message should contain colliding pipeline name `{}`: {msg}",
+                    colliding.name
+                );
+                assert!(
+                    msg.contains(expected_targets),
+                    "conflict message should contain sorted overlapping targets `{expected_targets}`: {msg}"
+                );
+            }
+            other => panic!("expected ServerError::Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_blocks_create_and_clone_collisions() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, _sink_b, pol_a, _pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+        let expected_targets = "ch_uniq.dbo_orders, ch_uniq.dbo_patients";
+
+        let create_err = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-colliding-create".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_a.id,
+                    policy_id: pol_a.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(create_err, &base_pipe, expected_targets);
+
+        let clone_err = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-colliding-clone".to_owned(),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(clone_err, &base_pipe, expected_targets);
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_blocks_update_and_import_collisions() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, _sink_b, pol_a, _pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+        let expected_targets = "ch_uniq.dbo_orders, ch_uniq.dbo_patients";
+
+        let sibling = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-sibling-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_a.id,
+                    policy_id: pol_a.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: Some("sib_".to_owned()),
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sibling pipeline");
+
+        // Updating sibling to drop its prefix collides with base_pipe.
+        let update_err = store
+            .update_pipeline(
+                &op,
+                sibling.id,
+                UpdatePipelineRequest {
+                    destination_table_prefix: Some(None),
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(update_err, &base_pipe, expected_targets);
+
+        let mut exported = store
+            .export_pipeline(base_pipe.id)
+            .await
+            .expect("export base_pipe");
+        exported.pipeline.name = "uniq-colliding-import-create".to_owned();
+
+        // Importing in Create mode without distinct prefix/namespace collides with base_pipe.
+        let import_create_err = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Create,
+                    target_pipeline_id: None,
+                    export: exported.clone(),
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(import_create_err, &base_pipe, expected_targets);
+
+        // Importing in Update mode onto sibling with base_pipe's naming collides with base_pipe.
+        exported.pipeline.name = sibling.name.clone();
+        let import_update_err = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(sibling.id),
+                    export: exported,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await;
+        assert_sink_collision_conflict(import_update_err, &base_pipe, expected_targets);
+    }
+
+    #[tokio::test]
+    async fn sink_target_uniqueness_allows_self_update_distinct_naming_and_separate_sinks() {
+        let store = InMemoryStore::new();
+        let (op, conn, sink_a, sink_b, pol_a, pol_b, base_pipe) =
+            setup_sink_target_uniqueness_fixture(&store).await;
+
+        // 1. Self-update via update_pipeline succeeds.
+        let self_updated = store
+            .update_pipeline(
+                &op,
+                base_pipe.id,
+                UpdatePipelineRequest {
+                    drift_policy: Some(DriftPolicy::BlockAll),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("self update_pipeline succeeds");
+        assert_eq!(self_updated.drift_policy, DriftPolicy::BlockAll);
+
+        // 2. Self-update via import_pipeline (Update mode) succeeds.
+        let exported = store
+            .export_pipeline(base_pipe.id)
+            .await
+            .expect("export base_pipe");
+        let self_imported = store
+            .import_pipeline(
+                &op,
+                ImportPipelineRequest {
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(base_pipe.id),
+                    export: exported,
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect("self import_pipeline update succeeds");
+        assert_eq!(self_imported.id, base_pipe.id);
+
+        // 3. Distinct table prefix on the same sink succeeds.
+        let prefixed = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-prefixed".to_owned(),
+                    destination_table_prefix: Some(Some("stg_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("distinct table prefix succeeds");
+        assert_eq!(prefixed.destination_table_prefix.as_deref(), Some("stg_"));
+
+        // 4. Distinct custom namespace on the same sink succeeds.
+        let custom_ns = store
+            .clone_pipeline(
+                &op,
+                base_pipe.id,
+                ClonePipelineRequest {
+                    name: "uniq-custom-ns".to_owned(),
+                    destination_namespace_mode: Some(DestinationNamespaceMode::Custom),
+                    destination_namespace_format: Some(Some("alt_${SOURCE_NAMESPACE}".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("distinct custom namespace succeeds");
+        assert_eq!(
+            custom_ns.destination_namespace_mode,
+            DestinationNamespaceMode::Custom
+        );
+
+        // 5. Identical resolved table names on a separate sink succeed.
+        let separate_sink = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "uniq-separate-sink".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink_b.id,
+                    policy_id: pol_b.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("separate sink succeeds");
+        assert_eq!(separate_sink.sink_id, sink_b.id);
+        assert_ne!(sink_a.id, sink_b.id);
+        assert_ne!(pol_a.id, pol_b.id);
+    }
+
+    fn mk_col_rule(
+        column: &str,
+        output_name: Option<&str>,
+        action: ColumnAction,
+    ) -> PolicyColumnRule {
+        PolicyColumnRule {
+            column: column.to_owned(),
+            output_name: output_name.map(str::to_owned),
+            classification: None,
+            action,
+            entity_type: None,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+            locked_for_children: false,
+        }
+    }
+
+    fn mk_inc_table(schema: &str, table: &str, columns: Vec<PolicyColumnRule>) -> PolicyTableRule {
+        PolicyTableRule {
+            schema_name: schema.to_owned(),
+            table_name: table.to_owned(),
+            mode: TableMode::Incremental,
+            incremental: Some(crate::models::PolicyIncrementalConfig {
+                replication_method: unbak_policy::IncrementalReplicationMethod::Watermark,
+                watermark_column: "updated_at".to_owned(),
+                write_strategy: unbak_policy::IncrementalWriteStrategy::Upsert,
+                lookback_seconds: Some(0),
+                delete_mode: unbak_policy::WalDeleteMode::default(),
+            }),
+            where_filter: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns,
+            rows: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn detect_incremental_tables_needing_backfill_detects_added_and_renamed_columns() {
+        let old_def = PolicyDefinition {
+            tables: vec![
+                mk_inc_table(
+                    "public",
+                    "orders",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("legacy_note", None, ColumnAction::Drop),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "order_items",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("code", None, ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "audit_events",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("removed_col", None, ColumnAction::Keep),
+                    ],
+                ),
+                PolicyTableRule {
+                    schema_name: "public".to_owned(),
+                    table_name: "full_ref".to_owned(),
+                    mode: TableMode::DeIdentify,
+                    incremental: None,
+                    where_filter: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![mk_col_rule("id", None, ColumnAction::Keep)],
+                    rows: Vec::new(),
+                },
+            ],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let new_def = PolicyDefinition {
+            tables: vec![
+                mk_inc_table(
+                    "public",
+                    "orders",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("legacy_note", None, ColumnAction::Keep),
+                        mk_col_rule("discount_tier", None, ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "order_items",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("code", Some("promo_code"), ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "audit_events",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                    ],
+                ),
+                PolicyTableRule {
+                    schema_name: "public".to_owned(),
+                    table_name: "full_ref".to_owned(),
+                    mode: TableMode::DeIdentify,
+                    incremental: None,
+                    where_filter: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("extra_col", None, ColumnAction::Keep),
+                    ],
+                    rows: Vec::new(),
+                },
+            ],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let affected = detect_incremental_tables_needing_backfill(&old_def, &new_def);
+        assert_eq!(affected.len(), 2);
+
+        assert_eq!(affected[0].schema_name, "public");
+        assert_eq!(affected[0].table_name, "order_items");
+        assert!(affected[0].added_columns.is_empty());
+        assert_eq!(
+            affected[0].renamed_columns,
+            vec![IncrementalColumnRename {
+                source_column: "code".to_owned(),
+                from_output_name: "code".to_owned(),
+                to_output_name: "promo_code".to_owned(),
+            }]
+        );
+
+        assert_eq!(affected[1].schema_name, "public");
+        assert_eq!(affected[1].table_name, "orders");
+        assert_eq!(
+            affected[1].added_columns,
+            vec!["legacy_note".to_owned(), "discount_tier".to_owned()]
+        );
+        assert!(affected[1].renamed_columns.is_empty());
+    }
+
+    #[tokio::test]
+    async fn auto_backfill_resets_only_affected_incremental_watermarks_and_tracks_sync_status() {
+        let store = InMemoryStore::new();
+        let steward = mk_fast_user(&store, "st-ab", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "ap-ab", vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &steward,
+                CreateConnectionRequest {
+                    name: "src-ab".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &steward,
+                CreateSinkRequest {
+                    name: "dst-ab".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "analytics"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "pol-ab".to_owned(),
+                    description: String::new(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+
+        let v1_def = PolicyDefinition {
+            tables: vec![
+                mk_inc_table(
+                    "public",
+                    "orders",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "order_items",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("code", None, ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "audit_events",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                    ],
+                ),
+            ],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let pv1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v1_def,
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v1");
+        store
+            .submit_policy_version(&steward, policy.id, pv1.version)
+            .await
+            .expect("submit v1");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv1.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v1".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v1");
+
+        // Default backfill_new_columns must be false.
+        let pipe = store
+            .create_pipeline(
+                &steward,
+                CreatePipelineRequest {
+                    name: "pipe-ab".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: 1,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: Some(false),
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    worker_zone: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                },
+            )
+            .await
+            .expect("create pipeline");
+        assert!(!pipe.backfill_new_columns);
+
+        // Seed a committed run covering all three incremental tables and commit watermarks.
+        let run1_id = Uuid::new_v4();
+        let now = Timestamp::now();
+        let mk_part = |schema: &str, table: &str, idx: u32| RunPartition {
+            id: Uuid::new_v4(),
+            run_id: run1_id,
+            table_schema: schema.to_owned(),
+            table_name: table.to_owned(),
+            spec: json!({}),
+            partition_id: format!("p{idx:05}"),
+            wave_index: Some(0),
+            status: PartitionStatus::Completed,
+            lease_owner: Some("w-1".to_owned()),
+            lease_expires_at: None,
+            checkpoint: None,
+            write_manifest: Some(crate::models::PartitionWriteManifest {
+                partition_id: format!("p{idx:05}"),
+                rows_in: 100,
+                rows_out: 100,
+                bytes_written: 1024,
+                artifact_ids: vec![format!("{table}.parquet")],
+                rows_rejected: 0,
+                rejection_reasons: BTreeMap::new(),
+                dead_letter_artifacts: Vec::new(),
+            }),
+            attempts: 1,
+            max_attempts: 3,
+            next_attempt_at: None,
+            error_kind: None,
+            error_detail: None,
+            failure_origin: None,
+            error_category: None,
+            started_at: Some(now),
+            finished_at: Some(now),
+            attempt_history: Vec::new(),
+            stall_timeout_secs: None,
+            memory_limit_bytes: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+            dead_letter_artifacts: Vec::new(),
+        };
+        let run1 = Run {
+            id: run1_id,
+            workspace_id: pipe.workspace_id,
+            pipeline_id: Some(pipe.id),
+            pipeline_name: Some(pipe.name.clone()),
+            connection_id: Some(conn.id),
+            sink_id: Some(sink.id),
+            policy_id: Some(policy.id),
+            snapshot_id: None,
+            policy_version_id: pv1.id,
+            status: RunStatus::Committed,
+            read_mode: PlannedReadMode::Streaming,
+            stage_id: Some("stage-1".to_owned()),
+            commit_id: Some("commit-1".to_owned()),
+            key_versions: BTreeMap::new(),
+            rows_in: 300,
+            rows_out: 300,
+            bytes_written: 3072,
+            triggered_by: steward.id(),
+            started_at: now,
+            finished_at: Some(now),
+            commit_started_at: Some(now),
+            commit_finished_at: Some(now),
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: 3,
+            partitions_completed: 3,
+            data_committed: true,
+            post_job_results: Vec::new(),
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            include_destination_metadata_columns: false,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: Some(3),
+            clear_only: false,
+            failure_reason: None,
+            partitions: vec![
+                mk_part("public", "orders", 0),
+                mk_part("public", "order_items", 1),
+                mk_part("public", "audit_events", 2),
+            ],
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
+            worker_zone: None,
+            dead_letter_policy: None,
+            rows_rejected: 0,
+            rejection_reasons: BTreeMap::new(),
+        };
+        store
+            .seed_historical_run_for_bench(run1)
+            .expect("seed run1");
+
+        for tbl in ["orders", "order_items", "audit_events"] {
+            store
+                .upsert_pipeline_table_watermark(
+                    pipe.id,
+                    "public",
+                    tbl,
+                    "updated_at",
+                    "2026-01-01T00:00:00Z",
+                    "timestamp",
+                    Some(run1_id),
+                    100,
+                )
+                .await
+                .expect("upsert watermark");
+        }
+
+        // Before promotion, no table should be queued for backfill.
+        let summary_before = store
+            .get_pipeline_sync_summary(pipe.id, Some(10))
+            .await
+            .expect("summary before");
+        assert!(summary_before.tables.iter().all(|t| !t.backfill_queued));
+
+        // Create v2 draft adding `discount_tier` to orders and renaming `code` -> `promo_code` on order_items.
+        let v2_def = PolicyDefinition {
+            tables: vec![
+                mk_inc_table(
+                    "public",
+                    "orders",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("discount_tier", None, ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "order_items",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                        mk_col_rule("code", Some("promo_code"), ColumnAction::Keep),
+                    ],
+                ),
+                mk_inc_table(
+                    "public",
+                    "audit_events",
+                    vec![
+                        mk_col_rule("id", None, ColumnAction::Keep),
+                        mk_col_rule("updated_at", None, ColumnAction::Keep),
+                    ],
+                ),
+            ],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+        let pv2 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v2_def.clone(),
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v2");
+
+        // Creating a draft must NOT reset watermarks.
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "orders")
+                .await
+                .expect("get orders wm")
+                .is_some()
+        );
+
+        store
+            .submit_policy_version(&steward, policy.id, pv2.version)
+            .await
+            .expect("submit v2");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv2.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v2".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v2");
+
+        // Promote v1 -> v2 with backfill_new_columns enabled.
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let promoted = store
+            .update_pipeline(
+                &steward,
+                pipe.id,
+                UpdatePipelineRequest {
+                    policy_version: Some(2),
+                    backfill_new_columns: Some(true),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("promote v2 with auto backfill");
+        assert!(promoted.backfill_new_columns);
+        assert_eq!(promoted.policy_version, 2);
+
+        // Affected tables had their watermarks cleared; unchanged table kept its watermark.
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "orders")
+                .await
+                .expect("orders wm")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "order_items")
+                .await
+                .expect("order_items wm")
+                .is_none()
+        );
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "audit_events")
+                .await
+                .expect("audit_events wm")
+                .is_some()
+        );
+
+        // Audit event `pipeline.auto_backfill_triggered` recorded with affected tables and columns.
+        let entries = audit_entries_since(&store, audit_start);
+        let backfill_event = entries
+            .iter()
+            .find(|e| e.action == "pipeline.auto_backfill_triggered")
+            .expect("pipeline.auto_backfill_triggered audit event");
+        assert_eq!(backfill_event.metadata["from_policy_version"], 1);
+        assert_eq!(backfill_event.metadata["to_policy_version"], 2);
+        let affected_tables = backfill_event.metadata["affected_tables"]
+            .as_array()
+            .expect("affected_tables array");
+        assert_eq!(affected_tables.len(), 2);
+
+        // Sync summary reflects backfill_queued = true for orders and order_items, false for audit_events.
+        let summary_queued = store
+            .get_pipeline_sync_summary(pipe.id, Some(10))
+            .await
+            .expect("summary queued");
+        let by_name: BTreeMap<&str, bool> = summary_queued
+            .tables
+            .iter()
+            .map(|t| (t.table_name.as_str(), t.backfill_queued))
+            .collect();
+        assert_eq!(by_name.get("orders"), Some(&true));
+        assert_eq!(by_name.get("order_items"), Some(&true));
+        assert_eq!(by_name.get("audit_events"), Some(&false));
+
+        // After the next run commits a new watermark for orders, backfill_queued clears.
+        store
+            .upsert_pipeline_table_watermark(
+                pipe.id,
+                "public",
+                "orders",
+                "updated_at",
+                "2026-01-02T00:00:00Z",
+                "timestamp",
+                None,
+                500,
+            )
+            .await
+            .expect("recommit orders watermark");
+        let summary_after_commit = store
+            .get_pipeline_sync_summary(pipe.id, Some(10))
+            .await
+            .expect("summary after commit");
+        let by_name_after: BTreeMap<&str, bool> = summary_after_commit
+            .tables
+            .iter()
+            .map(|t| (t.table_name.as_str(), t.backfill_queued))
+            .collect();
+        assert_eq!(by_name_after.get("orders"), Some(&false));
+        assert_eq!(by_name_after.get("order_items"), Some(&true));
+        assert_eq!(by_name_after.get("audit_events"), Some(&false));
+
+        // Now disable backfill_new_columns, create/approve v3 adding another column to audit_events,
+        // and confirm watermarks remain untouched when promoting with backfill_new_columns = false.
+        let mut v3_def = v2_def;
+        v3_def.tables[2]
+            .columns
+            .push(mk_col_rule("actor_ip", None, ColumnAction::Keep));
+        let pv3 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: v3_def,
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create v3");
+        store
+            .submit_policy_version(&steward, policy.id, pv3.version)
+            .await
+            .expect("submit v3");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv3.version,
+                ApprovalDecisionRequest {
+                    comment: "approve v3".to_owned(),
+                },
+            )
+            .await
+            .expect("approve v3");
+
+        let audit_start_v3 = store.audit_read().expect("audit read").entries.len();
+        store
+            .update_pipeline(
+                &steward,
+                pipe.id,
+                UpdatePipelineRequest {
+                    policy_version: Some(3),
+                    backfill_new_columns: Some(false),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("promote v3 with backfill disabled");
+        assert!(
+            store
+                .get_pipeline_table_watermark(pipe.id, "public", "audit_events")
+                .await
+                .expect("audit_events wm preserved")
+                .is_some()
+        );
+        let v3_entries = audit_entries_since(&store, audit_start_v3);
+        assert!(
+            !v3_entries
+                .iter()
+                .any(|e| e.action == "pipeline.auto_backfill_triggered")
+        );
     }
 }
 

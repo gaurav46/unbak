@@ -50,6 +50,21 @@ pub enum DeidError {
         operation: &'static str,
     },
 
+    /// Source integer value fell outside the configured inclusive `[min, max]` domain.
+    #[error(
+        "value outside configured range [{min}, {max}] during `{operation}` on column `{column}`"
+    )]
+    ValueOutOfRange {
+        /// Column name.
+        column: String,
+        /// Static operation name.
+        operation: &'static str,
+        /// Configured inclusive lower bound.
+        min: i64,
+        /// Configured inclusive upper bound.
+        max: i64,
+    },
+
     /// Division by zero occurred during algebraic evaluation with `on_divide_by_zero = error`.
     #[error("division by zero during `algebraic` on column `{column}` at row {row_index}")]
     DivisionByZero {

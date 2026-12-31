@@ -247,6 +247,7 @@ async fn create_test_pipeline(
     name: &str,
     schedule_cron: Option<&str>,
 ) -> Pipeline {
+    let table_prefix = format!("{}_", name.to_ascii_lowercase().replace('-', "_"));
     let (st, body) = send_json(
         &fx.app,
         Method::POST,
@@ -259,7 +260,8 @@ async fn create_test_pipeline(
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "raw",
-            "schedule_cron": schedule_cron
+            "schedule_cron": schedule_cron,
+            "destination_table_prefix": table_prefix
         })),
     )
     .await;
@@ -281,7 +283,10 @@ async fn clone_pipeline_defaults_schedule_paused_validates_and_emits_event() {
         Method::POST,
         &format!("/api/pipelines/{}/clone", source.id),
         Some(&fx.operator_tok),
-        Some(json!({ "name": "staging-clinical" })),
+        Some(json!({
+            "name": "staging-clinical",
+            "destination_table_prefix": "staging_"
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "clone failed: {body}");
@@ -313,7 +318,8 @@ async fn clone_pipeline_defaults_schedule_paused_validates_and_emits_event() {
             "name": "qa-clinical",
             "drift_policy": "block_all",
             "schedule_cron": "30 4 * * *",
-            "schedule_enabled": true
+            "schedule_enabled": true,
+            "destination_table_prefix": "qa_"
         })),
     )
     .await;
@@ -1367,7 +1373,23 @@ async fn destination_naming_persists_defaults_validates_and_clones() {
     let fx = setup_fixture().await;
 
     // 1. ClickHouse sink defaults to destination_defined when omitted.
-    let ch_pipe = create_test_pipeline(&fx, "ch-default-naming", None).await;
+    let (st, ch_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "ch-default-naming",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create ch default: {ch_body}");
+    let ch_pipe: Pipeline = serde_json::from_value(ch_body).expect("ch default pipeline");
     assert_eq!(
         ch_pipe.destination_namespace_mode,
         DestinationNamespaceMode::DestinationDefined
@@ -1525,13 +1547,16 @@ async fn destination_naming_persists_defaults_validates_and_clones() {
         Some("stg_")
     );
 
-    // 4. Clone inherits naming by default, and accepts overrides.
+    // 4. Clone inherits namespace mode/format by default, and accepts prefix override to avoid sink target collision.
     let (st, cloned_body) = send_json(
         &fx.app,
         Method::POST,
         &format!("/api/pipelines/{}/clone", custom_pipe.id),
         Some(&fx.operator_tok),
-        Some(json!({ "name": "ch-custom-naming-clone" })),
+        Some(json!({
+            "name": "ch-custom-naming-clone",
+            "destination_table_prefix": "stg_clone_"
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::CREATED, "clone pipeline: {cloned_body}");
@@ -1544,7 +1569,10 @@ async fn destination_naming_persists_defaults_validates_and_clones() {
         cloned.destination_namespace_format.as_deref(),
         Some("analytics_${SOURCE_NAMESPACE}")
     );
-    assert_eq!(cloned.destination_table_prefix.as_deref(), Some("stg_"));
+    assert_eq!(
+        cloned.destination_table_prefix.as_deref(),
+        Some("stg_clone_")
+    );
 
     // 5. Invalid SQL/path characters and oversized resolved names fail with HTTP 400.
     let oversized_prefix = "p".repeat(250);
@@ -2119,7 +2147,12 @@ async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
     // Drain earlier events before asserting import events.
     while rx.try_recv().is_ok() {}
 
-    // 4. Operator imports in create mode — schedule must default to paused despite export having schedule_enabled: true.
+    // 4. Operator imports in create mode (distinct custom namespace so targets do not collide)
+    //    — schedule must default to paused despite export having schedule_enabled: true.
+    let mut paused_export = export_body.clone();
+    paused_export["pipeline"]["destination_namespace_format"] =
+        json!("analytics_paused_${SOURCE_NAMESPACE}");
+
     let (st, imported_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2127,7 +2160,7 @@ async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": export_body,
+            "export": paused_export,
             "overrides": { "name": "orders-imported-paused" }
         })),
     )
@@ -2154,6 +2187,9 @@ async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
     assert_eq!(ev.event.resource_id, imported.id.to_string());
 
     // 5. Operator imports with activate_schedule: true opt-in.
+    let mut active_export = export_body.clone();
+    active_export["pipeline"]["destination_namespace_format"] =
+        json!("analytics_active_${SOURCE_NAMESPACE}");
     let (st, active_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2161,7 +2197,7 @@ async fn pipeline_export_and_import_round_trip_create_update_and_rbac() {
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": export_body,
+            "export": active_export,
             "overrides": { "name": "orders-imported-active", "tag_ids": [] },
             "activate_schedule": true
         })),
@@ -2542,6 +2578,8 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
     assert_eq!(exported_schedules[2]["enabled"], json!(false));
 
     // 3. Re-import in create mode with activate_schedule: true preserves all 3 schedules, labels, and enabled flags.
+    let mut create_export_body = export_body.clone();
+    create_export_body["pipeline"]["destination_table_prefix"] = json!("reimp_active_");
     let (st, active_created_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2549,7 +2587,7 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": export_body,
+            "export": create_export_body,
             "overrides": { "name": "multi-schedule-reimported-active" },
             "activate_schedule": true
         })),
@@ -2627,6 +2665,8 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
     legacy_export["pipeline"]["schedule_timezone"] = json!("UTC");
     legacy_export["pipeline"]["schedule_enabled"] = json!(true);
 
+    let mut legacy_create_export = legacy_export.clone();
+    legacy_create_export["pipeline"]["destination_table_prefix"] = json!("legacy_v1_");
     let (st, legacy_create_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2634,7 +2674,7 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": legacy_export,
+            "export": legacy_create_export,
             "overrides": { "name": "legacy-v1-created" },
             "activate_schedule": false
         })),
@@ -2652,6 +2692,8 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
     assert!(!legacy_created.schedule_enabled);
     assert!(!legacy_created.schedules[0].enabled);
 
+    let mut legacy_update_export = legacy_export.clone();
+    legacy_update_export["pipeline"]["destination_table_prefix"] = json!("reimp_active_");
     let (st, legacy_update_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2660,7 +2702,7 @@ async fn pipeline_export_import_preserves_multi_schedules_and_enforces_paused_up
         Some(json!({
             "mode": "update",
             "target_pipeline_id": active_created.id,
-            "export": legacy_export,
+            "export": legacy_update_export,
             "overrides": { "name": "multi-schedule-reimported-active" },
             "activate_schedule": false
         })),
@@ -2717,6 +2759,7 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
             "policy_id": fx.policy_id,
             "policy_version": 1,
             "target_mode": "raw",
+            "destination_table_prefix": "opt_in_",
             "include_destination_metadata_columns": true
         })),
     )
@@ -2769,7 +2812,10 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
         Method::POST,
         &format!("/api/pipelines/{}/clone", opt_in_pipe.id),
         Some(&fx.operator_tok),
-        Some(json!({ "name": "meta-cloned-inherit" })),
+        Some(json!({
+            "name": "meta-cloned-inherit",
+            "destination_table_prefix": "meta_clone_inh_"
+        })),
     )
     .await;
     assert_eq!(
@@ -2788,6 +2834,7 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
         Some(&fx.operator_tok),
         Some(json!({
             "name": "meta-cloned-override",
+            "destination_table_prefix": "meta_clone_ovr_",
             "include_destination_metadata_columns": false
         })),
     )
@@ -2816,6 +2863,8 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
         json!(true)
     );
 
+    let mut meta_import_export = export_body.clone();
+    meta_import_export["pipeline"]["destination_table_prefix"] = json!("meta_imp_");
     let (st, imported_body) = send_json(
         &fx.app,
         Method::POST,
@@ -2823,7 +2872,7 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
         Some(&fx.operator_tok),
         Some(json!({
             "mode": "create",
-            "export": export_body,
+            "export": meta_import_export,
             "overrides": { "name": "meta-imported" }
         })),
     )
@@ -2884,4 +2933,141 @@ async fn pipeline_destination_metadata_columns_lifecycle_and_run_snapshot() {
         json!(true),
         "historical run must preserve snapshotted include_destination_metadata_columns"
     );
+}
+
+fn assert_api_collision_409(status: StatusCode, body: &Value, colliding: &Pipeline) {
+    assert_eq!(status, StatusCode::CONFLICT, "expected 409, got: {body}");
+    assert_eq!(body["error"]["code"], json!("conflict"));
+    let msg = body["error"]["message"].as_str().expect("error message");
+    assert!(
+        msg.contains(&colliding.id.to_string()),
+        "409 message missing colliding pipeline id: {msg}"
+    );
+    assert!(
+        msg.contains(&colliding.name),
+        "409 message missing colliding pipeline name: {msg}"
+    );
+    assert!(
+        msg.contains("synth_db.dbo_Patients"),
+        "409 message missing overlapping target: {msg}"
+    );
+}
+
+#[tokio::test]
+async fn pipeline_write_endpoints_return_409_on_sink_destination_target_collision() {
+    let fx = setup_fixture().await;
+
+    // Create base pipeline targeting synth_db.dbo_Patients.
+    let (st, base_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "collision-base",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create base: {base_body}");
+    let base: Pipeline = serde_json::from_value(base_body).expect("base pipeline");
+
+    // 1. POST /api/pipelines collides -> 409 Conflict.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "collision-create",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "raw"
+        })),
+    )
+    .await;
+    assert_api_collision_409(st, &body, &base);
+
+    // 2. POST /api/pipelines/:id/clone without prefix/namespace override collides -> 409 Conflict.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", base.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "name": "collision-clone" })),
+    )
+    .await;
+    assert_api_collision_409(st, &body, &base);
+
+    // Create a non-colliding sibling with a distinct prefix.
+    let (st, sib_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", base.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "collision-sibling",
+            "destination_table_prefix": "sib_"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sibling: {sib_body}");
+    let sibling: Pipeline = serde_json::from_value(sib_body).expect("sibling pipeline");
+
+    // 3. PATCH /api/pipelines/:id clearing prefix collides -> 409 Conflict.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", sibling.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "destination_table_prefix": null })),
+    )
+    .await;
+    assert_api_collision_409(st, &body, &base);
+
+    // 4. POST /api/pipelines/import in create and update modes collides -> 409 Conflict.
+    let (st, export_body) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", base.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export base: {export_body}");
+
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": export_body,
+            "overrides": { "name": "collision-import-create" }
+        })),
+    )
+    .await;
+    assert_api_collision_409(st, &body, &base);
+
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": sibling.id,
+            "export": export_body,
+            "overrides": { "name": "collision-sibling" }
+        })),
+    )
+    .await;
+    assert_api_collision_409(st, &body, &base);
 }

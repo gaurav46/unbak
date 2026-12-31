@@ -1997,6 +1997,7 @@ export function validateTransformParams(
     params.find !== undefined || params.replace !== undefined || params.use_regex !== undefined;
   const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
   const hasRangeBounds = params.min !== undefined || params.max !== undefined;
+  const hasIntegerKey = params.min_int !== undefined || params.max_int !== undefined;
   const hasRandomBoolean = params.percent_true !== undefined;
   const hasRandomTimestamp =
     params.start_timestamp !== undefined || params.end_timestamp !== undefined;
@@ -2012,6 +2013,15 @@ export function validateTransformParams(
   }
   if (hasTokenize && action !== 'tokenize') {
     return `${context}: tokenize parameter (\`format_preserving\`) is only valid for action \`tokenize\`, not \`${action}\``;
+  }
+  if (hasIntegerKey && action !== 'integer_key') {
+    return `${context}: integer_key parameters (\`min_int\`, \`max_int\`) are only valid for action \`integer_key\`, not \`${action}\``;
+  }
+  if (action === 'integer_key' && hasIntegerKey) {
+    const effMin = params.min_int ?? 1;
+    if (params.max_int !== undefined && params.max_int !== null && effMin > params.max_int) {
+      return `${context}: integer_key min_int (${effMin}) must be <= max_int (${params.max_int})`;
+    }
   }
   if (hasFakeKind && action !== 'fake') {
     return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
@@ -3262,6 +3272,7 @@ export function createInitialMockState(): MockState {
       drift_policy: 'warn',
       pre_run_freshness_check_enabled: false,
       pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: false,
       pending_freshness_discovery_job_id: null,
       pending_freshness_scheduled_for: null,
       pending_freshness_snapshot_at: null,
@@ -3332,6 +3343,7 @@ export function createInitialMockState(): MockState {
       drift_policy: 'block_breaking',
       pre_run_freshness_check_enabled: true,
       pre_run_freshness_limit_secs: 900,
+      backfill_new_columns: false,
       pending_freshness_discovery_job_id: null,
       pending_freshness_scheduled_for: null,
       pending_freshness_snapshot_at: null,

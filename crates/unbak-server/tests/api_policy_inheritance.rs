@@ -826,6 +826,7 @@ async fn clone_pipeline_with_link_to_parent_surfaces_parent_policy_update() {
             "name": "Regional Child Pipeline",
             "policy_id": child.id,
             "policy_version": 1,
+            "destination_table_prefix": "regional_",
             "link_to_parent": true
         })),
     )

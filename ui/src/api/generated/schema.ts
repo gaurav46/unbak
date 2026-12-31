@@ -3388,6 +3388,7 @@ export interface components {
             selected_tables?: string[] | null;
         };
         ClonePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id?: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -3424,7 +3425,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "character_substitution" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "integer_key" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "character_substitution" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3685,6 +3686,7 @@ export interface components {
             client_secret: string;
         };
         CreatePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -4465,6 +4467,7 @@ export interface components {
             auto_disable_reason?: string | null;
             /** Format: date-time */
             auto_disabled_at?: string | null;
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             consecutive_failures: number;
@@ -4535,6 +4538,7 @@ export interface components {
             references?: components["schemas"]["PipelineExportReferences"];
         };
         PipelineExportConfig: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
@@ -4663,6 +4667,7 @@ export interface components {
             tables: components["schemas"]["PipelineTableFreshness"][];
         };
         PipelineTableFreshness: {
+            backfill_queued?: boolean;
             bytes_written: number;
             error_kind: string | null;
             /** Format: date-time */
@@ -6141,9 +6146,13 @@ export interface components {
             max?: number | null;
             max_categories?: number | null;
             max_days?: number | null;
+            /** Format: int64 */
+            max_int?: number | null;
             max_partitions?: number | null;
             min?: number | null;
             min_cell_count?: number | null;
+            /** Format: int64 */
+            min_int?: number | null;
             min_partition_size?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
@@ -6285,6 +6294,7 @@ export interface components {
             token_ttl_minutes?: number | null;
         };
         UpdatePipelineRequest: {
+            backfill_new_columns?: boolean;
             /** Format: uuid */
             connection_id?: string;
             dead_letter_policy?: components["schemas"]["DeadLetterPolicy"] | null;
