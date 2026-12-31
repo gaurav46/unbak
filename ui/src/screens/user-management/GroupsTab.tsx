@@ -817,6 +817,9 @@ function GroupDetailEditor({
     }
     setDisplayNameError(undefined);
     const normalizedClaim = externalClaim.trim() || null;
+    // Compare against the latest server value (not `baseline`) so we only send
+    // `external_claim` when it differs from the server's current claim, even
+    // if a concurrent refetch arrived before clicking "Keep my edits".
     const claimChanged = normalizedClaim !== (group.external_claim ?? null);
     const patch: UpdateGroupRequest = {};
     if (canManageUsers && metaDirty) {

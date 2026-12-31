@@ -5799,10 +5799,8 @@ export const handlers: HttpHandler[] = [
   route('patch', '/groups/{id}', async ({ request, params, caller }) => {
     const body = await jsonBody<UpdateGroupRequest>(request);
     const updatesMetadata =
-      body.display_name !== undefined ||
-      body.description !== undefined ||
-      body.external_claim !== undefined;
-    const updatesRoles = body.roles !== undefined && body.roles !== null;
+      body.display_name != null || body.description != null || body.external_claim != null;
+    const updatesRoles = body.roles != null;
     if (updatesMetadata || !updatesRoles) {
       requirePermission(caller, 'users:manage');
     }
@@ -5814,19 +5812,19 @@ export const handlers: HttpHandler[] = [
     if (!group) throw notFound('group', groupId);
 
     let nextDisplayName: string | undefined;
-    if (body.display_name !== undefined && body.display_name !== null) {
+    if (body.display_name != null) {
       const next = body.display_name.trim();
       if (!next) throw validation('group display_name must be non-empty');
       nextDisplayName = next;
     }
     let nextDescription: string | undefined;
-    if (body.description !== undefined && body.description !== null) {
+    if (body.description != null) {
       nextDescription = body.description.trim();
     }
     let hasNextClaim = false;
     let nextClaim: string | null = null;
-    if (body.external_claim !== undefined) {
-      nextClaim = body.external_claim?.trim() ? body.external_claim.trim() : null;
+    if (body.external_claim != null) {
+      nextClaim = body.external_claim.trim() ? body.external_claim.trim() : null;
       if (
         nextClaim &&
         state.groups.some((g) => g.id !== groupId && g.external_claim === nextClaim)

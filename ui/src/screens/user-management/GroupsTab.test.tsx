@@ -603,10 +603,28 @@ describe('UserManagementScreen — Groups tab & Users group filter', () => {
     expect(conflictBanner).toHaveTextContent(/Updated by another admin/i);
     expect(descriptionInput).toHaveValue('My unsaved local description');
 
-    // Clicking Reload latest adopts the latest server values and clears dirty state.
-    await user.click(within(conflictBanner).getByRole('button', { name: /Reload latest/i }));
+    // Clicking Keep my edits dismisses the banner while preserving unsaved local edits.
+    await user.click(within(conflictBanner).getByRole('button', { name: /Keep my edits/i }));
     expect(screen.queryByTestId('group-conflict-banner')).not.toBeInTheDocument();
-    expect(descriptionInput).toHaveValue('Concurrent server description');
+    expect(descriptionInput).toHaveValue('My unsaved local description');
+    expect(saveBtn).toBeEnabled();
+
+    // A subsequent server update re-triggers the conflict banner; Reload latest adopts it.
+    currentGroups = [
+      {
+        ...currentGroups[0]!,
+        description: 'Second concurrent server description',
+        updated_at: '2026-11-01T10:10:00Z',
+      },
+    ];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ['groups'] });
+    });
+
+    const secondConflictBanner = await screen.findByTestId('group-conflict-banner');
+    await user.click(within(secondConflictBanner).getByRole('button', { name: /Reload latest/i }));
+    expect(screen.queryByTestId('group-conflict-banner')).not.toBeInTheDocument();
+    expect(descriptionInput).toHaveValue('Second concurrent server description');
     expect(saveBtn).toBeDisabled();
   });
 });
