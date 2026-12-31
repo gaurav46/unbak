@@ -1356,10 +1356,27 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     // Invalid recipient is rejected with validation feedback
     const recipientsInput = within(formRegion).getByLabelText(/^recipients$/i);
+    const recipientsWrapper = recipientsInput.parentElement;
+    expect(recipientsWrapper).not.toBeNull();
+    expect(recipientsWrapper).toHaveClass(
+      'focus-within:outline-2',
+      'focus-within:outline-offset-2',
+      'focus-within:outline-indigo-600',
+    );
+    expect(recipientsWrapper?.className).not.toContain('focus-within:ring-indigo-500/20');
+    expect(recipientsWrapper?.className).not.toContain('focus-within:ring-rose-600/20');
+
     await user.type(recipientsInput, 'not-an-email{Enter}');
     expect(
       await within(formRegion).findByText(/is not a valid email address/i),
     ).toBeInTheDocument();
+    expect(recipientsWrapper).toHaveClass(
+      'border-rose-600',
+      'focus-within:outline-2',
+      'focus-within:outline-offset-2',
+      'focus-within:outline-rose-600',
+    );
+    expect(recipientsWrapper?.className).not.toContain('focus-within:ring-rose-600/20');
 
     // Add valid recipients via Enter and comma, and test chip removal
     await user.clear(recipientsInput);

@@ -2659,15 +2659,12 @@ export function LeafTransformParamsEditor({
                 'aria-describedby': noiseScaleError ? compactNoiseScaleErrorId : undefined,
               })}
             </label>
-            {noiseScaleError && (
-              <p
-                id={compactNoiseScaleErrorId}
-                role="alert"
-                className="mt-1 text-[11px] font-medium text-rose-700"
-              >
-                {noiseScaleError}
-              </p>
-            )}
+            <FieldError
+              id={compactNoiseScaleErrorId}
+              error={noiseScaleError}
+              live="polite"
+              compact
+            />
           </div>
         ) : (
           <FormField label="Scale" hint={scaleHint} error={noiseScaleError} className="space-y-1">
@@ -3950,15 +3947,7 @@ export function LeafTransformParamsEditor({
                         </button>
                       )}
                     </div>
-                    {rowError && (
-                      <p
-                        id={rowErrorId}
-                        role="alert"
-                        className="mt-1 text-[11px] font-medium text-rose-700"
-                      >
-                        {rowError}
-                      </p>
-                    )}
+                    <FieldError id={rowErrorId} error={rowError} live="polite" compact={compact} />
                   </div>
                 );
               })}
@@ -4612,15 +4601,12 @@ export function LeafTransformParamsEditor({
                   ))}
                 </datalist>
               )}
-              {sequenceGroupError && (
-                <p
-                  id={sequenceGroupErrorId}
-                  role="alert"
-                  className="mt-1 text-[11px] font-medium text-rose-700"
-                >
-                  {sequenceGroupError}
-                </p>
-              )}
+              <FieldError
+                id={sequenceGroupErrorId}
+                error={sequenceGroupError}
+                live="polite"
+                compact={compact}
+              />
             </div>
 
             <div>
@@ -4677,15 +4663,12 @@ export function LeafTransformParamsEditor({
                   className={`${inputClass} font-mono`}
                 />
               </label>
-              {sequenceOrderError && (
-                <p
-                  id={sequenceOrderErrorId}
-                  role="alert"
-                  className="mt-1 text-[11px] font-medium text-rose-700"
-                >
-                  {sequenceOrderError}
-                </p>
-              )}
+              <FieldError
+                id={sequenceOrderErrorId}
+                error={sequenceOrderError}
+                live="polite"
+                compact={compact}
+              />
             </div>
           </div>
 

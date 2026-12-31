@@ -159,11 +159,13 @@ use crate::policy_inheritance::{
     count_parent_rule_deltas, resolve_child_definition,
 };
 use crate::privacy::{is_sensitive_label, resolve_recommended_action};
+#[cfg(test)]
+use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::sample_dataset::{
-    SAMPLE_CONNECTION_ID, SAMPLE_CONNECTION_NAME, SAMPLE_DISCOVERY_JOB_ID, SAMPLE_SINK_ID,
-    SAMPLE_SINK_NAME, SAMPLE_SNAPSHOT_ID, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
+    SAMPLE_CONNECTION_NAME, SAMPLE_SINK_NAME, SAMPLE_SUGGESTIONS_COUNT, SAMPLE_TABLES_COUNT,
     build_sample_catalog_tables, build_sample_connection, build_sample_discovery_job,
     build_sample_sink, build_sample_snapshot, build_sample_suggestions, build_sample_table_rows,
+    sample_connection_id, sample_discovery_job_id, sample_sink_id, sample_snapshot_id,
 };
 use crate::store::{
     API_TOKEN_LAST_USED_THROTTLE_SECS, ActivePolicyContext, AuditExportResult, AuditListParams,
@@ -14400,6 +14402,7 @@ impl InMemoryStore {
 
     fn prune_deleted_pipelines_from_notification_channels(
         channels: &mut BTreeMap<Uuid, NotificationChannel>,
+        workspace_id: Uuid,
         deleted_pipeline_ids: &[Uuid],
     ) -> PrunedNotificationChannels {
         let mut result = PrunedNotificationChannels::default();
@@ -14408,7 +14411,7 @@ impl InMemoryStore {
         }
         let now = Timestamp::now();
         for channel in channels.values_mut() {
-            if channel.pipeline_ids.is_empty() {
+            if channel.workspace_id != workspace_id || channel.pipeline_ids.is_empty() {
                 continue;
             }
             let before_len = channel.pipeline_ids.len();
@@ -21408,21 +21411,26 @@ impl MetadataStore for InMemoryStore {
         self.audited_write_optional(|guard| {
             let now = Timestamp::now();
             let actor_id = actor.map(AuthUser::id);
+            let workspace_id = actor.map_or(DEFAULT_WORKSPACE_ID, |u| u.workspace_id);
+            let sample_conn_id = sample_connection_id(workspace_id);
+            let sample_sink_id = sample_sink_id(workspace_id);
+            let sample_snap_id = sample_snapshot_id(workspace_id);
+            let sample_job_id = sample_discovery_job_id(workspace_id);
 
-            if guard
-                .connections
-                .values()
-                .any(|c| c.id != SAMPLE_CONNECTION_ID && c.name == SAMPLE_CONNECTION_NAME)
-            {
+            if guard.connections.values().any(|c| {
+                c.workspace_id == workspace_id
+                    && c.id != sample_conn_id
+                    && c.name == SAMPLE_CONNECTION_NAME
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "cannot seed sample dataset because a non-sample connection named `{SAMPLE_CONNECTION_NAME}` already exists"
                 )));
             }
-            if guard
-                .sinks
-                .values()
-                .any(|s| s.id != SAMPLE_SINK_ID && s.name == SAMPLE_SINK_NAME)
-            {
+            if guard.sinks.values().any(|s| {
+                s.workspace_id == workspace_id
+                    && s.id != sample_sink_id
+                    && s.name == SAMPLE_SINK_NAME
+            }) {
                 return Err(ServerError::Conflict(format!(
                     "cannot seed sample dataset because a non-sample sink named `{SAMPLE_SINK_NAME}` already exists"
                 )));
@@ -21430,20 +21438,20 @@ impl MetadataStore for InMemoryStore {
 
             let mut created = false;
 
-            if let BTreeEntry::Vacant(entry) = guard.connections.entry(SAMPLE_CONNECTION_ID) {
-                entry.insert(build_sample_connection(now, actor_id));
+            if let BTreeEntry::Vacant(entry) = guard.connections.entry(sample_conn_id) {
+                entry.insert(build_sample_connection(workspace_id, now, actor_id));
                 created = true;
             }
 
-            if let BTreeEntry::Vacant(entry) = guard.sinks.entry(SAMPLE_SINK_ID) {
-                entry.insert(build_sample_sink(now, actor_id));
+            if let BTreeEntry::Vacant(entry) = guard.sinks.entry(sample_sink_id) {
+                entry.insert(build_sample_sink(workspace_id, now, actor_id));
                 created = true;
             }
 
-            if !guard.snapshots.contains_key(&SAMPLE_SNAPSHOT_ID) {
-                let snapshot = build_sample_snapshot(now);
-                let tables = build_sample_catalog_tables();
-                let suggestions = build_sample_suggestions(&tables);
+            if !guard.snapshots.contains_key(&sample_snap_id) {
+                let snapshot = build_sample_snapshot(workspace_id, now);
+                let tables = build_sample_catalog_tables(workspace_id);
+                let suggestions = build_sample_suggestions(workspace_id, &tables);
                 let sample_table_rows = build_sample_table_rows(&tables);
                 guard.insert_snapshot(snapshot.clone());
                 guard.index_snapshot_catalog(&snapshot, &tables);
@@ -21470,13 +21478,13 @@ impl MetadataStore for InMemoryStore {
                 created = true;
             }
 
-            if let BTreeEntry::Vacant(entry) = guard.discovery_jobs.entry(SAMPLE_DISCOVERY_JOB_ID) {
-                let job = build_sample_discovery_job(now, actor_id);
+            if let BTreeEntry::Vacant(entry) = guard.discovery_jobs.entry(sample_job_id) {
+                let job = build_sample_discovery_job(workspace_id, now, actor_id);
                 let job_key = (job.created_at, job.id);
                 entry.insert(job);
                 guard
                     .discovery_jobs_by_connection
-                    .entry(SAMPLE_CONNECTION_ID)
+                    .entry(sample_conn_id)
                     .or_default()
                     .insert(job_key);
                 guard.terminal_discovery_jobs.insert(job_key);
@@ -21484,27 +21492,28 @@ impl MetadataStore for InMemoryStore {
 
             let connection = guard
                 .connections
-                .get(&SAMPLE_CONNECTION_ID)
+                .get(&sample_conn_id)
                 .map(|c| guard.connection_with_latest_snapshot(c))
                 .ok_or_else(|| ServerError::Internal("sample connection missing after seed".to_owned()))?;
             let sink = guard
                 .sinks
-                .get(&SAMPLE_SINK_ID)
+                .get(&sample_sink_id)
                 .cloned()
                 .ok_or_else(|| ServerError::Internal("sample sink missing after seed".to_owned()))?;
             let snapshot = guard
                 .snapshots
-                .get(&SAMPLE_SNAPSHOT_ID)
+                .get(&sample_snap_id)
                 .cloned()
                 .ok_or_else(|| ServerError::Internal("sample snapshot missing after seed".to_owned()))?;
 
             let audit_event = if created {
                 Some(AuditEvent {
+                    workspace_id,
                     actor_id,
                     actor_role: actor.map_or_else(|| "system".to_owned(), AuthUser::primary_role_label),
                     action: "onboarding.sample_dataset.seed".to_owned(),
                     resource_kind: "sample_dataset".to_owned(),
-                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    resource_id: sample_conn_id.to_string(),
                     metadata: json!({
                         "connection_id": connection.id,
                         "sink_id": sink.id,
@@ -21539,22 +21548,35 @@ impl MetadataStore for InMemoryStore {
         cascade: bool,
     ) -> Result<DeleteSampleDatasetResponse> {
         self.audited_write_optional(|guard| {
+            let workspace_id = actor.workspace_id;
+            let ws_sample_conn_id = sample_connection_id(workspace_id);
+            let ws_sample_snap_id = sample_snapshot_id(workspace_id);
+
             let sample_conn_ids: BTreeSet<Uuid> = guard
                 .connections
                 .values()
-                .filter(|c| c.is_sample)
+                .filter(|c| c.workspace_id == workspace_id && c.is_sample)
                 .map(|c| c.id)
                 .collect();
             let sample_sink_ids: BTreeSet<Uuid> = guard
                 .sinks
                 .values()
-                .filter(|s| s.is_sample)
+                .filter(|s| s.workspace_id == workspace_id && s.is_sample)
                 .map(|s| s.id)
                 .collect();
             let sample_snap_ids: Vec<Uuid> = guard
                 .snapshots
                 .values()
-                .filter(|s| s.is_sample || sample_conn_ids.contains(&s.connection_id))
+                .filter(|s| {
+                    sample_conn_ids.contains(&s.connection_id)
+                        || (s.is_sample
+                            && (s.id == ws_sample_snap_id
+                                || s.connection_id == ws_sample_conn_id
+                                || guard
+                                    .connections
+                                    .get(&s.connection_id)
+                                    .is_some_and(|c| c.workspace_id == workspace_id)))
+                })
                 .map(|s| s.id)
                 .collect();
 
@@ -21562,8 +21584,9 @@ impl MetadataStore for InMemoryStore {
                 .policies
                 .values()
                 .filter(|p| {
-                    sample_conn_ids.contains(&p.connection_id)
-                        || sample_sink_ids.contains(&p.sink_id)
+                    p.workspace_id == workspace_id
+                        && (sample_conn_ids.contains(&p.connection_id)
+                            || sample_sink_ids.contains(&p.sink_id))
                 })
                 .map(|p| p.id)
                 .collect();
@@ -21571,9 +21594,10 @@ impl MetadataStore for InMemoryStore {
                 .pipelines
                 .values()
                 .filter(|pl| {
-                    sample_conn_ids.contains(&pl.connection_id)
-                        || sample_sink_ids.contains(&pl.sink_id)
-                        || dependent_policy_ids.contains(&pl.policy_id)
+                    pl.workspace_id == workspace_id
+                        && (sample_conn_ids.contains(&pl.connection_id)
+                            || sample_sink_ids.contains(&pl.sink_id)
+                            || dependent_policy_ids.contains(&pl.policy_id))
                 })
                 .map(|pl| pl.id)
                 .collect();
@@ -21657,6 +21681,7 @@ impl MetadataStore for InMemoryStore {
                     dependent_pipeline_ids.iter().copied().collect();
                 pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
                     &mut guard.notification_channels,
+                    workspace_id,
                     &deleted_pipeline_ids,
                 );
                 if !pruned_channels.pruned_channel_ids.is_empty() {
@@ -21811,11 +21836,17 @@ impl MetadataStore for InMemoryStore {
                         json!(pruned_channels.auto_paused_channel_ids);
                 }
                 Some(AuditEvent {
+                    workspace_id,
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "onboarding.sample_dataset.delete".to_owned(),
                     resource_kind: "sample_dataset".to_owned(),
-                    resource_id: SAMPLE_CONNECTION_ID.to_string(),
+                    resource_id: sample_conn_ids
+                        .iter()
+                        .next()
+                        .copied()
+                        .unwrap_or(ws_sample_conn_id)
+                        .to_string(),
                     metadata,
                     ..Default::default()
                 })
@@ -29346,6 +29377,7 @@ impl MetadataStore for InMemoryStore {
 
             let pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
                 &mut guard.notification_channels,
+                actor.workspace_id,
                 &[pipeline_id],
             );
             if !pruned_channels.pruned_channel_ids.is_empty() {
@@ -79552,6 +79584,281 @@ mod tests {
             detached.pipeline_name.as_deref(),
             Some("sample-tagged-pipeline")
         );
+    }
+
+    #[tokio::test]
+    async fn sample_dataset_seed_and_delete_are_isolated_per_workspace() {
+        let store = InMemoryStore::new();
+        let default_admin =
+            mk_fast_user(&store, "sample-iso-default-admin", vec![Role::Admin]).await;
+
+        // Startup seeding (`actor: None`) continues to seed DEFAULT_WORKSPACE_ID with legacy IDs.
+        let default_seeded = store
+            .seed_sample_dataset(None)
+            .await
+            .expect("startup seed default workspace");
+        assert!(default_seeded.created);
+        assert_eq!(default_seeded.connection.workspace_id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(default_seeded.sink.workspace_id, DEFAULT_WORKSPACE_ID);
+        assert_eq!(default_seeded.connection.id, SAMPLE_CONNECTION_ID);
+        assert_eq!(default_seeded.sink.id, SAMPLE_SINK_ID);
+
+        // Bind a policy, pipeline, and notification channel to Default Workspace's sample dataset.
+        let default_policy = store
+            .create_policy(
+                &default_admin,
+                CreatePolicyRequest {
+                    name: "default-ws-sample-policy".to_owned(),
+                    description: "policy in default workspace".to_owned(),
+                    connection_id: default_seeded.connection.id,
+                    sink_id: default_seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create default policy");
+        let default_pv = store
+            .create_policy_version(
+                &default_admin,
+                default_policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
+                    },
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create default pv");
+        store
+            .submit_policy_version(&default_admin, default_policy.id, default_pv.version)
+            .await
+            .expect("submit default pv");
+        let default_approver =
+            mk_fast_user(&store, "sample-iso-default-approver", vec![Role::Admin]).await;
+        store
+            .approve_policy_version(
+                &default_approver,
+                default_policy.id,
+                default_pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve default pv");
+        let default_pipeline = store
+            .create_pipeline(
+                &default_admin,
+                CreatePipelineRequest {
+                    name: "default-ws-sample-pipeline".to_owned(),
+                    connection_id: default_seeded.connection.id,
+                    sink_id: default_seeded.sink.id,
+                    policy_id: default_policy.id,
+                    policy_version: default_pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create default pipeline");
+        let default_channel = store
+            .create_notification_channel(
+                &default_admin,
+                CreateNotificationChannelRequest {
+                    name: "default-ws-channel".to_owned(),
+                    kind: NotificationChannelKind::SlackWebhook,
+                    url: "https://hooks.slack.com/services/T000/B000/DEFAULTWS".to_owned(),
+                    recipients: Vec::new(),
+                    events: vec![crate::RealtimeEventKind::RunFailed],
+                    pipeline_ids: vec![default_pipeline.id],
+                    environments: Vec::new(),
+                    enabled: true,
+                    secret_id: None,
+                    custom_headers: Vec::new(),
+                    payload_properties: Vec::new(),
+                },
+            )
+            .await
+            .expect("create default channel");
+
+        // Create Workspace B and an actor scoped only to Workspace B.
+        let ws_b = store
+            .create_workspace(
+                &default_admin,
+                CreateWorkspaceRequest {
+                    slug: "sample-iso-ws-b".to_owned(),
+                    display_name: "Sample Iso Workspace B".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create workspace B");
+        let mut wsb_admin = mk_fast_user(&store, "sample-iso-wsb-admin", vec![Role::Admin]).await;
+        wsb_admin.workspace_id = ws_b.id;
+
+        // Before seeding Workspace B, non-cascade delete must NOT return 409 disclosing Default
+        // Workspace dependents, and cascade delete must NOT touch Default Workspace resources.
+        let empty_del = store
+            .delete_sample_dataset(&wsb_admin, false)
+            .await
+            .expect("delete in clean workspace B should succeed without 409");
+        assert!(!empty_del.deleted);
+        let empty_cascade = store
+            .delete_sample_dataset(&wsb_admin, true)
+            .await
+            .expect("cascade delete in clean workspace B should be a no-op");
+        assert!(!empty_cascade.deleted);
+
+        // Seed Workspace B: must create isolated resources with Workspace B IDs.
+        let wsb_seeded = store
+            .seed_sample_dataset(Some(&wsb_admin))
+            .await
+            .expect("seed workspace B sample dataset");
+        assert!(wsb_seeded.created);
+        assert_eq!(wsb_seeded.connection.workspace_id, ws_b.id);
+        assert_eq!(wsb_seeded.sink.workspace_id, ws_b.id);
+        assert_ne!(wsb_seeded.connection.id, default_seeded.connection.id);
+        assert_ne!(wsb_seeded.sink.id, default_seeded.sink.id);
+        assert_ne!(wsb_seeded.snapshot.id, default_seeded.snapshot.id);
+
+        // Verify seed audit entry is recorded under Workspace B.
+        let wsb_seed_audits = store
+            .list_audit(AuditListParams {
+                workspace_id: Some(ws_b.id),
+                action: Some("onboarding.sample_dataset.seed".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list ws_b seed audit");
+        assert_eq!(wsb_seed_audits.entries.len(), 1);
+        assert_eq!(wsb_seed_audits.entries[0].workspace_id, ws_b.id);
+        assert_eq!(
+            wsb_seed_audits.entries[0].resource_id,
+            wsb_seeded.connection.id.to_string()
+        );
+
+        // Delete Workspace B sample dataset (cascade=true) and verify Default Workspace is intact.
+        let wsb_deleted = store
+            .delete_sample_dataset(&wsb_admin, true)
+            .await
+            .expect("cascade delete workspace B sample dataset");
+        assert!(wsb_deleted.deleted);
+        assert_eq!(wsb_deleted.connections_deleted, 1);
+        assert_eq!(wsb_deleted.sinks_deleted, 1);
+        assert_eq!(wsb_deleted.snapshots_deleted, 1);
+        assert_eq!(wsb_deleted.policies_deleted, 0);
+        assert_eq!(wsb_deleted.pipelines_deleted, 0);
+
+        // Verify delete audit entry is recorded under Workspace B.
+        let wsb_del_audits = store
+            .list_audit(AuditListParams {
+                workspace_id: Some(ws_b.id),
+                action: Some("onboarding.sample_dataset.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list ws_b delete audit");
+        assert_eq!(wsb_del_audits.entries.len(), 1);
+        assert_eq!(wsb_del_audits.entries[0].workspace_id, ws_b.id);
+        assert_eq!(
+            wsb_del_audits.entries[0].resource_id,
+            wsb_seeded.connection.id.to_string()
+        );
+
+        // Default Workspace sample dataset, policy, pipeline, catalog, suggestions, and
+        // notification channel must all remain completely untouched.
+        {
+            let guard = store.read().expect("read store");
+            assert!(
+                guard
+                    .connections
+                    .contains_key(&default_seeded.connection.id)
+            );
+            assert!(guard.sinks.contains_key(&default_seeded.sink.id));
+            assert!(guard.snapshots.contains_key(&default_seeded.snapshot.id));
+            assert!(
+                guard
+                    .catalog_tables
+                    .contains_key(&default_seeded.snapshot.id)
+            );
+            assert!(guard.policies.contains_key(&default_policy.id));
+            assert!(guard.pipelines.contains_key(&default_pipeline.id));
+            let ch = guard
+                .notification_channels
+                .get(&default_channel.id)
+                .expect("default channel preserved");
+            assert!(ch.enabled);
+            assert_eq!(ch.pipeline_ids, vec![default_pipeline.id]);
+        }
+
+        // A non-sample connection with SAMPLE_CONNECTION_NAME in Workspace B must block seeding
+        // in Workspace B, but must NOT block seeding in Workspace C.
+        store
+            .create_connection(
+                &wsb_admin,
+                CreateConnectionRequest {
+                    name: SAMPLE_CONNECTION_NAME.to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({ "path": "user-owned.bak" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create colliding non-sample connection in workspace B");
+        let wsb_conflict = store.seed_sample_dataset(Some(&wsb_admin)).await;
+        assert!(
+            matches!(wsb_conflict, Err(ServerError::Conflict(_))),
+            "expected Conflict in workspace B, got {wsb_conflict:?}"
+        );
+
+        let ws_c = store
+            .create_workspace(
+                &default_admin,
+                CreateWorkspaceRequest {
+                    slug: "sample-iso-ws-c".to_owned(),
+                    display_name: "Sample Iso Workspace C".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create workspace C");
+        let mut wsc_admin = mk_fast_user(&store, "sample-iso-wsc-admin", vec![Role::Admin]).await;
+        wsc_admin.workspace_id = ws_c.id;
+        let wsc_seeded = store
+            .seed_sample_dataset(Some(&wsc_admin))
+            .await
+            .expect("workspace B name collision must not block workspace C seeding");
+        assert!(wsc_seeded.created);
+        assert_eq!(wsc_seeded.connection.workspace_id, ws_c.id);
     }
 
     #[tokio::test]

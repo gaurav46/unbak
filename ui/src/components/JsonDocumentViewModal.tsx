@@ -1239,7 +1239,7 @@ export function JsonDocumentViewModal({
                 aria-label="Filter JSON fields"
                 data-testid="doc-view-field-search"
                 placeholder="Filter JSON fields..."
-                className="h-9 w-full rounded-lg pl-8 pr-3 text-xs focus:border-emerald-600 focus:outline-hidden focus:ring-2 focus:ring-emerald-600/20"
+                className="h-9 w-full rounded-lg pl-8 pr-3 text-xs focus:border-emerald-600"
               />
             </div>
 

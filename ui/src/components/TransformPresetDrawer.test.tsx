@@ -5101,23 +5101,30 @@ describe('TransformPresetDrawer', () => {
     expect(within(emptyDialog).getByLabelText('Category value 2')).toHaveValue('Silver');
     expect(within(emptyDialog).getByLabelText('Category value 3')).toHaveValue('Bronze');
 
-    // 2. Adding a row flags empty value and preserves invalid weight 0 with inline alert.
+    // 2. Adding a row flags empty value and preserves invalid weight 0 with polite inline error.
     await user.click(within(emptyDialog).getByRole('button', { name: /\+ add value/i }));
     const value4 = within(emptyDialog).getByLabelText('Category value 4');
     const weight4 = within(emptyDialog).getByLabelText('Category weight 4');
     expect(value4).toHaveAttribute('aria-invalid', 'true');
-    expect(within(emptyDialog).getByRole('alert')).toHaveTextContent(/category value is required/i);
+    expect(within(emptyDialog).queryByRole('alert')).not.toBeInTheDocument();
+    const row4ErrorId = value4.getAttribute('aria-describedby');
+    expect(row4ErrorId).toBeTruthy();
+    const row4ErrorEl = document.getElementById(row4ErrorId!);
+    expect(row4ErrorEl).toHaveAttribute('aria-live', 'polite');
+    expect(row4ErrorEl).toHaveAttribute('aria-atomic', 'true');
+    expect(row4ErrorEl).toHaveTextContent(/category value is required/i);
 
     fireEvent.change(weight4, { target: { value: '0' } });
     fireEvent.blur(weight4);
     expect(weight4).toHaveValue(0);
     expect(weight4).toHaveAttribute('aria-invalid', 'true');
-    expect(within(emptyDialog).getByRole('alert')).toHaveTextContent(
+    expect(within(emptyDialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(row4ErrorEl).toHaveTextContent(
       /category value is required\. weight must be at least 1\./i,
     );
     emptyDrawer.unmount();
 
-    // 3. Categorical max_categories out of bounds keeps raw text and renders inline alert.
+    // 3. Categorical max_categories out of bounds keeps raw text and renders polite inline error.
     const catDrawer = renderStatefulDrawer({
       initialColumnRule: {
         column: 'status',
@@ -5145,7 +5152,7 @@ describe('TransformPresetDrawer', () => {
     expect(maxCatInput).toHaveAttribute('aria-invalid', 'true');
     catDrawer.unmount();
 
-    // 4. Noise scale <= 0 keeps raw text on blur and renders inline alert.
+    // 4. Noise scale <= 0 keeps raw text on blur and renders polite inline error.
     renderStatefulDrawer({
       initialColumnRule: {
         column: 'amount',

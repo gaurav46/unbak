@@ -240,4 +240,146 @@ describe('WorkspaceSwitcher & workspace switching', () => {
     });
     expect(screen.getByRole('button', { name: 'Open navigation' })).toHaveFocus();
   });
+
+  it('opens the New workspace modal from + New workspace both from another screen and when already on WorkspacesTab, clearing openCreate from the URL', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'pipelines');
+
+    await screen.findByTestId('active-workspace-pill');
+
+    // 1. From Pipelines screen -> navigates to WorkspacesTab and opens modal
+    const trigger = screen.getByRole('button', { name: /switch workspace/i });
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(menu).getByRole('menuitem', { name: /new workspace/i }));
+
+    const dialog = await screen.findByRole('dialog', { name: /new workspace/i });
+    expect(dialog).toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=workspaces');
+    });
+
+    // Close modal while staying on WorkspacesTab
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
+    });
+
+    // 2. Already on WorkspacesTab -> clicking + New workspace opens the modal again
+    await user.click(screen.getByRole('button', { name: /switch workspace/i }));
+    const secondMenu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(secondMenu).getByRole('menuitem', { name: /new workspace/i }));
+
+    expect(await screen.findByRole('dialog', { name: /new workspace/i })).toBeInTheDocument();
+    await waitFor(() => {
+      expect(window.location.search).toBe('?tab=workspaces');
+    });
+  });
+
+  it('displays an error alert with Retry button when useWorkspaces rejects, never shows No workspaces available or Default Workspace, and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let failWorkspaces = true;
+    server.use(
+      http.get(`${API_BASE}/workspaces`, () => {
+        if (failWorkspaces) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Workspace service unavailable.' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: '00000000-0000-0000-0000-000000000001',
+            slug: 'default',
+            display_name: 'Default Workspace',
+            description: 'Default workspace',
+            status: 'active',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            archived_at: null,
+            pipeline_count: 1,
+            connection_count: 2,
+            member_count: 6,
+            primary_role: 'admin',
+          },
+        ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Workspace unavailable');
+    });
+    expect(trigger).not.toHaveTextContent('Default Workspace');
+    expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent('Workspace unavailable');
+    expect(screen.getByTestId('active-workspace-pill')).not.toHaveTextContent('Default Workspace');
+
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    const alert = within(menu).getByRole('alert');
+    expect(alert).toHaveTextContent(/Unable to load workspaces/i);
+    expect(within(menu).queryByText(/No workspaces available/i)).not.toBeInTheDocument();
+
+    const retryBtn = within(menu).getByRole('menuitem', { name: /^Retry$/i });
+    failWorkspaces = false;
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Default Workspace');
+    });
+    expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+      'Workspace: Default Workspace',
+    );
+  });
+
+  it('shows Workspace unavailable instead of Default Workspace when activeWorkspaceId is missing from active workspaces', async () => {
+    server.use(
+      http.get(`${API_BASE}/workspaces`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-0000-0000-000000000001',
+            slug: 'default',
+            display_name: 'Default Workspace',
+            description: 'Default workspace',
+            status: 'active',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            archived_at: null,
+            pipeline_count: 1,
+            connection_count: 2,
+            member_count: 6,
+            primary_role: 'admin',
+          },
+        ]),
+      ),
+    );
+
+    const session = issueMockSession('casey.admin');
+    const archivedActiveSession = {
+      ...session,
+      user: {
+        ...session.user,
+        active_workspace_id: '00000000-0000-0000-0000-000000000099',
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={archivedActiveSession}>
+          <WorkspaceSwitcher onManageWorkspaces={vi.fn()} />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Workspace unavailable');
+    });
+    expect(trigger).not.toHaveTextContent('Default Workspace');
+  });
 });

@@ -544,6 +544,22 @@ function enrichPrivacySummaryComments(
   };
 }
 
+function policySidebarButtonToneClass({
+  selected,
+  archived,
+}: {
+  selected: boolean;
+  archived: boolean;
+}): string {
+  if (selected) {
+    return 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200';
+  }
+  if (archived) {
+    return 'bg-slate-50/60 text-slate-600 ring-1 ring-inset ring-slate-200 hover:bg-slate-100/70';
+  }
+  return 'hover:bg-slate-50 text-slate-800';
+}
+
 export function PolicyEditorScreen({
   selectedPolicyId: routePolicyId = null,
   selectedTable = null,
@@ -820,13 +836,9 @@ export function PolicyEditorScreen({
                         type="button"
                         aria-pressed={selected}
                         onClick={() => handleSelectPolicy(p.id, { clearScreenMessage: true })}
-                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
-                          selected
-                            ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                            : archived
-                              ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
-                              : 'hover:bg-slate-50 text-slate-800'
-                        }`}
+                        className={`min-w-0 flex-1 rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${policySidebarButtonToneClass(
+                          { selected, archived },
+                        )}`}
                       >
                         <div className="flex items-center justify-between gap-1.5">
                           <span className="truncate font-medium">{p.name}</span>
@@ -860,13 +872,9 @@ export function PolicyEditorScreen({
                                 onClick={() =>
                                   handleSelectPolicy(child.id, { clearScreenMessage: true })
                                 }
-                                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${
-                                  childSelected
-                                    ? 'bg-indigo-50 text-indigo-950 ring-1 ring-indigo-200'
-                                    : childArchived
-                                      ? 'bg-slate-50/60 text-slate-600 opacity-75 hover:opacity-100 hover:bg-slate-100/70'
-                                      : 'hover:bg-slate-50 text-slate-800'
-                                }`}
+                                className={`w-full rounded-lg px-2.5 py-2 text-left text-sm transition-colors ${policySidebarButtonToneClass(
+                                  { selected: childSelected, archived: childArchived },
+                                )}`}
                               >
                                 <div className="flex items-center justify-between gap-1.5">
                                   <span className="truncate font-medium">{child.name}</span>

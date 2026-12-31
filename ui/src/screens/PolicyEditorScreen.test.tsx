@@ -1824,6 +1824,10 @@ describe('PolicyEditorScreen', () => {
     const legacyBtn = await within(sidebar).findByRole('button', {
       name: /legacy billing masking/i,
     });
+    expect(legacyBtn).not.toHaveClass('opacity-75');
+    expect(legacyBtn).not.toHaveClass('hover:opacity-100');
+    expect(legacyBtn).toHaveClass('ring-1', 'ring-inset', 'ring-slate-200');
+    expect(within(legacyBtn).getByText('Archived')).toBeInTheDocument();
     await user.click(legacyBtn);
 
     expect(
@@ -1845,6 +1849,88 @@ describe('PolicyEditorScreen', () => {
       await screen.findByText(/restored policy "Legacy Billing Masking"/i),
     ).toBeInTheDocument();
     expect(screen.queryByText(/this policy is archived and read-only/i)).not.toBeInTheDocument();
+  });
+
+  it('renders root and child archived policy sidebar buttons without opacity dimming and keeps them clickable', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Create a linked child policy under Lower-Env Clinical De-ID, then archive it.
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    const nameInput = within(cloneForm).getByLabelText(/new policy name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Clinical Regional Archived Child');
+    await user.click(
+      within(cloneForm).getByRole('checkbox', { name: /inherit rules from parent/i }),
+    );
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    await screen.findByRole('heading', { name: 'Clinical Regional Archived Child' });
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const confirmRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(confirmRegion).getByRole('button', { name: /confirm archive/i }));
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await waitFor(() => {
+      expect(
+        within(sidebar).queryByRole('button', { name: /clinical regional archived child/i }),
+      ).not.toBeInTheDocument();
+    });
+
+    // Reveal archived policies and ensure an active policy is selected so both archived buttons are unselected.
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await user.click(within(sidebar).getByRole('button', { name: /^lower-env clinical de-id/i }));
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const rootArchivedBtn = await within(sidebar).findByRole('button', {
+      name: /legacy billing masking/i,
+    });
+    const childList = await within(sidebar).findByRole('list', {
+      name: /child policies of lower-env clinical de-id/i,
+    });
+    const childArchivedBtn = within(childList).getByRole('button', {
+      name: /clinical regional archived child/i,
+    });
+
+    for (const btn of [rootArchivedBtn, childArchivedBtn]) {
+      expect(btn).toBeEnabled();
+      expect(btn).toHaveAttribute('aria-pressed', 'false');
+      expect(btn).not.toHaveClass('opacity-75');
+      expect(btn).not.toHaveClass('hover:opacity-100');
+      expect(btn).toHaveClass(
+        'bg-slate-50/60',
+        'text-slate-600',
+        'ring-1',
+        'ring-inset',
+        'ring-slate-200',
+        'hover:bg-slate-100/70',
+      );
+      expect(within(btn).getByText('Archived')).toBeInTheDocument();
+    }
+
+    // Both archived buttons remain clickable and keep the Archived badge visible when selected.
+    await user.click(childArchivedBtn);
+    expect(
+      await screen.findByRole('heading', { name: 'Clinical Regional Archived Child' }),
+    ).toBeInTheDocument();
+    expect(childArchivedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(childArchivedBtn).toHaveClass(
+      'bg-indigo-50',
+      'text-indigo-950',
+      'ring-1',
+      'ring-indigo-200',
+    );
+    expect(within(childArchivedBtn).getByText('Archived')).toBeInTheDocument();
+
+    await user.click(rootArchivedBtn);
+    expect(
+      await screen.findByRole('heading', { name: 'Legacy Billing Masking' }),
+    ).toBeInTheDocument();
+    expect(rootArchivedBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(within(rootArchivedBtn).getByText('Archived')).toBeInTheDocument();
   });
 
   it('shows drawer unsaved-changes notice and restores prior dirty draft via inline undo after version restore, while clean restore shows no undo banner', async () => {

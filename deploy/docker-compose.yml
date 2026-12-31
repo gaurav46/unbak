@@ -2,7 +2,7 @@
 #
 # Services:
 #   - postgres      : Postgres 19 metadata DB, partition queue, wrapped secrets, and Iceberg SQL catalog
-#   - clickhouse    : ClickHouse 26.9-alpine analytics sink
+#   - clickhouse    : ClickHouse 26.9-alpine analytics sink (HTTP on 127.0.0.1:8125, native on 127.0.0.1:9000)
 #   - minio         : S3-compatible object store (RustFS) for synthetic backups and Iceberg lake files
 #                     S3 API on 127.0.0.1:9002, web console on 127.0.0.1:9001
 #   - unbak-build   : One-shot cargo build of the server and worker binaries (profile: app)
@@ -89,7 +89,7 @@ services:
       CLICKHOUSE_PASSWORD: ${UNBAK_CH_PASSWORD:-dev_only_change_me}
       CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
     ports:
-      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:8125:8123"
       - "127.0.0.1:9000:9000"
     volumes:
       - clickhouse_data:/var/lib/clickhouse
