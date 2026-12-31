@@ -9874,6 +9874,9 @@ pub struct ProbeJobTargetSpec {
 pub struct ProbeJob {
     /// Unique probe job identifier.
     pub id: Uuid,
+    /// Owning workspace identifier.
+    #[serde(default = "default_workspace_id")]
+    pub workspace_id: Uuid,
     /// Whether this probe targets a source connection or a target sink.
     pub target_kind: ProbeJobTargetKind,
     /// Saved connection or sink ID, or `None` for a draft probe.

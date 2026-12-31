@@ -4438,6 +4438,7 @@ mod tests {
             external_tls_secret: None,
             job: ProbeJob {
                 id: Uuid::new_v4(),
+                workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
                 target_kind: ProbeJobTargetKind::Connection,
                 target_id: None,
                 connector_kind: "postgres".to_owned(),
@@ -4839,6 +4840,7 @@ mod tests {
         let now = jiff::Timestamp::now();
         ProbeJob {
             id: job_id,
+            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
             target_kind: ProbeJobTargetKind::Connection,
             target_id: None,
             connector_kind: "unsupported".to_owned(),

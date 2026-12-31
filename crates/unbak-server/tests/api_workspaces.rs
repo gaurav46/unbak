@@ -1343,6 +1343,103 @@ async fn workspace_only_admin_cannot_access_global_settings_smtp_or_pqc_rotation
                 { "permission": "notifications:manage", "effect": "deny" },
                 { "permission": "keys:manage", "effect": "deny" }
             ]
+#[tokio::test]
+async fn cross_workspace_secret_mutations_and_probes_are_isolated() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsb_admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let wsb_operator_pw = format!("Pw-{}!", Uuid::new_v4());
+
+    store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("insert admin");
+
+    let wsb_admin = store
+        .create_user(NewUser {
+            username: "wsb_admin".to_owned(),
+            display_name: "Workspace B Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&wsb_admin_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsb_admin");
+
+    let wsb_operator = store
+        .create_user(NewUser {
+            username: "wsb_operator".to_owned(),
+            display_name: "Workspace B Operator".to_owned(),
+            password_hash: hash_password(&secret_string(&wsb_operator_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert wsb_operator");
+
+    let store_dyn: Arc<dyn MetadataStore> = store;
+    let state = AppState::new(store_dyn)
+        .with_events(EventHub::new())
+        .with_probe_policy(unbak_server::probes::ProbePolicy::allow_loopback_for_tests())
+        .with_probe_long_poll_timeout(Duration::from_millis(50));
+    let app = build_router(state);
+
+    let admin_token = login(&app, "admin", &admin_pw).await;
+    let wsb_admin_token = login(&app, "wsb_admin", &wsb_admin_pw).await;
+    let wsb_operator_token = login(&app, "wsb_operator", &wsb_operator_pw).await;
+
+    // Create Workspace A (ws-alpha) and Workspace B (ws-beta).
+    let (status, ws_a) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        None,
+        Some(json!({ "slug": "ws-alpha", "display_name": "Workspace Alpha" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ws-alpha: {ws_a}");
+    let ws_a_id = ws_a["id"].as_str().expect("ws_a id").to_owned();
+
+    let (status, ws_b) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_token),
+        None,
+        Some(json!({ "slug": "ws-beta", "display_name": "Workspace Beta" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ws-beta: {ws_b}");
+    let ws_b_id = ws_b["id"].as_str().expect("ws_b id").to_owned();
+
+    // Grant wsb_admin Admin role ONLY in ws-beta, and wsb_operator Operator role ONLY in ws-beta.
+    for (uid, role) in [(wsb_admin.id, "admin"), (wsb_operator.id, "operator")] {
+        let (status, resp) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/workspaces/{ws_b_id}/members/{uid}"),
+            Some(&admin_token),
+            None,
+            Some(json!({ "roles": [role] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "assign {role} in ws-beta: {resp}");
+    }
+
+    // Create Workspace A secrets: tokenization key, credential secret, SSH tunnel secret, TLS client cert secret.
+    let (status, ws_a_tok_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-token-key",
+            "purpose": "tokenization"
         })),
     )
     .await;
@@ -1502,6 +1599,194 @@ async fn workspace_scoped_admin_denied_platform_wide_read_endpoints() {
         "/api/auth/applications",
         Some(pat),
         None,
+        "ws_a_tok_secret: {ws_a_tok_secret}"
+    );
+    let ws_a_tok_secret_id = ws_a_tok_secret["id"].as_str().expect("id").to_owned();
+    let ws_a_tok_kek_id = ws_a_tok_secret["kek_id"]
+        .as_str()
+        .expect("kek_id")
+        .to_owned();
+
+    let (status, ws_a_cred_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-db-cred",
+            "purpose": "connection_credential",
+            "storage_backend": "aws_secrets_manager",
+            "external_ref": "alpha/db-cred"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "ws_a_cred_secret: {ws_a_cred_secret}"
+    );
+    let ws_a_cred_secret_id = ws_a_cred_secret["id"].as_str().expect("id").to_owned();
+
+    let (status, ws_a_ssh_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-ssh-key",
+            "purpose": "ssh_tunnel_credential",
+            "storage_backend": "aws_secrets_manager",
+            "external_ref": "alpha/ssh-key"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "ws_a_ssh_secret: {ws_a_ssh_secret}"
+    );
+    let ws_a_ssh_secret_id = ws_a_ssh_secret["id"].as_str().expect("id").to_owned();
+
+    let (status, ws_a_tls_secret) = send_json(
+        &app,
+        Method::POST,
+        "/api/keys",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-tls-cert",
+            "purpose": "tls_client_cert",
+            "storage_backend": "aws_secrets_manager",
+            "external_ref": "alpha/tls-cert"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "ws_a_tls_secret: {ws_a_tls_secret}"
+    );
+    let ws_a_tls_secret_id = ws_a_tls_secret["id"].as_str().expect("id").to_owned();
+
+    // Create a saved connection and a saved sink in Workspace A bound to Workspace A's secrets.
+    let (status, ws_a_conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-pg-conn",
+            "kind": "postgres",
+            "secret_id": ws_a_cred_secret_id,
+            "ssh_tunnel_secret_id": ws_a_ssh_secret_id,
+            "config": {
+                "host": "127.0.0.1",
+                "port": 5432,
+                "database": "alpha_db",
+                "sslmode": "require",
+                "tls_client_secret_id": ws_a_tls_secret_id,
+                "ssh_tunnel_method": "ssh_key",
+                "ssh_tunnel_host": "127.0.0.1",
+                "ssh_tunnel_port": 2222,
+                "ssh_tunnel_user": "bastion",
+                "ssh_tunnel_host_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ws_a_conn: {ws_a_conn}");
+    let ws_a_conn_id = ws_a_conn["id"].as_str().expect("conn id").to_owned();
+
+    let (status, ws_a_sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-ch-sink",
+            "kind": "clickhouse",
+            "secret_id": ws_a_cred_secret_id,
+            "config": {
+                "endpoint": "http://127.0.0.1:8123",
+                "database": "alpha_analytics"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "ws_a_sink: {ws_a_sink}");
+    let ws_a_sink_id = ws_a_sink["id"].as_str().expect("sink id").to_owned();
+
+    // Trigger a probe in Workspace A to obtain a real Workspace A probe job ID.
+    let (status, ws_a_probe) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{ws_a_conn_id}/test"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "ws_a_probe: {ws_a_probe}");
+    let ws_a_job_id = ws_a_probe["job_id"]
+        .as_str()
+        .expect("ws_a_job_id")
+        .to_owned();
+
+    // 1. Cross-workspace PATCH /api/keys/{id} -> 404 and secret unchanged.
+    let (status, resp) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/keys/{ws_a_tok_secret_id}"),
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "name": "ws-a-token-key-cross-ws-marker",
+            "reason": "cross-workspace-verification"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "cross-ws PATCH key: {resp}");
+
+    // 2. Cross-workspace POST /api/keys/{id}/rotate -> 404 and secret unchanged.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/keys/{ws_a_tok_secret_id}/rotate"),
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        Some(json!({
+            "kek_id": ws_a_tok_kek_id,
+            "reason": "cross-workspace-rotate-verification"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "cross-ws rotate key: {resp}");
+
+    // Verify Workspace A secret was NOT mutated.
+    let (status, fetched_secret) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/keys/{ws_a_tok_secret_id}"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{fetched_secret}");
+    assert_eq!(fetched_secret["name"], "ws-a-token-key");
+    assert_eq!(fetched_secret["version"], 1);
+
+    // Failed cross-workspace mutation attempts must not emit key.update or key.rotate audit events for Workspace A.
+    let (status, ws_a_audit_before) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=50",
+        Some(&admin_token),
+        Some(&ws_a_id),
         None,
     )
     .await;
@@ -1601,4 +1886,260 @@ async fn store_global_mutations_require_platform_admin_for_defense_in_depth() {
         .await
         .expect_err("update_signup_settings must reject non-platform-admin");
     assert!(matches!(signup_err, ServerError::Forbidden(_)));
+        StatusCode::OK,
+        "ws_a_audit_before: {ws_a_audit_before}"
+    );
+    let ws_a_entries_before = ws_a_audit_before["entries"]
+        .as_array()
+        .expect("audit entries");
+    assert!(
+        !ws_a_entries_before
+            .iter()
+            .any(|e| matches!(e["action"].as_str(), Some("key.update" | "key.rotate"))),
+        "unexpected key.update/key.rotate audit entry after rejected cross-workspace requests: {ws_a_audit_before}"
+    );
+
+    // 3. Cross-workspace POST /api/connections/{id}/test -> 404.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/connections/{ws_a_conn_id}/test"),
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-ws connection probe: {resp}"
+    );
+
+    // 4. Cross-workspace POST /api/sinks/{id}/test -> 404.
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/sinks/{ws_a_sink_id}/test"),
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "cross-ws sink probe: {resp}");
+
+    // 5. Cross-workspace GET /api/probe-jobs/{job_id} -> 404.
+    let (status, resp) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/probe-jobs/{ws_a_job_id}"),
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-ws get probe job: {resp}"
+    );
+
+    // 6. Cross-workspace draft connection probes referencing Workspace A secrets:
+    //    - Workspace B Admin (KeysManage) -> 404 for primary, SSH tunnel, and TLS client secrets.
+    for (label, payload) in [
+        (
+            "primary secret_id",
+            json!({
+                "kind": "postgres",
+                "secret_id": ws_a_cred_secret_id,
+                "config": { "host": "127.0.0.1", "port": 5432, "database": "alpha_db", "sslmode": "require" }
+            }),
+        ),
+        (
+            "ssh_tunnel_secret_id",
+            json!({
+                "kind": "postgres",
+                "ssh_tunnel_secret_id": ws_a_ssh_secret_id,
+                "config": {
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "database": "alpha_db",
+                    "sslmode": "require",
+                    "ssh_tunnel_method": "ssh_key",
+                    "ssh_tunnel_host": "127.0.0.1",
+                    "ssh_tunnel_port": 2222,
+                    "ssh_tunnel_user": "bastion",
+                    "ssh_tunnel_host_key_fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                }
+            }),
+        ),
+        (
+            "tls_client_secret_id",
+            json!({
+                "kind": "postgres",
+                "config": {
+                    "host": "127.0.0.1",
+                    "port": 5432,
+                    "database": "alpha_db",
+                    "sslmode": "require",
+                    "tls_client_secret_id": ws_a_tls_secret_id
+                }
+            }),
+        ),
+    ] {
+        let (status, resp) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&wsb_admin_token),
+            Some(&ws_b_id),
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::NOT_FOUND,
+            "cross-ws admin draft connection probe ({label}): {resp}"
+        );
+
+        // Workspace B Operator (no KeysManage) -> 403 even when host/port/sslmode/bastion match Workspace A's saved connection.
+        let (status, resp) = send_json(
+            &app,
+            Method::POST,
+            "/api/connections/test",
+            Some(&wsb_operator_token),
+            Some(&ws_b_id),
+            Some(payload),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "cross-ws operator draft connection probe ({label}): {resp}"
+        );
+    }
+
+    // Cross-workspace draft sink probe referencing Workspace A secret -> 404 (admin) / 403 (operator).
+    let sink_draft_payload = json!({
+        "kind": "clickhouse",
+        "secret_id": ws_a_cred_secret_id,
+        "config": { "endpoint": "http://127.0.0.1:8123", "database": "alpha_analytics" }
+    });
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&wsb_admin_token),
+        Some(&ws_b_id),
+        Some(sink_draft_payload.clone()),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-ws admin draft sink probe: {resp}"
+    );
+    let (status, resp) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks/test",
+        Some(&wsb_operator_token),
+        Some(&ws_b_id),
+        Some(sink_draft_payload),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "cross-ws operator draft sink probe: {resp}"
+    );
+
+    // 7. Same-workspace operations continue to succeed cleanly.
+    let (status, same_job) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/probe-jobs/{ws_a_job_id}"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws get probe job: {same_job}");
+    assert_eq!(same_job["id"], ws_a_job_id);
+    assert_eq!(same_job["workspace_id"], ws_a_id);
+
+    let (status, same_sink_probe) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/sinks/{ws_a_sink_id}/test"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "same-ws sink probe: {same_sink_probe}"
+    );
+
+    let (status, updated) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/keys/{ws_a_tok_secret_id}"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "name": "ws-a-token-key-renamed",
+            "reason": "same-workspace-update"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws PATCH key: {updated}");
+    assert_eq!(updated["name"], "ws-a-token-key-renamed");
+
+    let (status, rotated) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/keys/{ws_a_tok_secret_id}/rotate"),
+        Some(&admin_token),
+        Some(&ws_a_id),
+        Some(json!({
+            "kek_id": ws_a_tok_kek_id,
+            "reason": "same-workspace-rotate"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-ws rotate key: {rotated}");
+    assert_eq!(rotated["version"], 2);
+
+    // Same-workspace key.update and key.rotate audit events are recorded under Workspace A.
+    let (status, ws_a_audit_after) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?limit=50",
+        Some(&admin_token),
+        Some(&ws_a_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ws_a_audit_after: {ws_a_audit_after}"
+    );
+    let ws_a_entries_after = ws_a_audit_after["entries"]
+        .as_array()
+        .expect("audit entries");
+    assert!(
+        ws_a_entries_after
+            .iter()
+            .any(|e| e["action"] == "key.update" && e["resource_id"] == ws_a_tok_secret_id),
+        "expected Workspace A key.update audit entry: {ws_a_audit_after}"
+    );
+    assert!(
+        ws_a_entries_after
+            .iter()
+            .any(|e| e["action"] == "key.rotate" && e["resource_id"] == ws_a_tok_secret_id),
+        "expected Workspace A key.rotate audit entry: {ws_a_audit_after}"
+    );
 }

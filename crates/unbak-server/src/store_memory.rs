@@ -21989,10 +21989,14 @@ impl MetadataStore for InMemoryStore {
 
         let existing_backend = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             stored.meta.storage_backend
         };
 
@@ -22019,7 +22023,14 @@ impl MetadataStore for InMemoryStore {
                         guard
                             .secrets
                             .get(&secret_id)
-                            .and_then(|s| s.meta.external_ref.clone())
+                            .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                            .ok_or(ServerError::NotFound {
+                                resource: "secret",
+                                id: secret_id.to_string(),
+                            })?
+                            .meta
+                            .external_ref
+                            .clone()
                             .ok_or_else(|| {
                                 ServerError::Validation("external_ref must be provided".to_owned())
                             })?
@@ -22048,15 +22059,20 @@ impl MetadataStore for InMemoryStore {
         let prepared_crypto = if req.pqc_encrypted_secret.is_some() || requested_kek_id.is_some() {
             let (existing_purpose, existing_kek_id, expected_version, existing_envelope) = {
                 let guard = self.read()?;
-                let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if let Some(ref candidate_name) = next_name {
-                    if guard
-                        .secret_by_name(candidate_name)
-                        .is_some_and(|s| s.meta.id != secret_id)
-                    {
+                    if guard.secrets.values().any(|s| {
+                        s.meta.workspace_id == actor.workspace_id
+                            && s.meta.id != secret_id
+                            && s.meta.name == *candidate_name
+                    }) {
                         return Err(ServerError::Conflict(format!(
                             "secret `{candidate_name}` already exists",
                         )));
@@ -22172,6 +22188,7 @@ impl MetadataStore for InMemoryStore {
             let current_name = guard
                 .secrets
                 .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
                 .map(|s| s.meta.name.clone())
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "secret",
@@ -22179,10 +22196,11 @@ impl MetadataStore for InMemoryStore {
                 })?;
 
             if let Some(ref candidate_name) = next_name {
-                if guard
-                    .secret_by_name(candidate_name)
-                    .is_some_and(|s| s.meta.id != secret_id)
-                {
+                if guard.secrets.values().any(|s| {
+                    s.meta.workspace_id == actor.workspace_id
+                        && s.meta.id != secret_id
+                        && s.meta.name == *candidate_name
+                }) {
                     return Err(ServerError::Conflict(format!(
                         "secret `{candidate_name}` already exists",
                     )));
@@ -22206,10 +22224,14 @@ impl MetadataStore for InMemoryStore {
                 || prepared_external_update.is_some();
 
             let previous_name = {
-                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get_mut(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if let Some((next_backend, next_ref)) = prepared_external_update {
                     stored.meta.storage_backend = next_backend;
                     stored.meta.external_ref = Some(next_ref.clone());
@@ -22250,6 +22272,7 @@ impl MetadataStore for InMemoryStore {
             let updated_meta = guard
                 .secrets
                 .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
                 .map(|s| s.meta.clone())
                 .ok_or_else(|| ServerError::NotFound {
                     resource: "secret",
@@ -22260,6 +22283,7 @@ impl MetadataStore for InMemoryStore {
             updated.used_by = compute_secret_used_by(guard, secret_id);
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.update".to_owned(),
@@ -22332,6 +22356,7 @@ impl MetadataStore for InMemoryStore {
 
             guard.remove_secret(secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.delete".to_owned(),
@@ -22371,10 +22396,14 @@ impl MetadataStore for InMemoryStore {
 
         let (expected_version, existing_envelope) = {
             let guard = self.read()?;
-            let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
-                resource: "secret",
-                id: secret_id.to_string(),
-            })?;
+            let stored = guard
+                .secrets
+                .get(&secret_id)
+                .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "secret",
+                    id: secret_id.to_string(),
+                })?;
             if stored.meta.storage_backend.is_external() {
                 return Err(ServerError::Validation(
                     "external secret references are rotated in the external secret store, not via Unbak KEK rotation"
@@ -22404,10 +22433,14 @@ impl MetadataStore for InMemoryStore {
 
         self.audited_write(|guard| {
             let mut updated = {
-                let stored = guard.secrets.get_mut(&secret_id).ok_or(ServerError::NotFound {
-                    resource: "secret",
-                    id: secret_id.to_string(),
-                })?;
+                let stored = guard
+                    .secrets
+                    .get_mut(&secret_id)
+                    .filter(|s| s.meta.workspace_id == actor.workspace_id)
+                    .ok_or(ServerError::NotFound {
+                        resource: "secret",
+                        id: secret_id.to_string(),
+                    })?;
                 if stored.meta.version != expected_version {
                     return Err(ServerError::Conflict(format!(
                         "secret `{}` was concurrently modified (expected version {expected_version}, found {}); retry the rotation",
@@ -22426,6 +22459,7 @@ impl MetadataStore for InMemoryStore {
             };
             updated.used_by = compute_secret_used_by(guard, secret_id);
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "key.rotate".to_owned(),
@@ -23348,6 +23382,7 @@ impl MetadataStore for InMemoryStore {
         let job_id = Uuid::new_v4();
         let job = ProbeJob {
             id: job_id,
+            workspace_id: actor.workspace_id,
             target_kind: target.target_kind,
             target_id: target.target_id,
             connector_kind: target.connector_kind.clone(),
@@ -61272,6 +61307,7 @@ mod tests {
                     StoredProbeJob {
                         job: ProbeJob {
                             id,
+                            workspace_id: DEFAULT_WORKSPACE_ID,
                             target_kind: ProbeJobTargetKind::Connection,
                             target_id: None,
                             connector_kind: "postgres".to_owned(),
@@ -61381,6 +61417,7 @@ mod tests {
                 StoredProbeJob {
                     job: ProbeJob {
                         id: expired_id,
+                        workspace_id: DEFAULT_WORKSPACE_ID,
                         target_kind: ProbeJobTargetKind::Connection,
                         target_id: None,
                         connector_kind: "postgres".to_owned(),
