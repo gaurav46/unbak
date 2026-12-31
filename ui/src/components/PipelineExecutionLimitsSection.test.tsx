@@ -157,6 +157,64 @@ describe('validateExecutionLimitsDraft', () => {
     expect(resOnly.preview).toBe('Unlimited workers · 2m stall timeout');
   });
 
+  it('accepts valid stall_timeout_secs boundary equalities (30, 86400, stall === partition, stall === run)', () => {
+    const base = createExecutionLimitsDraft(null);
+
+    const minBound = validateExecutionLimitsDraft({ ...base, stallTimeoutSecsInput: '30' }, null);
+    expect(minBound.error).toBeNull();
+    expect(minBound.stallTimeoutInvalid).toBe(false);
+    expect(minBound.parsedStallTimeoutSecs).toBe(30);
+
+    const maxBound = validateExecutionLimitsDraft(
+      { ...base, stallTimeoutSecsInput: '86400' },
+      null,
+    );
+    expect(maxBound.error).toBeNull();
+    expect(maxBound.stallTimeoutInvalid).toBe(false);
+    expect(maxBound.parsedStallTimeoutSecs).toBe(86400);
+
+    const equalPartition = validateExecutionLimitsDraft(
+      {
+        ...base,
+        runTimeoutMinsInput: '10',
+        partitionTimeoutSecsInput: '300',
+        stallTimeoutSecsInput: '300',
+      },
+      null,
+    );
+    expect(equalPartition.error).toBeNull();
+    expect(equalPartition.stallTimeoutInvalid).toBe(false);
+    expect(equalPartition.parsedStallTimeoutSecs).toBe(300);
+
+    const equalRun = validateExecutionLimitsDraft(
+      {
+        ...base,
+        runTimeoutMinsInput: '5',
+        partitionTimeoutSecsInput: '',
+        stallTimeoutSecsInput: '300',
+      },
+      null,
+    );
+    expect(equalRun.error).toBeNull();
+    expect(equalRun.stallTimeoutInvalid).toBe(false);
+    expect(equalRun.parsedStallTimeoutSecs).toBe(300);
+
+    const equalUntouchedRun = validateExecutionLimitsDraft(
+      createExecutionLimitsDraft({
+        max_concurrent_partitions: null,
+        memory_limit_bytes: null,
+        run_timeout_secs: 90,
+        partition_timeout_secs: null,
+        stall_timeout_secs: 90,
+      }),
+      null,
+      90,
+    );
+    expect(equalUntouchedRun.error).toBeNull();
+    expect(equalUntouchedRun.stallTimeoutInvalid).toBe(false);
+    expect(equalUntouchedRun.parsedStallTimeoutSecs).toBe(90);
+  });
+
   it('rejects out-of-range and non-integer stall_timeout_secs values', () => {
     const base = createExecutionLimitsDraft(null);
     for (const invalid of ['0', '29', '86401', 'abc', '-30', '45.5']) {

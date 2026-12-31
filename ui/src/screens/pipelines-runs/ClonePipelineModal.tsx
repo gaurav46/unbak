@@ -492,7 +492,11 @@ export function ClonePipelineModal({
           </label>
         </div>
 
-        {source.stall_timeout_secs != null && (
+        {(source.max_concurrent_partitions != null ||
+          source.memory_limit_bytes != null ||
+          source.run_timeout_secs != null ||
+          source.partition_timeout_secs != null ||
+          source.stall_timeout_secs != null) && (
           <div
             data-testid="clone-pipeline-inherited-limits"
             className="sm:col-span-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-900 space-y-1"
@@ -509,12 +513,12 @@ export function ClonePipelineModal({
                     : null,
                   source.run_timeout_secs ?? null,
                   source.partition_timeout_secs ?? null,
-                  source.stall_timeout_secs,
+                  source.stall_timeout_secs ?? null,
                 )}
               </span>
             </div>
             <p className="text-[11px] text-emerald-800">
-              Execution limits (including the stall timeout) are copied from{' '}
+              Execution limits are copied from{' '}
               <span className="font-mono font-medium">{source.name}</span> and can be adjusted or
               cleared in Edit Pipeline after cloning.
             </p>

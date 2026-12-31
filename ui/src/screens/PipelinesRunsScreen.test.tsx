@@ -26,7 +26,7 @@ import {
   POLICY_CLINICAL,
   POLICY_PROD,
 } from '../mocks/data';
-import { setMockWorkers } from '../mocks/handlers';
+import { issueMockSession, setMockWorkers } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { setJobLogRenderObserver, setPipelineCardRenderObserver } from './PipelinesRunsScreen';
@@ -17890,84 +17890,46 @@ describe('PipelinesRunsScreen', () => {
     ).toBeNull();
   });
 
-  it('supports stall_timeout_secs in CreatePipelineForm, EditPipelineForm, InlineScheduleEditor, summary badges, and ClonePipelineModal', async () => {
+  it('supports stall_timeout_secs in CreatePipelineForm, EditPipelineForm, InlineScheduleEditor, summary badges, and ClonePipelineModal via default MSW handlers', async () => {
     const user = userEvent.setup();
-    const createdBodies: Array<Record<string, unknown>> = [];
-    const updatedBodies: Array<Record<string, unknown>> = [];
-    const scheduleBodies: Array<Record<string, unknown>> = [];
-
-    let clinicalPipeline: ReturnType<typeof createInitialMockState>['pipelines'][number] = {
-      ...createInitialMockState().pipelines.find((p) => p.id === PIPELINE_CLINICAL)!,
-      run_timeout_secs: 3600,
-      partition_timeout_secs: 600,
-      stall_timeout_secs: 300,
-    };
-
-    server.use(
-      http.get(`${API_BASE}/pipelines`, () =>
-        HttpResponse.json(
-          createInitialMockState().pipelines.map((p) =>
-            p.id === PIPELINE_CLINICAL ? clinicalPipeline : p,
-          ),
-        ),
-      ),
-      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
-        const body = (await request.json()) as Record<string, unknown>;
-        createdBodies.push(body);
-        return HttpResponse.json(
-          {
-            ...clinicalPipeline,
-            id: '00000000-0000-4000-8000-000000009991',
-            name: typeof body.name === 'string' ? body.name : 'new-stall-pipeline',
-            run_timeout_secs:
-              typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
-            partition_timeout_secs:
-              typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
-            stall_timeout_secs:
-              typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
-          },
-          { status: 201 },
-        );
-      }),
-      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, async ({ request }) => {
-        const body = (await request.json()) as Record<string, unknown>;
-        updatedBodies.push(body);
-        clinicalPipeline = {
-          ...clinicalPipeline,
-          run_timeout_secs:
-            typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
-          partition_timeout_secs:
-            typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
-          stall_timeout_secs:
-            typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
-        };
-        return HttpResponse.json(clinicalPipeline);
-      }),
-      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
-        const body = (await request.json()) as Record<string, unknown>;
-        scheduleBodies.push(body);
-        clinicalPipeline = {
-          ...clinicalPipeline,
-          run_timeout_secs:
-            typeof body.run_timeout_secs === 'number' ? body.run_timeout_secs : null,
-          partition_timeout_secs:
-            typeof body.partition_timeout_secs === 'number' ? body.partition_timeout_secs : null,
-          stall_timeout_secs:
-            typeof body.stall_timeout_secs === 'number' ? body.stall_timeout_secs : null,
-        };
-        return HttpResponse.json(clinicalPipeline);
-      }),
-    );
 
     renderAppAs('riley.operator', 'pipelines');
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // 1. Pipeline summary badge surfaces configured stall_timeout_secs.
-    expect(
-      screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
-    ).toHaveTextContent('Cap: 4 · Timeout: 60m · Stall: 5m');
+    // 1. ClonePipelineModal shows inherited execution limits whenever any limit is set
+    // (even when stall_timeout_secs is null) and hides it when no limits are set.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const initialInheritedLimits = await screen.findByTestId('clone-pipeline-inherited-limits');
+    const initialCloneDialog = screen.getByRole('dialog', { name: /clone pipeline/i });
+    expect(initialInheritedLimits).toHaveTextContent('Inherited execution limits');
+    expect(initialInheritedLimits).toHaveTextContent('Up to 4 workers · 60m run / 10m partition');
+    await user.click(within(initialCloneDialog).getByRole('button', { name: /cancel/i }));
 
-    // 2. ClonePipelineModal displays inherited stall timeout.
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const claimsCloneDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    expect(screen.queryByTestId('clone-pipeline-inherited-limits')).not.toBeInTheDocument();
+    await user.click(within(claimsCloneDialog).getByRole('button', { name: /cancel/i }));
+
+    // 2. EditPipelineForm: set stall_timeout_secs to 300s via real MSW PATCH /api/pipelines/:id.
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const seedEditForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const seedStallInput = within(seedEditForm).getByLabelText(/stall timeout \(sec\)/i);
+    expect(seedStallInput).toHaveValue(null);
+    await user.type(seedStallInput, '300');
+    await user.click(within(seedEditForm).getByRole('button', { name: /save changes/i }));
+
+    // Pipeline summary badge now surfaces configured stall_timeout_secs.
+    await waitFor(() => {
+      expect(
+        screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
+      ).toHaveTextContent('Cap: 4 · Timeout: 60m · Stall: 5m');
+    });
+
+    // ClonePipelineModal displays inherited stall timeout alongside run and partition timeouts.
     await user.click(
       screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
     );
@@ -17978,7 +17940,7 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(cloneDialog).getByRole('button', { name: /cancel/i }));
 
     // 3. EditPipelineForm: lowering partition timeout below 300s stall timeout flags stall timeout,
-    // blocks save, and lets operator clear stall timeout and save null.
+    // blocks save, and lets operator clear stall timeout and save null via default MSW handler.
     await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
     const editForm = await screen.findByRole('form', {
       name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
@@ -18003,12 +17965,12 @@ describe('PipelinesRunsScreen', () => {
     await user.click(editSaveBtn);
 
     await waitFor(() => {
-      expect(updatedBodies).toHaveLength(1);
+      expect(
+        screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
+      ).not.toHaveTextContent('Stall:');
     });
-    expect(updatedBodies[0]?.partition_timeout_secs).toBe(180);
-    expect(updatedBodies[0]?.stall_timeout_secs).toBeNull();
 
-    // 4. InlineScheduleEditor: set stall timeout to 120s and submit.
+    // 4. InlineScheduleEditor: set stall timeout to 120s and clear it via default MSW handler.
     await user.click(
       screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
     );
@@ -18026,12 +17988,15 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(scheduleForm).getByRole('button', { name: /save schedule/i }));
 
     await waitFor(() => {
-      expect(scheduleBodies).toHaveLength(1);
+      expect(
+        screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
+      ).toHaveTextContent('Stall: 2m');
     });
-    expect(scheduleBodies[0]?.stall_timeout_secs).toBe(120);
 
     await user.click(
-      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+      await screen.findByRole('button', {
+        name: /^(add|edit) schedule for clinical-lowerenv-to-clickhouse$/i,
+      }),
     );
     const scheduleForm2 = await screen.findByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
@@ -18042,11 +18007,12 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(scheduleForm2).getByRole('button', { name: /save schedule/i }));
 
     await waitFor(() => {
-      expect(scheduleBodies).toHaveLength(2);
+      expect(
+        screen.getByTestId(`pipeline-execution-limits-meta-${PIPELINE_CLINICAL}`),
+      ).not.toHaveTextContent('Stall:');
     });
-    expect(scheduleBodies[1]?.stall_timeout_secs).toBeNull();
 
-    // 5. CreatePipelineForm: validates stall timeout and submits valid stall_timeout_secs.
+    // 5. CreatePipelineForm: validates stall timeout and submits valid stall_timeout_secs via default MSW handler.
     await user.click(screen.getByRole('button', { name: /new pipeline/i }));
     const createForm = await screen.findByRole('form', { name: /create pipeline/i });
     await user.type(within(createForm).getByLabelText(/pipeline name/i), 'stall-check-pipeline');
@@ -18061,9 +18027,217 @@ describe('PipelinesRunsScreen', () => {
     expect(createStallInput).not.toHaveAttribute('aria-invalid', 'true');
     await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
 
-    await waitFor(() => {
-      expect(createdBodies).toHaveLength(1);
+    await screen.findByRole('heading', { name: 'stall-check-pipeline' });
+    expect(screen.getByText(/Stall: 2m/)).toBeInTheDocument();
+  });
+
+  it('enforces stall_timeout_secs validation and persistence in default MSW handlers across create, update, schedule, and clone', async () => {
+    const token = issueMockSession('riley.operator').accessToken;
+    const headers = {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${token}`,
+    };
+    const basePipeline = createInitialMockState().pipelines.find(
+      (p) => p.id === PIPELINE_CLINICAL,
+    )!;
+    const createPayload = (overrides: Record<string, unknown>) => ({
+      name: `msw-stall-${Math.random().toString(36).slice(2, 8)}`,
+      connection_id: basePipeline.connection_id,
+      policy_id: basePipeline.policy_id,
+      policy_version: basePipeline.policy_version,
+      sink_id: basePipeline.sink_id,
+      ...overrides,
     });
-    expect(createdBodies[0]?.stall_timeout_secs).toBe(120);
+
+    // POST /api/pipelines: range and non-integer rejection
+    for (const invalid of [29, 86401, 45.5]) {
+      const res = await fetch(`${API_BASE}/pipelines`, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(createPayload({ stall_timeout_secs: invalid })),
+      });
+      expect(res.status).toBe(422);
+      const body = (await res.json()) as { error?: { message?: string } };
+      expect(body.error?.message).toBe(
+        'validation error: stall_timeout_secs must be between 30 and 86400',
+      );
+    }
+
+    // POST /api/pipelines: cross-field rejection against partition_timeout_secs and run_timeout_secs
+    const postExceedsPartition = await fetch(`${API_BASE}/pipelines`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        createPayload({
+          run_timeout_secs: 600,
+          partition_timeout_secs: 180,
+          stall_timeout_secs: 300,
+        }),
+      ),
+    });
+    expect(postExceedsPartition.status).toBe(422);
+    expect(
+      ((await postExceedsPartition.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must not exceed partition_timeout_secs');
+
+    const postExceedsRun = await fetch(`${API_BASE}/pipelines`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        createPayload({
+          run_timeout_secs: 180,
+          partition_timeout_secs: null,
+          stall_timeout_secs: 300,
+        }),
+      ),
+    });
+    expect(postExceedsRun.status).toBe(422);
+    expect(((await postExceedsRun.json()) as { error?: { message?: string } }).error?.message).toBe(
+      'validation error: stall_timeout_secs must not exceed run_timeout_secs',
+    );
+
+    // POST /api/pipelines: accepts valid boundary equalities (30 === partition, 60 === run, and 86400)
+    const postMinEqual = await fetch(`${API_BASE}/pipelines`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        createPayload({
+          name: 'msw-stall-min-equal',
+          run_timeout_secs: 60,
+          partition_timeout_secs: 30,
+          stall_timeout_secs: 30,
+        }),
+      ),
+    });
+    expect(postMinEqual.status).toBe(201);
+    const createdMin = (await postMinEqual.json()) as Pipeline;
+    expect(createdMin.stall_timeout_secs).toBe(30);
+
+    const postRunEqual = await fetch(`${API_BASE}/pipelines`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        createPayload({
+          name: 'msw-stall-run-equal',
+          run_timeout_secs: 60,
+          partition_timeout_secs: null,
+          stall_timeout_secs: 60,
+        }),
+      ),
+    });
+    expect(postRunEqual.status).toBe(201);
+    expect(((await postRunEqual.json()) as Pipeline).stall_timeout_secs).toBe(60);
+
+    const postMax = await fetch(`${API_BASE}/pipelines`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(
+        createPayload({
+          name: 'msw-stall-max',
+          run_timeout_secs: 86400,
+          partition_timeout_secs: 86400,
+          stall_timeout_secs: 86400,
+        }),
+      ),
+    });
+    expect(postMax.status).toBe(201);
+    expect(((await postMax.json()) as Pipeline).stall_timeout_secs).toBe(86400);
+
+    // PATCH /api/pipelines/:id: set stall_timeout_secs = 300, then verify omitted stall_timeout_secs
+    // is preserved and blocks lowering partition_timeout_secs or run_timeout_secs below it.
+    const seedPatch = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({
+        run_timeout_secs: 600,
+        partition_timeout_secs: 600,
+        stall_timeout_secs: 300,
+      }),
+    });
+    expect(seedPatch.status).toBe(200);
+    expect(((await seedPatch.json()) as Pipeline).stall_timeout_secs).toBe(300);
+
+    const patchOutOfRange = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ stall_timeout_secs: 29 }),
+    });
+    expect(patchOutOfRange.status).toBe(422);
+    expect(
+      ((await patchOutOfRange.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must be between 30 and 86400');
+
+    const patchLowerPartition = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ partition_timeout_secs: 180 }),
+    });
+    expect(patchLowerPartition.status).toBe(422);
+    expect(
+      ((await patchLowerPartition.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must not exceed partition_timeout_secs');
+
+    const patchLowerRun = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ partition_timeout_secs: null, run_timeout_secs: 180 }),
+    });
+    expect(patchLowerRun.status).toBe(422);
+    expect(((await patchLowerRun.json()) as { error?: { message?: string } }).error?.message).toBe(
+      'validation error: stall_timeout_secs must not exceed run_timeout_secs',
+    );
+
+    // POST /api/pipelines/:id/clone preserves stall_timeout_secs from source
+    const cloneRes = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clone`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ name: 'msw-stall-clone' }),
+    });
+    expect(cloneRes.status).toBe(201);
+    expect(((await cloneRes.json()) as Pipeline).stall_timeout_secs).toBe(300);
+
+    // PATCH /api/pipelines/:id/schedule: range, cross-field, and clearing
+    const scheduleOutOfRange = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ stall_timeout_secs: 86401 }),
+    });
+    expect(scheduleOutOfRange.status).toBe(422);
+    expect(
+      ((await scheduleOutOfRange.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must be between 30 and 86400');
+
+    const scheduleExceedsPartition = await fetch(
+      `${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`,
+      {
+        method: 'PATCH',
+        headers,
+        body: JSON.stringify({ partition_timeout_secs: 180 }),
+      },
+    );
+    expect(scheduleExceedsPartition.status).toBe(422);
+    expect(
+      ((await scheduleExceedsPartition.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must not exceed partition_timeout_secs');
+
+    const scheduleExceedsRun = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ partition_timeout_secs: null, run_timeout_secs: 180 }),
+    });
+    expect(scheduleExceedsRun.status).toBe(422);
+    expect(
+      ((await scheduleExceedsRun.json()) as { error?: { message?: string } }).error?.message,
+    ).toBe('validation error: stall_timeout_secs must not exceed run_timeout_secs');
+
+    const scheduleClear = await fetch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, {
+      method: 'PATCH',
+      headers,
+      body: JSON.stringify({ partition_timeout_secs: 180, stall_timeout_secs: null }),
+    });
+    expect(scheduleClear.status).toBe(200);
+    const clearedPipe = (await scheduleClear.json()) as Pipeline;
+    expect(clearedPipe.partition_timeout_secs).toBe(180);
+    expect(clearedPipe.stall_timeout_secs).toBeNull();
   });
 });
