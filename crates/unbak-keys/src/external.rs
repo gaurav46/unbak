@@ -1211,6 +1211,208 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
 }
 
 // ---------------------------------------------------------------------------
+// Shared bearer-token secret client (GCP Secret Manager & Azure Key Vault)
+// ---------------------------------------------------------------------------
+
+struct BearerAuthProfile {
+    backend: &'static str,
+    display_name: &'static str,
+    token_file_context: &'static str,
+    metadata_header_name: &'static str,
+    metadata_header_value: &'static str,
+    metadata_request_denied_hint: &'static str,
+    metadata_status_denied_hint: &'static str,
+    metadata_parse_error_reason: &'static str,
+    metadata_empty_token_reason: &'static str,
+    missing_credentials_hint: &'static str,
+    access_denied_hint: &'static str,
+    not_found_hint: &'static str,
+}
+
+const GCP_BEARER_PROFILE: BearerAuthProfile = BearerAuthProfile {
+    backend: SecretStorageBackend::GcpSecretManager.as_str(),
+    display_name: SecretStorageBackend::GcpSecretManager.label(),
+    token_file_context: "reading GCP Secret Manager token file",
+    metadata_header_name: "Metadata-Flavor",
+    metadata_header_value: "Google",
+    metadata_request_denied_hint: "Unable to acquire GCP Workload Identity token from metadata server; configure GKE Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.",
+    metadata_status_denied_hint: "GCP metadata server denied access token request; verify ServiceAccount Workload Identity binding.",
+    metadata_parse_error_reason: "unexpected token payload from GCP metadata server",
+    metadata_empty_token_reason: "GCP metadata server returned an empty access token",
+    missing_credentials_hint: "Configure GCP Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.",
+    access_denied_hint: "Grant `roles/secretmanager.secretAccessor` to the Unbak GCP service account for this secret.",
+    not_found_hint: "Verify the GCP Secret Manager resource name `projects/<project>/secrets/<secret>[/versions/<version>]` exists.",
+};
+
+const AZURE_BEARER_PROFILE: BearerAuthProfile = BearerAuthProfile {
+    backend: SecretStorageBackend::AzureKeyVault.as_str(),
+    display_name: SecretStorageBackend::AzureKeyVault.label(),
+    token_file_context: "reading Azure Key Vault token file",
+    metadata_header_name: "Metadata",
+    metadata_header_value: "true",
+    metadata_request_denied_hint: "Unable to acquire Azure Managed Identity token; configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE.",
+    metadata_status_denied_hint: "Azure IMDS denied token request; verify managed identity assignment.",
+    metadata_parse_error_reason: "unexpected token payload from Azure IMDS",
+    metadata_empty_token_reason: "Azure IMDS returned an empty access token",
+    missing_credentials_hint: "Configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE.",
+    access_denied_hint: "Grant the `Key Vault Secrets User` RBAC role (or `secrets/get` access policy) to the Unbak Azure identity.",
+    not_found_hint: "Verify the Azure Key Vault name, secret name, and optional version exist.",
+};
+
+#[derive(Clone, Copy)]
+struct BearerCredentials<'a> {
+    token_file: Option<&'a Path>,
+    access_token: Option<&'a Zeroizing<String>>,
+    metadata_token_url: Option<&'a str>,
+}
+
+#[derive(Deserialize)]
+struct MetadataTokenResponse {
+    access_token: String,
+    #[serde(default, deserialize_with = "deserialize_optional_u64_from_int_or_str")]
+    expires_in: Option<u64>,
+}
+
+struct BearerSecretClient {
+    client: reqwest::Client,
+    token_caches: StoreTokenCaches,
+    profile: &'static BearerAuthProfile,
+}
+
+impl BearerSecretClient {
+    fn new(profile: &'static BearerAuthProfile) -> Result<Self> {
+        Ok(Self {
+            client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
+            token_caches: StoreTokenCaches::new(),
+            profile,
+        })
+    }
+
+    async fn bearer_token(&self, creds: BearerCredentials<'_>) -> Result<CachedTokenLease> {
+        let profile = self.profile;
+        let backend = profile.backend;
+        if let Some(path) = creds.token_file {
+            return self
+                .token_caches
+                .file
+                .read_or_cached(path, profile.token_file_context)
+                .await;
+        }
+        if let Some(tok) = creds.access_token {
+            return Ok(CachedTokenLease {
+                token: tok.clone(),
+                source: TokenSource::Static,
+            });
+        }
+        if let Some(meta_url) = creds.metadata_token_url {
+            return self
+                .token_caches
+                .http
+                .get_or_refresh(|| async {
+                    let resp = self
+                        .client
+                        .get(meta_url)
+                        .header(profile.metadata_header_name, profile.metadata_header_value)
+                        .send()
+                        .await
+                        .map_err(|_| KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: profile.metadata_request_denied_hint.to_owned(),
+                        })?;
+                    if !resp.status().is_success() {
+                        return Err(KeyError::ExternalAccessDenied {
+                            backend,
+                            hint: profile.metadata_status_denied_hint.to_owned(),
+                        });
+                    }
+                    let body = read_bounded_body(resp, backend).await?;
+                    let parsed: MetadataTokenResponse =
+                        serde_json::from_slice(&body).map_err(|_| {
+                            KeyError::ExternalStoreError {
+                                backend,
+                                reason: profile.metadata_parse_error_reason.to_owned(),
+                            }
+                        })?;
+                    if parsed.access_token.trim().is_empty() {
+                        return Err(KeyError::ExternalStoreError {
+                            backend,
+                            reason: profile.metadata_empty_token_reason.to_owned(),
+                        });
+                    }
+                    Ok((
+                        Zeroizing::new(parsed.access_token),
+                        parsed.expires_in.map(Duration::from_secs),
+                    ))
+                })
+                .await;
+        }
+        Err(KeyError::ExternalAccessDenied {
+            backend,
+            hint: profile.missing_credentials_hint.to_owned(),
+        })
+    }
+
+    async fn fetch_secret_response(
+        &self,
+        url: &str,
+        token: &Zeroizing<String>,
+    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
+        let backend = self.profile.backend;
+        let resp = self
+            .client
+            .get(url)
+            .bearer_auth(token.as_str())
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalStoreError {
+                backend,
+                reason: format!("request to {} failed: {err}", self.profile.display_name),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        Ok((status, raw_body))
+    }
+
+    async fn get_secret_body(
+        &self,
+        url: &str,
+        creds: BearerCredentials<'_>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let profile = self.profile;
+        let backend = profile.backend;
+
+        let mut lease = self.bearer_token(creds).await?;
+        let (mut status, mut raw_body) = self.fetch_secret_response(url, &lease.token).await?;
+        if status.as_u16() == 401 && !matches!(lease.source, TokenSource::Static) {
+            self.token_caches.invalidate(lease.source);
+            lease = self.bearer_token(creds).await?;
+            (status, raw_body) = self.fetch_secret_response(url, &lease.token).await?;
+        }
+
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(KeyError::ExternalAccessDenied {
+                backend,
+                hint: profile.access_denied_hint.to_owned(),
+            });
+        }
+        if status.as_u16() == 404 {
+            return Err(KeyError::ExternalSecretNotFound {
+                backend,
+                hint: profile.not_found_hint.to_owned(),
+            });
+        }
+        if !status.is_success() {
+            return Err(KeyError::ExternalStoreError {
+                backend,
+                reason: format!("{} returned HTTP {}", profile.display_name, status.as_u16()),
+            });
+        }
+
+        Ok(raw_body)
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 2. Google Cloud Secret Manager (REST v1)
 // ---------------------------------------------------------------------------
 
@@ -1241,9 +1443,8 @@ impl fmt::Debug for GcpSecretManagerConfig {
 /// Google Cloud Secret Manager external secret store over `rustls`.
 pub struct GcpSecretManagerStore {
     config: GcpSecretManagerConfig,
-    client: reqwest::Client,
+    bearer: BearerSecretClient,
     health_client: reqwest::Client,
-    token_caches: StoreTokenCaches,
 }
 
 impl fmt::Debug for GcpSecretManagerStore {
@@ -1262,9 +1463,8 @@ impl GcpSecretManagerStore {
     pub fn new(config: GcpSecretManagerConfig) -> Result<Self> {
         Ok(Self {
             config,
-            client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
+            bearer: BearerSecretClient::new(&GCP_BEARER_PROFILE)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
-            token_caches: StoreTokenCaches::new(),
         })
     }
 
@@ -1297,95 +1497,6 @@ impl GcpSecretManagerStore {
         })
         .map(Some)
     }
-
-    async fn bearer_token(&self) -> Result<CachedTokenLease> {
-        let backend = self.backend().as_str();
-        if let Some(ref path) = self.config.token_file {
-            return self
-                .token_caches
-                .file
-                .read_or_cached(path, "reading GCP Secret Manager token file")
-                .await;
-        }
-        if let Some(ref tok) = self.config.access_token {
-            return Ok(CachedTokenLease {
-                token: tok.clone(),
-                source: TokenSource::Static,
-            });
-        }
-        if let Some(ref meta_url) = self.config.metadata_token_url {
-            return self
-                .token_caches
-                .http
-                .get_or_refresh(|| async {
-                    let resp = self
-                        .client
-                        .get(meta_url)
-                        .header("Metadata-Flavor", "Google")
-                        .send()
-                        .await
-                        .map_err(|_| KeyError::ExternalAccessDenied {
-                            backend,
-                            hint: "Unable to acquire GCP Workload Identity token from metadata server; configure GKE Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.".to_owned(),
-                        })?;
-                    if !resp.status().is_success() {
-                        return Err(KeyError::ExternalAccessDenied {
-                            backend,
-                            hint: "GCP metadata server denied access token request; verify ServiceAccount Workload Identity binding.".to_owned(),
-                        });
-                    }
-                    let body = read_bounded_body(resp, backend).await?;
-                    let parsed: MetadataTokenResponse =
-                        serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
-                            backend,
-                            reason: "unexpected token payload from GCP metadata server".to_owned(),
-                        })?;
-                    if parsed.access_token.trim().is_empty() {
-                        return Err(KeyError::ExternalStoreError {
-                            backend,
-                            reason: "GCP metadata server returned an empty access token".to_owned(),
-                        });
-                    }
-                    Ok((
-                        Zeroizing::new(parsed.access_token),
-                        parsed.expires_in.map(Duration::from_secs),
-                    ))
-                })
-                .await;
-        }
-        Err(KeyError::ExternalAccessDenied {
-            backend,
-            hint: "Configure GCP Workload Identity or UNBAK_GCP_SECRETS_TOKEN_FILE.".to_owned(),
-        })
-    }
-
-    async fn fetch_secret_response(
-        &self,
-        url: &str,
-        token: &Zeroizing<String>,
-    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
-        let backend = self.backend().as_str();
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(token.as_str())
-            .send()
-            .await
-            .map_err(|err| KeyError::ExternalStoreError {
-                backend,
-                reason: format!("request to Google Cloud Secret Manager failed: {err}"),
-            })?;
-        let status = resp.status();
-        let raw_body = read_bounded_body(resp, backend).await?;
-        Ok((status, raw_body))
-    }
-}
-
-#[derive(Deserialize)]
-struct MetadataTokenResponse {
-    access_token: String,
-    #[serde(default, deserialize_with = "deserialize_optional_u64_from_int_or_str")]
-    expires_in: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -1416,35 +1527,17 @@ impl ExternalSecretStore for GcpSecretManagerStore {
         let base = self.config.endpoint.trim_end_matches('/');
         let url = format!("{base}/v1/{resource}:access");
 
-        let mut lease = self.bearer_token().await?;
-        let (mut status, mut raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
-        if status.as_u16() == 401 && !matches!(lease.source, TokenSource::Static) {
-            self.token_caches.invalidate(lease.source);
-            lease = self.bearer_token().await?;
-            (status, raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
-        }
-
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(KeyError::ExternalAccessDenied {
-                backend,
-                hint: "Grant `roles/secretmanager.secretAccessor` to the Unbak GCP service account for this secret.".to_owned(),
-            });
-        }
-        if status.as_u16() == 404 {
-            return Err(KeyError::ExternalSecretNotFound {
-                backend,
-                hint: "Verify the GCP Secret Manager resource name `projects/<project>/secrets/<secret>[/versions/<version>]` exists.".to_owned(),
-            });
-        }
-        if !status.is_success() {
-            return Err(KeyError::ExternalStoreError {
-                backend,
-                reason: format!(
-                    "Google Cloud Secret Manager returned HTTP {}",
-                    status.as_u16()
-                ),
-            });
-        }
+        let raw_body = self
+            .bearer
+            .get_secret_body(
+                &url,
+                BearerCredentials {
+                    token_file: self.config.token_file.as_deref(),
+                    access_token: self.config.access_token.as_ref(),
+                    metadata_token_url: self.config.metadata_token_url.as_deref(),
+                },
+            )
+            .await?;
 
         let mut parsed: GcpAccessSecretVersionResponse = serde_json::from_slice(&raw_body)
             .map_err(|_| KeyError::ExternalStoreError {
@@ -1521,9 +1614,8 @@ impl fmt::Debug for AzureKeyVaultConfig {
 /// Azure Key Vault external secret store over `rustls`.
 pub struct AzureKeyVaultStore {
     config: AzureKeyVaultConfig,
-    client: reqwest::Client,
+    bearer: BearerSecretClient,
     health_client: reqwest::Client,
-    token_caches: StoreTokenCaches,
 }
 
 impl fmt::Debug for AzureKeyVaultStore {
@@ -1542,9 +1634,8 @@ impl AzureKeyVaultStore {
     pub fn new(config: AzureKeyVaultConfig) -> Result<Self> {
         Ok(Self {
             config,
-            client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
+            bearer: BearerSecretClient::new(&AZURE_BEARER_PROFILE)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
-            token_caches: StoreTokenCaches::new(),
         })
     }
 
@@ -1640,90 +1731,6 @@ impl AzureKeyVaultStore {
             }),
         }
     }
-
-    async fn bearer_token(&self) -> Result<CachedTokenLease> {
-        let backend = self.backend().as_str();
-        if let Some(ref path) = self.config.token_file {
-            return self
-                .token_caches
-                .file
-                .read_or_cached(path, "reading Azure Key Vault token file")
-                .await;
-        }
-        if let Some(ref tok) = self.config.access_token {
-            return Ok(CachedTokenLease {
-                token: tok.clone(),
-                source: TokenSource::Static,
-            });
-        }
-        if let Some(ref imds_url) = self.config.imds_token_url {
-            return self
-                .token_caches
-                .http
-                .get_or_refresh(|| async {
-                    let resp = self
-                        .client
-                        .get(imds_url)
-                        .header("Metadata", "true")
-                        .send()
-                        .await
-                        .map_err(|_| KeyError::ExternalAccessDenied {
-                            backend,
-                            hint: "Unable to acquire Azure Managed Identity token; configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE.".to_owned(),
-                        })?;
-                    if !resp.status().is_success() {
-                        return Err(KeyError::ExternalAccessDenied {
-                            backend,
-                            hint: "Azure IMDS denied token request; verify managed identity assignment."
-                                .to_owned(),
-                        });
-                    }
-                    let body = read_bounded_body(resp, backend).await?;
-                    let parsed: MetadataTokenResponse =
-                        serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
-                            backend,
-                            reason: "unexpected token payload from Azure IMDS".to_owned(),
-                        })?;
-                    if parsed.access_token.trim().is_empty() {
-                        return Err(KeyError::ExternalStoreError {
-                            backend,
-                            reason: "Azure IMDS returned an empty access token".to_owned(),
-                        });
-                    }
-                    Ok((
-                        Zeroizing::new(parsed.access_token),
-                        parsed.expires_in.map(Duration::from_secs),
-                    ))
-                })
-                .await;
-        }
-        Err(KeyError::ExternalAccessDenied {
-            backend,
-            hint: "Configure Azure Workload Identity or UNBAK_AZURE_KEYVAULT_TOKEN_FILE."
-                .to_owned(),
-        })
-    }
-
-    async fn fetch_secret_response(
-        &self,
-        url: &str,
-        token: &Zeroizing<String>,
-    ) -> Result<(reqwest::StatusCode, Zeroizing<Vec<u8>>)> {
-        let backend = self.backend().as_str();
-        let resp = self
-            .client
-            .get(url)
-            .bearer_auth(token.as_str())
-            .send()
-            .await
-            .map_err(|err| KeyError::ExternalStoreError {
-                backend,
-                reason: format!("request to Azure Key Vault failed: {err}"),
-            })?;
-        let status = resp.status();
-        let raw_body = read_bounded_body(resp, backend).await?;
-        Ok((status, raw_body))
-    }
 }
 
 #[derive(Deserialize)]
@@ -1742,33 +1749,17 @@ impl ExternalSecretStore for AzureKeyVaultStore {
         validate_external_ref_syntax(self.backend(), external_ref)?;
         let url = self.resolve_secret_url(external_ref)?;
 
-        let mut lease = self.bearer_token().await?;
-        let (mut status, mut raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
-        if status.as_u16() == 401 && !matches!(lease.source, TokenSource::Static) {
-            self.token_caches.invalidate(lease.source);
-            lease = self.bearer_token().await?;
-            (status, raw_body) = self.fetch_secret_response(&url, &lease.token).await?;
-        }
-
-        if status.as_u16() == 401 || status.as_u16() == 403 {
-            return Err(KeyError::ExternalAccessDenied {
-                backend,
-                hint: "Grant the `Key Vault Secrets User` RBAC role (or `secrets/get` access policy) to the Unbak Azure identity.".to_owned(),
-            });
-        }
-        if status.as_u16() == 404 {
-            return Err(KeyError::ExternalSecretNotFound {
-                backend,
-                hint: "Verify the Azure Key Vault name, secret name, and optional version exist."
-                    .to_owned(),
-            });
-        }
-        if !status.is_success() {
-            return Err(KeyError::ExternalStoreError {
-                backend,
-                reason: format!("Azure Key Vault returned HTTP {}", status.as_u16()),
-            });
-        }
+        let raw_body = self
+            .bearer
+            .get_secret_body(
+                &url,
+                BearerCredentials {
+                    token_file: self.config.token_file.as_deref(),
+                    access_token: self.config.access_token.as_ref(),
+                    metadata_token_url: self.config.imds_token_url.as_deref(),
+                },
+            )
+            .await?;
 
         let mut parsed: AzureSecretBundleResponse =
             serde_json::from_slice(&raw_body).map_err(|_| KeyError::ExternalStoreError {
