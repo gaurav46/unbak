@@ -11,7 +11,11 @@ import {
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { useApplySchemaChangesToDraft, usePreviewSchemaChangesForDraft } from '../api/hooks';
+import {
+  useApplySchemaChangesToDraft,
+  usePolicyInheritance,
+  usePreviewSchemaChangesForDraft,
+} from '../api/hooks';
 import type {
   ApplyDriftColumnOverride,
   ApplySchemaChangesToDraftResponse,
@@ -27,6 +31,15 @@ import {
   formatClassificationLabel,
   formatColumnAction,
 } from '../lib/presentation';
+import {
+  buildPolicyInheritanceOriginMap,
+  formatSkippedLockedColumnsPhrase,
+  getInheritanceEditReadiness,
+  getTableExcludeLockReason,
+  isColumnLockedByParent,
+  isInheritanceEditBlocked,
+  isTableLockedByParent,
+} from '../lib/policyInheritanceGuards';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ActionButton, FormField, OutlinedButton, Select, Heading } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
@@ -162,6 +175,8 @@ interface ApplyDriftPreviewRowProps {
   currentValue: ColumnAction;
   environment: PolicyEnvironment;
   disabled: boolean;
+  isParentLocked: boolean;
+  parentLockReason?: string;
   onActionChange: (rowKey: string, action: ColumnAction) => void;
 }
 
@@ -171,6 +186,8 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
   currentValue,
   environment,
   disabled,
+  isParentLocked,
+  parentLockReason,
   onActionChange,
 }: ApplyDriftPreviewRowProps) {
   const actionSelectId = useId();
@@ -232,7 +249,15 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
           </div>
         </div>
 
-        {isRemoval ? (
+        {isParentLocked ? (
+          <span
+            data-testid={`apply-drift-locked-badge-${row.column_name ?? row.table_name}`}
+            className="inline-flex items-center gap-1 rounded-md border border-indigo-300 bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-900 shrink-0"
+          >
+            <Lock className="h-3 w-3 shrink-0" aria-hidden="true" />
+            <span>Locked by parent</span>
+          </span>
+        ) : isRemoval ? (
           <span className="inline-flex items-center rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800 shrink-0">
             {row.change_kind === 'table_removed' ? 'Remove table' : 'Remove rule'}
           </span>
@@ -247,7 +272,12 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
         )}
       </div>
 
-      {isRemoval ? (
+      {isParentLocked && isRemoval ? (
+        <p className="pl-5 text-xs text-indigo-900">
+          {parentLockReason ??
+            'Locked by parent policy — skipped when staging this draft so mandatory parent rules remain intact.'}
+        </p>
+      ) : isRemoval ? (
         <p className="pl-5 text-xs text-slate-600">
           {row.change_kind === 'table_removed'
             ? 'Removes stale table rule from the staged draft policy.'
@@ -262,11 +292,14 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
           className="space-y-1.5 pl-5"
           label={labelText}
           hint={
-            row.forbidden_actions.length > 0
-              ? `Blocked in lower-env: ${row.forbidden_actions.map(formatColumnAction).join(', ')}`
-              : environment === 'lower-env' && isSensitiveLabel(row.classification)
-                ? 'All transforms allowed in lower-env'
-                : undefined
+            isParentLocked
+              ? (parentLockReason ??
+                'Locked by parent policy — mandatory parent rule cannot be overridden.')
+              : row.forbidden_actions.length > 0
+                ? `Blocked in lower-env: ${row.forbidden_actions.map(formatColumnAction).join(', ')}`
+                : environment === 'lower-env' && isSensitiveLabel(row.classification)
+                  ? 'All transforms allowed in lower-env'
+                  : undefined
           }
           hintTestId={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
         >
@@ -275,8 +308,10 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
               {...controlProps}
               aria-label={`${labelText} for ${identifier}`}
               value={currentValue}
-              disabled={disabled}
-              onChange={(e) => onActionChange(rowKey, e.target.value as ColumnAction)}
+              disabled={disabled || isParentLocked}
+              onChange={(e) => {
+                if (!isParentLocked) onActionChange(rowKey, e.target.value as ColumnAction);
+              }}
               className="rounded-md px-2 py-1 text-xs font-medium"
             >
               {selectOptions.map((action) => (
@@ -289,7 +324,9 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
         </FormField>
       ) : (
         <p className="pl-5 text-xs text-slate-600">
-          Preserves existing policy rule in the staged draft.
+          {isParentLocked
+            ? (parentLockReason ?? 'Locked by parent policy — preserved unchanged in staged draft.')
+            : 'Preserves existing policy rule in the staged draft.'}
         </p>
       )}
     </div>
@@ -437,7 +474,46 @@ function ApplyDriftToDraftDrawerContent({
 
   const schemaChangeIds = useMemo(() => changes.map((c) => c.id), [changes]);
   const previewQuery = usePreviewSchemaChangesForDraft(targetPolicy.id, schemaChangeIds);
+  const isLinkedChild = Boolean(targetPolicy.parent_policy_id);
+  const inheritanceQuery = usePolicyInheritance(targetPolicy.id, isLinkedChild);
   const applyMutation = useApplySchemaChangesToDraft();
+
+  const inheritanceReadiness = getInheritanceEditReadiness({
+    isLinkedChild,
+    isLoading: inheritanceQuery.isLoading,
+    isError: inheritanceQuery.isError,
+    hasData: Boolean(inheritanceQuery.data),
+  });
+  const inheritanceEditBlocked = isInheritanceEditBlocked(inheritanceReadiness);
+  const inheritanceOrigins = useMemo(
+    () => buildPolicyInheritanceOriginMap(inheritanceQuery.data?.column_origins),
+    [inheritanceQuery.data?.column_origins],
+  );
+
+  const isDriftTargetParentLocked = useCallback(
+    (target: {
+      schema_name: string;
+      table_name: string;
+      column_name?: string | null;
+      change_kind: SchemaChange['change_kind'];
+    }): boolean => {
+      if (!isLinkedChild || inheritanceOrigins.size === 0) return false;
+      const tKey = `${target.schema_name}.${target.table_name}`;
+      if (target.column_name) {
+        return isColumnLockedByParent(inheritanceOrigins, tKey, target.column_name);
+      }
+      if (target.change_kind === 'table_removed') {
+        return isTableLockedByParent(inheritanceOrigins, tKey);
+      }
+      return false;
+    },
+    [isLinkedChild, inheritanceOrigins],
+  );
+
+  const eligibleSchemaChangeIds = useMemo(
+    () => changes.filter((c) => !isDriftTargetParentLocked(c)).map((c) => c.id),
+    [changes, isDriftTargetParentLocked],
+  );
 
   const effectiveEnvironment = previewQuery.data?.environment ?? targetPolicy.environment;
   const baseVersionNum =
@@ -461,6 +537,11 @@ function ApplyDriftToDraftDrawerContent({
     return Array.from(rowMap.values());
   }, [previewQuery.data?.rows]);
 
+  const lockedPreviewCount = useMemo(
+    () => previewRows.filter((row) => isDriftTargetParentLocked(row)).length,
+    [previewRows, isDriftTargetParentLocked],
+  );
+
   const hasPreviewError =
     previewQuery.isError ||
     (previewQuery.isPending && previewQuery.errorUpdateCount > 0 && !previewQuery.data);
@@ -474,7 +555,10 @@ function ApplyDriftToDraftDrawerContent({
     Boolean(previewQuery.data) &&
     baseVersionNum !== null &&
     !hasPreviewError &&
-    !previewQuery.isFetching;
+    !previewQuery.isFetching &&
+    !inheritanceEditBlocked &&
+    !inheritanceQuery.isFetching &&
+    eligibleSchemaChangeIds.length > 0;
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: hasPreviewError,
@@ -501,6 +585,7 @@ function ApplyDriftToDraftDrawerContent({
     const seenOverrideKeys = new Set<string>();
     for (const row of previewRows) {
       if (!row.editable || !row.column_name) continue;
+      if (isDriftTargetParentLocked(row)) continue;
       const key = previewRowKey(row);
       const chosenAction = actionOverrides[key];
       if (!chosenAction) continue;
@@ -523,7 +608,7 @@ function ApplyDriftToDraftDrawerContent({
     applyMutation.mutate(
       {
         policy_id: targetPolicy.id,
-        schema_change_ids: schemaChangeIds,
+        schema_change_ids: eligibleSchemaChangeIds,
         column_overrides: columnOverrides,
       },
       {
@@ -540,11 +625,15 @@ function ApplyDriftToDraftDrawerContent({
   const submitDisabledReason =
     baseVersionNum === null
       ? 'Target policy must have an existing version before staging drift changes.'
-      : hasPreviewError
-        ? 'Resolve the preview error before staging drift changes.'
-        : isPreviewLoading || previewQuery.isFetching
-          ? 'Waiting for authoritative drift preview from server.'
-          : undefined;
+      : inheritanceReadiness.status === 'loading' || inheritanceReadiness.status === 'error'
+        ? inheritanceReadiness.reason
+        : hasPreviewError
+          ? 'Resolve the preview error before staging drift changes.'
+          : isPreviewLoading || previewQuery.isFetching
+            ? 'Waiting for authoritative drift preview from server.'
+            : eligibleSchemaChangeIds.length === 0
+              ? 'All selected schema changes target parent-locked rules and cannot be modified in this child policy.'
+              : undefined;
 
   return (
     <SlideOverDrawer
@@ -725,6 +814,72 @@ function ApplyDriftToDraftDrawerContent({
         </div>
 
         <LoadingStatus
+          active={isLinkedChild && inheritanceReadiness.status === 'loading'}
+          testId="apply-drift-inheritance-loading"
+          className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs font-medium text-slate-700"
+        >
+          <LoaderCircle
+            className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
+            aria-hidden="true"
+          />
+          <span>Loading parent inheritance rules…</span>
+        </LoadingStatus>
+
+        {isLinkedChild && inheritanceReadiness.status === 'error' && (
+          <div
+            role="alert"
+            data-testid="apply-drift-inheritance-error"
+            className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-900 space-y-2"
+          >
+            <div className="flex items-start gap-2">
+              <TriangleExclamationPoint
+                className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0 space-y-1">
+                <p className="font-semibold text-rose-900">
+                  Failed to load parent inheritance rules
+                </p>
+                <p className="text-rose-800 wrap-break-word">
+                  {errorMessage(inheritanceQuery.error)} Staging is disabled until parent locks can
+                  be verified.
+                </p>
+              </div>
+            </div>
+            <div className="pl-6">
+              <OutlinedButton
+                tone="danger"
+                aria-disabled={inheritanceQuery.isFetching}
+                aria-busy={inheritanceQuery.isFetching}
+                onClick={() => {
+                  if (!inheritanceQuery.isFetching) void inheritanceQuery.refetch();
+                }}
+                size="sm"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${inheritanceQuery.isFetching ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                <span>{inheritanceQuery.isFetching ? 'Retrying…' : 'Retry'}</span>
+              </OutlinedButton>
+            </div>
+          </div>
+        )}
+
+        {previewStatus === 'ready' && lockedPreviewCount > 0 && (
+          <div
+            data-testid="apply-drift-locked-summary"
+            className="flex items-start gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs text-indigo-950"
+          >
+            <Lock className="h-3.5 w-3.5 text-indigo-700 shrink-0 mt-0.5" aria-hidden="true" />
+            <p>
+              Skipping {formatSkippedLockedColumnsPhrase(lockedPreviewCount)} locked by the parent
+              policy. Mandatory parent rules cannot be overridden or removed.
+            </p>
+          </div>
+        )}
+
+        <LoadingStatus
           active={previewStatus === 'loading'}
           testId="apply-drift-preview-loading"
           className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
@@ -784,6 +939,12 @@ function ApplyDriftToDraftDrawerContent({
             data-testid="apply-drift-preview-list"
             renderItem={(row) => {
               const rowKey = previewRowKey(row);
+              const rowParentLocked = isDriftTargetParentLocked(row);
+              const rowTableKey = `${row.schema_name}.${row.table_name}`;
+              const rowParentLockReason =
+                rowParentLocked && !row.column_name && row.change_kind === 'table_removed'
+                  ? (getTableExcludeLockReason(inheritanceOrigins, rowTableKey) ?? undefined)
+                  : undefined;
               return (
                 <ApplyDriftPreviewRow
                   row={row}
@@ -791,6 +952,8 @@ function ApplyDriftToDraftDrawerContent({
                   currentValue={actionOverrides[rowKey] ?? row.default_action ?? 'drop'}
                   environment={effectiveEnvironment}
                   disabled={applyMutation.isPending}
+                  isParentLocked={rowParentLocked}
+                  parentLockReason={rowParentLockReason}
                   onActionChange={handleActionOverrideChange}
                 />
               );
