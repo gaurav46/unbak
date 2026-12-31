@@ -47,6 +47,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'null',
   'redact',
   'tokenize',
+  'integer_key',
   'fake',
   'date_shift',
   'generalize',
@@ -115,6 +116,8 @@ export const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'mask_char',
   'keep_last',
   'format_preserving',
+  'min_int',
+  'max_int',
   'kind',
   'link_group',
   'role',
@@ -317,6 +320,44 @@ function validateTransformParams(
       };
     }
     params.format_preserving = raw.format_preserving;
+  }
+  if (raw.min_int !== undefined && raw.min_int !== null) {
+    if (
+      typeof raw.min_int !== 'number' ||
+      !Number.isInteger(raw.min_int) ||
+      !Number.isSafeInteger(raw.min_int)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min_int for ${context}: expected an integer.`,
+      };
+    }
+    params.min_int = raw.min_int;
+  }
+  if (raw.max_int !== undefined && raw.max_int !== null) {
+    if (
+      typeof raw.max_int !== 'number' ||
+      !Number.isInteger(raw.max_int) ||
+      !Number.isSafeInteger(raw.max_int)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.max_int for ${context}: expected an integer.`,
+      };
+    }
+    params.max_int = raw.max_int;
+  }
+  if (
+    params.min_int !== undefined &&
+    params.min_int !== null &&
+    params.max_int !== undefined &&
+    params.max_int !== null &&
+    params.min_int > params.max_int
+  ) {
+    return {
+      ok: false,
+      error: `Invalid transform_params for ${context}: min_int (${params.min_int}) must be <= max_int (${params.max_int}).`,
+    };
   }
   if (raw.kind !== undefined && raw.kind !== null) {
     if (typeof raw.kind !== 'string' || !FAKE_KIND_SET.has(raw.kind)) {

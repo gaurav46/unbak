@@ -31,6 +31,17 @@ pub enum PropagatableGenerator {
         /// Preserve punctuation/length using digit/letter Feistel FPE when `true`.
         format_preserving: bool,
     },
+    /// Deterministic, bijective cycle-walking Feistel FPE for integer keys over `[min, max]`.
+    ///
+    /// `key_ref` may be `None` for unsaved draft policies that have not yet selected a key.
+    IntegerKey {
+        /// Optional logical key identifier.
+        key_ref: Option<String>,
+        /// Optional inclusive lower bound (defaults to `1` when omitted).
+        min: Option<i64>,
+        /// Optional inclusive upper bound (defaults to the column's native integer maximum).
+        max: Option<i64>,
+    },
     /// Self-keyed deterministic character scramble (`consistent = true`, `consistent_with = None`).
     CharacterScramble {
         /// Preserve uppercase/lowercase letter casing when `true`.
@@ -53,6 +64,17 @@ impl PropagatableGenerator {
             key_ref,
             format_preserving,
         }
+    }
+
+    /// Construct a canonical [`PropagatableGenerator::IntegerKey`] generator, trimming and
+    /// normalizing empty key references to `None`.
+    #[must_use]
+    pub fn integer_key(key_ref: Option<&str>, min: Option<i64>, max: Option<i64>) -> Self {
+        let key_ref = key_ref
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        Self::IntegerKey { key_ref, min, max }
     }
 
     /// Construct a canonical [`PropagatableGenerator::CharacterScramble`] generator if and only if
@@ -89,6 +111,9 @@ impl PropagatableGenerator {
                 key_ref,
                 format_preserving,
             } => Some(Self::tokenize(Some(key_ref.as_str()), *format_preserving)),
+            ColumnRule::IntegerKey { key_ref, min, max } => {
+                Some(Self::integer_key(Some(key_ref.as_str()), *min, *max))
+            }
             ColumnRule::CharacterScramble {
                 preserve_case,
                 consistent,
@@ -115,6 +140,11 @@ impl PropagatableGenerator {
                 key_ref: key_ref.clone().unwrap_or_default(),
                 format_preserving: *format_preserving,
             },
+            Self::IntegerKey { key_ref, min, max } => ColumnRule::IntegerKey {
+                key_ref: key_ref.clone().unwrap_or_default(),
+                min: *min,
+                max: *max,
+            },
             Self::CharacterScramble {
                 preserve_case,
                 key_ref,
@@ -131,7 +161,7 @@ impl PropagatableGenerator {
     #[must_use]
     pub fn key_ref(&self) -> Option<&str> {
         match self {
-            Self::Tokenize { key_ref, .. } => key_ref.as_deref(),
+            Self::Tokenize { key_ref, .. } | Self::IntegerKey { key_ref, .. } => key_ref.as_deref(),
             Self::CharacterScramble { key_ref, .. } => Some(key_ref.as_str()),
         }
     }
@@ -141,6 +171,7 @@ impl PropagatableGenerator {
     pub const fn rule_label(&self) -> &'static str {
         match self {
             Self::Tokenize { .. } => "tokenize",
+            Self::IntegerKey { .. } => "integer_key",
             Self::CharacterScramble { .. } => "character_scramble",
         }
     }
@@ -787,6 +818,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::Redact { .. } => "redact",
         ColumnRule::CharacterScramble { .. } => "character_scramble",
         ColumnRule::Tokenize { .. } => "tokenize",
+        ColumnRule::IntegerKey { .. } => "integer_key",
         ColumnRule::Fake { .. } => "fake",
         ColumnRule::DateShift { .. } => "date_shift",
         ColumnRule::Generalize { .. } => "generalize",
@@ -1513,5 +1545,141 @@ mod tests {
         for col in eff_child.columns.iter().skip(filler_count) {
             assert_eq!(col.rule, parent_rule);
         }
+    }
+
+    #[test]
+    fn integer_key_propagates_transitively_with_bounds() {
+        let patients = TableId::new("public", "patients");
+        let encounters = TableId::new("public", "encounters");
+        let claims = TableId::new("public", "claims");
+
+        let parent_gen = PropagatableGenerator::integer_key(
+            Some("patient-pk-key-v1"),
+            Some(100_000),
+            Some(999_999),
+        );
+
+        let diag = propagate_fk_diagnostics(&FkPropagationInput {
+            tables: vec![
+                FkPropagationTable {
+                    table: patients.clone(),
+                    mode: TableMode::DeIdentify,
+                    columns: vec![col(
+                        "patient_id",
+                        FkColumnRuleState::Propagatable(parent_gen.clone()),
+                        false,
+                    )],
+                },
+                FkPropagationTable {
+                    table: encounters.clone(),
+                    mode: TableMode::DeIdentify,
+                    columns: vec![col("patient_id", FkColumnRuleState::Keep, false)],
+                },
+                FkPropagationTable {
+                    table: claims.clone(),
+                    mode: TableMode::DeIdentify,
+                    columns: vec![col("patient_id", FkColumnRuleState::Keep, false)],
+                },
+            ],
+            edges: vec![
+                edge(
+                    &encounters,
+                    &patients,
+                    "fk_encounters_patient",
+                    false,
+                    &[("patient_id", "patient_id")],
+                ),
+                edge(
+                    &claims,
+                    &encounters,
+                    "fk_claims_encounter_patient",
+                    true,
+                    &[("patient_id", "patient_id")],
+                ),
+            ],
+            cycle_break_edges: BTreeSet::new(),
+        });
+
+        assert_eq!(diag.conflict_order.len(), 0);
+        assert_eq!(diag.outcomes.len(), 2);
+        for target in [&encounters, &claims] {
+            let outcome = diag
+                .outcomes
+                .get(&(target.clone(), "patient_id".to_owned()))
+                .expect("transitive integer_key outcome");
+            assert_eq!(outcome.status, FkPropagationStatus::Inherited);
+            assert_eq!(outcome.generator, parent_gen);
+            assert_eq!(outcome.source_table, patients);
+            assert_eq!(outcome.source_column, "patient_id");
+            assert_eq!(
+                outcome.generator.to_column_rule(),
+                ColumnRule::IntegerKey {
+                    key_ref: "patient-pk-key-v1".to_owned(),
+                    min: Some(100_000),
+                    max: Some(999_999),
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn integer_key_detects_bound_conflicts() {
+        let patients = TableId::new("public", "patients");
+        let encounters = TableId::new("public", "encounters");
+
+        let parent_gen = PropagatableGenerator::integer_key(
+            Some("patient-pk-key-v1"),
+            Some(100_000),
+            Some(999_999),
+        );
+        // Mismatched bounds on child without fk_override must report a conflict.
+        let conflicting_gen = PropagatableGenerator::integer_key(
+            Some("patient-pk-key-v1"),
+            Some(100_000),
+            Some(500_000),
+        );
+        let conflict_diag = propagate_fk_diagnostics(&FkPropagationInput {
+            tables: vec![
+                FkPropagationTable {
+                    table: patients.clone(),
+                    mode: TableMode::DeIdentify,
+                    columns: vec![col(
+                        "patient_id",
+                        FkColumnRuleState::Propagatable(parent_gen),
+                        false,
+                    )],
+                },
+                FkPropagationTable {
+                    table: encounters.clone(),
+                    mode: TableMode::DeIdentify,
+                    columns: vec![col(
+                        "patient_id",
+                        FkColumnRuleState::Propagatable(conflicting_gen),
+                        false,
+                    )],
+                },
+            ],
+            edges: vec![edge(
+                &encounters,
+                &patients,
+                "fk_encounters_patient",
+                false,
+                &[("patient_id", "patient_id")],
+            )],
+            cycle_break_edges: BTreeSet::new(),
+        });
+
+        assert_eq!(conflict_diag.conflict_order.len(), 1);
+        let conflict_outcome = conflict_diag
+            .outcomes
+            .get(&(encounters, "patient_id".to_owned()))
+            .expect("conflict outcome");
+        assert_eq!(
+            conflict_outcome.status,
+            FkPropagationStatus::Conflict(FkPropagationConflict::ExplicitRule {
+                child_rule_label: "integer_key".to_owned(),
+                parent_rule_label: "integer_key".to_owned(),
+            })
+        );
     }
 }

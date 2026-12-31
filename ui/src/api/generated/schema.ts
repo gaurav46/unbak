@@ -3316,7 +3316,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "integer_key" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "random_boolean" | "random_timestamp" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps" | "geo" | "array_map";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -5970,9 +5970,13 @@ export interface components {
             max?: number | null;
             max_categories?: number | null;
             max_days?: number | null;
+            /** Format: int64 */
+            max_int?: number | null;
             max_partitions?: number | null;
             min?: number | null;
             min_cell_count?: number | null;
+            /** Format: int64 */
+            min_int?: number | null;
             min_partition_size?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;

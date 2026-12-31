@@ -664,6 +664,8 @@ interface FlushLeafTransformDraftsInput {
   randTsEndDraft: NumericDraft | null;
   sequenceGroupDraft: NumericDraft | null;
   sequenceOrderDraft: NumericDraft | null;
+  intKeyMinDraft: NumericDraft | null;
+  intKeyMaxDraft: NumericDraft | null;
 }
 
 function clearOptionalParam<K extends keyof TransformParams>(
@@ -712,6 +714,8 @@ function computeFlushedLeafTransformParams({
   randTsEndDraft,
   sequenceGroupDraft,
   sequenceOrderDraft,
+  intKeyMinDraft,
+  intKeyMaxDraft,
 }: FlushLeafTransformDraftsInput): TransformParams | null {
   let nextParams: TransformParams | null = params ?? null;
 
@@ -1046,6 +1050,62 @@ function computeFlushedLeafTransformParams({
     }
   }
 
+  if (action === 'integer_key') {
+    let nextMin = params?.min_int ?? undefined;
+    let nextMax = params?.max_int ?? undefined;
+    let changed = false;
+
+    if (intKeyMinDraft && intKeyMinDraft.source === fullDraftSourceKey) {
+      const trimmed = intKeyMinDraft.value.trim();
+      if (!trimmed) {
+        if (nextMin !== undefined) {
+          nextMin = undefined;
+          changed = true;
+        }
+      } else {
+        const parsed = parseIntegerDraft(trimmed);
+        if (parsed !== null && parsed !== nextMin) {
+          nextMin = parsed;
+          changed = true;
+        }
+      }
+    }
+
+    if (intKeyMaxDraft && intKeyMaxDraft.source === fullDraftSourceKey) {
+      const trimmed = intKeyMaxDraft.value.trim();
+      if (!trimmed) {
+        if (nextMax !== undefined) {
+          nextMax = undefined;
+          changed = true;
+        }
+      } else {
+        const parsed = parseIntegerDraft(trimmed);
+        if (parsed !== null && parsed !== nextMax) {
+          nextMax = parsed;
+          changed = true;
+        }
+      }
+    }
+
+    if (changed) {
+      const effMin = nextMin ?? 1;
+      if (nextMax === undefined || effMin <= nextMax) {
+        const copy: TransformParams = { ...nextParams };
+        if (nextMin === undefined) {
+          delete copy.min_int;
+        } else {
+          copy.min_int = nextMin;
+        }
+        if (nextMax === undefined) {
+          delete copy.max_int;
+        } else {
+          copy.max_int = nextMax;
+        }
+        nextParams = Object.keys(copy).length > 0 ? copy : null;
+      }
+    }
+  }
+
   return nextParams;
 }
 
@@ -1096,6 +1156,8 @@ export function LeafTransformParamsEditor({
   const [randTsEndDraft, setRandTsEndDraft] = useState<NumericDraft | null>(null);
   const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
   const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
+  const [intKeyMinDraft, setIntKeyMinDraft] = useState<NumericDraft | null>(null);
+  const [intKeyMaxDraft, setIntKeyMaxDraft] = useState<NumericDraft | null>(null);
   const [emailDomainDraft, setEmailDomainDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
   const emailDomainInputId = useId();
@@ -1103,6 +1165,7 @@ export function LeafTransformParamsEditor({
   const noiseBoundsErrorId = useId();
   const seqErrorId = useId();
   const randBoundsErrorId = useId();
+  const intKeyBoundsErrorId = useId();
   const randBoolPercentErrorId = useId();
   const randBoolSliderId = useId();
   const randBoolInputId = useId();
@@ -1306,6 +1369,18 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const displayedIntKeyMin =
+    intKeyMinDraft && intKeyMinDraft.source === fullDraftSourceKey
+      ? intKeyMinDraft.value
+      : params?.min_int !== undefined && params?.min_int !== null
+        ? String(params.min_int)
+        : '';
+  const displayedIntKeyMax =
+    intKeyMaxDraft && intKeyMaxDraft.source === fullDraftSourceKey
+      ? intKeyMaxDraft.value
+      : params?.max_int !== undefined && params?.max_int !== null
+        ? String(params.max_int)
+        : '';
   const displayedRandTsStart =
     randTsStartDraft && randTsStartDraft.source === fullDraftSourceKey
       ? randTsStartDraft.value
@@ -1365,6 +1440,8 @@ export function LeafTransformParamsEditor({
         randTsEndDraft,
         sequenceGroupDraft,
         sequenceOrderDraft,
+        intKeyMinDraft,
+        intKeyMaxDraft,
       });
 
       setKeepLastDraft(null);
@@ -1393,6 +1470,8 @@ export function LeafTransformParamsEditor({
       setRandTsEndDraft(null);
       setSequenceGroupDraft(null);
       setSequenceOrderDraft(null);
+      setIntKeyMinDraft(null);
+      setIntKeyMaxDraft(null);
 
       return nextParams;
     };
@@ -1435,6 +1514,8 @@ export function LeafTransformParamsEditor({
     continuousMaxDraft,
     sequenceGroupDraft,
     sequenceOrderDraft,
+    intKeyMinDraft,
+    intKeyMaxDraft,
     dpEpsilonDraft,
     dpMinCategoryCountDraft,
   ]);
@@ -1586,6 +1667,166 @@ export function LeafTransformParamsEditor({
           {compact ? 'Format-preserving (FPE)' : 'Format-preserving (Feistel FPE)'}
         </span>
       </label>
+    );
+  }
+
+  if (action === 'integer_key') {
+    const trimmedMin = displayedIntKeyMin.trim();
+    const trimmedMax = displayedIntKeyMax.trim();
+    const parsedMin = trimmedMin === '' ? null : parseIntegerDraft(trimmedMin);
+    const parsedMax = trimmedMax === '' ? null : parseIntegerDraft(trimmedMax);
+
+    let intKeyError: string | null = null;
+    if (trimmedMin !== '' && parsedMin === null) {
+      intKeyError = 'Minimum value must be a whole integer.';
+    } else if (trimmedMax !== '' && parsedMax === null) {
+      intKeyError = 'Maximum value must be a whole integer.';
+    } else if (parsedMin !== null && parsedMax !== null && parsedMin > parsedMax) {
+      intKeyError = 'Minimum value must be less than or equal to maximum value.';
+    } else if (trimmedMin === '' && parsedMax !== null && parsedMax < 1) {
+      intKeyError = 'Maximum value must be at least 1 when minimum value is blank.';
+    }
+
+    const commitIntKeyBounds = (nextMinVal: number | undefined, nextMaxVal: number | undefined) => {
+      const effMin = nextMinVal ?? 1;
+      if (nextMaxVal !== undefined && effMin > nextMaxVal) {
+        return;
+      }
+      const next: TransformParams = {};
+      if (nextMinVal !== undefined) {
+        next.min_int = nextMinVal;
+      }
+      if (nextMaxVal !== undefined) {
+        next.max_int = nextMaxVal;
+      }
+      onChange(Object.keys(next).length > 0 ? next : null);
+    };
+
+    const hasAnyBounds =
+      trimmedMin !== '' ||
+      trimmedMax !== '' ||
+      params?.min_int !== undefined ||
+      params?.max_int !== undefined;
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <div
+          className={compact ? 'grid grid-cols-2 gap-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}
+        >
+          <label className={labelClass}>
+            Minimum value
+            <TextInput
+              disabled={!editable}
+              invalid={Boolean(intKeyError)}
+              aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
+              type="number"
+              step={1}
+              placeholder="Column min"
+              value={displayedIntKeyMin}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setIntKeyMinDraft({ source: fullDraftSourceKey, value: raw });
+                const trimmed = raw.trim();
+                const currentMax =
+                  trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
+                if (trimmed === '') {
+                  commitIntKeyBounds(undefined, currentMax);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null) {
+                  commitIntKeyBounds(parsed, currentMax);
+                }
+              }}
+              onBlur={() => {
+                if (intKeyError) return;
+                const trimmed = displayedIntKeyMin.trim();
+                setIntKeyMinDraft(null);
+                const currentMax =
+                  trimmedMax === '' ? undefined : (parsedMax ?? params?.max_int ?? undefined);
+                if (trimmed === '') {
+                  commitIntKeyBounds(undefined, currentMax);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null) {
+                  commitIntKeyBounds(parsed, currentMax);
+                }
+              }}
+              className={`${inputClass} font-mono tabular-nums`}
+            />
+          </label>
+          <label className={labelClass}>
+            Maximum value
+            <TextInput
+              disabled={!editable}
+              invalid={Boolean(intKeyError)}
+              aria-describedby={intKeyError ? intKeyBoundsErrorId : undefined}
+              type="number"
+              step={1}
+              placeholder="Column max"
+              value={displayedIntKeyMax}
+              onChange={(e) => {
+                const raw = e.target.value;
+                setIntKeyMaxDraft({ source: fullDraftSourceKey, value: raw });
+                const trimmed = raw.trim();
+                const currentMin =
+                  trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
+                if (trimmed === '') {
+                  commitIntKeyBounds(currentMin, undefined);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null) {
+                  commitIntKeyBounds(currentMin, parsed);
+                }
+              }}
+              onBlur={() => {
+                if (intKeyError) return;
+                const trimmed = displayedIntKeyMax.trim();
+                setIntKeyMaxDraft(null);
+                const currentMin =
+                  trimmedMin === '' ? undefined : (parsedMin ?? params?.min_int ?? undefined);
+                if (trimmed === '') {
+                  commitIntKeyBounds(currentMin, undefined);
+                  return;
+                }
+                const parsed = parseIntegerDraft(trimmed);
+                if (parsed !== null) {
+                  commitIntKeyBounds(currentMin, parsed);
+                }
+              }}
+              className={`${inputClass} font-mono tabular-nums`}
+            />
+          </label>
+        </div>
+
+        {intKeyError && (
+          <p id={intKeyBoundsErrorId} role="alert" className="text-[11px] text-rose-600">
+            {intKeyError}
+          </p>
+        )}
+
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-[11px] leading-relaxed text-slate-500">
+            Bijective Feistel FPE guarantees unique integers within bounds. Leave blank for native
+            positive integer range.
+          </p>
+          {editable && hasAnyBounds && (
+            <button
+              type="button"
+              onClick={() => {
+                setIntKeyMinDraft(null);
+                setIntKeyMaxDraft(null);
+                onChange(null);
+              }}
+              className="shrink-0 text-[11px] font-medium text-indigo-600 hover:text-indigo-700 hover:underline focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-indigo-500 rounded"
+            >
+              Reset bounds
+            </button>
+          )}
+        </div>
+      </div>
     );
   }
 

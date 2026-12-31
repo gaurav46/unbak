@@ -462,6 +462,13 @@ function applyLeafActionPreview(
       return scrambleString(text, params?.preserve_case ?? true);
     case 'tokenize':
       return `tok_${stableHashHex(`${path}:${text}`)}`;
+    case 'integer_key': {
+      const hashNum = Number.parseInt(stableHashHex(`${path}:${text}`).slice(0, 8), 16);
+      const min = params?.min_int ?? 1;
+      const max = params?.max_int ?? 2_147_483_647;
+      const span = Math.max(1, max - min + 1);
+      return String(min + (hashNum % span));
+    }
     case 'date_shift': {
       const days = params?.max_days ?? 90;
       const isoMatch = /^(\d{4})-(\d{2}|\*\*)-(\d{2}|\*\*)/.exec(text);

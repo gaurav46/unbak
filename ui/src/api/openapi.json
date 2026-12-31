@@ -1410,6 +1410,7 @@
           "null",
           "redact",
           "tokenize",
+          "integer_key",
           "fake",
           "date_shift",
           "generalize",
@@ -12995,6 +12996,13 @@
               "null"
             ]
           },
+          "max_int": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "max_partitions": {
             "maximum": 10000,
             "minimum": 1,
@@ -13012,6 +13020,13 @@
           "min_cell_count": {
             "maximum": 100000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "min_int": {
+            "format": "int64",
             "type": [
               "integer",
               "null"

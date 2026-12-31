@@ -2346,6 +2346,75 @@ fn validate_column_rule(
                 partition_by_columns: Vec::new(),
             })
         }
+        ColumnRule::IntegerKey { key_ref, min, max } => {
+            require_key_ref(
+                table_name,
+                &col_meta.name,
+                "integer_key",
+                key_ref,
+                required_key_refs,
+            )?;
+            let (type_min, type_max) = match col_meta.logical_type {
+                LogicalType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+                LogicalType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+                LogicalType::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+                LogicalType::Int64 => (i64::MIN, i64::MAX),
+                LogicalType::UInt8 => (i64::from(u8::MIN), i64::from(u8::MAX)),
+                ref other => {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason: format!(
+                            "`integer_key` requires an integer column (`Int8`, `Int16`, `Int32`, `Int64`, or `UInt8`), got `{other}`"
+                        ),
+                    });
+                }
+            };
+            let eff_min = min.unwrap_or(1);
+            let eff_max = max.unwrap_or(type_max);
+            if eff_min < type_min || eff_min > type_max {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`integer_key` `min` ({eff_min}) is outside native `{}` range [{type_min}, {type_max}]",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            if eff_max < type_min || eff_max > type_max {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`integer_key` `max` ({eff_max}) is outside native `{}` range [{type_min}, {type_max}]",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            if eff_min > eff_max {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`integer_key` requires `min` ({eff_min}) <= `max` ({eff_max})"
+                    ),
+                });
+            }
+            let effective_entity = entity_override
+                .cloned()
+                .or(default_entity)
+                .unwrap_or(EntityType::Patient);
+            Ok(ValidatedColumnRule {
+                output_type: col_meta.logical_type.clone(),
+                nullable: col_meta.nullable,
+                entity_type: Some(effective_entity),
+                entity_key_column: None,
+                link_group: None,
+                consistency_key_column: None,
+                partition_by_columns: Vec::new(),
+            })
+        }
         ColumnRule::Fake {
             key_ref,
             kind,
@@ -3833,6 +3902,34 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Tokenize { key_ref, .. } => {
             require_key_ref(table_name, col_name, "tokenize", key_ref, required_key_refs)?;
+            if resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
+        ColumnRule::IntegerKey { key_ref, min, max } => {
+            require_key_ref(
+                table_name,
+                col_name,
+                "integer_key",
+                key_ref,
+                required_key_refs,
+            )?;
+            let eff_min = min.unwrap_or(1);
+            let eff_max = max.unwrap_or(i64::MAX);
+            if eff_min > eff_max {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`integer_key` at {location} requires `min` ({eff_min}) <= `max` ({eff_max})"
+                    ),
+                });
+            }
             if resolved_entity.is_none() {
                 *resolved_entity = Some(
                     entity_override

@@ -2004,4 +2004,92 @@ describe('LeafTransformParamsEditor', () => {
       },
     );
   });
+
+  describe('integer_key bounds editor', () => {
+    it('renders optional Minimum value and Maximum value inputs and emits min_int/max_int', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="integer_key"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="int-key-draft"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="patient_id"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const minInput = screen.getByLabelText(/minimum value/i);
+      const maxInput = screen.getByLabelText(/maximum value/i);
+      expect(minInput).toHaveAttribute('placeholder', 'Column min');
+      expect(maxInput).toHaveAttribute('placeholder', 'Column max');
+      expect(
+        screen.getByText(/bijective feistel fpe guarantees unique integers within bounds/i),
+      ).toBeInTheDocument();
+
+      await user.type(minInput, '1000');
+      expect(onChange).toHaveBeenLastCalledWith({ min_int: 1000 });
+
+      await user.type(maxInput, '9999');
+      expect(onChange).toHaveBeenLastCalledWith({ min_int: 1000, max_int: 9999 });
+
+      const resetBtn = screen.getByRole('button', { name: /reset bounds/i });
+      await user.click(resetBtn);
+      expect(onChange).toHaveBeenLastCalledWith(null);
+      expect(minInput).toHaveValue(null);
+      expect(maxInput).toHaveValue(null);
+    });
+
+    it('shows inline validation error when min_int > max_int and does not commit invalid bounds', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          min_int: 100,
+          max_int: 500,
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="integer_key"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="int-key-invalid"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="patient_id"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const minInput = screen.getByLabelText(/minimum value/i);
+      await user.clear(minInput);
+      onChange.mockClear();
+      await user.type(minInput, '900');
+
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /minimum value must be less than or equal to maximum value/i,
+      );
+      expect(minInput).toHaveAttribute('aria-invalid', 'true');
+      expect(onChange).not.toHaveBeenCalledWith({ min_int: 900, max_int: 500 });
+    });
+  });
 });

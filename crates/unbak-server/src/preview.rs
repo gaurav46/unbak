@@ -288,6 +288,7 @@ fn derive_sub_rule_preview_keys<'a>(
     for sub in sub_rules {
         let maybe_key = match sub {
             ColumnRule::Tokenize { key_ref, .. }
+            | ColumnRule::IntegerKey { key_ref, .. }
             | ColumnRule::Fake { key_ref, .. }
             | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
             ColumnRule::CharacterScramble {
@@ -3664,7 +3665,10 @@ fn effective_key_name_for_parts(
     params: Option<&TransformParams>,
 ) -> (Option<String>, bool) {
     let keyed = match action {
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
+        ColumnAction::Tokenize
+        | ColumnAction::IntegerKey
+        | ColumnAction::Fake
+        | ColumnAction::DateShift => true,
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
@@ -3867,6 +3871,11 @@ fn to_policy_scalar_rule(
         ColumnAction::Tokenize => ColumnRule::Tokenize {
             key_ref,
             format_preserving: params.and_then(|p| p.format_preserving).unwrap_or(false),
+        },
+        ColumnAction::IntegerKey => ColumnRule::IntegerKey {
+            key_ref,
+            min: params.and_then(|p| p.min_int),
+            max: params.and_then(|p| p.max_int),
         },
         ColumnAction::Fake => ColumnRule::Fake {
             key_ref,
@@ -4883,6 +4892,31 @@ fn apply_preview_transform_with_entity_keys(
             )
             .map_err(|e| {
                 ServerError::Internal(format!("preview tokenize failed for `{column}`: {e}"))
+            })?;
+            Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
+        }
+        ColumnRule::IntegerKey { min, max, .. } => {
+            let key_name = effective_key_name.unwrap_or(DEFAULT_PREVIEW_KEY_NAME);
+            let key = derive_ephemeral_preview_key(policy_id, table_ref, column, key_name)?;
+            let (arr, eff_type) = build_typed_array_for_tokenize(inputs, logical_type);
+            let out = unbak_deid::integer_key_array(
+                column,
+                arr.as_ref(),
+                &eff_type,
+                entity_type,
+                &key,
+                *min,
+                *max,
+            )
+            .map_err(|e| match e {
+                unbak_deid::DeidError::ValueOutOfRange { .. }
+                | unbak_deid::DeidError::UnsupportedType { .. }
+                | unbak_deid::DeidError::Policy(_) => ServerError::Validation(format!(
+                    "preview integer_key failed for `{column}`: {e}"
+                )),
+                other => ServerError::Internal(format!(
+                    "preview integer_key failed for `{column}`: {other}"
+                )),
             })?;
             Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }

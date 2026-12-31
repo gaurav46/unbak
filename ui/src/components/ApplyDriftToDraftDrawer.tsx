@@ -37,6 +37,7 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'drop',
   'redact',
   'tokenize',
+  'integer_key',
   'fake',
   'date_shift',
   'generalize',

@@ -332,6 +332,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'null',
   'redact',
   'tokenize',
+  'integer_key',
   'fake',
   'date_shift',
   'generalize',
@@ -356,6 +357,7 @@ export const ARRAY_MAP_ELEMENT_ACTIONS: readonly ColumnAction[] = [
   'json_mask',
   'regex_mask',
   'tokenize',
+  'integer_key',
   'fake',
   'redact',
   'keep',
@@ -403,6 +405,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Redact';
     case 'tokenize':
       return 'Tokenize';
+    case 'integer_key':
+      return 'Integer key';
     case 'fake':
       return 'Fake';
     case 'date_shift':
@@ -1435,7 +1439,12 @@ export function actionSupportsKeyName(
   action: ColumnAction,
   params?: TransformParams | null,
 ): boolean {
-  if (action === 'tokenize' || action === 'fake' || action === 'date_shift') {
+  if (
+    action === 'tokenize' ||
+    action === 'integer_key' ||
+    action === 'fake' ||
+    action === 'date_shift'
+  ) {
     return true;
   }
   if (
@@ -1593,6 +1602,14 @@ export function sanitizeTransformParamsForAction(
     case 'tokenize':
       if (params.format_preserving !== undefined && params.format_preserving !== null) {
         clean.format_preserving = params.format_preserving;
+      }
+      break;
+    case 'integer_key':
+      if (params.min_int !== undefined && params.min_int !== null) {
+        clean.min_int = params.min_int;
+      }
+      if (params.max_int !== undefined && params.max_int !== null) {
+        clean.max_int = params.max_int;
       }
       break;
     case 'fake':
@@ -2511,6 +2528,23 @@ export function summarizeColumnParams(
       const modeLabel = params?.format_preserving ? 'FPE' : 'Standard';
       return col.key_name ? `${col.key_name} · ${modeLabel}` : modeLabel;
     }
+    case 'integer_key': {
+      const hasMin = params?.min_int !== undefined && params?.min_int !== null;
+      const hasMax = params?.max_int !== undefined && params?.max_int !== null;
+      const parts: string[] = [];
+      if (col.key_name) {
+        parts.push(col.key_name);
+      }
+      if (hasMin && hasMax) {
+        parts.push(`Range: ${params.min_int} – ${params.max_int}`);
+      } else if (hasMin) {
+        parts.push(`Min: ${params.min_int}`);
+      } else if (hasMax) {
+        parts.push(`Max: ${params.max_int}`);
+      }
+      parts.push('FPE');
+      return parts.join(' · ');
+    }
     case 'redact': {
       const maskChar = params?.mask_char ?? '*';
       const keepLast = params?.keep_last ?? 4;
@@ -2910,6 +2944,8 @@ const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
   mask_char: (value) => `mask_char=${value}`,
   keep_last: (value) => `keep_last=${value}`,
   format_preserving: (value) => `fpe=${value}`,
+  min_int: (value) => `min_int=${value}`,
+  max_int: (value) => `max_int=${value}`,
   kind: (value) => `kind=${value}`,
   email_domain: (value) => {
     const trimmed = value.trim().toLowerCase();

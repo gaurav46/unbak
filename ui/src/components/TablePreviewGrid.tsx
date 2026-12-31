@@ -35,6 +35,7 @@ function actionBadgeTone(action: ColumnAction): string {
     case 'null':
       return 'border-rose-200 bg-rose-50 text-rose-800';
     case 'tokenize':
+    case 'integer_key':
       return 'border-indigo-200 bg-indigo-50 text-indigo-800';
     case 'fake':
       return 'border-violet-200 bg-violet-50 text-violet-800';

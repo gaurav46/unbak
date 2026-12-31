@@ -3694,6 +3694,8 @@ pub enum ColumnAction {
     Redact,
     /// Deterministic tokenization (HMAC-SHA256 / 8-round mixed-radix Feistel FPE).
     Tokenize,
+    /// Deterministic, bijective cycle-walking Feistel FPE over a configurable `[min_int, max_int]` integer domain.
+    IntegerKey,
     /// Seeded entity-consistent fake value.
     Fake,
     /// Entity-consistent date shift.
@@ -3750,12 +3752,13 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
         Self::Redact,
         Self::Tokenize,
+        Self::IntegerKey,
         Self::Fake,
         Self::DateShift,
         Self::Generalize,
@@ -3792,6 +3795,7 @@ impl ColumnAction {
             Self::Null => "null",
             Self::Redact => "redact",
             Self::Tokenize => "tokenize",
+            Self::IntegerKey => "integer_key",
             Self::Fake => "fake",
             Self::DateShift => "date_shift",
             Self::Generalize => "generalize",
@@ -4024,6 +4028,12 @@ pub struct TransformParams {
     /// Preserve punctuation/length using Feistel FPE for `tokenize`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format_preserving: Option<bool>,
+    /// Optional inclusive lower bound for `integer_key` (exact `i64`; defaults to `1` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_int: Option<i64>,
+    /// Optional inclusive upper bound for `integer_key` (exact `i64`; defaults to native integer max when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_int: Option<i64>,
     /// Synthetic value generator category for `fake`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<FakeKind>,
@@ -4227,6 +4237,8 @@ impl TransformParams {
         self.mask_char.is_none()
             && self.keep_last.is_none()
             && self.format_preserving.is_none()
+            && self.min_int.is_none()
+            && self.max_int.is_none()
             && self.kind.is_none()
             && self.link_group.is_none()
             && self.max_days.is_none()
@@ -10982,32 +10994,33 @@ mod tests {
                 ColumnAction::Null => 2,
                 ColumnAction::Redact => 3,
                 ColumnAction::Tokenize => 4,
-                ColumnAction::Fake => 5,
-                ColumnAction::DateShift => 6,
-                ColumnAction::Generalize => 7,
-                ColumnAction::Cast => 8,
-                ColumnAction::JsonMask => 9,
-                ColumnAction::XmlMask => 10,
-                ColumnAction::HtmlMask => 11,
-                ColumnAction::CsvMask => 12,
-                ColumnAction::CharacterScramble => 13,
-                ColumnAction::RegexMask => 14,
-                ColumnAction::FindAndReplace => 15,
-                ColumnAction::Noise => 16,
-                ColumnAction::Constant => 17,
-                ColumnAction::Categorical => 18,
-                ColumnAction::CustomCategorical => 19,
-                ColumnAction::SequentialInteger => 20,
-                ColumnAction::RandomNumber => 21,
-                ColumnAction::RandomBoolean => 22,
-                ColumnAction::RandomTimestamp => 23,
-                ColumnAction::Template => 24,
-                ColumnAction::Algebraic => 25,
-                ColumnAction::CrossTableSum => 26,
-                ColumnAction::Continuous => 27,
-                ColumnAction::EventTimestamps => 28,
-                ColumnAction::Geo => 29,
-                ColumnAction::ArrayMap => 30,
+                ColumnAction::IntegerKey => 5,
+                ColumnAction::Fake => 6,
+                ColumnAction::DateShift => 7,
+                ColumnAction::Generalize => 8,
+                ColumnAction::Cast => 9,
+                ColumnAction::JsonMask => 10,
+                ColumnAction::XmlMask => 11,
+                ColumnAction::HtmlMask => 12,
+                ColumnAction::CsvMask => 13,
+                ColumnAction::CharacterScramble => 14,
+                ColumnAction::RegexMask => 15,
+                ColumnAction::FindAndReplace => 16,
+                ColumnAction::Noise => 17,
+                ColumnAction::Constant => 18,
+                ColumnAction::Categorical => 19,
+                ColumnAction::CustomCategorical => 20,
+                ColumnAction::SequentialInteger => 21,
+                ColumnAction::RandomNumber => 22,
+                ColumnAction::RandomBoolean => 23,
+                ColumnAction::RandomTimestamp => 24,
+                ColumnAction::Template => 25,
+                ColumnAction::Algebraic => 26,
+                ColumnAction::CrossTableSum => 27,
+                ColumnAction::Continuous => 28,
+                ColumnAction::EventTimestamps => 29,
+                ColumnAction::Geo => 30,
+                ColumnAction::ArrayMap => 31,
             }
         }
 

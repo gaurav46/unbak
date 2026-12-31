@@ -6372,6 +6372,7 @@ pub fn validate_transform_params(
     enum ParamGroup {
         Redact,
         Tokenize,
+        IntegerKey,
         Fake,
         DateShift,
         Generalize,
@@ -6402,6 +6403,7 @@ pub fn validate_transform_params(
         ColumnAction::Keep | ColumnAction::Drop | ColumnAction::Null => None,
         ColumnAction::Redact => Some(ParamGroup::Redact),
         ColumnAction::Tokenize => Some(ParamGroup::Tokenize),
+        ColumnAction::IntegerKey => Some(ParamGroup::IntegerKey),
         ColumnAction::Fake => Some(ParamGroup::Fake),
         ColumnAction::DateShift => Some(ParamGroup::DateShift),
         ColumnAction::Generalize => Some(ParamGroup::Generalize),
@@ -6449,7 +6451,7 @@ pub fn validate_transform_params(
         (false, false, true) => Some("email_domain"),
         (false, false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 25] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 26] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -6461,6 +6463,10 @@ pub fn validate_transform_params(
                 .format_preserving
                 .is_some()
                 .then_some("format_preserving"),
+        ),
+        (
+            ParamGroup::IntegerKey,
+            (params.min_int.is_some() || params.max_int.is_some()).then_some("min_int/max_int"),
         ),
         (ParamGroup::Fake, fake_field),
         (
@@ -6687,6 +6693,17 @@ pub fn validate_transform_params(
             "{target_desc} sets `{field}`, which is not valid for action `{}`",
             action.as_str()
         )));
+    }
+
+    if action == ColumnAction::IntegerKey {
+        let eff_min = params.min_int.unwrap_or(1);
+        if let Some(max_int) = params.max_int
+            && eff_min > max_int
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `integer_key` requires `min_int` ({eff_min}) <= `max_int` ({max_int})"
+            )));
+        }
     }
 
     if action == ColumnAction::SequentialInteger
@@ -7511,6 +7528,7 @@ const fn semi_structured_leaf_action(
             },
         },
         ColumnAction::Tokenize => SemiStructuredLeafAction::Tokenize,
+        ColumnAction::IntegerKey => SemiStructuredLeafAction::IntegerKey,
         ColumnAction::Fake => SemiStructuredLeafAction::Fake,
         ColumnAction::DateShift => SemiStructuredLeafAction::DateShift,
         ColumnAction::Generalize => SemiStructuredLeafAction::Generalize,
@@ -10227,7 +10245,10 @@ pub const fn action_supports_key_name_with_params(
     params: Option<&TransformParams>,
 ) -> bool {
     match action {
-        ColumnAction::Tokenize | ColumnAction::Fake | ColumnAction::DateShift => true,
+        ColumnAction::Tokenize
+        | ColumnAction::IntegerKey
+        | ColumnAction::Fake
+        | ColumnAction::DateShift => true,
         ColumnAction::CharacterScramble
         | ColumnAction::Noise
         | ColumnAction::Categorical
@@ -13605,6 +13626,8 @@ mod tests {
             mask_char: Some("*".to_owned()),
             keep_last: Some(2),
             format_preserving: Some(true),
+            min_int: None,
+            max_int: None,
             kind: Some(FakeKind::FirstName),
             link_group: Some("person".to_owned()),
             email_domain: None,

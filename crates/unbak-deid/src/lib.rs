@@ -82,10 +82,10 @@ pub use entity::{
     DOMAIN_CONTINUOUS_LINKED, DOMAIN_CONTINUOUS_LINKED_REF, DOMAIN_CONTINUOUS_REF,
     DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT, DOMAIN_EVENT_TIMESTAMPS,
     DOMAIN_EVENT_TIMESTAMPS_REF, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_GEO,
-    DOMAIN_GEO_REF, DOMAIN_NOISE, DOMAIN_RANDOM_BOOLEAN, DOMAIN_RANDOM_BOOLEAN_REF,
-    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_RANDOM_TIMESTAMP,
-    DOMAIN_RANDOM_TIMESTAMP_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityLinkMap, hmac_sha256_framed,
+    DOMAIN_GEO_REF, DOMAIN_INTEGER_KEY, DOMAIN_NOISE, DOMAIN_RANDOM_BOOLEAN,
+    DOMAIN_RANDOM_BOOLEAN_REF, DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF,
+    DOMAIN_RANDOM_TIMESTAMP, DOMAIN_RANDOM_TIMESTAMP_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use event_timestamps::{
@@ -124,9 +124,9 @@ pub use sequential::{
 #[cfg(any(test, feature = "test-support"))]
 pub use template::evaluate_template_array;
 pub use template::{MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_row};
-pub use tokenize::tokenize_array;
 #[cfg(any(test, feature = "test-support"))]
 pub use tokenize::tokenize_str;
+pub use tokenize::{integer_key_array, tokenize_array};
 pub use transform::DeidTransform;
 pub use unbak_policy::AGGREGATE_INJECTED_METADATA_KEY;
 

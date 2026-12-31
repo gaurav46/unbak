@@ -9659,6 +9659,7 @@ export const handlers: HttpHandler[] = [
         const logicalType = catCol?.logical_type ?? 'utf8';
         const effectiveKeyName =
           effectiveColRule.action === 'tokenize' ||
+          effectiveColRule.action === 'integer_key' ||
           effectiveColRule.action === 'fake' ||
           effectiveColRule.action === 'date_shift'
             ? effectiveColRule.key_name?.trim() || 'ephemeral-preview-key'
@@ -16241,6 +16242,7 @@ function mockPreviewWarnings(
 
   if (
     (colRule.action === 'tokenize' ||
+      colRule.action === 'integer_key' ||
       colRule.action === 'fake' ||
       colRule.action === 'date_shift') &&
     !colRule.key_name?.trim()
@@ -16743,6 +16745,18 @@ function mockTransformSamples(
           return { input, output: preserved };
         }
         return { input, output: `tok_${digest}` };
+      }
+      case 'integer_key': {
+        const digest = deterministicHex(
+          `${policyId}|${keyName}|${tableRef}|${column}|integer_key|${input}`,
+          12,
+        );
+        const effMin = params?.min_int ?? 1;
+        const effMax = params?.max_int ?? 2_147_483_647;
+        const span = Math.max(1, effMax - effMin + 1);
+        const hashVal = Number.parseInt(digest.slice(0, 12), 16);
+        const mapped = effMin + (hashVal % span);
+        return { input, output: String(mapped) };
       }
       case 'date_shift': {
         const maxDays = params?.max_days ?? 180;

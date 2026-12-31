@@ -1100,6 +1100,19 @@ pub enum ColumnRule {
         #[serde(default)]
         format_preserving: bool,
     },
+    /// Deterministic, bijective cycle-walking Feistel format-preserving encryption (FPE) over a
+    /// configurable inclusive integer domain `[min, max]`.
+    IntegerKey {
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`].
+        key_ref: String,
+        /// Optional inclusive lower bound (defaults to `1` when omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<i64>,
+        /// Optional inclusive upper bound (defaults to the column's native integer maximum when
+        /// omitted).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<i64>,
+    },
     /// Deterministic, entity-consistent synthetic fake value generation.
     Fake {
         /// Logical key identifier resolved via [`unbak_core::KeyProvider`].

@@ -271,8 +271,10 @@ function paramsEqual(
     (a?.max ?? null) === (b?.max ?? null) &&
     (a?.max_categories ?? null) === (b?.max_categories ?? null) &&
     (a?.max_days ?? null) === (b?.max_days ?? null) &&
+    (a?.max_int ?? null) === (b?.max_int ?? null) &&
     (a?.max_partitions ?? null) === (b?.max_partitions ?? null) &&
     (a?.min ?? null) === (b?.min ?? null) &&
+    (a?.min_int ?? null) === (b?.min_int ?? null) &&
     (a?.mode ?? null) === (b?.mode ?? null) &&
     (a?.noise_mode ?? null) === (b?.noise_mode ?? null) &&
     (a?.on_no_match ?? null) === (b?.on_no_match ?? null) &&
@@ -301,6 +303,12 @@ type CanonicalGenerator =
       readonly formatPreserving: boolean;
     }
   | {
+      readonly action: 'integer_key';
+      readonly keyName: string | null;
+      readonly minInt: number | null;
+      readonly maxInt: number | null;
+    }
+  | {
       readonly action: 'character_scramble';
       readonly keyName: string;
       readonly preserveCase: boolean;
@@ -312,6 +320,14 @@ function toCanonicalGenerator(rule: PolicyColumnRule): CanonicalGenerator | null
       action: 'tokenize',
       keyName: normalizeOptionalString(rule.key_name),
       formatPreserving: rule.transform_params?.format_preserving === true,
+    };
+  }
+  if (rule.action === 'integer_key') {
+    return {
+      action: 'integer_key',
+      keyName: normalizeOptionalString(rule.key_name),
+      minInt: rule.transform_params?.min_int ?? null,
+      maxInt: rule.transform_params?.max_int ?? null,
     };
   }
   if (rule.action === 'character_scramble') {
@@ -332,6 +348,9 @@ function toCanonicalGenerator(rule: PolicyColumnRule): CanonicalGenerator | null
 function canonicalGeneratorsEqual(a: CanonicalGenerator, b: CanonicalGenerator): boolean {
   if (a.action === 'tokenize' && b.action === 'tokenize') {
     return a.keyName === b.keyName && a.formatPreserving === b.formatPreserving;
+  }
+  if (a.action === 'integer_key' && b.action === 'integer_key') {
+    return a.keyName === b.keyName && a.minInt === b.minInt && a.maxInt === b.maxInt;
   }
   if (a.action === 'character_scramble' && b.action === 'character_scramble') {
     return a.keyName === b.keyName && a.preserveCase === b.preserveCase;

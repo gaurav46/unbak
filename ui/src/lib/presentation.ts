@@ -29,6 +29,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   null: 'Null',
   redact: 'Redact',
   tokenize: 'Tokenize',
+  integer_key: 'Integer Key',
   fake: 'Fake',
   date_shift: 'Date Shift',
   generalize: 'Generalize',

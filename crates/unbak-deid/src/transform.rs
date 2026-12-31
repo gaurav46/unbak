@@ -82,7 +82,10 @@ use crate::sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
 use crate::template::{build_placeholder_slots, evaluate_template_array_with_siblings};
-use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
+use crate::tokenize::{
+    CompiledIntegerKeyPlan, CompiledTokenizePlan, integer_key_array, integer_key_array_compiled,
+    tokenize_array, tokenize_array_compiled,
+};
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
 #[cfg(test)]
@@ -112,6 +115,7 @@ struct BatchDeidStats {
 
 #[derive(Debug)]
 enum CompiledColumnRuleHmac {
+    IntegerKey(Box<CompiledIntegerKeyPlan>),
     Fake(CompiledFakePrefixes),
     DateShift(DateShiftPrefixes),
     Noise(CompiledNoisePrefixes),
@@ -1660,6 +1664,31 @@ impl DeidTransform {
                         ent,
                         key,
                         *format_preserving,
+                    )
+                }
+            }
+            ColumnRule::IntegerKey { key_ref, min, max } => {
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::IntegerKey(p)) => Some(p.as_ref()),
+                    _ => None,
+                };
+                if let Some(compiled) = precompiled {
+                    integer_key_array_compiled(&col_plan.name, src_arr.as_ref(), compiled)
+                } else {
+                    #[cfg(test)]
+                    {
+                        ctx.stats.column_hmac_runtime_rebuilds += 1;
+                    }
+                    let key = self.lookup_key(key_ref)?;
+                    let ent = entity_type.unwrap_or(&EntityType::Patient);
+                    integer_key_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &col_plan.source_type,
+                        ent,
+                        key,
+                        *min,
+                        *max,
                     )
                 }
             }
@@ -3647,6 +3676,7 @@ fn compute_column_eval_order(
 #[expect(clippy::too_many_lines)]
 fn compile_column_rule_hmac(
     column: &str,
+    source_type: Option<&LogicalType>,
     rule: &ColumnRule,
     entity_type: &EntityType,
     consistency_key_column: Option<&str>,
@@ -3654,6 +3684,13 @@ fn compile_column_rule_hmac(
 ) -> Option<CompiledColumnRuleHmac> {
     let cross_column = consistency_key_column.is_some();
     match rule {
+        ColumnRule::IntegerKey { key_ref, min, max } => {
+            let key = keys.get(key_ref)?;
+            let logical_type = source_type?;
+            CompiledIntegerKeyPlan::compile(column, entity_type, key, logical_type, *min, *max)
+                .ok()
+                .map(|plan| CompiledColumnRuleHmac::IntegerKey(Box::new(plan)))
+        }
         ColumnRule::Fake {
             key_ref,
             kind,
@@ -3968,6 +4005,7 @@ fn compile_base_column_plans<'a>(
         base_tokenize.push(compile_tokenize_for_rule(effective_rule, ent, keys)?);
         base_column_hmac.push(compile_column_rule_hmac(
             &col_plan.name,
+            Some(effective_source_type),
             effective_rule,
             ent,
             col_plan.consistency_key_column.as_deref(),
@@ -4095,8 +4133,17 @@ fn compile_conditional_rules(
             .flatten();
         conditional_constant.push(compiled_const);
         conditional_tokenize.push(compile_tokenize_for_rule(effective_rule, ent, keys)?);
+        let cond_source_type = plan
+            .output_columns
+            .iter()
+            .find(|c| c.name == cond.column)
+            .map(|c| match (&cond.rule, &c.source_type) {
+                (ColumnRule::ArrayMap { .. }, LogicalType::List(inner)) => inner.as_ref(),
+                (_, other) => other,
+            });
         conditional_column_hmac.push(compile_column_rule_hmac(
             &cond.column,
+            cond_source_type,
             effective_rule,
             ent,
             cond.consistency_key_column.as_deref(),

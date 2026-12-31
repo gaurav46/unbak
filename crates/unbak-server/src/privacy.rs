@@ -760,6 +760,13 @@ fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
                 .and_then(|p| p.format_preserving)
                 .unwrap_or(false),
         )),
+        ColumnAction::IntegerKey => {
+            FkColumnRuleState::Propagatable(PropagatableGenerator::integer_key(
+                rule.key_name.as_deref(),
+                rule.transform_params.as_ref().and_then(|p| p.min_int),
+                rule.transform_params.as_ref().and_then(|p| p.max_int),
+            ))
+        }
         ColumnAction::CharacterScramble => rule
             .transform_params
             .as_ref()
@@ -890,6 +897,7 @@ fn resolve_policy_fk_inheritance(
             let source_table_ref = outcome.source_table.to_string();
             let inherited_action = match &outcome.generator {
                 PropagatableGenerator::Tokenize { .. } => ColumnAction::Tokenize,
+                PropagatableGenerator::IntegerKey { .. } => ColumnAction::IntegerKey,
                 PropagatableGenerator::CharacterScramble { .. } => ColumnAction::CharacterScramble,
             };
             let inherited_key_name = outcome.generator.key_ref().map(str::to_owned);

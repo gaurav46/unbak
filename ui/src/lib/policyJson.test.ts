@@ -1606,6 +1606,16 @@ describe('parsePolicyImportJson', () => {
                 on_element_error: 'null',
               },
             },
+            {
+              column: 'integer_key_col',
+              action: 'integer_key',
+              classification: 'phi.direct',
+              key_name: 'patient-pk-key-v1',
+              transform_params: {
+                min_int: 1000,
+                max_int: 999999,
+              },
+            },
           ],
           rows: [],
         },
