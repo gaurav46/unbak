@@ -33,6 +33,7 @@ jobs:
       fuzz_targets: ${{ steps.d.outputs.fuzz_targets }}
       ui: ${{ steps.d.outputs.ui }}
       docs: ${{ steps.d.outputs.docs }}
+      openapi: ${{ steps.d.outputs.openapi }}
       helm: ${{ steps.d.outputs.helm }}
       workflows: ${{ steps.d.outputs.workflows }}
       compose: ${{ steps.d.outputs.compose }}
@@ -593,7 +594,7 @@ jobs:
   terraform-and-openapi:
     name: OpenAPI contract · CLI & Terraform acceptance
     needs: detect
-    if: needs.detect.outputs.rust == 'true'
+    if: needs.detect.outputs.rust == 'true' || needs.detect.outputs.openapi == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
