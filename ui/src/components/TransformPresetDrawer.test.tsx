@@ -1172,6 +1172,43 @@ describe('TransformPresetDrawer', () => {
     const defaultCall = onUpdateColumn.mock.calls.at(-1)?.[0] as
       Partial<PolicyColumnRule> | undefined;
     expect(defaultCall?.transform_params?.default_rule?.action).toBe('tokenize');
+    const defaultSelectOptions = Array.from(
+      screen.getByTestId<HTMLSelectElement>('csv-default-rule-select').options,
+    ).map((opt) => opt.value);
+    expect(defaultSelectOptions).not.toContain('integer_key');
+  });
+
+  it('surfaces a disabled legacy option and inline alert for a loaded csv_mask default_rule with integer_key without mutating it', () => {
+    const { onUpdateColumn } = renderDrawer({
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'public',
+      transform_params: {
+        delimiter: ',',
+        quote_char: '"',
+        preserve_quotes: true,
+        index_rules: [{ index: 0, action: 'redact' }],
+        default_rule: { action: 'integer_key' },
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(onUpdateColumn).not.toHaveBeenCalled();
+
+    const defaultSelect = screen.getByTestId<HTMLSelectElement>('csv-default-rule-select');
+    expect(defaultSelect.value).toBe('integer_key');
+    expect(defaultSelect).toHaveAttribute('aria-invalid', 'true');
+    const legacyOption = Array.from(defaultSelect.options).find(
+      (opt) => opt.value === 'integer_key',
+    );
+    expect(legacyOption?.disabled).toBe(true);
+    expect(legacyOption?.textContent).toBe('integer_key (not supported in composite rules)');
+
+    const alert = screen.getByTestId('csv-default-rule-blocked-warning');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert.textContent).toContain(
+      'Default rule action integer_key is not supported inside composite transforms.',
+    );
   });
 
   it('persists disabled quoting as empty string, stays disabled across re-render, and disables preserve_quotes with helper note', async () => {

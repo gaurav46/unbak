@@ -10,8 +10,9 @@ import type {
 } from '../api/types';
 import {
   actionSupportsKeyName,
+  COMPOSITE_LEAF_ACTIONS,
   formatParseErrorFallback,
-  LEAF_COLUMN_ACTIONS,
+  isCompositeLeafActionSupported,
   PARSE_ERROR_FALLBACKS,
   seedTransformParamsForAction,
   type PolicyColumnContext,
@@ -119,13 +120,15 @@ export function CompositeLeafSubRuleControls({
   onChange,
 }: CompositeLeafSubRuleControlsProps) {
   const subParams = transformParams ?? null;
+  const isUnsupportedCompositeAction = !isCompositeLeafActionSupported(action);
+  const hasActionError = isUnsupportedCompositeAction || isLeafActionBlocked;
 
   const actionSelectElement = (
     <Select
       aria-label={inlineLeadingBadge ? (actionAriaLabel ?? 'Leaf action') : undefined}
       disabled={!editable}
-      aria-invalid={isLeafActionBlocked || undefined}
-      aria-describedby={isLeafActionBlocked ? blockedActionWarningId : undefined}
+      aria-invalid={hasActionError || undefined}
+      aria-describedby={hasActionError ? blockedActionWarningId : undefined}
       value={action}
       onChange={(e) =>
         onChange({
@@ -138,7 +141,12 @@ export function CompositeLeafSubRuleControls({
           : 'mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs'
       }
     >
-      {LEAF_COLUMN_ACTIONS.map((leaf) => {
+      {isUnsupportedCompositeAction && (
+        <option value={action} disabled>
+          {action} (not supported in composite rules)
+        </option>
+      )}
+      {COMPOSITE_LEAF_ACTIONS.map((leaf) => {
         const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
         return (
           <option key={leaf} value={leaf} disabled={disabledOption}>
@@ -177,7 +185,23 @@ export function CompositeLeafSubRuleControls({
     />
   ) : null;
 
-  const blockedWarningBanner = isLeafActionBlocked ? (
+  const blockedWarningBanner = isUnsupportedCompositeAction ? (
+    <p
+      id={blockedActionWarningId}
+      role="alert"
+      data-testid={blockedActionWarningTestId}
+      className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+    >
+      <TriangleExclamationPoint
+        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+        aria-hidden="true"
+      />
+      <span>
+        Leaf action <span className="font-mono">{action}</span> is not supported inside composite
+        transforms. Choose a supported composite leaf action before saving.
+      </span>
+    </p>
+  ) : isLeafActionBlocked ? (
     <p
       id={blockedActionWarningId}
       role="alert"

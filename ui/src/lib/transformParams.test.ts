@@ -17,7 +17,9 @@ import {
   allowedRegexGroupActions,
   applyPresetTransformParams,
   applyRuleActionChange,
+  ARRAY_MAP_ELEMENT_ACTIONS,
   compileRustRegexForJs,
+  COMPOSITE_LEAF_ACTIONS,
   defaultCustomCategories,
   defaultPathRuleForAction,
   defaultPathRulesForAction,
@@ -32,6 +34,7 @@ import {
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   inspectRegexPattern,
+  isCompositeLeafActionSupported,
   isEmailFakeKind,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
@@ -3129,5 +3132,32 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.is_vip_patient',
       ),
     ).toMatch(/percent_true/i);
+  });
+
+  it('splits COMPOSITE_LEAF_ACTIONS from LEAF_COLUMN_ACTIONS by excluding integer_key while keeping top-level and array_map support', () => {
+    expect(LEAF_COLUMN_ACTIONS).toContain('integer_key');
+    expect(ARRAY_MAP_ELEMENT_ACTIONS).toContain('integer_key');
+    expect(COMPOSITE_LEAF_ACTIONS).not.toContain('integer_key');
+    expect(COMPOSITE_LEAF_ACTIONS).toEqual(
+      LEAF_COLUMN_ACTIONS.filter((action) => action !== 'integer_key'),
+    );
+
+    expect(isCompositeLeafActionSupported('integer_key')).toBe(false);
+    expect(isCompositeLeafActionSupported('json_mask')).toBe(false);
+    expect(isCompositeLeafActionSupported('array_map')).toBe(false);
+    expect(isCompositeLeafActionSupported('tokenize')).toBe(true);
+    expect(isCompositeLeafActionSupported('redact')).toBe(true);
+
+    // Lower-env and regex composite selectors never expose integer_key in any environment.
+    expect(allowedLowerEnvLeafActions()).not.toContain('integer_key');
+    expect(
+      allowedLowerEnvLeafActions({ environment: 'lower-env', classification: 'phi.direct' }),
+    ).not.toContain('integer_key');
+    expect(
+      allowedLowerEnvLeafActions({ environment: 'lower-env', classification: 'secret' }),
+    ).not.toContain('integer_key');
+    expect(
+      allowedRegexGroupActions({ environment: 'lower-env', classification: 'public' }),
+    ).not.toContain('integer_key');
   });
 });

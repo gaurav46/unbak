@@ -991,4 +991,61 @@ describe('JsonDocumentViewModal', () => {
     expect(searchInput.className).not.toContain('focus:ring-2');
     expect(searchInput.className).not.toContain('focus:ring-emerald-600/20');
   });
+
+  it('omits integer_key from the field inspector and surfaces unsupported-action alerts without synthetic preview for legacy drafts', () => {
+    const onApplyRules = vi.fn();
+    renderModal({
+      pathRules: [{ path: '$.patient.ssn', action: 'redact' }],
+      onApplyRules,
+    });
+    const dialog = screen.getByRole('dialog');
+    const select = within(dialog).getByTestId<HTMLSelectElement>('inspector-transform-select');
+    expect(Array.from(select.options).map((o) => o.value)).not.toContain('integer_key');
+  });
+
+  it('handles a loaded legacy nested integer_key rule without mutating it, warns in inspector and preview, and blocks Apply until replaced', () => {
+    const onApplyRules = vi.fn();
+    renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'integer_key',
+          transform_params: { min_int: 1000, max_int: 9999 },
+        },
+      ],
+      onApplyRules,
+    });
+    const dialog = screen.getByRole('dialog');
+
+    const select = within(dialog).getByTestId<HTMLSelectElement>('inspector-transform-select');
+    expect(select.value).toBe('integer_key');
+    expect(select).toHaveAttribute('aria-invalid', 'true');
+    const legacyOption = Array.from(select.options).find((o) => o.value === 'integer_key');
+    expect(legacyOption?.disabled).toBe(true);
+    expect(legacyOption?.textContent).toContain('not supported in composite rules');
+
+    const inspectorAlert = within(dialog).getByTestId('inspector-blocked-action-warning');
+    expect(inspectorAlert).toHaveAttribute('role', 'alert');
+    expect(inspectorAlert).toHaveTextContent(/not supported inside JSON mask rules/i);
+
+    const previewAlert = within(dialog).getByTestId('preview-unsupported-action-warning');
+    expect(previewAlert).toHaveAttribute('role', 'alert');
+    expect(previewAlert).toHaveTextContent(/integer_key/);
+
+    // Original worker-masked value is preserved instead of a fabricated integer preview.
+    const transformedPre = within(dialog).getByTestId('preview-transformed-json');
+    expect(transformedPre.textContent).toContain('***-**-****');
+
+    // Apply button is disabled until the unsupported action is replaced.
+    const applyBtn = within(dialog).getByTestId('doc-view-apply-button');
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Selecting a valid composite leaf action clears the warnings and enables Apply.
+    fireEvent.change(select, { target: { value: 'tokenize' } });
+    expect(within(dialog).queryByTestId('inspector-blocked-action-warning')).toBeNull();
+    expect(within(dialog).queryByTestId('preview-unsupported-action-warning')).toBeNull();
+    expect(applyBtn).not.toHaveAttribute('aria-disabled');
+    fireEvent.click(applyBtn);
+    expect(onApplyRules).toHaveBeenCalledTimes(1);
+  });
 });
