@@ -418,8 +418,9 @@ worker:
     # Passed to unbak-worker as --poll-interval-ms (round(leasePollIntervalSeconds * 1000)).
     # Must be >= 0.001 so --poll-interval-ms renders >= 1ms (fails closed otherwise).
     leasePollIntervalSeconds: 2
-    # unbak-worker supports --heartbeat-interval-ms, while the chart does not wire
-    # heartbeatIntervalSeconds yet; maxConcurrentPartitions remains reserved for upcoming milestones.
+    # unbak-worker supports --heartbeat-interval-ms and --stall-timeout-secs, while the chart does
+    # not wire heartbeatIntervalSeconds or a default stall timeout yet; maxConcurrentPartitions
+    # remains reserved for upcoming milestones.
     heartbeatIntervalSeconds: 15
     maxConcurrentPartitions: 1
 

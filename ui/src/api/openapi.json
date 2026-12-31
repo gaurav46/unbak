@@ -2718,6 +2718,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "stall_timeout_secs": {
+            "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set.",
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tag_ids": {
             "items": {
               "format": "uuid",
@@ -6198,6 +6207,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "stall_timeout_secs": {
+            "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set.",
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tags": {
             "items": {
               "$ref": "#/components/schemas/PipelineTag"
@@ -6430,6 +6448,15 @@
           "sink_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "stall_timeout_secs": {
+            "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set.",
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "tag_ids": {
             "items": {
@@ -10967,6 +10994,14 @@
             "type": "string"
           },
           "spec": {},
+          "stall_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "started_at": {
             "format": "date-time",
             "type": [
@@ -13943,6 +13978,15 @@
             "format": "uuid",
             "type": "string"
           },
+          "stall_timeout_secs": {
+            "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set.",
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "tag_ids": {
             "items": {
               "format": "uuid",
@@ -14062,6 +14106,15 @@
             },
             "maxItems": 10,
             "type": "array"
+          },
+          "stall_timeout_secs": {
+            "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set.",
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "worker_zone": {
             "description": "Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers.",

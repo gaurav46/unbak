@@ -3058,6 +3058,15 @@ fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String
                 json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
             ),
             (
+                "stall_timeout_secs",
+                json!({
+                    "type": ["integer", "null"],
+                    "minimum": 30,
+                    "maximum": 86400,
+                    "description": "Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set."
+                }),
+            ),
+            (
                 "memory_limit_bytes",
                 json!({
                     "type": ["integer", "null"],
@@ -8387,6 +8396,11 @@ fn build_schemas() -> Value {
                     "type": ["integer", "null"],
                     "minimum": 1_048_576_u64,
                     "maximum": u32::MAX
+                },
+                "stall_timeout_secs": {
+                    "type": ["integer", "null"],
+                    "minimum": 30,
+                    "maximum": 86400
                 },
                 "dead_letter_policy": { "anyOf": [ref_schema("DeadLetterPolicy"), { "type": "null" }] },
                 "rows_rejected": { "type": "integer", "minimum": 0 },

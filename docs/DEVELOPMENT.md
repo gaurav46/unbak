@@ -309,7 +309,10 @@ non-UTF-8 values fail closed at startup), authentication via either `--token-fil
 re-authenticates automatically on HTTP 401; mutually exclusive with `--token-file`),
 `--memory-limit-bytes` (the worker's `ByteBudget`), `--max-memory-limit-bytes` (optional hard ceiling for per-pipeline memory overrides; falls back to `UNBAK_WORKER_MAX_MEMORY_LIMIT_BYTES` when unset, treating blank values as unset and failing closed on non-UTF-8, unparseable, or out-of-range values outside `--memory-limit-bytes` through `MAX_BUDGET_CAPACITY`), `--poll-interval-ms` (default 500; how often an
 idle worker polls), `--heartbeat-interval-ms` (optional partition lease heartbeat interval in
-milliseconds; must be > 0 and at most half the lease TTL), `--allowed-backup-dir` (allowed root
+milliseconds; must be > 0 and at most half the lease TTL), `--stall-timeout-secs` (optional
+default data-plane progress stall timeout in seconds, 30–86400; cancels and retries stalled
+partitions when no source reads or sink flushes advance and the pipeline does not set
+`stall_timeout_secs`), `--allowed-backup-dir` (allowed root
 directory for local `mssql-bak` backup files; fails closed if omitted), `--kek-file` (KEK file path
 for unwrapping KEK-protected credentials during worker-side probes; falls back to `UNBAK_KEK_FILE`
 when unset), `--allow-private-probe-networks` (allows worker-side probes to reach RFC 1918, CGNAT,

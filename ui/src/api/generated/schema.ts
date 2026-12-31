@@ -3603,6 +3603,8 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id: string;
+            /** @description Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set. */
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4406,6 +4408,8 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntry"][];
             /** Format: uuid */
             sink_id: string;
+            /** @description Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set. */
+            stall_timeout_secs?: number | null;
             tags: components["schemas"]["PipelineTag"][];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -4451,6 +4455,8 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][] | null;
             /** Format: uuid */
             sink_id: string;
+            /** @description Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set. */
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -5507,6 +5513,7 @@ export interface components {
             /** Format: uuid */
             run_id: string;
             spec: unknown;
+            stall_timeout_secs?: number | null;
             /** Format: date-time */
             started_at?: string | null;
             status: components["schemas"]["PartitionStatus"];
@@ -6142,6 +6149,8 @@ export interface components {
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
             /** Format: uuid */
             sink_id?: string;
+            /** @description Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set. */
+            stall_timeout_secs?: number | null;
             tag_ids?: string[];
             target_mode?: components["schemas"]["TargetMode"];
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
@@ -6164,6 +6173,8 @@ export interface components {
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
+            /** @description Optional data-plane progress stall timeout in seconds enforced by the worker heartbeat loop; must not exceed partition_timeout_secs or run_timeout_secs when set. */
+            stall_timeout_secs?: number | null;
             /** @description Optional normalized worker zone tag restricting execution to workers serving this exact zone; null targets unzoned default workers. */
             worker_zone?: string | null;
         };
