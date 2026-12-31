@@ -586,6 +586,18 @@ export function useCsvMaskEditorState({
     active && activeCsvQuoteDraft === ''
       ? 'Must be a single non-control character.'
       : (csvValidation?.quoteError ?? null);
+  const unsupportedCsvIndexRule = active
+    ? currentCsvIndexRules.find((rule) => !isCompositeLeafActionSupported(rule.action))
+    : undefined;
+  const unsupportedCsvDefaultRule =
+    active && currentCsvDefaultRule && !isCompositeLeafActionSupported(currentCsvDefaultRule.action)
+      ? currentCsvDefaultRule
+      : null;
+  const unsupportedCsvActionError = unsupportedCsvIndexRule
+    ? `CSV index rule action "${unsupportedCsvIndexRule.action}" is not supported inside csv_mask. Replace it before saving.`
+    : unsupportedCsvDefaultRule
+      ? `CSV default rule action "${unsupportedCsvDefaultRule.action}" is not supported inside csv_mask. Replace it before saving.`
+      : null;
   const csvMaskError =
     csvDelimiterError ??
     csvQuoteError ??
@@ -594,6 +606,7 @@ export function useCsvMaskEditorState({
       ? (csvValidation.indexErrors[csvValidation.firstInvalidIndexPos] ?? null)
       : null) ??
     csvValidation?.rulesError ??
+    unsupportedCsvActionError ??
     null;
   const hasInvalidCsvMask = active && csvMaskError !== null;
 

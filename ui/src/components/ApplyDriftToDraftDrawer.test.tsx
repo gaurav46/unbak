@@ -1149,7 +1149,7 @@ describe('ApplyDriftToDraftDrawer (server-authoritative preview rules)', () => {
               schema_name: 'public',
               table_name: 'patients',
               column_name: 'account_id',
-              type_hint: 'Int64',
+              type_hint: 'bigint',
               change_kind: 'column_added',
               classification: 'public',
               default_action: 'keep',
