@@ -350,6 +350,25 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
 ];
 
 /**
+ * Leaf actions permitted inside semi-structured (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`)
+ * and `regex_mask` capture-group sub-rules. Excludes `integer_key`, which the backend forbids
+ * inside nested composite rules while permitting on top-level columns and inside `array_map`.
+ */
+export const COMPOSITE_LEAF_ACTIONS: readonly ColumnAction[] = LEAF_COLUMN_ACTIONS.filter(
+  (action) => action !== 'integer_key',
+);
+
+const COMPOSITE_LEAF_ACTION_SET: ReadonlySet<ColumnAction> = new Set(COMPOSITE_LEAF_ACTIONS);
+
+/**
+ * Return true when `action` is permitted as a nested leaf action inside semi-structured
+ * (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`) and `regex_mask` composite rules.
+ */
+export function isCompositeLeafActionSupported(action: ColumnAction): boolean {
+  return COMPOSITE_LEAF_ACTION_SET.has(action);
+}
+
+/**
  * Single-pass element actions allowed inside `array_map.element_rule`.
  * Excludes nested `array_map` and cross-element / two-pass generators.
  */
@@ -564,7 +583,7 @@ export function isLowerEnvLeafActionBlocked(
  * given the column's environment and classification.
  */
 export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): ColumnAction[] {
-  return LEAF_COLUMN_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
+  return COMPOSITE_LEAF_ACTIONS.filter((action) => !isLowerEnvLeafActionBlocked(action, context));
 }
 
 function sensitivityPriority(hint: string | null | undefined): number {

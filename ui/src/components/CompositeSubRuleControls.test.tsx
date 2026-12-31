@@ -236,6 +236,41 @@ describe('CompositeLeafSubRuleControls', () => {
       transform_params: { mask_char: '#', keep_last: 2 },
     });
   });
+
+  it('excludes integer_key from selectable composite leaf options', () => {
+    renderControls({ action: 'redact' });
+
+    const select = screen.getByLabelText<HTMLSelectElement>('Leaf action');
+    const optionValues = Array.from(select.options).map((opt) => opt.value);
+    expect(optionValues).not.toContain('integer_key');
+  });
+
+  it('renders a disabled legacy option and inline alert for a loaded nested integer_key rule without mutating it', () => {
+    const { onChange } = renderControls({
+      action: 'integer_key',
+      isLeafActionBlocked: false,
+      classification: 'public',
+      blockedActionWarningId: 'path-rule-0-blocked-action',
+      blockedActionWarningTestId: 'path-rule-0-blocked-action-warning',
+    });
+
+    expect(onChange).not.toHaveBeenCalled();
+
+    const select = screen.getByLabelText<HTMLSelectElement>('Leaf action');
+    expect(select.value).toBe('integer_key');
+    expect(select).toHaveAttribute('aria-invalid', 'true');
+    expect(select).toHaveAttribute('aria-describedby', 'path-rule-0-blocked-action');
+
+    const legacyOption = Array.from(select.options).find((opt) => opt.value === 'integer_key');
+    expect(legacyOption?.disabled).toBe(true);
+    expect(legacyOption?.textContent).toBe('integer_key (not supported in composite rules)');
+
+    const alert = screen.getByTestId('path-rule-0-blocked-action-warning');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert.textContent).toContain(
+      'Leaf action integer_key is not supported inside composite transforms.',
+    );
+  });
 });
 
 describe('ParseErrorFallbackField', () => {

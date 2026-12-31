@@ -5,6 +5,7 @@ import type {
   PathRuleParam,
   TransformParams,
 } from '../api/types';
+import { isCompositeLeafActionSupported } from './transformParams';
 
 export interface HybridSchemaTreeNode {
   node: JsonSchemaNode;
@@ -31,6 +32,7 @@ export interface JsonMaskPreviewResult {
   transformed: unknown;
   matchedPaths: Set<string>;
   transformedPaths: Set<string>;
+  unsupportedRules: PathRuleParam[];
 }
 
 const MAX_PREVIEW_DEPTH = 16;
@@ -477,6 +479,7 @@ function applyLeafActionPreview(
   params: TransformParams | null | undefined,
 ): unknown {
   if (rawValue === null || rawValue === undefined) return rawValue;
+  if (!isCompositeLeafActionSupported(action)) return rawValue;
   const text = typeof rawValue === 'string' ? rawValue : JSON.stringify(rawValue);
 
   switch (action) {
@@ -499,13 +502,6 @@ function applyLeafActionPreview(
       return scrambleString(text, params?.preserve_case ?? true);
     case 'tokenize':
       return `tok_${stableHashHex(`${path}:${text}`)}`;
-    case 'integer_key': {
-      const hashNum = Number.parseInt(stableHashHex(`${path}:${text}`).slice(0, 8), 16);
-      const min = params?.min_int ?? 1;
-      const max = params?.max_int ?? 2_147_483_647;
-      const span = Math.max(1, max - min + 1);
-      return String(min + (hashNum % span));
-    }
     case 'date_shift': {
       const days = params?.max_days ?? 90;
       const isoMatch = /^(\d{4})-(\d{2}|\*\*)-(\d{2}|\*\*)/.exec(text);
@@ -566,6 +562,7 @@ export function evaluateJsonMaskPreview(
 ): JsonMaskPreviewResult {
   const matchedPaths = new Set<string>();
   const transformedPaths = new Set<string>();
+  const unsupportedRules: PathRuleParam[] = [];
   let steps = 0;
 
   const transformNode = (
@@ -681,6 +678,10 @@ export function evaluateJsonMaskPreview(
 
   for (const rule of rules) {
     if (steps > MAX_PREVIEW_STEPS) break;
+    if (!isCompositeLeafActionSupported(rule.action)) {
+      unsupportedRules.push(rule);
+      continue;
+    }
     const segs = parseJsonPathSegments(rule.path);
     if (segs.length === 0) continue;
     transformed = transformNode(transformed, segs, 0, '$', rule, 0);
@@ -691,5 +692,6 @@ export function evaluateJsonMaskPreview(
     transformed,
     matchedPaths,
     transformedPaths,
+    unsupportedRules,
   };
 }

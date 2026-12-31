@@ -303,4 +303,32 @@ describe('jsonDocumentPreview helpers', () => {
     expect(({} as Record<string, unknown>).polluted).toBeUndefined();
     expect(Object.hasOwn(preview.transformed as Record<string, unknown>, '__proto__')).toBe(false);
   });
+
+  it('skips and reports unsupported nested integer_key rules instead of fabricating a synthetic preview', () => {
+    const doc = {
+      patient: {
+        id: '12345',
+        ssn: '***-**-****',
+      },
+    };
+    const rules: PathRuleParam[] = [
+      {
+        path: '$.patient.id',
+        action: 'integer_key',
+        transform_params: { min_int: 1000, max_int: 9999 },
+      },
+      {
+        path: '$.patient.ssn',
+        action: 'null',
+      },
+    ];
+
+    const result = evaluateJsonMaskPreview(doc, rules);
+    expect(result.unsupportedRules).toEqual([rules[0]]);
+    expect(result.transformedPaths.has('$.patient.id')).toBe(false);
+    expect(result.transformedPaths.has('$.patient.ssn')).toBe(true);
+    const transformed = result.transformed as { patient: { id: string; ssn: unknown } };
+    expect(transformed.patient.id).toBe('12345');
+    expect(transformed.patient.ssn).toBeNull();
+  });
 });

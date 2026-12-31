@@ -40,9 +40,10 @@ import { formatClassificationLabel, formatColumnAction } from '../lib/presentati
 import {
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
+  COMPOSITE_LEAF_ACTIONS,
   defaultPathRuleForAction,
+  isCompositeLeafActionSupported,
   isLowerEnvLeafActionBlocked,
-  LEAF_COLUMN_ACTIONS,
   MAX_PATH_RULES,
   pickPriorityDiscoveredJsonPath,
   type PolicyColumnContext,
@@ -658,9 +659,23 @@ export function JsonDocumentViewModal({
   const inspectedNode = inspectedPath ? (nodesByPath.get(inspectedPath) ?? null) : null;
   const isManualPathSelection = selectedManualRuleIndex !== null || !inspectedNode?.is_leaf;
 
+  const isInspectedActionUnsupported = inspectedRule
+    ? !isCompositeLeafActionSupported(inspectedRule.action)
+    : false;
+  const isInheritedActionUnsupported =
+    !inspectedRule && inheritedMatch
+      ? !isCompositeLeafActionSupported(inheritedMatch.rule.action)
+      : false;
+  const activeUnsupportedAction =
+    isInspectedActionUnsupported && inspectedRule
+      ? inspectedRule.action
+      : isInheritedActionUnsupported && inheritedMatch
+        ? inheritedMatch.rule.action
+        : null;
   const isInspectedActionBlocked = inspectedRule
     ? isLowerEnvLeafActionBlocked(inspectedRule.action, columnContext)
     : false;
+  const hasInspectedActionError = activeUnsupportedAction !== null || isInspectedActionBlocked;
 
   const isAtMaxPathRules = draftRules.length >= MAX_PATH_RULES;
   const exceedsMaxPathRules = draftRules.length > MAX_PATH_RULES;
@@ -689,7 +704,9 @@ export function JsonDocumentViewModal({
       hasDuplicateDraftPath ||
       draftRules.some(
         (r) =>
-          !r.path.trim().startsWith('$') || isLowerEnvLeafActionBlocked(r.action, columnContext),
+          !r.path.trim().startsWith('$') ||
+          !isCompositeLeafActionSupported(r.action) ||
+          isLowerEnvLeafActionBlocked(r.action, columnContext),
       ),
     [draftRules, hasDuplicateDraftPath, columnContext],
   );
@@ -717,6 +734,9 @@ export function JsonDocumentViewModal({
     }
     if (hasDuplicateDraftPath) {
       return 'Remove or rename duplicate JSONPath rules before applying.';
+    }
+    if (draftRules.some((r) => !isCompositeLeafActionSupported(r.action))) {
+      return 'Replace unsupported leaf transform actions before applying.';
     }
     return 'Replace blocked leaf transform actions before applying.';
   }, [editable, hasInvalidDraftRule, draftRules, hasDuplicateDraftPath]);
@@ -1608,8 +1628,8 @@ export function JsonDocumentViewModal({
                   id={transformSelectId}
                   data-testid="inspector-transform-select"
                   disabled={!editable || (inspectedRule === null && isAtMaxPathRules)}
-                  aria-invalid={isInspectedActionBlocked || undefined}
-                  aria-describedby={isInspectedActionBlocked ? blockedWarningId : undefined}
+                  aria-invalid={hasInspectedActionError || undefined}
+                  aria-describedby={hasInspectedActionError ? blockedWarningId : undefined}
                   value={
                     inspectedRule
                       ? inspectedRule.action
@@ -1623,7 +1643,13 @@ export function JsonDocumentViewModal({
                   <option value="unmasked" disabled={inheritedMatch !== null}>
                     Unmasked
                   </option>
-                  {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                  {activeUnsupportedAction !== null && (
+                    <option value={activeUnsupportedAction} disabled>
+                      {formatColumnAction(activeUnsupportedAction)} (not supported in composite
+                      rules)
+                    </option>
+                  )}
+                  {COMPOSITE_LEAF_ACTIONS.map((leaf) => {
                     const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
                     return (
                       <option key={leaf} value={leaf} disabled={disabledOption}>
@@ -1635,8 +1661,28 @@ export function JsonDocumentViewModal({
                 </Select>
               </div>
 
-              {/* Lower-env blocked action guardrail warning */}
-              {inspectedRule && isInspectedActionBlocked && (
+              {/* Unsupported composite action or lower-env blocked action guardrail warning */}
+              {activeUnsupportedAction !== null ? (
+                <p
+                  id={blockedWarningId}
+                  role="alert"
+                  data-testid="inspector-blocked-action-warning"
+                  className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+                >
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Leaf action{' '}
+                    <span className="font-medium">
+                      {formatColumnAction(activeUnsupportedAction)}
+                    </span>{' '}
+                    is not supported inside JSON mask rules. Choose a supported composite leaf
+                    action before applying.
+                  </span>
+                </p>
+              ) : inspectedRule && isInspectedActionBlocked ? (
                 <p
                   id={blockedWarningId}
                   role="alert"
@@ -1655,7 +1701,7 @@ export function JsonDocumentViewModal({
                     columns. Choose an allowed action before applying.
                   </span>
                 </p>
-              )}
+              ) : null}
 
               {/* Key reference + Leaf transform parameters */}
               {inspectedRule && (
@@ -1820,6 +1866,31 @@ export function JsonDocumentViewModal({
                     Transformed output ({draftRules.length}{' '}
                     {draftRules.length === 1 ? 'rule' : 'rules'})
                   </p>
+                  {previewResult.unsupportedRules.length > 0 && (
+                    <p
+                      role="alert"
+                      data-testid="preview-unsupported-action-warning"
+                      className="mb-2 flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+                    >
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Preview skipped for{' '}
+                        {previewResult.unsupportedRules.length === 1
+                          ? '1 rule'
+                          : `${previewResult.unsupportedRules.length} rules`}{' '}
+                        using unsupported nested action{' '}
+                        <span className="font-mono">
+                          {Array.from(
+                            new Set(previewResult.unsupportedRules.map((r) => r.action)),
+                          ).join(', ')}
+                        </span>
+                        . Replace with a supported composite leaf action before applying.
+                      </span>
+                    </p>
+                  )}
                   <ScrollableRegion axis="x" ariaLabel="Transformed output JSON">
                     <pre
                       data-testid="preview-transformed-json"

@@ -25,8 +25,8 @@ import type {
 } from '../api/types';
 import {
   ARRAY_MAP_ELEMENT_ACTIONS,
+  COMPOSITE_LEAF_ACTIONS,
   FAKE_KINDS,
-  LEAF_COLUMN_ACTIONS,
   MAX_GEO_GRID_SIZE_KM,
   MAX_GEO_MIN_CELL_COUNT,
   MIN_GEO_GRID_SIZE_KM,
@@ -108,7 +108,7 @@ const ROW_OVERRIDE_ACTION_SET: ReadonlySet<string> = new Set(POLICY_ROW_OVERRIDE
 const CLASSIFICATION_LABEL_SET: ReadonlySet<string> = new Set(POLICY_CLASSIFICATION_LABELS);
 const FAKE_KIND_SET: ReadonlySet<string> = new Set(FAKE_KINDS);
 const SIMPLE_CAST_TYPE_SET: ReadonlySet<string> = new Set(SIMPLE_CAST_TYPES);
-const LEAF_ACTION_SET: ReadonlySet<string> = new Set(LEAF_COLUMN_ACTIONS);
+const COMPOSITE_LEAF_ACTION_SET: ReadonlySet<string> = new Set(COMPOSITE_LEAF_ACTIONS);
 const ARRAY_MAP_ELEMENT_ACTION_SET: ReadonlySet<string> = new Set(ARRAY_MAP_ELEMENT_ACTIONS);
 const PARSE_ERROR_FALLBACK_SET: ReadonlySet<string> = new Set(PARSE_ERROR_FALLBACKS);
 const NO_MATCH_FALLBACK_SET: ReadonlySet<string> = new Set(NO_MATCH_FALLBACKS);
@@ -519,10 +519,13 @@ function validateTransformParams(
           error: `Invalid ${entryCtx}.path: expected a non-empty string.`,
         };
       }
-      if (typeof entry.action !== 'string' || !LEAF_ACTION_SET.has(entry.action)) {
+      if (typeof entry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(entry.action)) {
         return {
           ok: false,
-          error: `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a leaf scalar action.`,
+          error:
+            entry.action === 'integer_key'
+              ? `Invalid ${entryCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
+              : `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a supported composite leaf action.`,
         };
       }
       if (!isOptionalNullableString(entry.key_name)) {
@@ -679,10 +682,13 @@ function validateTransformParams(
           error: `Invalid ${entryCtx}.index: expected an integer in 0..1023.`,
         };
       }
-      if (typeof entry.action !== 'string' || !LEAF_ACTION_SET.has(entry.action)) {
+      if (typeof entry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(entry.action)) {
         return {
           ok: false,
-          error: `Invalid ${entryCtx}.action "${describeValue(entry.action)}".`,
+          error:
+            entry.action === 'integer_key'
+              ? `Invalid ${entryCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
+              : `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a supported composite leaf action.`,
         };
       }
       if (!isOptionalNullableString(entry.key_name)) {
@@ -717,11 +723,14 @@ function validateTransformParams(
     }
     if (
       typeof raw.default_rule.action !== 'string' ||
-      !LEAF_ACTION_SET.has(raw.default_rule.action)
+      !COMPOSITE_LEAF_ACTION_SET.has(raw.default_rule.action)
     ) {
       return {
         ok: false,
-        error: `Invalid ${defCtx}.action "${describeValue(raw.default_rule.action)}".`,
+        error:
+          raw.default_rule.action === 'integer_key'
+            ? `Invalid ${defCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
+            : `Invalid ${defCtx}.action "${describeValue(raw.default_rule.action)}": expected a supported composite leaf action.`,
       };
     }
     if (!isOptionalNullableString(raw.default_rule.key_name)) {
@@ -978,10 +987,13 @@ function validateTransformParams(
             };
           }
         }
-        if (typeof gEntry.action !== 'string' || !LEAF_ACTION_SET.has(gEntry.action)) {
+        if (typeof gEntry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(gEntry.action)) {
           return {
             ok: false,
-            error: `Invalid ${gCtx}.action "${describeValue(gEntry.action)}": expected a leaf scalar action.`,
+            error:
+              gEntry.action === 'integer_key'
+                ? `Invalid ${gCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
+                : `Invalid ${gCtx}.action "${describeValue(gEntry.action)}": expected a supported composite leaf action.`,
           };
         }
         if (!isOptionalNullableString(gEntry.key_name)) {
