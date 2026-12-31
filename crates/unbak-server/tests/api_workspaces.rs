@@ -5196,3 +5196,519 @@ async fn worker_execute_permission_blocks_workspace_operators_and_routes_events_
         "scoped catalog:read PAT should get 403: {body}"
     );
 }
+
+struct WorkspacePipelineResources {
+    ws_id: String,
+    conn_id: Uuid,
+    sink_id: Uuid,
+    policy_id: Uuid,
+    tag_id: Uuid,
+    pipeline_id: Uuid,
+}
+
+async fn provision_workspace_pipeline_resources(
+    app: &Router,
+    store: &Arc<InMemoryStore>,
+    admin_token: &str,
+    approver_token: &str,
+    slug: &str,
+    display_name: &str,
+    approver_user_id: Uuid,
+) -> WorkspacePipelineResources {
+    let (status, ws) = send_json(
+        app,
+        Method::POST,
+        "/api/workspaces",
+        Some(admin_token),
+        None,
+        Some(json!({ "slug": slug, "display_name": display_name })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create workspace {slug}: {ws}");
+    let ws_id = ws["id"].as_str().expect("ws id").to_owned();
+
+    let (status, body) = send_json(
+        app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_id}/members/{approver_user_id}"),
+        Some(admin_token),
+        None,
+        Some(json!({ "roles": ["approver"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grant approver in {slug}: {body}");
+
+    let (status, conn) = send_json(
+        app,
+        Method::POST,
+        "/api/connections",
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({
+            "name": format!("{slug}-src"),
+            "kind": "postgres",
+            "config": { "host": "db.synthetic.example", "port": 5432, "database": "app" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create conn {slug}: {conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    store
+        .register_snapshot(
+            conn_id,
+            format!("snap-{slug}-v1"),
+            None,
+            None,
+            vec![CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "Orders".to_owned(),
+                estimated_rows: Some(100),
+                estimated_bytes: Some(4096),
+                primary_key: vec!["order_id".to_owned()],
+                foreign_keys: vec![],
+                description: None,
+                columns: vec![CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    ordinal: 0,
+                    name: "order_id".to_owned(),
+                    logical_type: "int64".to_owned(),
+                    native_type: "bigint".to_owned(),
+                    nullable: false,
+                    is_primary_key: true,
+                    unsupported_reason: None,
+                    classification_label: Some("public".to_owned()),
+                    description: None,
+                }],
+            }],
+        )
+        .await
+        .expect("register snapshot");
+
+    let (status, sink) = send_json(
+        app,
+        Method::POST,
+        "/api/sinks",
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({
+            "name": format!("{slug}-sink"),
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://clickhouse.synthetic.example:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create sink {slug}: {sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (status, pol) = send_json(
+        app,
+        Method::POST,
+        "/api/policies",
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({
+            "name": format!("{slug}-policy"),
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": PolicyEnvironment::ProdAnalytics,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create policy {slug}: {pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let policy_def = PolicyDefinition {
+        tables: vec![PolicyTableRule {
+            schema_name: "dbo".to_owned(),
+            table_name: "Orders".to_owned(),
+            mode: TableMode::default(),
+            incremental: None,
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "order_id".to_owned(),
+                output_name: None,
+                action: ColumnAction::Keep,
+                classification: Some(ClassificationLabel::Public),
+                key_name: None,
+                transform_params: None,
+                comment: None,
+                preset_id: None,
+                entity_type: None,
+                fk_override: false,
+                locked_for_children: false,
+            }],
+            rows: vec![],
+            where_filter: None,
+        }],
+        subsetting: None,
+        virtual_foreign_keys: vec![],
+    };
+    let (status, ver) = send_json(
+        app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({ "definition": policy_def })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create version {slug}: {ver}");
+
+    let (status, sub) = send_json(
+        app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(admin_token),
+        Some(&ws_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "submit version {slug}: {sub}");
+
+    let (status, appr) = send_json(
+        app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(approver_token),
+        Some(&ws_id),
+        Some(json!({ "comment": "approved" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approve version {slug}: {appr}");
+
+    let (status, tag) = send_json(
+        app,
+        Method::POST,
+        "/api/pipeline-tags",
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({ "name": format!("{slug}-tag"), "color": "blue" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create tag {slug}: {tag}");
+    let tag_id: Uuid = serde_json::from_value(tag["id"].clone()).expect("tag id");
+
+    let prefix = format!("{}_", slug.replace('-', "_"));
+    let (status, pipe) = send_json(
+        app,
+        Method::POST,
+        "/api/pipelines",
+        Some(admin_token),
+        Some(&ws_id),
+        Some(json!({
+            "name": format!("{slug}-pipe"),
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "destination_table_prefix": prefix,
+            "tag_ids": [tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create pipe {slug}: {pipe}");
+    let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline id");
+
+    WorkspacePipelineResources {
+        ws_id,
+        conn_id,
+        sink_id,
+        policy_id,
+        tag_id,
+        pipeline_id,
+    }
+}
+
+#[tokio::test]
+async fn pipeline_lifecycle_api_enforces_workspace_ownership() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let approver_pw = format!("Pw-{}!", Uuid::new_v4());
+    let op_b_pw = format!("Pw-{}!", Uuid::new_v4());
+
+    store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("insert admin");
+    let approver = store
+        .create_user(NewUser {
+            username: "approver".to_owned(),
+            display_name: "Approver".to_owned(),
+            password_hash: hash_password(&secret_string(&approver_pw)).expect("hash"),
+            roles: vec![Role::Approver],
+        })
+        .await
+        .expect("insert approver");
+    let op_b = store
+        .create_user(NewUser {
+            username: "op_b".to_owned(),
+            display_name: "Workspace B Operator".to_owned(),
+            password_hash: hash_password(&secret_string(&op_b_pw)).expect("hash"),
+            roles: vec![Role::Viewer],
+        })
+        .await
+        .expect("insert op_b");
+
+    let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
+    let app = build_router(AppState::new(store_dyn).with_events(EventHub::new()));
+    let admin_tok = login(&app, "admin", &admin_pw).await;
+    let approver_tok = login(&app, "approver", &approver_pw).await;
+    let op_b_tok = login(&app, "op_b", &op_b_pw).await;
+
+    let ws_a = provision_workspace_pipeline_resources(
+        &app,
+        &store,
+        &admin_tok,
+        &approver_tok,
+        "ws-a",
+        "Workspace A",
+        approver.id,
+    )
+    .await;
+    let ws_b = provision_workspace_pipeline_resources(
+        &app,
+        &store,
+        &admin_tok,
+        &approver_tok,
+        "ws-b",
+        "Workspace B",
+        approver.id,
+    )
+    .await;
+
+    // Grant op_b Operator role ONLY in ws-b.
+    let (status, body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{}/members/{}", ws_b.ws_id, op_b.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "grant op_b in ws-b: {body}");
+
+    // 1. Export ws-a pipeline as ws-b operator -> 404 (same-workspace admin -> 200).
+    let (status, body) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", ws_a.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-workspace export must return 404: {body}"
+    );
+    let (status, export_a) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", ws_a.pipeline_id),
+        Some(&admin_tok),
+        Some("ws-a"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "same-workspace export: {export_a}");
+    let (status, export_b) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", ws_b.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "ws-b export own pipeline: {export_b}"
+    );
+
+    // 2. Clone ws-a pipeline as ws-b operator -> 404.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", ws_a.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "name": "marker-clone",
+            "destination_table_prefix": "clone_"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-workspace clone must return 404: {body}"
+    );
+
+    // 3. Overwrite ws-a pipeline via import update as ws-b operator -> 404, ws-a unchanged.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": ws_a.pipeline_id,
+            "export": export_b,
+            "overrides": { "name": "hijacked-ws-a" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-workspace import update must return 404: {body}"
+    );
+    let (status, pipe_a_after) = send_json(
+        &app,
+        Method::GET,
+        &format!("/api/pipelines/{}", ws_a.pipeline_id),
+        Some(&admin_tok),
+        Some("ws-a"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(pipe_a_after["name"], "ws-a-pipe");
+
+    // 4. Import create in ws-b bound to ws-a resources -> 422; bound to ws-b resources + ws-a tag -> 404.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "mode": "create",
+            "export": export_a,
+            "overrides": { "name": "ws-b-foreign-import" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "cross-workspace import create bindings must return 422: {body}"
+    );
+    let mut export_b_for_tag_test = export_b.clone();
+    export_b_for_tag_test["pipeline"]["destination_table_prefix"] = json!("wsb_ft_");
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "mode": "create",
+            "export": export_b_for_tag_test,
+            "overrides": {
+                "name": "ws-b-foreign-tag-import",
+                "tag_ids": [ws_a.tag_id]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "cross-workspace import create tag must return 404: {body}"
+    );
+
+    // 5. PATCH ws-b pipeline to rebind to ws-a connection/sink/policy -> 422; foreign tag -> 404.
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", ws_b.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "connection_id": ws_a.conn_id,
+            "sink_id": ws_a.sink_id,
+            "policy_id": ws_a.policy_id,
+            "policy_version": 1
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "PATCH rebind to ws-a resources must return 422: {body}"
+    );
+    let (status, body) = send_json(
+        &app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", ws_b.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({ "tag_ids": [ws_a.tag_id] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "PATCH with ws-a tag must return 404: {body}"
+    );
+
+    // 6. POST /api/pipelines in ws-b with ws-a tag -> 404, and with ws-a bindings -> 422.
+    let (status, body) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "name": "ws-b-create-foreign-tag",
+            "connection_id": ws_b.conn_id,
+            "sink_id": ws_b.sink_id,
+            "policy_id": ws_b.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "destination_table_prefix": "ft_",
+            "tag_ids": [ws_a.tag_id]
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "POST pipeline with ws-a tag must return 404: {body}"
+    );
+
+    // 7. Same-workspace clone and per-workspace name uniqueness (ws-b can reuse ws-a's name).
+    let (status, cloned_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", ws_b.pipeline_id),
+        Some(&op_b_tok),
+        Some("ws-b"),
+        Some(json!({
+            "name": "ws-a-pipe",
+            "destination_table_prefix": "wsb_clone_"
+        })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "same-workspace clone reusing ws-a pipeline name must succeed: {cloned_b}"
+    );
+    assert_eq!(cloned_b["name"], "ws-a-pipe");
+}

@@ -7487,6 +7487,7 @@ async fn clone_pipeline(
     ApiJson(req): ApiJson<ClonePipelineRequest>,
 ) -> Result<(StatusCode, Json<Pipeline>)> {
     user.require_permission(Permission::PipelinesManage)?;
+    require_pipeline_in_workspace(&state, &user, source_pipeline_id).await?;
     let cloned = state
         .store
         .clone_pipeline(&user, source_pipeline_id, req)
@@ -7539,7 +7540,11 @@ async fn export_pipeline(
     ApiPath(pipeline_id): ApiPath<Uuid>,
 ) -> Result<Json<PipelineExport>> {
     user.require_permission(Permission::CatalogRead)?;
-    let exported = state.store.export_pipeline(pipeline_id).await?;
+    require_pipeline_in_workspace(&state, &user, pipeline_id).await?;
+    let exported = state
+        .store
+        .export_pipeline(user.workspace_id, pipeline_id)
+        .await?;
     state
         .store
         .append_audit(AuditEvent {
