@@ -29382,6 +29382,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             let audit_event = AuditEvent {
+                workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "pipeline.delete".to_owned(),
@@ -79820,6 +79821,134 @@ mod tests {
             .expect("workspace B name collision must not block workspace C seeding");
         assert!(wsc_seeded.created);
         assert_eq!(wsc_seeded.connection.workspace_id, ws_c.id);
+    }
+
+    #[tokio::test]
+    async fn delete_pipeline_audit_event_records_actor_workspace_id() {
+        let store = InMemoryStore::new();
+        let default_admin = mk_fast_user(&store, "del-pipe-default-admin", vec![Role::Admin]).await;
+
+        let ws_b = store
+            .create_workspace(
+                &default_admin,
+                CreateWorkspaceRequest {
+                    slug: "del-pipe-audit-ws-b".to_owned(),
+                    display_name: "Delete Pipeline Audit Workspace B".to_owned(),
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create workspace B");
+        let mut wsb_admin = mk_fast_user(&store, "del-pipe-wsb-admin", vec![Role::Admin]).await;
+        wsb_admin.workspace_id = ws_b.id;
+        let mut wsb_approver =
+            mk_fast_user(&store, "del-pipe-wsb-approver", vec![Role::Admin]).await;
+        wsb_approver.workspace_id = ws_b.id;
+
+        let wsb_seeded = store
+            .seed_sample_dataset(Some(&wsb_admin))
+            .await
+            .expect("seed workspace B sample dataset");
+        let policy = store
+            .create_policy(
+                &wsb_admin,
+                CreatePolicyRequest {
+                    name: "wsb-del-pipe-policy".to_owned(),
+                    description: "wsb pipeline delete audit test".to_owned(),
+                    connection_id: wsb_seeded.connection.id,
+                    sink_id: wsb_seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &wsb_admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
+                    },
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&wsb_admin, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &wsb_approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+        let pipeline = store
+            .create_pipeline(
+                &wsb_admin,
+                CreatePipelineRequest {
+                    name: "wsb-del-pipe".to_owned(),
+                    connection_id: wsb_seeded.connection.id,
+                    sink_id: wsb_seeded.sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        let resp = store
+            .delete_pipeline(&wsb_admin, pipeline.id)
+            .await
+            .expect("delete pipeline");
+        assert!(resp.deleted);
+
+        let audit = store
+            .list_audit(AuditListParams {
+                workspace_id: Some(ws_b.id),
+                action: Some("pipeline.delete".to_owned()),
+                ..AuditListParams::default()
+            })
+            .await
+            .expect("list ws_b pipeline.delete audit entries");
+        assert_eq!(audit.entries.len(), 1);
+        assert_eq!(audit.entries[0].workspace_id, ws_b.id);
+        assert_eq!(audit.entries[0].resource_id, pipeline.id.to_string());
     }
 
     #[tokio::test]
