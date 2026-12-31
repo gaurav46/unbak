@@ -44,7 +44,6 @@ interface HarnessProps {
   testId?: string;
   showTriggerBadge?: boolean;
   showCompletedIcon?: boolean;
-  keepEmptyStatusRegion?: boolean;
   bannerSpacingClassName?: string;
   subSecondLabel?: string;
   primaryDisabled?: boolean;
@@ -64,7 +63,6 @@ function DiscoveryStatusStripHarness({
   testId = 'test-discovery-strip',
   showTriggerBadge = false,
   showCompletedIcon = false,
-  keepEmptyStatusRegion = false,
   bannerSpacingClassName,
   subSecondLabel,
   primaryDisabled = false,
@@ -97,7 +95,6 @@ function DiscoveryStatusStripHarness({
           testId={testId}
           showTriggerBadge={showTriggerBadge}
           showCompletedIcon={showCompletedIcon}
-          keepEmptyStatusRegion={keepEmptyStatusRegion}
           bannerSpacingClassName={bannerSpacingClassName}
           subSecondLabel={subSecondLabel}
         />
@@ -262,20 +259,22 @@ describe('DiscoveryStatusStrip', () => {
     expect(strip.querySelector('svg')).toBeNull();
   });
 
-  it('renders failed state with alert role, Retry Scan button, and optional empty status live region', async () => {
+  it('renders failed state with alert role, Retry Scan button, and persistent visually hidden status live region', async () => {
     const user = userEvent.setup();
     const onRetry = vi.fn();
 
     const { rerender } = render(
       <DiscoveryStatusStripHarness
         job={makeJob({ status: 'failed', error_detail: 'checksum mismatch' })}
-        keepEmptyStatusRegion={false}
         onRetry={onRetry}
       />,
     );
 
     const strip = screen.getByTestId('test-discovery-strip');
-    expect(within(strip).queryByRole('status')).not.toBeInTheDocument();
+    const statusRegion = within(strip).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toBeEmptyDOMElement();
+    expect(statusRegion.parentElement?.parentElement).toHaveClass('sr-only');
     expect(within(strip).getByRole('alert')).toHaveTextContent(
       /discovery scan failed:\s*checksum mismatch/i,
     );
@@ -286,19 +285,33 @@ describe('DiscoveryStatusStrip', () => {
     rerender(
       <DiscoveryStatusStripHarness
         job={makeJob({ status: 'failed', error_detail: null })}
-        keepEmptyStatusRegion
         showTriggerBadge
         onRetry={onRetry}
       />,
     );
 
-    const statusRegion = within(strip).getByRole('status');
-    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(within(strip).getByRole('status')).toBe(statusRegion);
     expect(statusRegion).toBeEmptyDOMElement();
+    expect(statusRegion.parentElement?.parentElement).toHaveClass('sr-only');
     expect(within(strip).getByTestId('discovery-trigger-source')).toHaveTextContent('Manual scan');
     expect(within(strip).getByRole('alert')).toHaveTextContent(
       /worker reported an error while scanning this source\./i,
     );
+
+    rerender(
+      <DiscoveryStatusStripHarness
+        job={makeJob({ status: 'pending' })}
+        nowMs={BASE_MS + 5_000}
+        onRetry={onRetry}
+      />,
+    );
+
+    const pendingStatusRegion = within(strip).getByRole('status');
+    expect(pendingStatusRegion).toBe(statusRegion);
+    expect(pendingStatusRegion).toHaveTextContent(
+      /discovery scan queued — waiting for an active unbak-worker/i,
+    );
+    expect(pendingStatusRegion.parentElement?.parentElement).not.toHaveClass('sr-only');
   });
 
   it('renders scheduler vs manual trigger badges when showTriggerBadge is enabled', () => {
