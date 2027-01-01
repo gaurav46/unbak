@@ -164,6 +164,7 @@ export function RowPredicateField({
     value: externalValidation ? '' : value,
     tableName,
     catalogColumnNames: externalValidation ? [] : catalogColumnNames,
+    editable,
   });
   const activeValidation = externalValidation ?? internalValidation;
 
@@ -187,6 +188,9 @@ export function RowPredicateField({
   };
 
   const handleValidate = () => {
+    if (!editable) {
+      return;
+    }
     void activeValidation.validateNow();
   };
 
@@ -226,7 +230,7 @@ export function RowPredicateField({
             onChange={(e) => onChange(e.target.value)}
             onKeyDown={(e) => {
               onKeyDown?.(e);
-              if (!e.defaultPrevented && e.key === 'Enter' && renderValidateButton) {
+              if (!e.defaultPrevented && editable && e.key === 'Enter' && renderValidateButton) {
                 e.preventDefault();
                 handleValidate();
               }
@@ -244,7 +248,7 @@ export function RowPredicateField({
           <button
             type="button"
             onClick={handleValidate}
-            disabled={!trimmed}
+            disabled={!editable || !trimmed}
             className={
               isCompact
                 ? 'shrink-0 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50'

@@ -353,6 +353,58 @@ export function validatePolicyPredicate(
   return apiCall('post', '/policies/validate-predicate', { body, signal });
 }
 
+type ClassifiedPredicateValidationError =
+  | { readonly kind: 'rate_limited'; readonly serverMessage: string | null }
+  | { readonly kind: 'client_error'; readonly serverMessage: string | null }
+  | { readonly kind: 'unreachable'; readonly serverMessage: null };
+
+export function classifyPredicateValidationError(
+  error: unknown,
+): ClassifiedPredicateValidationError {
+  if (error instanceof ApiClientError) {
+    const trimmedMessage = error.message.trim();
+    const serverMessage = trimmedMessage.length > 0 ? trimmedMessage : null;
+    if (error.status === 429) {
+      return { kind: 'rate_limited', serverMessage };
+    }
+    if (error.status >= 400 && error.status < 500) {
+      return { kind: 'client_error', serverMessage };
+    }
+  }
+  return { kind: 'unreachable', serverMessage: null };
+}
+
+export function formatPredicateValidationError(
+  error: unknown,
+  options: {
+    readonly context: 'panel' | 'save';
+    readonly tableName: string;
+    readonly surfaceLabel?: string;
+  },
+): string {
+  const classified = classifyPredicateValidationError(error);
+  const { context, tableName, surfaceLabel = 'table filter' } = options;
+
+  switch (classified.kind) {
+    case 'rate_limited':
+      return context === 'save'
+        ? `Predicate validation for ${tableName} is temporarily busy. Retry shortly before saving.`
+        : 'Predicate validation is temporarily busy. Retry shortly or try Validate again.';
+    case 'client_error':
+      return classified.serverMessage
+        ? `Could not validate RLIKE ${surfaceLabel} for ${tableName}: ${classified.serverMessage}`
+        : `Could not validate RLIKE ${surfaceLabel} for ${tableName}.`;
+    case 'unreachable':
+      return context === 'save'
+        ? `Could not verify RLIKE ${surfaceLabel} for ${tableName} because the validation endpoint is unreachable. Try again before saving.`
+        : 'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.';
+    default: {
+      const _exhaustive: never = classified;
+      return _exhaustive;
+    }
+  }
+}
+
 export function errorMessage(error: unknown, fallback = 'Request failed.'): string {
   if (isFetchNetworkError(error)) {
     return SERVER_UNREACHABLE_MESSAGE;

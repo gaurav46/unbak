@@ -9,7 +9,9 @@ import {
   SERVER_UNREACHABLE_MESSAGE,
   apiCall,
   apiDownload,
+  classifyPredicateValidationError,
   errorMessage,
+  formatPredicateValidationError,
   getBearerToken,
   setBearerToken,
   setUnauthorizedListener,
@@ -404,5 +406,73 @@ describe('API client', () => {
       SERVER_UNREACHABLE_MESSAGE,
     );
     expect(errorMessage(new TypeError('Load failed'))).toBe(SERVER_UNREACHABLE_MESSAGE);
+  });
+
+  it('classifies and formats predicate validation errors across 429, 4xx, 5xx, and network failures', () => {
+    const rateLimited = new ApiClientError(
+      429,
+      'too_many_requests',
+      'predicate validation concurrency limit reached; retry shortly',
+    );
+    expect(classifyPredicateValidationError(rateLimited)).toEqual({
+      kind: 'rate_limited',
+      serverMessage: 'predicate validation concurrency limit reached; retry shortly',
+    });
+    expect(
+      formatPredicateValidationError(rateLimited, { context: 'save', tableName: 'dbo.Patients' }),
+    ).toBe(
+      'Predicate validation for dbo.Patients is temporarily busy. Retry shortly before saving.',
+    );
+    expect(
+      formatPredicateValidationError(rateLimited, { context: 'panel', tableName: 'dbo.Patients' }),
+    ).toBe('Predicate validation is temporarily busy. Retry shortly or try Validate again.');
+
+    for (const [status, code, msg] of [
+      [400, 'bad_request', 'Predicate JSON is malformed.'],
+      [403, 'forbidden', 'Endpoint requires permission `catalog:read`.'],
+      [413, 'payload_too_large', 'Predicate request exceeds the 64 KiB body limit.'],
+    ] as const) {
+      const clientErr = new ApiClientError(status, code, msg);
+      expect(classifyPredicateValidationError(clientErr)).toEqual({
+        kind: 'client_error',
+        serverMessage: msg,
+      });
+      expect(
+        formatPredicateValidationError(clientErr, { context: 'save', tableName: 'dbo.Patients' }),
+      ).toBe(`Could not validate RLIKE table filter for dbo.Patients: ${msg}`);
+      expect(
+        formatPredicateValidationError(clientErr, { context: 'panel', tableName: 'dbo.Patients' }),
+      ).toBe(`Could not validate RLIKE table filter for dbo.Patients: ${msg}`);
+      expect(
+        formatPredicateValidationError(clientErr, {
+          context: 'save',
+          tableName: 'dbo.Patients',
+          surfaceLabel: 'subsetting root predicate',
+        }),
+      ).toBe(`Could not validate RLIKE subsetting root predicate for dbo.Patients: ${msg}`);
+    }
+
+    for (const err of [
+      new ApiClientError(0, 'NETWORK_ERROR', SERVER_UNREACHABLE_MESSAGE),
+      new ApiClientError(500, 'HTTP_ERROR', 'Internal server error'),
+      new ApiClientError(503, 'SERVER_UNREACHABLE', SERVER_UNREACHABLE_MESSAGE),
+      new TypeError('Failed to fetch'),
+      'unexpected failure',
+    ]) {
+      expect(classifyPredicateValidationError(err)).toEqual({
+        kind: 'unreachable',
+        serverMessage: null,
+      });
+      expect(
+        formatPredicateValidationError(err, { context: 'save', tableName: 'dbo.Patients' }),
+      ).toBe(
+        'Could not verify RLIKE table filter for dbo.Patients because the validation endpoint is unreachable. Try again before saving.',
+      );
+      expect(
+        formatPredicateValidationError(err, { context: 'panel', tableName: 'dbo.Patients' }),
+      ).toBe(
+        'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.',
+      );
+    }
   });
 });

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ApiClientError, validatePolicyPredicate } from '../api/client';
+import {
+  classifyPredicateValidationError,
+  formatPredicateValidationError,
+  validatePolicyPredicate,
+} from '../api/client';
 import { predicateContainsRlike, validateRowPredicate } from './rowPredicate';
 
-export const RLIKE_VALIDATION_DEBOUNCE_MS = 250;
-export const SERVER_UNREACHABLE_WARNING =
-  'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.';
+const RLIKE_VALIDATION_DEBOUNCE_MS = 250;
 
 type ServerValidationState =
   | { status: 'idle' }
@@ -24,6 +26,7 @@ export interface UseRowPredicateValidationOptions {
   value: string | null | undefined;
   tableName: string;
   catalogColumnNames: readonly string[];
+  editable?: boolean;
   debounceMs?: number;
 }
 
@@ -36,7 +39,12 @@ export interface UseRowPredicateValidationResult {
 }
 
 export type RowPredicatePreflightResult =
-  { ok: true } | { ok: false; kind: 'invalid' | 'unreachable'; message: string };
+  | { ok: true }
+  | {
+      ok: false;
+      kind: 'invalid' | 'rate_limited' | 'client_error' | 'unreachable';
+      message: string;
+    };
 
 function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
@@ -46,6 +54,7 @@ export async function validateRowPredicateWithServer(options: {
   predicate: string;
   columns?: readonly string[];
   tableName: string;
+  surfaceLabel?: string;
   signal?: AbortSignal;
 }): Promise<RowPredicatePreflightResult> {
   const trimmed = options.predicate.trim();
@@ -81,10 +90,16 @@ export async function validateRowPredicateWithServer(options: {
       message: serverResult.error?.trim() || 'Invalid RLIKE predicate.',
     };
   } catch (err: unknown) {
-    if (err instanceof ApiClientError && err.status >= 400 && err.status < 500) {
-      return { ok: false, kind: 'invalid', message: err.message };
-    }
-    return { ok: false, kind: 'unreachable', message: SERVER_UNREACHABLE_WARNING };
+    const classified = classifyPredicateValidationError(err);
+    return {
+      ok: false,
+      kind: classified.kind,
+      message: formatPredicateValidationError(err, {
+        context: 'save',
+        tableName: options.tableName,
+        surfaceLabel: options.surfaceLabel,
+      }),
+    };
   }
 }
 
@@ -92,6 +107,7 @@ export function useRowPredicateValidation({
   value,
   tableName,
   catalogColumnNames,
+  editable = true,
   debounceMs = RLIKE_VALIDATION_DEBOUNCE_MS,
 }: UseRowPredicateValidationOptions): UseRowPredicateValidationResult {
   const trimmed = (value ?? '').trim();
@@ -112,7 +128,7 @@ export function useRowPredicateValidation({
   }, [trimmed, stableCatalogColumns, tableName]);
 
   const needsServerValidation = Boolean(
-    trimmed && localValidation?.ok && predicateContainsRlike(trimmed),
+    editable && trimmed && localValidation?.ok && predicateContainsRlike(trimmed),
   );
   const validationKey = `${tableName}\0${catalogColumnsKey}\0${trimmed}`;
 
@@ -173,9 +189,10 @@ export function useRowPredicateValidation({
           if (controller.signal.aborted || seq !== requestSeqRef.current || isAbortError(err)) {
             return { status: 'checking' };
           }
-          const isHttpClientError =
-            err instanceof ApiClientError && err.status >= 400 && err.status < 500;
-          const message = isHttpClientError ? err.message : SERVER_UNREACHABLE_WARNING;
+          const message = formatPredicateValidationError(err, {
+            context: 'panel',
+            tableName: targetTable,
+          });
           setServerValidation({ status: 'warning', key, message });
           return { status: 'warning', message };
         });
@@ -184,7 +201,7 @@ export function useRowPredicateValidation({
   );
 
   useEffect(() => {
-    if (!needsServerValidation) {
+    if (!editable || !needsServerValidation) {
       cancelPendingServerCheck();
       return undefined;
     }
@@ -198,6 +215,7 @@ export function useRowPredicateValidation({
       cancelPendingServerCheck();
     };
   }, [
+    editable,
     needsServerValidation,
     validationKey,
     trimmed,
@@ -224,6 +242,15 @@ export function useRowPredicateValidation({
             : { status: 'checking' };
 
   const validateNow = useCallback(async (): Promise<RowPredicateValidationState> => {
+    if (!editable) {
+      cancelPendingServerCheck();
+      if (!trimmed || !localValidation) {
+        return { status: 'idle' };
+      }
+      return localValidation.ok
+        ? { status: 'valid' }
+        : { status: 'invalid', message: localValidation.error };
+    }
     if (!trimmed) {
       cancelPendingServerCheck();
       setServerValidation({ status: 'idle' });
@@ -239,6 +266,7 @@ export function useRowPredicateValidation({
     }
     return runServerValidation(validationKey, trimmed, stableCatalogColumns, tableName);
   }, [
+    editable,
     trimmed,
     localValidation,
     needsServerValidation,

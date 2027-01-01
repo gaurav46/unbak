@@ -3732,7 +3732,7 @@ function PolicyVersionEditor({
               if (!options?.silent) {
                 setMessage({
                   tone: 'error',
-                  text: `Table ${tKey} cannot set a table filter when mode is "${tableRule.mode}".`,
+                  text: `Table ${tKey} cannot set a table filter when mode is "${formatTableModeLabel(tableRule.mode)}".`,
                 });
               }
               handleSelectTable(tKey);
@@ -3749,9 +3749,9 @@ function PolicyVersionEditor({
                 setMessage({
                   tone: 'error',
                   text:
-                    whereResult.kind === 'unreachable'
-                      ? `Could not verify RLIKE table filter for ${tKey} because the validation endpoint is unreachable. Try again before saving.`
-                      : `Invalid table filter for ${tKey}: ${whereResult.message}`,
+                    whereResult.kind === 'invalid'
+                      ? `Invalid table filter for ${tKey}: ${whereResult.message}`
+                      : whereResult.message,
                 });
               }
               handleSelectTable(tKey);
@@ -3781,15 +3781,16 @@ function PolicyVersionEditor({
                 predicate: trimmedPred,
                 columns: availableColumns,
                 tableName: tKey,
+                surfaceLabel: `row rule #${rowIdx + 1} (${kind})`,
               });
               if (!rowResult.ok) {
                 if (!options?.silent) {
                   setMessage({
                     tone: 'error',
                     text:
-                      rowResult.kind === 'unreachable'
-                        ? `Could not verify RLIKE row rule #${rowIdx + 1} (${kind}) for ${tKey} because the validation endpoint is unreachable. Try again before saving.`
-                        : `Invalid row rule #${rowIdx + 1} (${kind}) for ${tKey}: ${rowResult.message}`,
+                      rowResult.kind === 'invalid'
+                        ? `Invalid row rule #${rowIdx + 1} (${kind}) for ${tKey}: ${rowResult.message}`
+                        : rowResult.message,
                   });
                 }
                 handleSelectTable(tKey);
@@ -3821,15 +3822,16 @@ function PolicyVersionEditor({
               predicate: trimmedPred,
               columns: availableColumns,
               tableName: targetKey,
+              surfaceLabel: 'subsetting root predicate',
             });
             if (!subsetResult.ok) {
               if (!options?.silent) {
                 setMessage({
                   tone: 'error',
                   text:
-                    subsetResult.kind === 'unreachable'
-                      ? `Could not verify RLIKE subsetting root predicate for ${targetKey} because the validation endpoint is unreachable. Try again before saving.`
-                      : `Invalid subsetting root predicate for ${targetKey}: ${subsetResult.message}`,
+                    subsetResult.kind === 'invalid'
+                      ? `Invalid subsetting root predicate for ${targetKey}: ${subsetResult.message}`
+                      : subsetResult.message,
                 });
               }
               setPendingSubsetPredicateFocus((prev) => ({
@@ -7248,12 +7250,6 @@ function TableRuleEditor({
     [catalog, rule.columns],
   );
 
-  const rowRuleValidation = useRowPredicateValidation({
-    value: ruleExpr,
-    tableName: currentTableRef,
-    catalogColumnNames: tableCatalogColumnNames,
-  });
-
   const tableFkStats = useMemo(() => {
     const scoped = new Map<string, ColumnFkInheritanceDto>();
     if (fkInheritanceByColumn) {
@@ -7483,6 +7479,12 @@ function TableRuleEditor({
   const tableModeLockReason = getTableModeLockReason(policyInheritanceByColumn, currentTableRef);
   const tableModeLockNoteId = useId();
   const rulesEditable = editable && !isPreserved;
+  const rowRuleValidation = useRowPredicateValidation({
+    value: ruleExpr,
+    tableName: currentTableRef,
+    catalogColumnNames: tableCatalogColumnNames,
+    editable: rulesEditable,
+  });
   const incrementalWatermarkStatus = useMemo(
     () =>
       rule.mode === 'incremental'
