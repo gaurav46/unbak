@@ -5712,3 +5712,863 @@ async fn pipeline_lifecycle_api_enforces_workspace_ownership() {
     );
     assert_eq!(cloned_b["name"], "ws-a-pipe");
 }
+
+#[tokio::test]
+async fn non_default_workspace_user_login_oidc_and_password_change_return_scoped_profile() {
+    use std::collections::HashMap;
+    use std::ffi::OsString;
+    use std::sync::Mutex;
+
+    use aws_lc_rs::rand::SystemRandom;
+    use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+    use axum::extract::{Query, State};
+    use axum::routing::{get, post};
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use serde::Deserialize;
+    use unbak_server::{OIDC_TX_COOKIE_NAME, OidcConfig, OidcEnvInput, OidcRuntime};
+
+    #[derive(Clone)]
+    struct MiniIdp {
+        issuer: String,
+        client_id: String,
+        keypair: Arc<EcdsaKeyPair>,
+        kid: String,
+        jwk_x: String,
+        jwk_y: String,
+        codes: Arc<Mutex<HashMap<String, (String, String)>>>,
+    }
+
+    #[derive(Deserialize)]
+    struct AuthQuery {
+        state: String,
+        nonce: String,
+    }
+
+    async fn discovery(State(s): State<MiniIdp>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "issuer": s.issuer,
+            "authorization_endpoint": format!("{}/authorize", s.issuer),
+            "token_endpoint": format!("{}/token", s.issuer),
+            "jwks_uri": format!("{}/jwks", s.issuer),
+        }))
+    }
+
+    async fn jwks(State(s): State<MiniIdp>) -> axum::Json<Value> {
+        axum::Json(json!({
+            "keys": [{
+                "kty": "EC",
+                "crv": "P-256",
+                "use": "sig",
+                "alg": "ES256",
+                "kid": s.kid,
+                "x": s.jwk_x,
+                "y": s.jwk_y,
+            }]
+        }))
+    }
+
+    async fn authorize(State(s): State<MiniIdp>, Query(q): Query<AuthQuery>) -> axum::Json<Value> {
+        let code = format!("code-{}", Uuid::new_v4());
+        s.codes
+            .lock()
+            .expect("lock")
+            .insert(code.clone(), (q.nonce, q.state.clone()));
+        axum::Json(json!({ "code": code, "state": q.state }))
+    }
+
+    async fn token(State(s): State<MiniIdp>, body: String) -> axum::Json<Value> {
+        let code = reqwest::Url::parse(&format!("http://localhost/?{body}"))
+            .expect("parse form")
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("code param");
+        let (nonce, _) = s.codes.lock().expect("lock").remove(&code).expect("code");
+        let now = Timestamp::now().as_second();
+        let header = json!({ "alg": "ES256", "typ": "JWT", "kid": s.kid });
+        let claims = json!({
+            "iss": s.issuer,
+            "sub": "oidc-tenant-only-sub",
+            "aud": s.client_id,
+            "exp": now + 3600,
+            "iat": now,
+            "nonce": nonce,
+            "email": "oidc.tenant@example.test",
+            "name": "OIDC Tenant User",
+            "groups": ["corp-viewers"],
+        });
+        let h = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&header).expect("h"));
+        let p = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&claims).expect("p"));
+        let signing = format!("{h}.{p}");
+        let rng = SystemRandom::new();
+        let sig = s.keypair.sign(&rng, signing.as_bytes()).expect("sign");
+        let id_token = format!("{signing}.{}", URL_SAFE_NO_PAD.encode(sig.as_ref()));
+        axum::Json(json!({
+            "access_token": "mock-idp-access",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "id_token": id_token,
+        }))
+    }
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind idp");
+    let addr = listener.local_addr().expect("addr");
+    let issuer = format!("http://{addr}");
+    let rng = SystemRandom::new();
+    let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, &rng).expect("key");
+    let keypair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_FIXED_SIGNING, pkcs8.as_ref()).expect("load");
+    let pub_bytes = keypair.public_key().as_ref();
+    let jwk_x = URL_SAFE_NO_PAD.encode(&pub_bytes[1..33]);
+    let jwk_y = URL_SAFE_NO_PAD.encode(&pub_bytes[33..65]);
+    let idp = MiniIdp {
+        issuer: issuer.clone(),
+        client_id: "unbak-ws-test-client".to_owned(),
+        keypair: Arc::new(keypair),
+        kid: "ws-test-kid".to_owned(),
+        jwk_x,
+        jwk_y,
+        codes: Arc::new(Mutex::new(HashMap::new())),
+    };
+    let idp_router = Router::new()
+        .route("/.well-known/openid-configuration", get(discovery))
+        .route("/jwks", get(jwks))
+        .route("/authorize", get(authorize))
+        .route("/token", post(token))
+        .with_state(idp);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, idp_router).await;
+    });
+
+    let oidc_env = OidcEnvInput {
+        enabled: Some(OsString::from("true")),
+        issuer_url: Some(OsString::from(&issuer)),
+        client_id: Some(OsString::from("unbak-ws-test-client")),
+        client_secret: Some(OsString::from("ws-test-secret")),
+        redirect_url: Some(OsString::from(
+            "http://127.0.0.1:8080/api/auth/oidc/callback",
+        )),
+        scopes: Some(OsString::from("openid profile email groups")),
+        groups_claim: Some(OsString::from("groups")),
+        role_mapping_json: Some(OsString::from(r#"{"viewer":["corp-viewers"]}"#)),
+        cookie_secure: Some(OsString::from("false")),
+        legacy_cookie_secure: None,
+        session_ttl_hours: Some(OsString::from("8")),
+        legacy_session_ttl_hours: None,
+        require_sso_auth: Some(OsString::from("false")),
+    };
+    let oidc_cfg = OidcConfig::from_env_input(&oidc_env)
+        .expect("oidc cfg")
+        .expect("enabled");
+    let oidc = Arc::new(OidcRuntime::new(oidc_cfg).expect("oidc runtime"));
+
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    let tenant_pw = format!("Pw-{}!", Uuid::new_v4());
+    let no_ws_pw = format!("Pw-{}!", Uuid::new_v4());
+
+    store
+        .create_user(NewUser {
+            username: "admin".to_owned(),
+            display_name: "Platform Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("admin");
+    let tenant_user = store
+        .create_user(NewUser {
+            username: "tenant.only".to_owned(),
+            display_name: "Tenant Only".to_owned(),
+            password_hash: hash_password(&secret_string(&tenant_pw)).expect("hash"),
+            roles: vec![],
+        })
+        .await
+        .expect("tenant_user");
+    store
+        .create_user(NewUser {
+            username: "zero.ws".to_owned(),
+            display_name: "Zero Workspaces".to_owned(),
+            password_hash: hash_password(&secret_string(&no_ws_pw)).expect("hash"),
+            roles: vec![],
+        })
+        .await
+        .expect("zero_ws");
+
+    let state = AppState::new(store.clone())
+        .with_events(EventHub::new())
+        .with_oidc(oidc);
+    let app = build_router(state);
+    let admin_tok = login(&app, "admin", &admin_pw).await;
+
+    // Create non-default workspace and grant tenant.only the operator role there only.
+    let (st, ws_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&admin_tok),
+        None,
+        Some(json!({
+            "slug": "ws-isolated",
+            "display_name": "Isolated Tenant",
+            "description": "Non-default tenant workspace"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create workspace: {ws_body}");
+    let ws_id = ws_body["id"].as_str().expect("ws id").to_owned();
+
+    let (st, bind_body) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_id}/members/{}", tenant_user.id),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind tenant_user: {bind_body}");
+
+    // 1. Local login resolves ws-isolated and returns workspace-scoped roles & permissions.
+    let (st, login_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        None,
+        Some(json!({ "username": "tenant.only", "password": tenant_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "tenant login: {login_body}");
+    assert_eq!(
+        login_body["user"]["active_workspace_id"].as_str(),
+        Some(ws_id.as_str())
+    );
+    let login_roles: Vec<&str> = login_body["user"]["roles"]
+        .as_array()
+        .expect("roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(login_roles, vec!["operator"]);
+    let login_perms: Vec<&str> = login_body["user"]["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(login_perms.contains(&"pipelines:manage"));
+    assert!(!login_perms.contains(&"users:manage"));
+    let tenant_tok = login_body["access_token"]
+        .as_str()
+        .expect("token")
+        .to_owned();
+
+    // 2. Password change preserves active_workspace_id and workspace-scoped roles/permissions.
+    let rotated_pw = format!("Rotated-{}!", Uuid::new_v4());
+    let (st, cp_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/change-password",
+        Some(&tenant_tok),
+        Some(&ws_id),
+        Some(json!({
+            "current_password": tenant_pw,
+            "new_password": rotated_pw,
+            "revoke_api_tokens": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "change-password: {cp_body}");
+    assert_eq!(
+        cp_body["user"]["active_workspace_id"].as_str(),
+        Some(ws_id.as_str())
+    );
+    let cp_roles: Vec<&str> = cp_body["user"]["roles"]
+        .as_array()
+        .expect("roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(cp_roles, vec!["operator"]);
+    let cp_perms: Vec<&str> = cp_body["user"]["permissions"]
+        .as_array()
+        .expect("permissions")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(cp_perms.contains(&"pipelines:manage"));
+    assert!(!cp_perms.contains(&"users:manage"));
+
+    // 3. User with zero accessible workspaces receives active_workspace_id: null and empty permissions.
+    let (st, zero_login) = send_json(
+        &app,
+        Method::POST,
+        "/api/auth/login",
+        None,
+        None,
+        Some(json!({ "username": "zero.ws", "password": no_ws_pw })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "zero.ws login: {zero_login}");
+    assert!(zero_login["user"]["active_workspace_id"].is_null());
+    assert!(
+        zero_login["user"]["permissions"]
+            .as_array()
+            .expect("perms")
+            .is_empty()
+    );
+
+    // 4. OIDC callback resolves non-default workspace and scoped roles after default membership is removed.
+    let run_oidc_login = || async {
+        let auth_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/api/auth/oidc/authorize")
+                    .body(Body::empty())
+                    .expect("auth req"),
+            )
+            .await
+            .expect("auth resp");
+        assert_eq!(auth_resp.status(), StatusCode::FOUND);
+        let set_cookie = auth_resp
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("cookie")
+            .to_str()
+            .expect("utf8")
+            .split(';')
+            .next()
+            .expect("pair")
+            .to_owned();
+        assert!(set_cookie.starts_with(&format!("{OIDC_TX_COOKIE_NAME}=")));
+        let location = auth_resp
+            .headers()
+            .get(header::LOCATION)
+            .expect("loc")
+            .to_str()
+            .expect("utf8")
+            .to_owned();
+        let idp_json: Value = reqwest::get(&location)
+            .await
+            .expect("idp auth")
+            .json()
+            .await
+            .expect("idp json");
+        let code = idp_json["code"].as_str().expect("code");
+        let st_param = idp_json["state"].as_str().expect("state");
+
+        let cb_resp = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/auth/oidc/callback?code={code}&state={st_param}"
+                ))
+                .header(header::COOKIE, &set_cookie)
+                .body(Body::empty())
+                .expect("cb req"),
+            )
+            .await
+            .expect("cb resp");
+        assert_eq!(cb_resp.status(), StatusCode::FOUND);
+        let cb_loc = cb_resp
+            .headers()
+            .get(header::LOCATION)
+            .expect("cb loc")
+            .to_str()
+            .expect("utf8");
+        let parsed = reqwest::Url::parse(&format!("https://console.invalid{cb_loc}")).expect("url");
+        let ex_code = parsed
+            .query_pairs()
+            .find(|(k, _)| k == "code")
+            .map(|(_, v)| v.into_owned())
+            .expect("exchange code");
+
+        let (ex_st, ex_body) = send_json(
+            &app,
+            Method::POST,
+            "/api/auth/oidc/exchange",
+            None,
+            None,
+            Some(json!({ "code": ex_code })),
+        )
+        .await;
+        assert_eq!(ex_st, StatusCode::OK, "oidc exchange: {ex_body}");
+        ex_body
+    };
+
+    // First OIDC login provisions the user.
+    let first_oidc = run_oidc_login().await;
+    let oidc_user_id = first_oidc["user"]["id"].as_str().expect("oidc user id");
+
+    // Remove the OIDC user from Default Workspace and grant `approver` only in ws-isolated.
+    let (st, del_body) = send_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{oidc_user_id}"),
+        Some(&admin_tok),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "remove default member: {del_body}");
+
+    let (st, bind_oidc) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_id}/members/{oidc_user_id}"),
+        Some(&admin_tok),
+        None,
+        Some(json!({ "roles": ["approver"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "bind oidc member: {bind_oidc}");
+
+    // Second OIDC login must resolve ws-isolated with approver role & policies:approve permission.
+    let second_oidc = run_oidc_login().await;
+    assert_eq!(
+        second_oidc["user"]["active_workspace_id"].as_str(),
+        Some(ws_id.as_str())
+    );
+    let oidc_roles: Vec<&str> = second_oidc["user"]["roles"]
+        .as_array()
+        .expect("oidc roles")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(oidc_roles, vec!["approver"]);
+    let oidc_perms: Vec<&str> = second_oidc["user"]["permissions"]
+        .as_array()
+        .expect("oidc perms")
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert!(oidc_perms.contains(&"policies:approve"));
+}
+
+#[tokio::test]
+async fn list_workspaces_and_logout_succeed_with_revoked_or_archived_workspace_header() {
+    let fx = setup_fixture().await;
+
+    // Create two non-default workspaces: ws-revoked and ws-backup.
+    let (st, ws_revoked) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "ws-revoked",
+            "display_name": "Revoked Workspace",
+            "description": "Will revoke alice"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ws_revoked_id = ws_revoked["id"].as_str().expect("id").to_owned();
+
+    let (st, ws_backup) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "ws-backup",
+            "display_name": "Backup Workspace",
+            "description": "Fallback workspace"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let ws_backup_id = ws_backup["id"].as_str().expect("id").to_owned();
+
+    // Remove alice from default workspace and add her to ws-revoked and ws-backup.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!(
+            "/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{}",
+            fx.alice_id
+        ),
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for ws_id in [&ws_revoked_id, &ws_backup_id] {
+        let (st, body) = send_json(
+            &fx.app,
+            Method::PUT,
+            &format!("/api/workspaces/{ws_id}/members/{}", fx.alice_id),
+            Some(&fx.admin_token),
+            None,
+            Some(json!({ "roles": ["viewer"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "add alice to {ws_id}: {body}");
+    }
+
+    // Revoke alice's membership in ws-revoked.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::DELETE,
+        &format!("/api/workspaces/{ws_revoked_id}/members/{}", fx.alice_id),
+        Some(&fx.admin_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Tenant-scoped endpoint with revoked X-Unbak-Workspace must still fail closed with 403.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&fx.alice_token),
+        Some(&ws_revoked_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // GET /api/workspaces with revoked X-Unbak-Workspace must succeed with 200 and list ws-backup.
+    let (st, list_body) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/workspaces",
+        Some(&fx.alice_token),
+        Some(&ws_revoked_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list_workspaces failed: {list_body}");
+    let ws_ids: Vec<&str> = list_body
+        .as_array()
+        .expect("array")
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ws_ids, vec![ws_backup_id.as_str()]);
+
+    // Archive ws-backup so alice now has zero accessible workspaces.
+    let (st, archive_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/workspaces/{ws_backup_id}"),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "archive failed: {archive_body}");
+
+    // GET /api/workspaces with archived X-Unbak-Workspace returns 200 with empty list.
+    let (st, empty_list) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/workspaces",
+        Some(&fx.alice_token),
+        Some(&ws_backup_id),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "list_workspaces archived: {empty_list}");
+    assert!(empty_list.as_array().expect("array").is_empty());
+
+    // POST /api/auth/logout with archived X-Unbak-Workspace returns 200 and revokes the token.
+    let (st, logout_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/auth/logout",
+        Some(&fx.alice_token),
+        Some(&ws_backup_id),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "logout with archived header: {logout_body}"
+    );
+
+    // Token is now revoked.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/workspaces",
+        Some(&fx.alice_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn group_only_oidc_user_retains_explicit_default_workspace_membership() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    store
+        .create_user(NewUser {
+            username: "oidc_group_admin".to_owned(),
+            display_name: "OIDC Group Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("insert admin");
+    let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
+    let app = build_router(AppState::new(store_dyn).with_events(EventHub::new()));
+    let admin_token = login(&app, "oidc_group_admin", &admin_pw).await;
+
+    // Create a local group mapped to an IdP external_claim (no direct OIDC role mappings).
+    let (st, group_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/groups",
+        Some(&admin_token),
+        None,
+        Some(json!({
+            "slug": "oidc-group-only",
+            "display_name": "OIDC Group Only",
+            "description": "Mapped via external_claim",
+            "roles": ["viewer"],
+            "external_claim": "idp-group-only"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create group: {group_body}");
+
+    let oidc_input = unbak_server::models::OidcUserUpsert {
+        issuer: "https://idp.example.invalid".to_owned(),
+        subject: "group-only-sub-1".to_owned(),
+        preferred_username: Some("group.only.oidc".to_owned()),
+        display_name: "Group Only OIDC".to_owned(),
+        email: Some("group.only@example.invalid".to_owned()),
+        roles: vec![],
+        idp_groups: vec!["idp-group-only".to_owned()],
+    };
+
+    // Provision the group-only OIDC user (u_roles is empty).
+    let provisioned = store
+        .upsert_oidc_user(oidc_input.clone())
+        .await
+        .expect("provision group-only OIDC user");
+
+    // Admin explicitly adds this group-only OIDC user to DEFAULT_WORKSPACE_ID with `operator` role.
+    let (st, add_body) = send_json(
+        &app,
+        Method::PUT,
+        &format!(
+            "/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{}",
+            provisioned.id
+        ),
+        Some(&admin_token),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "add default member: {add_body}");
+
+    // Subsequent OIDC login with empty direct roles must NOT strip the explicit DEFAULT_WORKSPACE_ID membership.
+    let re_synced = store
+        .upsert_oidc_user(oidc_input)
+        .await
+        .expect("re-sync group-only OIDC user");
+    let resolved = store
+        .resolve_workspace_context(&unbak_server::AuthUser::interactive(re_synced), None)
+        .await
+        .expect("explicit default workspace membership must remain accessible");
+    assert_eq!(
+        resolved.profile.active_workspace_id,
+        Some(DEFAULT_WORKSPACE_ID)
+    );
+    assert!(
+        resolved.profile.roles.iter().any(|r| r == "operator"),
+        "explicit default workspace role should be preserved, got {:?}",
+        resolved.profile.roles
+    );
+}
+
+#[tokio::test]
+async fn workspace_scoped_admin_omits_platform_only_permissions_while_platform_admin_retains_all() {
+    let fx = setup_fixture().await;
+
+    // Platform admin creates Tenant B and assigns Alice (global viewer, is_platform_admin=false)
+    // the built-in `admin` role in Tenant B.
+    let (status, ws_b) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "tenant-perm-proj",
+            "display_name": "Tenant Permission Projection"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create workspace: {ws_b}");
+    let ws_b_id = ws_b["id"].as_str().expect("ws_b id").to_owned();
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", fx.alice_id),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "assign alice workspace admin: {body}"
+    );
+
+    // Workspace-scoped admin querying /api/auth/me in Tenant B must have is_platform_admin == false,
+    // retain hybrid workspace permissions (keys:manage, notifications:manage), and omit
+    // platform-only permissions (users:manage, roles:manage, system:settings_manage, worker:execute).
+    let (status, alice_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&fx.alice_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice /api/auth/me: {alice_me}");
+    assert_eq!(alice_me["is_platform_admin"], json!(false));
+    let alice_perms: Vec<&str> = alice_me["permissions"]
+        .as_array()
+        .expect("alice permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        alice_perms.contains(&"keys:manage"),
+        "workspace admin must retain keys:manage: {alice_perms:?}"
+    );
+    assert!(
+        alice_perms.contains(&"notifications:manage"),
+        "workspace admin must retain notifications:manage: {alice_perms:?}"
+    );
+    for forbidden_perm in [
+        "users:manage",
+        "roles:manage",
+        "system:settings_manage",
+        "worker:execute",
+    ] {
+        assert!(
+            !alice_perms.contains(&forbidden_perm),
+            "workspace-scoped admin must omit platform-only permission `{forbidden_perm}`: {alice_perms:?}"
+        );
+    }
+
+    // Global platform administrator must retain is_platform_admin == true and all built-in Role::Admin permissions.
+    let (status, admin_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&fx.admin_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin /api/auth/me: {admin_me}");
+    assert_eq!(admin_me["is_platform_admin"], json!(true));
+    let admin_perms: Vec<&str> = admin_me["permissions"]
+        .as_array()
+        .expect("admin permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for perm in Role::Admin.default_permissions() {
+        assert!(
+            admin_perms.contains(&perm.as_str()),
+            "global platform admin must retain `{}`: {admin_perms:?}",
+            perm.as_str()
+        );
+    }
+}
+
+#[tokio::test]
+async fn globally_delegated_user_and_role_managers_retain_global_grants_but_omit_platform_admin_only_permissions()
+ {
+    let fx = setup_fixture().await;
+
+    // Create a custom role with delegated users:manage + roles:manage + system:settings_manage.
+    let (status, role_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/roles",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "delegated_iam_mgr",
+            "display_name": "Delegated IAM Manager",
+            "description": "Global delegated user and role manager",
+            "permissions": ["users:manage", "roles:manage", "system:settings_manage", "catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create role: {role_body}");
+
+    let mgr_pw = format!("pw-{}", Uuid::new_v4());
+    let (status, user_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "username": "dana.iam",
+            "display_name": "Dana IAM",
+            "password": mgr_pw,
+            "roles": ["delegated_iam_mgr"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create user: {user_body}");
+
+    let dana_token = login(&fx.app, "dana.iam", &mgr_pw).await;
+    let (status, dana_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&dana_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "dana /api/auth/me: {dana_me}");
+    assert_eq!(dana_me["is_platform_admin"], json!(false));
+    let dana_perms: Vec<&str> = dana_me["permissions"]
+        .as_array()
+        .expect("dana permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        dana_perms.contains(&"users:manage"),
+        "globally delegated user manager must retain users:manage: {dana_perms:?}"
+    );
+    assert!(
+        dana_perms.contains(&"roles:manage"),
+        "globally delegated role manager must retain roles:manage: {dana_perms:?}"
+    );
+    assert!(
+        !dana_perms.contains(&"system:settings_manage"),
+        "non-platform-admin must omit strictly platform-admin system:settings_manage: {dana_perms:?}"
+    );
+    assert!(
+        !dana_perms.contains(&"worker:execute"),
+        "non-platform-admin must omit worker:execute: {dana_perms:?}"
+    );
+}

@@ -10831,7 +10831,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
-            /** @description Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401) */
+            /** @description Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401; workspace access denial or revocation closes the socket with code 4403 via error code workspace_forbidden or frame workspace_access_revoked) */
             101: {
                 headers: {
                     [name: string]: unknown;

@@ -86,6 +86,10 @@ interface SessionContextValue {
   applyLiveProfileUpdate: (updated: UserProfile) => void;
   /** Immediately terminate the active session (e.g. server WebSocket `session_revoked` / `4401`). */
   revokeSession: (reason: string) => void;
+  /** True when the active workspace became inaccessible and the user needs to choose another workspace. */
+  workspaceAccessRevoked: boolean;
+  /** Clear an inaccessible active workspace and refetch accessible workspaces without signing out. */
+  handleWorkspaceAccessRevoked: (reason?: string) => void;
   /** Set when the server rejected the session (401), so the login screen can explain why. */
   sessionEndedReason: string | null;
   /** Distinguishes voluntary sign-out from involuntary 401 expiry or revocation. */
@@ -120,6 +124,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
   );
   const [workspaceVersion, setWorkspaceVersion] = useState(0);
   const [isSwitchingWorkspace, setIsSwitchingWorkspace] = useState(false);
+  const [workspaceAccessRevoked, setWorkspaceAccessRevoked] = useState(false);
   const [sessionEndedReason, setSessionEndedReason] = useState<string | null>(null);
   const [sessionEndKind, setSessionEndKind] = useState<SessionEndKind | null>(null);
   const [lastSignedInUser, setLastSignedInUser] = useState<{
@@ -155,6 +160,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       setBearerToken(null);
       setActiveWorkspaceId(null);
       setActiveWorkspaceIdState(null);
+      setWorkspaceAccessRevoked(false);
       setUser(null);
       setSessionEndedReason(reason);
       setSessionEndKind(endKind);
@@ -184,6 +190,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       const nextWorkspaceId = response.user.active_workspace_id ?? null;
       setActiveWorkspaceId(nextWorkspaceId);
       setActiveWorkspaceIdState(nextWorkspaceId);
+      setWorkspaceAccessRevoked(false);
       setSessionEndedReason(null);
       setSessionEndKind(null);
       setLastSignedInUser({
@@ -243,12 +250,30 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
           skipUnauthorizedHandler: true,
         });
         setBearerToken(response.access_token);
+        if (response.user.active_workspace_id === null) {
+          setActiveWorkspaceId(null);
+          setActiveWorkspaceIdState(null);
+          setWorkspaceAccessRevoked(true);
+          void queryClient.cancelQueries({
+            predicate: (query) => query.queryKey[0] !== 'workspaces',
+          });
+          queryClient.removeQueries({
+            predicate: (query) => query.queryKey[0] !== 'workspaces',
+          });
+          void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+        } else if (response.user.active_workspace_id !== undefined) {
+          setActiveWorkspaceId(response.user.active_workspace_id);
+          setActiveWorkspaceIdState(response.user.active_workspace_id);
+          setWorkspaceAccessRevoked(false);
+        }
         setUser(response.user);
         setTokenVersion((v) => v + 1);
-        void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
-        void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
-        void queryClient.invalidateQueries({ queryKey: ['users'] });
-        void queryClient.invalidateQueries({ queryKey: ['audit'] });
+        if (response.user.active_workspace_id !== null) {
+          void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+          void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+          void queryClient.invalidateQueries({ queryKey: ['users'] });
+          void queryClient.invalidateQueries({ queryKey: ['audit'] });
+        }
         suppressTimerRef.current = setTimeout(() => {
           suppressRevocationRef.current = false;
           suppressTimerRef.current = null;
@@ -288,6 +313,29 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
     [endSession],
   );
 
+  const handleWorkspaceAccessRevoked = useCallback(() => {
+    setActiveWorkspaceId(null);
+    setActiveWorkspaceIdState(null);
+    setWorkspaceAccessRevoked(true);
+    setUser((prev) =>
+      prev
+        ? {
+            ...prev,
+            active_workspace_id: null,
+            roles: prev.is_platform_admin ? prev.roles : [],
+            permissions: prev.is_platform_admin ? prev.permissions : [],
+          }
+        : prev,
+    );
+    queryClient.removeQueries({
+      predicate: (query) => query.queryKey[0] !== 'workspaces',
+    });
+    void queryClient.cancelQueries({
+      predicate: (query) => query.queryKey[0] !== 'workspaces',
+    });
+    void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+  }, [queryClient]);
+
   const applyLiveProfileUpdate = useCallback((updated: UserProfile) => {
     setUser((prev) => (prev && prev.id === updated.id ? updated : prev));
   }, []);
@@ -305,6 +353,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         const resolvedId = refreshed.active_workspace_id ?? workspaceId;
         setActiveWorkspaceId(resolvedId);
         setActiveWorkspaceIdState(resolvedId);
+        setWorkspaceAccessRevoked(false);
         setLastSignedInUser({
           id: refreshed.id,
           username: refreshed.username,
@@ -360,6 +409,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       logout,
       applyLiveProfileUpdate,
       revokeSession,
+      workspaceAccessRevoked,
+      handleWorkspaceAccessRevoked,
       sessionEndedReason,
       sessionEndKind,
       lastSignedInUserId: lastSignedInUser?.id ?? null,
@@ -383,6 +434,8 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       logout,
       applyLiveProfileUpdate,
       revokeSession,
+      workspaceAccessRevoked,
+      handleWorkspaceAccessRevoked,
       sessionEndedReason,
       sessionEndKind,
       lastSignedInUser,

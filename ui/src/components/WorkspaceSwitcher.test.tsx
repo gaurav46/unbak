@@ -449,4 +449,112 @@ describe('WorkspaceSwitcher & workspace switching', () => {
       within(reopenedMenu).queryByRole('menuitem', { name: /manage workspaces/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('guides recovery and allows switching to an available workspace when the previous workspace is revoked', async () => {
+    const user = userEvent.setup();
+    const backupWsId = '00000000-0000-0000-0000-000000000002';
+    server.use(
+      http.get(`${API_BASE}/workspaces`, () =>
+        HttpResponse.json([
+          {
+            id: backupWsId,
+            slug: 'finance-analytics',
+            display_name: 'Finance Analytics',
+            description: 'Accessible backup workspace',
+            status: 'active',
+            created_at: '2026-01-01T00:00:00Z',
+            updated_at: '2026-01-01T00:00:00Z',
+            archived_at: null,
+            pipeline_count: 2,
+            connection_count: 1,
+            member_count: 3,
+            primary_role: 'operator',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/auth/me`, () => {
+        const s = issueMockSession('pat.viewer');
+        return HttpResponse.json({
+          ...s.user,
+          active_workspace_id: backupWsId,
+          roles: ['operator'],
+        });
+      }),
+    );
+
+    const session = issueMockSession('pat.viewer');
+    const revokedActiveSession = {
+      ...session,
+      user: {
+        ...session.user,
+        active_workspace_id: '00000000-0000-0000-0000-000000000099',
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={revokedActiveSession}>
+          <WorkspaceSwitcher onManageWorkspaces={vi.fn()} />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Workspace unavailable');
+    });
+    expect(trigger).toHaveTextContent('Select an active workspace');
+
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    expect(within(menu).getByText(/previous workspace is unavailable/i)).toBeInTheDocument();
+
+    const financeItem = within(menu).getByRole('menuitemradio', { name: /finance analytics/i });
+    await user.click(financeItem);
+
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('Finance Analytics');
+    });
+  });
+
+  it('displays a clear empty-access state when zero accessible workspaces remain', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/workspaces`, () => HttpResponse.json([])));
+
+    const session = issueMockSession('pat.viewer');
+    const zeroWsSession = {
+      ...session,
+      user: {
+        ...session.user,
+        active_workspace_id: null,
+        roles: [],
+        permissions: [],
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={zeroWsSession}>
+          <WorkspaceSwitcher onManageWorkspaces={vi.fn()} />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const trigger = await screen.findByRole('button', { name: /switch workspace/i });
+    await waitFor(() => {
+      expect(trigger).toHaveTextContent('No workspace access');
+    });
+    expect(trigger).toHaveTextContent('Contact an administrator');
+
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu', { name: /workspaces/i });
+    expect(within(menu).getByText(/no workspaces available/i)).toBeInTheDocument();
+    expect(within(menu).getByText(/contact a platform administrator/i)).toBeInTheDocument();
+  });
 });

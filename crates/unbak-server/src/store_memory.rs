@@ -7063,7 +7063,7 @@ impl StoreInner {
             sso_issuer,
             provisioning_source: user.provisioning_source,
             scim_external_id: user.scim_external_id.clone(),
-            active_workspace_id: Some(DEFAULT_WORKSPACE_ID),
+            active_workspace_id: None,
             is_platform_admin,
             created_at: user.created_at,
         }
@@ -21025,6 +21025,9 @@ impl MetadataStore for InMemoryStore {
                 }) {
                     guard.reindex_user_roles(existing_id, &old_roles);
                 }
+                guard
+                    .workspace_members
+                    .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
                 guard.reconcile_oidc_group_memberships(existing_id, &[]);
                 guard.revoke_all_user_tokens_count_locked(existing_id);
             }
@@ -21066,6 +21069,32 @@ impl MetadataStore for InMemoryStore {
                 );
             }
             guard.reindex_user_roles(existing_id, &old_roles);
+            if let Some(u_roles) = guard.users.get(&existing_id).map(|u| u.roles.clone()) {
+                if u_roles.is_empty() {
+                    if !old_roles.is_empty() {
+                        guard
+                            .workspace_members
+                            .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
+                    }
+                } else if let Some(member) = guard
+                    .workspace_members
+                    .get_mut(&(DEFAULT_WORKSPACE_ID, existing_id))
+                {
+                    member.roles = u_roles;
+                } else if !guard
+                    .workspace_members
+                    .keys()
+                    .any(|(_, uid)| *uid == existing_id)
+                {
+                    guard.workspace_members.insert(
+                        (DEFAULT_WORKSPACE_ID, existing_id),
+                        StoredWorkspaceBinding {
+                            roles: u_roles,
+                            added_at: Timestamp::now(),
+                        },
+                    );
+                }
+            }
             guard.reconcile_oidc_group_memberships(existing_id, &matched_group_ids);
             let next_perms = guard.user_with_effective_permissions(existing_id)?.1;
             if prev_perms.iter().any(|p| !next_perms.contains(p)) {
@@ -40699,6 +40728,7 @@ impl MetadataStore for InMemoryStore {
             }
             let mut scoped = caller.clone();
             scoped.workspace_id = target_id;
+            scoped.profile.active_workspace_id = Some(target_id);
             return Ok(scoped);
         }
 
@@ -40771,6 +40801,27 @@ impl MetadataStore for InMemoryStore {
             &user.permission_overrides,
             ws_overrides,
         );
+        if !is_platform_admin {
+            let global_perms = guard.effective_permissions_for_user(
+                Some(user.id),
+                &user.roles,
+                &user.permission_overrides,
+                None,
+                None,
+            );
+            effective_perms.retain(|p| {
+                if !p.is_global_only() {
+                    return true;
+                }
+                if *p == Permission::WorkerExecute {
+                    return user.is_service_account && caller.pinned_workspace_id.is_none();
+                }
+                if p.requires_platform_admin() {
+                    return false;
+                }
+                caller.pinned_workspace_id.is_none() && global_perms.contains(p)
+            });
+        }
         if caller.pinned_workspace_id.is_some() {
             effective_perms.retain(|p| !p.is_platform_only());
         }
