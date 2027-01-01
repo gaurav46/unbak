@@ -6,7 +6,7 @@ redacting sensitive-value wrappers (`Sensitive<T>` / `SecretBytes`), determinist
 identity (`PartitionId`), value-free partition checkpoint contracts (`checkpoint.rs`:
 `CheckpointCursor`, `CheckpointTracker`, `PartitionCheckpoint`), structured failure origin
 attribution (`FailureOrigin`), sink write modes (`WriteMode::Raw`, `WriteMode::Lake`,
-`WriteMode::Incremental`) and destination naming helpers (`DestinationNamingConfig`,
+`WriteMode::Incremental`, `WriteMode::FullRefreshAppend`) and destination naming helpers (`DestinationNamingConfig`,
 `DestinationNamespaceMode`, `DestinationSinkKind`, `ResolvedDestination`,
 `resolve_destination_target`), canonical `ClassificationLabel` (with optional `serde` feature), and
 proleptic Gregorian civil calendar helpers (`calendar.rs`: `days_from_civil`, `civil_from_days`,

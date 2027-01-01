@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -7294,6 +7296,7 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
 
     const forbiddenInitialIds = [
       'column-preview-drawer',
+      'incremental-table-mode-config',
       'template-editor-drawer',
       'transform-preset-drawer',
       'policy-diff-table',
@@ -7307,6 +7310,98 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     for (const lazyId of forbiddenInitialIds) {
       expect(loadedIds).not.toContain(lazyId);
     }
+  });
+
+  it('does not statically import IncrementalTableModeConfig in PolicyEditorScreen', () => {
+    const screenSource = readFileSync(
+      resolve(process.cwd(), 'src/screens/PolicyEditorScreen.tsx'),
+      'utf8',
+    );
+    const staticImportRe = /^\s*import\s+[\s\S]*?\s+from\s+['"]([^'"]+)['"];?/gm;
+    const staticSpecifiers = Array.from(screenSource.matchAll(staticImportRe), (m) => m[1]);
+
+    expect(staticSpecifiers).not.toContain('../components/IncrementalTableModeConfig');
+    expect(staticSpecifiers).toContain('../lib/incrementalTableMode');
+  });
+
+  it('lazy-loads IncrementalTableModeConfig on incremental mode switch, isolates chunk failures in ErrorBoundary, preserves unsaved edits, and recovers on retry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    let mode: 'pending' | 'fail' | 'pass' = 'pending';
+    let attempts = 0;
+    let resolvePending: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'incremental-table-mode-config') {
+        attempts += 1;
+        if (mode === 'pending') {
+          return new Promise((resolvePromise, rejectPromise) => {
+            resolvePending = () => {
+              void importer().then(resolvePromise, rejectPromise);
+            };
+          });
+        }
+        if (mode === 'fail') {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: IncrementalTableModeConfig-err123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+    expect(attempts).toBe(0);
+
+    // Make an unsaved edit before switching a table to incremental mode.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'unsaved_incremental_chunk_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Switch the active table to incremental mode while the chunk is pending.
+    const modeSelect = await screen.findByLabelText(/^Table mode for /i);
+    await user.selectOptions(modeSelect, 'incremental');
+
+    // Header badge evaluates synchronously via extracted helpers while the lazy panel shows LoadingStatus.
+    expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
+    expect(screen.getByText('Loading incremental configuration…')).toBeInTheDocument();
+    expect(attempts).toBe(1);
+
+    // Resolve the chunk and confirm the full panel renders cleanly.
+    mode = 'pass';
+    resolvePending!();
+    expect(await screen.findByRole('combobox', { name: /watermark column/i })).toBeInTheDocument();
+
+    // Now simulate a chunk failure on a fresh loader state: switch back, reset, and re-enter incremental mode.
+    await user.selectOptions(modeSelect, 'de_identify');
+    resetAllLazyLoaders();
+    attempts = 0;
+    mode = 'fail';
+
+    await user.selectOptions(modeSelect, 'incremental');
+
+    const alert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent('Unable to load incremental configuration.');
+    expect(alert).toHaveTextContent(/could not be loaded after a brief network interruption/i);
+    expect(alert).not.toHaveTextContent('IncrementalTableModeConfig-err123.js');
+
+    // Unsaved edits remain intact.
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_incremental_chunk_entity');
+
+    // Clicking Try again calls IncrementalTableModeConfig.reset() and recovers cleanly.
+    mode = 'pass';
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByRole('combobox', { name: /watermark column/i })).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_incremental_chunk_entity');
   });
 
   it('isolates lazy drawer chunk failures in DialogErrorBoundary, preserves unsaved policy edits, and recovers on retry', async () => {
