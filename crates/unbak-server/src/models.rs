@@ -274,13 +274,16 @@ impl Permission {
         matches!(self, Self::WorkerExecute)
     }
 
-    /// Returns `true` for permissions that are only enforceable by instance-level platform
-    /// administrators and must be omitted when projecting effective permissions for
-    /// non-platform-admin workspace sessions.
+    /// Returns `true` for global administration/platform permissions that cannot be granted
+    /// solely via workspace-scoped role bindings or workspace permission overrides.
+    ///
+    /// Delegated non-platform-admin principals may still exercise [`Self::UsersManage`] and
+    /// [`Self::RolesManage`] when granted globally, whereas [`Self::SystemSettingsManage`] and
+    /// [`Self::WorkerExecute`] additionally satisfy [`Self::requires_platform_admin`].
     ///
     /// Hybrid permissions such as [`Self::KeysManage`] and [`Self::NotificationsManage`] return
     /// `false` so workspace-scoped roles retain access to workspace secrets and alert channels.
-    pub const fn requires_platform_admin(self) -> bool {
+    pub const fn is_global_only(self) -> bool {
         matches!(
             self,
             Self::UsersManage
@@ -288,6 +291,14 @@ impl Permission {
                 | Self::SystemSettingsManage
                 | Self::WorkerExecute
         )
+    }
+
+    /// Returns `true` for permissions that can never be exercised by non-platform-admin
+    /// interactive users (even if assigned globally) and must be omitted when projecting
+    /// effective permissions for non-platform-admin workspace sessions (except
+    /// [`Self::WorkerExecute`] for unpinned service accounts).
+    pub const fn requires_platform_admin(self) -> bool {
+        matches!(self, Self::SystemSettingsManage | Self::WorkerExecute)
     }
 
     /// Construct rich metadata DTO describing this permission.
@@ -11281,8 +11292,15 @@ mod tests {
         assert!(Permission::WorkerExecute.is_high_risk());
         assert!(Permission::WorkerExecute.is_platform_only());
         assert!(!Permission::RunsExecute.is_platform_only());
-        assert!(Permission::UsersManage.requires_platform_admin());
-        assert!(Permission::RolesManage.requires_platform_admin());
+        assert!(Permission::UsersManage.is_global_only());
+        assert!(Permission::RolesManage.is_global_only());
+        assert!(Permission::SystemSettingsManage.is_global_only());
+        assert!(Permission::WorkerExecute.is_global_only());
+        assert!(!Permission::KeysManage.is_global_only());
+        assert!(!Permission::NotificationsManage.is_global_only());
+        assert!(!Permission::RunsExecute.is_global_only());
+        assert!(!Permission::UsersManage.requires_platform_admin());
+        assert!(!Permission::RolesManage.requires_platform_admin());
         assert!(Permission::SystemSettingsManage.requires_platform_admin());
         assert!(Permission::WorkerExecute.requires_platform_admin());
         assert!(!Permission::KeysManage.requires_platform_admin());

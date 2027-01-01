@@ -40788,11 +40788,24 @@ impl MetadataStore for InMemoryStore {
             ws_overrides,
         );
         if !is_platform_admin {
+            let global_perms = guard.effective_permissions_for_user(
+                Some(user.id),
+                &user.roles,
+                &user.permission_overrides,
+                None,
+                None,
+            );
             effective_perms.retain(|p| {
-                !p.requires_platform_admin()
-                    || (*p == Permission::WorkerExecute
-                        && user.is_service_account
-                        && caller.pinned_workspace_id.is_none())
+                if !p.is_global_only() {
+                    return true;
+                }
+                if *p == Permission::WorkerExecute {
+                    return user.is_service_account && caller.pinned_workspace_id.is_none();
+                }
+                if p.requires_platform_admin() {
+                    return false;
+                }
+                caller.pinned_workspace_id.is_none() && global_perms.contains(p)
             });
         }
         if caller.pinned_workspace_id.is_some() {

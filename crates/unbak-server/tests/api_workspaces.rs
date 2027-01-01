@@ -5815,3 +5815,78 @@ async fn workspace_scoped_admin_omits_platform_only_permissions_while_platform_a
         );
     }
 }
+
+#[tokio::test]
+async fn globally_delegated_user_and_role_managers_retain_global_grants_but_omit_platform_admin_only_permissions()
+ {
+    let fx = setup_fixture().await;
+
+    // Create a custom role with delegated users:manage + roles:manage + system:settings_manage.
+    let (status, role_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/roles",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "name": "delegated_iam_mgr",
+            "display_name": "Delegated IAM Manager",
+            "description": "Global delegated user and role manager",
+            "permissions": ["users:manage", "roles:manage", "system:settings_manage", "catalog:read"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create role: {role_body}");
+
+    let mgr_pw = format!("pw-{}", Uuid::new_v4());
+    let (status, user_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/users",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "username": "dana.iam",
+            "display_name": "Dana IAM",
+            "password": mgr_pw,
+            "roles": ["delegated_iam_mgr"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create user: {user_body}");
+
+    let dana_token = login(&fx.app, "dana.iam", &mgr_pw).await;
+    let (status, dana_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&dana_token),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "dana /api/auth/me: {dana_me}");
+    assert_eq!(dana_me["is_platform_admin"], json!(false));
+    let dana_perms: Vec<&str> = dana_me["permissions"]
+        .as_array()
+        .expect("dana permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        dana_perms.contains(&"users:manage"),
+        "globally delegated user manager must retain users:manage: {dana_perms:?}"
+    );
+    assert!(
+        dana_perms.contains(&"roles:manage"),
+        "globally delegated role manager must retain roles:manage: {dana_perms:?}"
+    );
+    assert!(
+        !dana_perms.contains(&"system:settings_manage"),
+        "non-platform-admin must omit strictly platform-admin system:settings_manage: {dana_perms:?}"
+    );
+    assert!(
+        !dana_perms.contains(&"worker:execute"),
+        "non-platform-admin must omit worker:execute: {dana_perms:?}"
+    );
+}
