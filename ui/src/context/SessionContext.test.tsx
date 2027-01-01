@@ -369,7 +369,83 @@ describe('SessionContext', () => {
     expect(screen.getByTestId('scoped-perm')).toHaveTextContent('true');
   });
 
-  it('clears activeWorkspaceId and invalidates workspaces on handleWorkspaceAccessRevoked without signing out', async () => {
+  it('clears activeWorkspaceId, sets workspaceAccessRevoked, and clears non-workspaces queries when changePassword returns active_workspace_id: null', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const financeWorkspaceId = '00000000-0000-0000-0000-000000000002';
+    const stewardSeed = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const initialProfile = {
+      ...toProfile(stewardSeed),
+      active_workspace_id: financeWorkspaceId,
+      roles: ['operator'],
+      permissions: ['pipelines:read', 'pipelines:manage'] as Permission[],
+    };
+    const revokedProfile = {
+      ...initialProfile,
+      active_workspace_id: null,
+      roles: [],
+      permissions: [] as Permission[],
+    };
+
+    queryClient.setQueryData(['pipelines'], [{ id: 'pipe-1' }]);
+    queryClient.setQueryData(['workspaces'], [{ id: 'ws-other', slug: 'other' }]);
+
+    server.use(
+      http.post(`${API_BASE}/auth/change-password`, () =>
+        HttpResponse.json({
+          access_token: 'unbak_pqt_rotated_null_ws_token',
+          token_type: 'Bearer',
+          expires_at: '2027-01-01T00:00:00Z',
+          pqc_transport: 'ml-kem-768',
+          token_signature_algorithm: 'ML-DSA-65',
+          revoked_sessions: 1,
+          revoked_api_tokens: 0,
+          user: revokedProfile,
+        }),
+      ),
+    );
+
+    function NullWorkspacePasswordProbe() {
+      const { activeWorkspaceId, workspaceAccessRevoked, changePassword } = useSession();
+      return (
+        <div>
+          <span data-testid="null-ws">{activeWorkspaceId ?? 'none'}</span>
+          <span data-testid="null-ws-flag">{String(workspaceAccessRevoked)}</span>
+          <button
+            type="button"
+            onClick={() => void changePassword(MOCK_PASSWORD, 'RotatedPassword!2026')}
+          >
+            Rotate null-ws password
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider
+          initialSession={{ accessToken: 'unbak_pqt_initial_null_ws', user: initialProfile }}
+        >
+          <NullWorkspacePasswordProbe />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /rotate null-ws password/i }));
+
+    await waitFor(() => {
+      expect(getBearerToken()).toBe('unbak_pqt_rotated_null_ws_token');
+    });
+    expect(screen.getByTestId('null-ws')).toHaveTextContent('none');
+    expect(getActiveWorkspaceId()).toBeNull();
+    expect(screen.getByTestId('null-ws-flag')).toHaveTextContent('true');
+    expect(queryClient.getQueryData(['pipelines'])).toBeUndefined();
+    expect(queryClient.getQueryData(['workspaces'])).toEqual([{ id: 'ws-other', slug: 'other' }]);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
+  });
+
+  it('clears activeWorkspaceId, removes non-workspaces cached queries, and invalidates workspaces on handleWorkspaceAccessRevoked without signing out', async () => {
     const user = userEvent.setup();
     const queryClient = new QueryClient();
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
@@ -378,6 +454,10 @@ describe('SessionContext', () => {
       ...toProfile(stewardSeed),
       active_workspace_id: '00000000-0000-0000-0000-000000000002',
     };
+
+    queryClient.setQueryData(['pipelines'], [{ id: 'revoked-pipeline' }]);
+    queryClient.setQueryData(['runs'], [{ id: 'revoked-run' }]);
+    queryClient.setQueryData(['workspaces'], [{ id: 'ws-backup', slug: 'backup' }]);
 
     function RecoveryProbe() {
       const {
@@ -415,6 +495,9 @@ describe('SessionContext', () => {
     expect(screen.getByTestId('rec-ws')).toHaveTextContent('none');
     expect(getActiveWorkspaceId()).toBeNull();
     expect(screen.getByTestId('rec-flag')).toHaveTextContent('true');
+    expect(queryClient.getQueryData(['pipelines'])).toBeUndefined();
+    expect(queryClient.getQueryData(['runs'])).toBeUndefined();
+    expect(queryClient.getQueryData(['workspaces'])).toEqual([{ id: 'ws-backup', slug: 'backup' }]);
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
   });
 });

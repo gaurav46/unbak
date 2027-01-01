@@ -2170,7 +2170,17 @@ async fn websocket_blocks_identity_events_for_non_platform_workspace_admin() {
 #[tokio::test]
 async fn websocket_workspace_denial_closes_with_4403_on_initial_auth_and_live_revalidation() {
     let srv = spawn_test_server().await;
-    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+    let admin_pw = format!("Admin-{}!", Uuid::new_v4());
+    srv.store
+        .create_user(NewUser {
+            username: "ws.admin.ws4403".to_owned(),
+            display_name: "WS Admin 4403".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("create ws.admin.ws4403");
+    let admin_token = login(&srv.app, "ws.admin.ws4403", &admin_pw).await;
 
     // Create three workspaces: ws-alpha, ws-beta, and ws-gamma.
     let create_ws = |slug: &'static str, name: &'static str| {

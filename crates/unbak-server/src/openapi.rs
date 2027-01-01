@@ -302,7 +302,7 @@ fn build_paths() -> Value {
                 "summary": "Upgrade to an authenticated WebSocket stream of RBAC-filtered real-time control-plane notifications (in-band ML-DSA-65 auth frame; zero tokens in URL)",
                 "responses": {
                     "101": {
-                        "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401)",
+                        "description": "Switching Protocols (WebSocket upgraded; streams RealtimeEvent frames after in-band auth; in-band authentication failures or revoked sessions close the socket with code 4401; workspace access denial or revocation closes the socket with code 4403 via error code workspace_forbidden or frame workspace_access_revoked)",
                         "content": {
                             "application/json": {
                                 "schema": ref_schema("RealtimeEvent")
@@ -10291,8 +10291,10 @@ mod tests {
         assert!(
             ws_responses["101"]["description"]
                 .as_str()
-                .is_some_and(|d| d.contains("4401")),
-            "GET /api/events/ws 101 description must document close code 4401"
+                .is_some_and(|d| d.contains("4401")
+                    && d.contains("4403")
+                    && d.contains("workspace_access_revoked")),
+            "GET /api/events/ws 101 description must document close codes 4401 and 4403 / workspace_access_revoked"
         );
         assert!(
             ws_responses["403"]["content"]["application/json"]["schema"]["$ref"]

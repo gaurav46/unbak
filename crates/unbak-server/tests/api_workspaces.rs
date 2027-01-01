@@ -6308,3 +6308,89 @@ async fn list_workspaces_and_logout_succeed_with_revoked_or_archived_workspace_h
     .await;
     assert_eq!(st, StatusCode::UNAUTHORIZED);
 }
+
+#[tokio::test]
+async fn group_only_oidc_user_retains_explicit_default_workspace_membership() {
+    let store = Arc::new(InMemoryStore::new());
+    let admin_pw = format!("Pw-{}!", Uuid::new_v4());
+    store
+        .create_user(NewUser {
+            username: "oidc_group_admin".to_owned(),
+            display_name: "OIDC Group Admin".to_owned(),
+            password_hash: hash_password(&secret_string(&admin_pw)).expect("hash"),
+            roles: vec![Role::Admin],
+        })
+        .await
+        .expect("insert admin");
+    let store_dyn: Arc<dyn MetadataStore> = Arc::clone(&store) as Arc<dyn MetadataStore>;
+    let app = build_router(AppState::new(store_dyn).with_events(EventHub::new()));
+    let admin_token = login(&app, "oidc_group_admin", &admin_pw).await;
+
+    // Create a local group mapped to an IdP external_claim (no direct OIDC role mappings).
+    let (st, group_body) = send_json(
+        &app,
+        Method::POST,
+        "/api/groups",
+        Some(&admin_token),
+        None,
+        Some(json!({
+            "slug": "oidc-group-only",
+            "display_name": "OIDC Group Only",
+            "description": "Mapped via external_claim",
+            "roles": ["viewer"],
+            "external_claim": "idp-group-only"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create group: {group_body}");
+
+    let oidc_input = unbak_server::models::OidcUserUpsert {
+        issuer: "https://idp.example.invalid".to_owned(),
+        subject: "group-only-sub-1".to_owned(),
+        preferred_username: Some("group.only.oidc".to_owned()),
+        display_name: "Group Only OIDC".to_owned(),
+        email: Some("group.only@example.invalid".to_owned()),
+        roles: vec![],
+        idp_groups: vec!["idp-group-only".to_owned()],
+    };
+
+    // Provision the group-only OIDC user (u_roles is empty).
+    let provisioned = store
+        .upsert_oidc_user(oidc_input.clone())
+        .await
+        .expect("provision group-only OIDC user");
+
+    // Admin explicitly adds this group-only OIDC user to DEFAULT_WORKSPACE_ID with `operator` role.
+    let (st, add_body) = send_json(
+        &app,
+        Method::PUT,
+        &format!(
+            "/api/workspaces/{DEFAULT_WORKSPACE_ID}/members/{}",
+            provisioned.id
+        ),
+        Some(&admin_token),
+        None,
+        Some(json!({ "roles": ["operator"] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "add default member: {add_body}");
+
+    // Subsequent OIDC login with empty direct roles must NOT strip the explicit DEFAULT_WORKSPACE_ID membership.
+    let re_synced = store
+        .upsert_oidc_user(oidc_input)
+        .await
+        .expect("re-sync group-only OIDC user");
+    let resolved = store
+        .resolve_workspace_context(&unbak_server::AuthUser::interactive(re_synced), None)
+        .await
+        .expect("explicit default workspace membership must remain accessible");
+    assert_eq!(
+        resolved.profile.active_workspace_id,
+        Some(DEFAULT_WORKSPACE_ID)
+    );
+    assert!(
+        resolved.profile.roles.iter().any(|r| r == "operator"),
+        "explicit default workspace role should be preserved, got {:?}",
+        resolved.profile.roles
+    );
+}

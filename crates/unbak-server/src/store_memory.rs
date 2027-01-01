@@ -20870,9 +20870,11 @@ impl MetadataStore for InMemoryStore {
             guard.reindex_user_roles(existing_id, &old_roles);
             if let Some(u_roles) = guard.users.get(&existing_id).map(|u| u.roles.clone()) {
                 if u_roles.is_empty() {
-                    guard
-                        .workspace_members
-                        .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
+                    if !old_roles.is_empty() {
+                        guard
+                            .workspace_members
+                            .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
+                    }
                 } else if let Some(member) = guard
                     .workspace_members
                     .get_mut(&(DEFAULT_WORKSPACE_ID, existing_id))

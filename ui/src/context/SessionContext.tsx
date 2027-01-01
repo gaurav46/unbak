@@ -248,17 +248,30 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
           skipUnauthorizedHandler: true,
         });
         setBearerToken(response.access_token);
-        if (response.user.active_workspace_id !== undefined) {
-          const nextWorkspaceId = response.user.active_workspace_id ?? activeWorkspaceId;
-          setActiveWorkspaceId(nextWorkspaceId);
-          setActiveWorkspaceIdState(nextWorkspaceId);
+        if (response.user.active_workspace_id === null) {
+          setActiveWorkspaceId(null);
+          setActiveWorkspaceIdState(null);
+          setWorkspaceAccessRevoked(true);
+          void queryClient.cancelQueries({
+            predicate: (query) => query.queryKey[0] !== 'workspaces',
+          });
+          queryClient.removeQueries({
+            predicate: (query) => query.queryKey[0] !== 'workspaces',
+          });
+          void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
+        } else if (response.user.active_workspace_id !== undefined) {
+          setActiveWorkspaceId(response.user.active_workspace_id);
+          setActiveWorkspaceIdState(response.user.active_workspace_id);
+          setWorkspaceAccessRevoked(false);
         }
         setUser(response.user);
         setTokenVersion((v) => v + 1);
-        void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
-        void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
-        void queryClient.invalidateQueries({ queryKey: ['users'] });
-        void queryClient.invalidateQueries({ queryKey: ['audit'] });
+        if (response.user.active_workspace_id !== null) {
+          void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+          void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+          void queryClient.invalidateQueries({ queryKey: ['users'] });
+          void queryClient.invalidateQueries({ queryKey: ['audit'] });
+        }
         suppressTimerRef.current = setTimeout(() => {
           suppressRevocationRef.current = false;
           suppressTimerRef.current = null;
@@ -276,7 +289,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         throw err;
       }
     },
-    [activeWorkspaceId, clearSuppressTimer, endSession, queryClient, user],
+    [clearSuppressTimer, endSession, queryClient, user],
   );
 
   const logout = useCallback(() => {
@@ -312,6 +325,12 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
           }
         : prev,
     );
+    queryClient.removeQueries({
+      predicate: (query) => query.queryKey[0] !== 'workspaces',
+    });
+    void queryClient.cancelQueries({
+      predicate: (query) => query.queryKey[0] !== 'workspaces',
+    });
     void queryClient.invalidateQueries({ queryKey: ['workspaces'] });
   }, [queryClient]);
 
