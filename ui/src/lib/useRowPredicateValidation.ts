@@ -7,8 +7,6 @@ import {
 import { predicateContainsRlike, validateRowPredicate } from './rowPredicate';
 
 export const RLIKE_VALIDATION_DEBOUNCE_MS = 250;
-export const SERVER_UNREACHABLE_WARNING =
-  'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.';
 
 type ServerValidationState =
   | { status: 'idle' }
