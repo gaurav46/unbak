@@ -4801,6 +4801,11 @@ struct StoreInner {
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     runs_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>>,
     runs_by_pipeline_and_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_and_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_and_pipeline: BTreeMap<(Uuid, Uuid), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_pipeline_and_status:
+        BTreeMap<(Uuid, Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<Uuid>>,
     committed_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -5431,6 +5436,10 @@ impl StoreInner {
             runs_by_pipeline: BTreeMap::new(),
             runs_by_status: BTreeMap::new(),
             runs_by_pipeline_and_status: BTreeMap::new(),
+            runs_by_workspace: BTreeMap::new(),
+            runs_by_workspace_and_status: BTreeMap::new(),
+            runs_by_workspace_and_pipeline: BTreeMap::new(),
+            runs_by_workspace_pipeline_and_status: BTreeMap::new(),
             active_runs_by_pipeline: BTreeMap::new(),
             active_runs_by_policy_version: BTreeMap::new(),
             committed_runs_by_policy_version: BTreeMap::new(),
@@ -5685,18 +5694,25 @@ impl StoreInner {
             .retain(|(pid, _, _), _| *pid != pipeline_id);
         if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
             for (_, run_id) in run_keys {
-                let status = if let Some(run) = self.runs.get_mut(&run_id) {
+                let detached = if let Some(run) = self.runs.get_mut(&run_id) {
                     if run.pipeline_name.is_none() {
                         run.pipeline_name = Some(existing.name.clone());
                     }
                     run.pipeline_id = None;
-                    Some(run.status)
+                    Some((run.workspace_id, run.status))
                 } else {
                     None
                 };
-                if let Some(status) = status {
+                if let Some((workspace_id, status)) = detached {
                     self.runs_by_pipeline_and_status
                         .remove(&(pipeline_id, status));
+                    self.runs_by_workspace_and_pipeline
+                        .remove(&(workspace_id, pipeline_id));
+                    self.runs_by_workspace_pipeline_and_status.remove(&(
+                        workspace_id,
+                        pipeline_id,
+                        status,
+                    ));
                 }
             }
         }
@@ -7721,13 +7737,22 @@ impl StoreInner {
     fn index_run_status(
         &mut self,
         key: (Timestamp, Uuid),
+        workspace_id: Uuid,
         pipeline_id: Option<Uuid>,
         status: RunStatus,
     ) {
         self.runs_by_status.entry(status).or_default().insert(key);
+        self.runs_by_workspace_and_status
+            .entry((workspace_id, status))
+            .or_default()
+            .insert(key);
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline_and_status
                 .entry((pid, status))
+                .or_default()
+                .insert(key);
+            self.runs_by_workspace_pipeline_and_status
+                .entry((workspace_id, pid, status))
                 .or_default()
                 .insert(key);
         }
@@ -7736,6 +7761,7 @@ impl StoreInner {
     fn unindex_run_status(
         &mut self,
         key: (Timestamp, Uuid),
+        workspace_id: Uuid,
         pipeline_id: Option<Uuid>,
         status: RunStatus,
     ) {
@@ -7745,12 +7771,32 @@ impl StoreInner {
                 self.runs_by_status.remove(&status);
             }
         }
-        if let Some(pid) = pipeline_id
-            && let Some(by_pipe_status) = self.runs_by_pipeline_and_status.get_mut(&(pid, status))
+        if let Some(by_ws_status) = self
+            .runs_by_workspace_and_status
+            .get_mut(&(workspace_id, status))
         {
-            by_pipe_status.remove(&key);
-            if by_pipe_status.is_empty() {
-                self.runs_by_pipeline_and_status.remove(&(pid, status));
+            by_ws_status.remove(&key);
+            if by_ws_status.is_empty() {
+                self.runs_by_workspace_and_status
+                    .remove(&(workspace_id, status));
+            }
+        }
+        if let Some(pid) = pipeline_id {
+            if let Some(by_pipe_status) = self.runs_by_pipeline_and_status.get_mut(&(pid, status)) {
+                by_pipe_status.remove(&key);
+                if by_pipe_status.is_empty() {
+                    self.runs_by_pipeline_and_status.remove(&(pid, status));
+                }
+            }
+            if let Some(by_ws_pipe_status) =
+                self.runs_by_workspace_pipeline_and_status
+                    .get_mut(&(workspace_id, pid, status))
+            {
+                by_ws_pipe_status.remove(&key);
+                if by_ws_pipe_status.is_empty() {
+                    self.runs_by_workspace_pipeline_and_status
+                        .remove(&(workspace_id, pid, status));
+                }
             }
         }
     }
@@ -7765,12 +7811,13 @@ impl StoreInner {
         }
         run.status = status;
         let key = (run.started_at, run.id);
+        let workspace_id = run.workspace_id;
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let data_committed = run.data_committed;
 
-        self.unindex_run_status(key, pipeline_id, prev_status);
-        self.index_run_status(key, pipeline_id, status);
+        self.unindex_run_status(key, workspace_id, pipeline_id, prev_status);
+        self.index_run_status(key, workspace_id, pipeline_id, status);
 
         let was_blocking = is_blocking_active_status(prev_status);
         let is_blocking = is_blocking_active_status(status);
@@ -7792,6 +7839,7 @@ impl StoreInner {
     fn insert_run(&mut self, mut run: Run) {
         run.partitions.clear();
         let key = (run.started_at, run.id);
+        let workspace_id = run.workspace_id;
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let status = run.status;
@@ -7810,7 +7858,29 @@ impl StoreInner {
                     }
                 }
             }
-            self.unindex_run_status(prev_key, prev.pipeline_id, prev.status);
+            if (prev_key != key || prev.workspace_id != workspace_id)
+                && let Some(by_ws) = self.runs_by_workspace.get_mut(&prev.workspace_id)
+            {
+                by_ws.remove(&prev_key);
+                if by_ws.is_empty() {
+                    self.runs_by_workspace.remove(&prev.workspace_id);
+                }
+            }
+            if (prev_key != key
+                || prev.workspace_id != workspace_id
+                || prev.pipeline_id != pipeline_id)
+                && let Some(prev_pid) = prev.pipeline_id
+                && let Some(by_ws_pipe) = self
+                    .runs_by_workspace_and_pipeline
+                    .get_mut(&(prev.workspace_id, prev_pid))
+            {
+                by_ws_pipe.remove(&prev_key);
+                if by_ws_pipe.is_empty() {
+                    self.runs_by_workspace_and_pipeline
+                        .remove(&(prev.workspace_id, prev_pid));
+                }
+            }
+            self.unindex_run_status(prev_key, prev.workspace_id, prev.pipeline_id, prev.status);
             if is_blocking_active_status(prev.status) {
                 self.unindex_blocking_active_run(
                     prev_key,
@@ -7823,10 +7893,18 @@ impl StoreInner {
             }
         }
         self.runs_by_started_at.insert(key);
+        self.runs_by_workspace
+            .entry(workspace_id)
+            .or_default()
+            .insert(key);
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline.entry(pid).or_default().insert(key);
+            self.runs_by_workspace_and_pipeline
+                .entry((workspace_id, pid))
+                .or_default()
+                .insert(key);
         }
-        self.index_run_status(key, pipeline_id, status);
+        self.index_run_status(key, workspace_id, pipeline_id, status);
         if is_blocking_active_status(status) {
             self.index_blocking_active_run(key, pipeline_id, policy_version_id);
         }
@@ -32321,13 +32399,23 @@ impl MetadataStore for InMemoryStore {
             }
         } else {
             let index: Option<&BTreeSet<(Timestamp, Uuid)>> =
-                match (params.pipeline_id, params.status) {
-                    (Some(pipeline_id), Some(status)) => guard
+                match (params.workspace_id, params.pipeline_id, params.status) {
+                    (Some(workspace_id), Some(pipeline_id), Some(status)) => guard
+                        .runs_by_workspace_pipeline_and_status
+                        .get(&(workspace_id, pipeline_id, status)),
+                    (Some(workspace_id), None, Some(status)) => guard
+                        .runs_by_workspace_and_status
+                        .get(&(workspace_id, status)),
+                    (Some(workspace_id), Some(pipeline_id), None) => guard
+                        .runs_by_workspace_and_pipeline
+                        .get(&(workspace_id, pipeline_id)),
+                    (Some(workspace_id), None, None) => guard.runs_by_workspace.get(&workspace_id),
+                    (None, Some(pipeline_id), Some(status)) => guard
                         .runs_by_pipeline_and_status
                         .get(&(pipeline_id, status)),
-                    (None, Some(status)) => guard.runs_by_status.get(&status),
-                    (Some(pipeline_id), None) => guard.runs_by_pipeline.get(&pipeline_id),
-                    (None, None) => Some(&guard.runs_by_started_at),
+                    (None, None, Some(status)) => guard.runs_by_status.get(&status),
+                    (None, Some(pipeline_id), None) => guard.runs_by_pipeline.get(&pipeline_id),
+                    (None, None, None) => Some(&guard.runs_by_started_at),
                 };
             let Some(index) = index else {
                 return Ok(RunListResponse {
@@ -32338,11 +32426,7 @@ impl MetadataStore for InMemoryStore {
                     has_more: false,
                 });
             };
-            if params.workspace_id.is_none()
-                && query.is_none()
-                && params.from.is_none()
-                && params.to.is_none()
-            {
+            if query.is_none() && params.from.is_none() && params.to.is_none() {
                 // Fast path: all secondary run indexes stay in sync with `StoreInner.runs`,
                 // so `index.len()` gives the exact total in O(1) time and we only hydrate the
                 // requested page entries.
@@ -32363,7 +32447,8 @@ impl MetadataStore for InMemoryStore {
                 // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
                 // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
                 // ensures runs sharing exact boundary timestamps are never dropped.
-                // The selected index already guarantees `params.pipeline_id` and `params.status`.
+                // The selected index already guarantees `params.workspace_id`,
+                // `params.pipeline_id`, and `params.status`.
                 let lower = params.from.map_or(Bound::Unbounded, |from| {
                     Bound::Included((from, Uuid::nil()))
                 });
@@ -32380,34 +32465,24 @@ impl MetadataStore for InMemoryStore {
                 if let Some(ref needle) = query {
                     let mut id_buf = [0_u8; 36];
                     for (_, run_id) in index.range((lower, upper)).rev() {
-                        let Some(run) = guard.runs.get(run_id) else {
-                            continue;
-                        };
-                        if let Some(wid) = params.workspace_id
-                            && run.workspace_id != wid
-                        {
-                            continue;
-                        }
                         let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
                         if !id_str.contains(needle.as_str()) {
                             continue;
                         }
-                        if total >= offset && page.len() < limit {
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
+                        {
                             page.push(run.clone());
                         }
                         total += 1;
                     }
                 } else {
                     for (_, run_id) in index.range((lower, upper)).rev() {
-                        let Some(run) = guard.runs.get(run_id) else {
-                            continue;
-                        };
-                        if let Some(wid) = params.workspace_id
-                            && run.workspace_id != wid
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
                         {
-                            continue;
-                        }
-                        if total >= offset && page.len() < limit {
                             page.push(run.clone());
                         }
                         total += 1;
@@ -71045,23 +71120,61 @@ mod tests {
     }
 
     fn assert_run_status_indexes_in_sync(inner: &StoreInner) {
+        let mut expected_by_started_at: BTreeSet<(Timestamp, Uuid)> = BTreeSet::new();
+        let mut expected_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> = BTreeMap::new();
         let mut expected_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>> =
             BTreeMap::new();
         let mut expected_by_pipe_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>> =
             BTreeMap::new();
+        let mut expected_by_workspace: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_pipeline: BTreeMap<(Uuid, Uuid), BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_pipe_status: BTreeMap<
+            (Uuid, Uuid, RunStatus),
+            BTreeSet<(Timestamp, Uuid)>,
+        > = BTreeMap::new();
         for run in inner.runs.values() {
             let key = (run.started_at, run.id);
+            expected_by_started_at.insert(key);
             expected_by_status
                 .entry(run.status)
                 .or_default()
                 .insert(key);
+            expected_by_workspace
+                .entry(run.workspace_id)
+                .or_default()
+                .insert(key);
+            expected_by_ws_status
+                .entry((run.workspace_id, run.status))
+                .or_default()
+                .insert(key);
             if let Some(pid) = run.pipeline_id {
+                expected_by_pipeline.entry(pid).or_default().insert(key);
                 expected_by_pipe_status
                     .entry((pid, run.status))
                     .or_default()
                     .insert(key);
+                expected_by_ws_pipeline
+                    .entry((run.workspace_id, pid))
+                    .or_default()
+                    .insert(key);
+                expected_by_ws_pipe_status
+                    .entry((run.workspace_id, pid, run.status))
+                    .or_default()
+                    .insert(key);
             }
         }
+        assert_eq!(
+            inner.runs_by_started_at, expected_by_started_at,
+            "runs_by_started_at drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_pipeline, expected_by_pipeline,
+            "runs_by_pipeline drifted from StoreInner.runs"
+        );
         assert_eq!(
             inner.runs_by_status, expected_by_status,
             "runs_by_status drifted from StoreInner.runs"
@@ -71069,6 +71182,22 @@ mod tests {
         assert_eq!(
             inner.runs_by_pipeline_and_status, expected_by_pipe_status,
             "runs_by_pipeline_and_status drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace, expected_by_workspace,
+            "runs_by_workspace drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_and_status, expected_by_ws_status,
+            "runs_by_workspace_and_status drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_and_pipeline, expected_by_ws_pipeline,
+            "runs_by_workspace_and_pipeline drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_pipeline_and_status, expected_by_ws_pipe_status,
+            "runs_by_workspace_pipeline_and_status drifted from StoreInner.runs"
         );
     }
 
@@ -71096,6 +71225,11 @@ mod tests {
         let mut id_buf = [0_u8; 36];
         let matched: Vec<Run> = all
             .into_iter()
+            .filter(|run| {
+                params
+                    .workspace_id
+                    .is_none_or(|wid| run.workspace_id == wid)
+            })
             .filter(|run| {
                 params
                     .pipeline_id
@@ -71373,6 +71507,322 @@ mod tests {
             .expect("list_runs by deleted pipeline + status");
         assert_eq!(by_deleted_pipe.total, 0);
         assert!(by_deleted_pipe.runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_run_indexes_stay_in_sync_and_match_reference_scan() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let ws_unknown = Uuid::new_v4();
+        let pipe_a1 = Uuid::new_v4();
+        let pipe_a2 = Uuid::new_v4();
+        let pipe_b1 = Uuid::new_v4();
+        let pipe_unknown = Uuid::new_v4();
+        let pv = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let base_ts = Timestamp::now();
+
+        let mk_ws_run = |id: Uuid,
+                         workspace_id: Uuid,
+                         pipeline_id: Option<Uuid>,
+                         status: RunStatus,
+                         secs: i64| {
+            let mut run = mk_synthetic_run(
+                id,
+                pipeline_id,
+                pv,
+                status,
+                base_ts + SignedDuration::from_secs(secs),
+                actor_id,
+            );
+            run.workspace_id = workspace_id;
+            run
+        };
+
+        let id_a_target = Uuid::parse_str("aaaaaaaa-1111-4222-8333-000000000001").expect("uuid");
+        let id_b_target = Uuid::parse_str("bbbbbbbb-1111-4222-8333-000000000002").expect("uuid");
+        let id_reassigned = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+            // Seed runs across two workspaces, multiple pipelines, tied timestamps, and orphaned runs.
+            guard.insert_run(mk_ws_run(
+                id_a_target,
+                ws_a,
+                Some(pipe_a1),
+                RunStatus::Failed,
+                0,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                Some(pipe_a1),
+                RunStatus::Committed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                Some(pipe_a2),
+                RunStatus::Failed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                None,
+                RunStatus::Committed,
+                10,
+            ));
+            guard.insert_run(mk_ws_run(
+                id_b_target,
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Failed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Running,
+                10,
+            ));
+            guard.insert_run(mk_ws_run(Uuid::new_v4(), ws_b, None, RunStatus::Failed, 15));
+
+            // Exercise insert_run overwrite changing workspace_id, pipeline_id, status, and started_at.
+            guard.insert_run(mk_ws_run(
+                id_reassigned,
+                ws_unknown,
+                Some(pipe_unknown),
+                RunStatus::Planned,
+                2,
+            ));
+            assert_run_status_indexes_in_sync(&guard);
+            guard.insert_run(mk_ws_run(
+                id_reassigned,
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Committed,
+                20,
+            ));
+            assert!(!guard.runs_by_workspace.contains_key(&ws_unknown));
+            assert!(
+                !guard
+                    .runs_by_workspace_and_status
+                    .contains_key(&(ws_unknown, RunStatus::Planned))
+            );
+            assert!(
+                !guard
+                    .runs_by_workspace_and_pipeline
+                    .contains_key(&(ws_unknown, pipe_unknown))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                ws_unknown,
+                pipe_unknown,
+                RunStatus::Planned
+            )));
+            assert_run_status_indexes_in_sync(&guard);
+
+            // Exercise status transition pruning workspace-status and workspace-pipeline-status buckets.
+            guard.set_run_status(id_reassigned, RunStatus::Aborted);
+            assert!(
+                !guard
+                    .runs_by_workspace_and_status
+                    .contains_key(&(ws_b, RunStatus::Committed))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                ws_b,
+                pipe_b1,
+                RunStatus::Committed
+            )));
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        // Cross-workspace pipeline_id queries must return empty results.
+        let cross_ws = store
+            .list_runs(RunListParams {
+                workspace_id: Some(ws_a),
+                pipeline_id: Some(pipe_b1),
+                ..Default::default()
+            })
+            .await
+            .expect("cross-workspace pipeline_id");
+        assert_eq!(cross_ws.total, 0);
+        assert!(cross_ws.runs.is_empty());
+        assert!(!cross_ws.has_more);
+
+        let cross_ws_status = store
+            .list_runs(RunListParams {
+                workspace_id: Some(ws_a),
+                pipeline_id: Some(pipe_b1),
+                status: Some(RunStatus::Failed),
+                ..Default::default()
+            })
+            .await
+            .expect("cross-workspace pipeline_id + status");
+        assert_eq!(cross_ws_status.total, 0);
+        assert!(cross_ws_status.runs.is_empty());
+
+        // Exhaustive parity check against reference_list_runs across workspaces, pipelines,
+        // statuses, queries, time windows, and pagination.
+        let workspace_choices = [None, Some(ws_a), Some(ws_b), Some(ws_unknown)];
+        let pipeline_choices = [None, Some(pipe_a1), Some(pipe_b1), Some(pipe_unknown)];
+        let status_choices = [
+            None,
+            Some(RunStatus::Failed),
+            Some(RunStatus::Committed),
+            Some(RunStatus::Aborted),
+            Some(RunStatus::Planned),
+        ];
+        let q_choices = [
+            None,
+            Some(id_a_target.to_string()),
+            Some("1111-4222-8333".to_owned()),
+        ];
+        let window_choices = [
+            (None, None),
+            (
+                Some(base_ts + SignedDuration::from_secs(5)),
+                Some(base_ts + SignedDuration::from_secs(15)),
+            ),
+        ];
+        let page_choices = [(Some(2), Some(0)), (Some(2), Some(1)), (Some(10), Some(5))];
+
+        for workspace_id in workspace_choices {
+            for pipeline_id in pipeline_choices {
+                for status in status_choices {
+                    for q in &q_choices {
+                        for &(from, to) in &window_choices {
+                            for &(limit, offset) in &page_choices {
+                                let params = RunListParams {
+                                    workspace_id,
+                                    pipeline_id,
+                                    status,
+                                    q: q.clone(),
+                                    limit,
+                                    offset,
+                                    include_partitions: Some(false),
+                                    from,
+                                    to,
+                                };
+                                let actual =
+                                    store.list_runs(params.clone()).await.expect("list_runs");
+                                let expected = {
+                                    let guard = store.read().expect("read");
+                                    reference_list_runs(&guard, &params)
+                                };
+                                assert_eq!(
+                                    actual.total, expected.total,
+                                    "total mismatch for params={params:?}"
+                                );
+                                assert_eq!(
+                                    actual.has_more, expected.has_more,
+                                    "has_more mismatch for params={params:?}"
+                                );
+                                let actual_ids: Vec<Uuid> =
+                                    actual.runs.iter().map(|r| r.id).collect();
+                                let expected_ids: Vec<Uuid> =
+                                    expected.runs.iter().map(|r| r.id).collect();
+                                assert_eq!(
+                                    actual_ids, expected_ids,
+                                    "run IDs mismatch for params={params:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify pipeline deletion clears workspace-pipeline buckets while keeping
+        // workspace and workspace-status buckets for orphaned historical runs.
+        let op = mk_fast_user(
+            &store,
+            "op-ws-idx-del",
+            vec![Role::DataSteward, Role::Operator, Role::Admin],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "apr-ws-idx-del", vec![Role::Approver]).await;
+        let (pipeline_id, _policy_id, pv_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "ws-idx-del").await;
+        let del_ws = op.workspace_id;
+        let r_del_1 = Uuid::new_v4();
+        let r_del_2 = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            let mut run1 = mk_synthetic_run(
+                r_del_1,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Committed,
+                base_ts + SignedDuration::from_secs(30),
+                op.id(),
+            );
+            run1.workspace_id = del_ws;
+            let mut run2 = mk_synthetic_run(
+                r_del_2,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Failed,
+                base_ts + SignedDuration::from_secs(31),
+                op.id(),
+            );
+            run2.workspace_id = del_ws;
+            guard.insert_run(run1);
+            guard.insert_run(run2);
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        store
+            .delete_pipeline(&op, pipeline_id)
+            .await
+            .expect("delete_pipeline");
+
+        {
+            let guard = store.read().expect("read");
+            assert_run_status_indexes_in_sync(&guard);
+            assert!(
+                !guard
+                    .runs_by_workspace_and_pipeline
+                    .contains_key(&(del_ws, pipeline_id))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                del_ws,
+                pipeline_id,
+                RunStatus::Committed
+            )));
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                del_ws,
+                pipeline_id,
+                RunStatus::Failed
+            )));
+        }
+
+        let ws_after_delete = store
+            .list_runs(RunListParams {
+                workspace_id: Some(del_ws),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("workspace runs after pipeline delete");
+        assert_eq!(ws_after_delete.total, 2);
+        assert_eq!(ws_after_delete.runs[0].id, r_del_2);
+        assert_eq!(ws_after_delete.runs[1].id, r_del_1);
+
+        let ws_pipe_after_delete = store
+            .list_runs(RunListParams {
+                workspace_id: Some(del_ws),
+                pipeline_id: Some(pipeline_id),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("workspace+pipeline runs after pipeline delete");
+        assert_eq!(ws_pipe_after_delete.total, 0);
+        assert!(ws_pipe_after_delete.runs.is_empty());
     }
 
     #[tokio::test]

@@ -360,6 +360,25 @@ async fn run_high_history_benchmark() {
     }
     let unfiltered_elapsed = t_unfiltered.elapsed();
 
+    let t_ws_unfiltered = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    workspace_id: Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history workspace unfiltered"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(TOTAL_RUNS) + 1);
+    }
+    let ws_unfiltered_elapsed = t_ws_unfiltered.elapsed();
+
     let t_status_only = Instant::now();
     for _ in 0..iterations {
         let page = black_box(
@@ -378,6 +397,47 @@ async fn run_high_history_benchmark() {
         assert_eq!(page.total, u64::from(TOTAL_RUNS / 4));
     }
     let status_only_elapsed = t_status_only.elapsed();
+
+    let t_ws_status = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    workspace_id: Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+                    status: Some(RunStatus::Failed),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history workspace status"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(TOTAL_RUNS / 4));
+    }
+    let ws_status_elapsed = t_ws_status.elapsed();
+
+    let t_ws_pipeline_status = Instant::now();
+    for _ in 0..iterations {
+        let page = black_box(
+            store
+                .list_runs(RunListParams {
+                    workspace_id: Some(unbak_server::models::DEFAULT_WORKSPACE_ID),
+                    pipeline_id: Some(pipeline.id),
+                    status: Some(RunStatus::Failed),
+                    limit: Some(50),
+                    offset: Some(0),
+                    include_partitions: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .expect("high-history workspace pipeline+status"),
+        );
+        assert_eq!(page.runs.len(), 50);
+        assert_eq!(page.total, u64::from(TOTAL_RUNS / 4));
+    }
+    let ws_pipeline_status_elapsed = t_ws_pipeline_status.elapsed();
 
     let t_exact_uuid = Instant::now();
     for _ in 0..iterations {
@@ -441,9 +501,12 @@ async fn run_high_history_benchmark() {
     let status_window_elapsed = t_status_window.elapsed();
 
     println!(
-        "list_runs_high_history ({TOTAL_RUNS} runs, include_partitions=false, limit=50, {iterations} iters): unfiltered_avg={:.4}ms, status_only_avg={:.4}ms, exact_uuid_avg={:.4}ms, narrow_window_avg={:.4}ms, status_and_window_avg={:.4}ms",
+        "list_runs_high_history ({TOTAL_RUNS} runs, include_partitions=false, limit=50, {iterations} iters): unfiltered_avg={:.4}ms, ws_unfiltered_avg={:.4}ms, status_only_avg={:.4}ms, ws_status_avg={:.4}ms, ws_pipeline_status_avg={:.4}ms, exact_uuid_avg={:.4}ms, narrow_window_avg={:.4}ms, status_and_window_avg={:.4}ms",
         unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        ws_unfiltered_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         status_only_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        ws_status_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
+        ws_pipeline_status_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         exact_uuid_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
         status_window_elapsed.as_secs_f64() * 1000.0 / f64::from(iterations),
