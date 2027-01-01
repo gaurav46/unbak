@@ -87,8 +87,22 @@ interface VirtualFkDraftError {
   message: string;
 }
 
+type VirtualFkSource = 'policy' | 'legacy';
+
+interface UnifiedVirtualFkEntry {
+  source: VirtualFkSource;
+  sourceIndex: number;
+  edge: PolicyVirtualForeignKey;
+}
+
+interface VirtualFkEditingTarget {
+  source: VirtualFkSource;
+  sourceIndex: number;
+  unifiedIndex: number;
+}
+
 interface VirtualFkDraft {
-  editingIndex: number | null;
+  editingTarget: VirtualFkEditingTarget | null;
   name: string;
   nameTouched: boolean;
   childTableKey: string;
@@ -97,14 +111,18 @@ interface VirtualFkDraft {
   error: VirtualFkDraftError | null;
 }
 
+const EMPTY_VIRTUAL_FKS: readonly PolicyVirtualForeignKey[] = [];
+
 function suggestVirtualFkName(
   childTableName: string,
   parentTableName: string,
   existing: readonly PolicyVirtualForeignKey[],
-  editingIndex: number | null,
+  editingUnifiedIndex: number | null,
 ): string {
   const base = `vfk_${childTableName || 'child'}_${parentTableName || 'parent'}`;
-  const used = new Set(existing.filter((_, i) => i !== editingIndex).map((v) => v.name.trim()));
+  const used = new Set(
+    existing.filter((_, i) => i !== editingUnifiedIndex).map((v) => v.name.trim()),
+  );
   if (!used.has(base)) return base;
   let suffix = 2;
   while (used.has(`${base}_${suffix}`)) {
@@ -117,8 +135,14 @@ export interface SubsettingPanelBodyProps {
   tables: readonly SubsetTableSummary[];
   catalogTables: readonly CatalogTable[];
   subsetting: PolicySubsettingConfig;
+  policyVirtualForeignKeys?: readonly PolicyVirtualForeignKey[] | null;
   editable: boolean;
   onChange: (next: PolicySubsettingConfig | null) => void;
+  onChangePolicyVirtualForeignKeys?: (next: PolicyVirtualForeignKey[]) => void;
+  onMigrateLegacyVirtualForeignKey?: (
+    nextSubsetting: PolicySubsettingConfig,
+    nextPolicyVirtualForeignKeys: PolicyVirtualForeignKey[],
+  ) => void;
   /** Optional policy ID enabling live server-side volume estimation via `POST /api/policies/{id}/subset-estimate`. */
   policyId?: string | null;
   /** Optional catalog snapshot ID passed to the subset estimator. */
@@ -1516,6 +1540,7 @@ interface CascadePreviewConnectedProps extends Omit<
   snapshotId: string | null;
   snapshotReady: boolean;
   tables: readonly SubsetTableSummary[];
+  policyVirtualForeignKeys?: readonly PolicyVirtualForeignKey[] | null;
 }
 
 function CascadePreviewConnected({
@@ -1523,6 +1548,7 @@ function CascadePreviewConnected({
   snapshotId,
   snapshotReady,
   tables,
+  policyVirtualForeignKeys,
   preview,
   subsetting,
   editable,
@@ -1532,10 +1558,14 @@ function CascadePreviewConnected({
 }: CascadePreviewConnectedProps) {
   const immediateRequest = useMemo<PolicySubsetEstimateRequest>(
     () => ({
-      definition: projectPolicyDefinitionForSubsetEstimate(tables, subsetting),
+      definition: projectPolicyDefinitionForSubsetEstimate(
+        tables,
+        subsetting,
+        policyVirtualForeignKeys,
+      ),
       snapshot_id: snapshotId,
     }),
-    [tables, subsetting, snapshotId],
+    [tables, subsetting, policyVirtualForeignKeys, snapshotId],
   );
 
   const scopeKey = `${policyId}|${snapshotId ?? ''}`;
@@ -1611,8 +1641,11 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   tables,
   catalogTables,
   subsetting,
+  policyVirtualForeignKeys,
   editable,
   onChange,
+  onChangePolicyVirtualForeignKeys,
+  onMigrateLegacyVirtualForeignKey,
   policyId = null,
   snapshotId = null,
   snapshotReady = true,
@@ -1642,8 +1675,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   const [expandedTargetRowIdx, setExpandedTargetRowIdx] = useState<number | null>(null);
 
   const preview = useMemo(
-    () => buildSubsetGraphPreview(tables, catalogTables, subsetting),
-    [tables, catalogTables, subsetting],
+    () => buildSubsetGraphPreview(tables, catalogTables, subsetting, policyVirtualForeignKeys),
+    [tables, catalogTables, subsetting, policyVirtualForeignKeys],
   );
 
   const waveCount = preview.valid ? preview.waves.length : 0;
@@ -1736,10 +1769,33 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     return map;
   }, [catalogTables]);
 
-  const rawVirtualForeignKeys = subsetting?.virtual_foreign_keys;
-  const virtualForeignKeys = useMemo(() => rawVirtualForeignKeys ?? [], [rawVirtualForeignKeys]);
+  const topLevelVirtualForeignKeys = policyVirtualForeignKeys ?? EMPTY_VIRTUAL_FKS;
+  const rawLegacyVirtualForeignKeys = subsetting?.virtual_foreign_keys;
+  const legacyVirtualForeignKeys = useMemo(
+    () => rawLegacyVirtualForeignKeys ?? EMPTY_VIRTUAL_FKS,
+    [rawLegacyVirtualForeignKeys],
+  );
+  const unifiedVirtualForeignKeys = useMemo<UnifiedVirtualFkEntry[]>(
+    () => [
+      ...topLevelVirtualForeignKeys.map((edge, sourceIndex) => ({
+        source: 'policy' as const,
+        sourceIndex,
+        edge,
+      })),
+      ...legacyVirtualForeignKeys.map((edge, sourceIndex) => ({
+        source: 'legacy' as const,
+        sourceIndex,
+        edge,
+      })),
+    ],
+    [topLevelVirtualForeignKeys, legacyVirtualForeignKeys],
+  );
+  const effectiveVirtualForeignKeys = useMemo(
+    () => unifiedVirtualForeignKeys.map((entry) => entry.edge),
+    [unifiedVirtualForeignKeys],
+  );
 
-  const isVfkSectionOpen = vfkExpanded || virtualForeignKeys.length > 0 || vfkDraft !== null;
+  const isVfkSectionOpen = vfkExpanded || unifiedVirtualForeignKeys.length > 0 || vfkDraft !== null;
   const vfkDisclosure = useDisclosureProps({ open: isVfkSectionOpen });
 
   const [samplePercentDrafts, setSamplePercentDrafts] = useState<{
@@ -1786,7 +1842,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
 
   const { armRemovalFocus: armVirtualFkRemovalFocus, getItemRef: getVirtualFkRemoveBtnRef } =
     useListRemovalFocus({
-      itemCount: virtualForeignKeys.length,
+      itemCount: unifiedVirtualForeignKeys.length,
       fallbackRefs: [addVirtualFkBtnRef, targetSelectRef],
     });
 
@@ -1848,11 +1904,11 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     const childDefault =
       tables.find((t) => tableKey(t) !== tableKey(parentDefault)) ?? parentDefault;
     setVfkDraft({
-      editingIndex: null,
+      editingTarget: null,
       name: suggestVirtualFkName(
         childDefault.table_name,
         parentDefault.table_name,
-        virtualForeignKeys,
+        effectiveVirtualForeignKeys,
         null,
       ),
       nameTouched: false,
@@ -1863,16 +1919,21 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     });
   };
 
-  const handleOpenEditVirtualFk = (idx: number) => {
+  const handleOpenEditVirtualFk = (unifiedIdx: number) => {
     if (!editable || !subsetting) return;
-    const vfk = virtualForeignKeys[idx];
-    if (!vfk) return;
+    const entry = unifiedVirtualForeignKeys[unifiedIdx];
+    if (!entry) return;
+    const vfk = entry.edge;
     const pairs: VirtualFkColumnPair[] = vfk.child_columns.map((col, i) => ({
       childColumn: col,
       parentColumn: vfk.parent_columns[i] ?? '',
     }));
     setVfkDraft({
-      editingIndex: idx,
+      editingTarget: {
+        source: entry.source,
+        sourceIndex: entry.sourceIndex,
+        unifiedIndex: unifiedIdx,
+      },
       name: vfk.name,
       nameTouched: true,
       childTableKey: `${vfk.child_schema}.${vfk.child_table}`,
@@ -1882,25 +1943,48 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     });
   };
 
-  const handleRemoveVirtualFk = (idx: number, armListFocus = true) => {
+  const handleRemoveVirtualFk = (unifiedIdx: number, armListFocus = true) => {
     if (!editable || !subsetting) return;
+    const entry = unifiedVirtualForeignKeys[unifiedIdx];
+    if (!entry) return;
     if (armListFocus) {
-      armVirtualFkRemovalFocus(idx);
+      armVirtualFkRemovalFocus(unifiedIdx);
     }
-    const next = virtualForeignKeys.filter((_, i) => i !== idx);
-    if (vfkDraft) {
-      if (vfkDraft.editingIndex === idx) {
+    if (vfkDraft?.editingTarget) {
+      const target = vfkDraft.editingTarget;
+      if (target.source === entry.source && target.sourceIndex === entry.sourceIndex) {
         setVfkDraft(null);
-      } else if (vfkDraft.editingIndex !== null && vfkDraft.editingIndex > idx) {
-        setVfkDraft({ ...vfkDraft, editingIndex: vfkDraft.editingIndex - 1 });
+      } else {
+        const nextSourceIndex =
+          target.source === entry.source && target.sourceIndex > entry.sourceIndex
+            ? target.sourceIndex - 1
+            : target.sourceIndex;
+        const nextUnifiedIndex =
+          target.unifiedIndex > unifiedIdx ? target.unifiedIndex - 1 : target.unifiedIndex;
+        if (nextSourceIndex !== target.sourceIndex || nextUnifiedIndex !== target.unifiedIndex) {
+          setVfkDraft({
+            ...vfkDraft,
+            editingTarget: {
+              source: target.source,
+              sourceIndex: nextSourceIndex,
+              unifiedIndex: nextUnifiedIndex,
+            },
+          });
+        }
       }
     }
-    patch({ virtual_foreign_keys: next });
+    if (entry.source === 'policy') {
+      const nextPolicy = topLevelVirtualForeignKeys.filter((_, i) => i !== entry.sourceIndex);
+      onChangePolicyVirtualForeignKeys?.(nextPolicy);
+      return;
+    }
+    const nextLegacy = legacyVirtualForeignKeys.filter((_, i) => i !== entry.sourceIndex);
+    patch({ virtual_foreign_keys: nextLegacy });
   };
 
   const handleRemoveVirtualFkByName = (name: string) => {
     if (!editable || !subsetting) return;
-    const idx = virtualForeignKeys.findIndex((v) => v.name === name);
+    const idx = unifiedVirtualForeignKeys.findIndex((entry) => entry.edge.name === name);
     if (idx === -1) return;
     pendingCycleBreakFocusRef.current = true;
     handleRemoveVirtualFk(idx, false);
@@ -1919,16 +2003,18 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
 
   const handleSaveVirtualFk = () => {
     if (!editable || !subsetting || !vfkDraft) return;
-    if (
-      vfkDraft.editingIndex !== null &&
-      (vfkDraft.editingIndex < 0 || vfkDraft.editingIndex >= virtualForeignKeys.length)
-    ) {
-      failVfkValidation(
-        null,
-        'The virtual foreign key being edited no longer exists. Click Save again to add it as a new virtual foreign key, or Cancel.',
-        { editingIndex: null },
-      );
-      return;
+    const editingTarget = vfkDraft.editingTarget;
+    if (editingTarget !== null) {
+      const sourceList =
+        editingTarget.source === 'policy' ? topLevelVirtualForeignKeys : legacyVirtualForeignKeys;
+      if (editingTarget.sourceIndex < 0 || editingTarget.sourceIndex >= sourceList.length) {
+        failVfkValidation(
+          null,
+          'The virtual foreign key being edited no longer exists. Click Save again to add it as a new virtual foreign key, or Cancel.',
+          { editingTarget: null },
+        );
+        return;
+      }
     }
     const childTable = tablesByKey.get(vfkDraft.childTableKey);
     const parentTable = tablesByKey.get(vfkDraft.parentTableKey);
@@ -1944,9 +2030,16 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
       failVfkValidation(vfkEdgeNameInputId, 'Virtual FK edge name is required.');
       return;
     }
-    const duplicateName = virtualForeignKeys.some(
-      (v, i) => i !== vfkDraft.editingIndex && v.name.trim() === trimmedName,
-    );
+    const duplicateName = unifiedVirtualForeignKeys.some((entry) => {
+      if (
+        editingTarget !== null &&
+        entry.source === editingTarget.source &&
+        entry.sourceIndex === editingTarget.sourceIndex
+      ) {
+        return false;
+      }
+      return entry.edge.name.trim() === trimmedName;
+    });
     if (duplicateName) {
       failVfkValidation(
         vfkEdgeNameInputId,
@@ -2003,13 +2096,36 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
       parent_columns: parentColumns,
     };
 
-    const next =
-      vfkDraft.editingIndex !== null
-        ? virtualForeignKeys.map((v, i) => (i === vfkDraft.editingIndex ? saved : v))
-        : [...virtualForeignKeys, saved];
-
     armVfkEditorCloseFocus();
-    patch({ virtual_foreign_keys: next });
+    if (onChangePolicyVirtualForeignKeys) {
+      if (editingTarget === null) {
+        onChangePolicyVirtualForeignKeys([...topLevelVirtualForeignKeys, saved]);
+      } else if (editingTarget.source === 'policy') {
+        onChangePolicyVirtualForeignKeys(
+          topLevelVirtualForeignKeys.map((v, i) => (i === editingTarget.sourceIndex ? saved : v)),
+        );
+      } else {
+        const nextLegacy = legacyVirtualForeignKeys.filter(
+          (_, i) => i !== editingTarget.sourceIndex,
+        );
+        const nextPolicy = [...topLevelVirtualForeignKeys, saved];
+        if (onMigrateLegacyVirtualForeignKey) {
+          onMigrateLegacyVirtualForeignKey(
+            { ...subsetting, virtual_foreign_keys: nextLegacy },
+            nextPolicy,
+          );
+        } else {
+          patch({ virtual_foreign_keys: nextLegacy });
+          onChangePolicyVirtualForeignKeys(nextPolicy);
+        }
+      }
+    } else {
+      const next =
+        editingTarget !== null
+          ? legacyVirtualForeignKeys.map((v, i) => (i === editingTarget.sourceIndex ? saved : v))
+          : [...legacyVirtualForeignKeys, saved];
+      patch({ virtual_foreign_keys: next });
+    }
     setVfkDraft(null);
   };
 
@@ -2378,7 +2494,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
             ) : (
               <ChevronRight className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
             )}
-            <span>Virtual foreign keys ({virtualForeignKeys.length})</span>
+            <span>Virtual foreign keys ({unifiedVirtualForeignKeys.length})</span>
           </button>
           <ActionButton
             ref={addVirtualFkBtnRef}
@@ -2395,15 +2511,16 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
 
         {isVfkSectionOpen && (
           <div {...vfkDisclosure.panelProps} className="space-y-2.5">
-            {virtualForeignKeys.length === 0 && !vfkDraft && (
-              <p className="text-[11px] text-slate-500">
-                Define logical relationships not enforced by physical database constraints.
-              </p>
-            )}
+            <p className="text-[11px] text-slate-500">
+              {unifiedVirtualForeignKeys.length === 0 && !vfkDraft
+                ? 'Define logical relationships not enforced by physical database constraints. Saved at the policy level and applied to primary-key propagation, subsetting waves, and approval reviews.'
+                : 'Saved at the policy level and applied to primary-key propagation, subsetting waves, and approval reviews.'}
+            </p>
 
-            {virtualForeignKeys.length > 0 && (
+            {unifiedVirtualForeignKeys.length > 0 && (
               <ul className="space-y-1.5" aria-label="Configured virtual foreign keys">
-                {virtualForeignKeys.map((vfk, idx) => {
+                {unifiedVirtualForeignKeys.map((entry, idx) => {
+                  const vfk = entry.edge;
                   const childKey = `${vfk.child_schema}.${vfk.child_table}`;
                   const parentKey = `${vfk.parent_schema}.${vfk.parent_table}`;
                   const childMissing = !policyTableKeys.has(childKey);
@@ -2411,7 +2528,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                   const isOrphaned = childMissing || parentMissing;
                   return (
                     <li
-                      key={`${vfk.name}-${idx}`}
+                      key={`${entry.source}-${vfk.name}-${entry.sourceIndex}`}
                       data-testid={`virtual-fk-row-${vfk.name}`}
                       className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs ${
                         isOrphaned ? 'border-rose-300 bg-rose-50/60' : 'border-slate-200 bg-white'
@@ -2447,6 +2564,11 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                         <span className="rounded-full border border-violet-200 bg-violet-100 px-2 py-0.5 text-[10px] font-semibold text-violet-800">
                           Virtual
                         </span>
+                        {entry.source === 'legacy' && (
+                          <span className="rounded-full border border-amber-200 bg-amber-100 px-2 py-0.5 text-[10px] font-semibold text-amber-900">
+                            Legacy
+                          </span>
+                        )}
                         <span className="font-mono text-[11px] text-slate-400">{vfk.name}</span>
                       </div>
                       <div className="flex items-center gap-1">
@@ -2503,8 +2625,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                             : suggestVirtualFkName(
                                 childObj?.table_name ?? '',
                                 parentObj?.table_name ?? '',
-                                virtualForeignKeys,
-                                vfkDraft.editingIndex,
+                                effectiveVirtualForeignKeys,
+                                vfkDraft.editingTarget?.unifiedIndex ?? null,
                               ),
                           error: null,
                         });
@@ -2556,8 +2678,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                             : suggestVirtualFkName(
                                 childObj?.table_name ?? '',
                                 parentObj?.table_name ?? '',
-                                virtualForeignKeys,
-                                vfkDraft.editingIndex,
+                                effectiveVirtualForeignKeys,
+                                vfkDraft.editingTarget?.unifiedIndex ?? null,
                               ),
                           error: null,
                         });
@@ -2789,6 +2911,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
           snapshotId={snapshotId}
           snapshotReady={snapshotReady}
           tables={tables}
+          policyVirtualForeignKeys={policyVirtualForeignKeys}
           preview={preview}
           subsetting={subsetting}
           editable={editable}

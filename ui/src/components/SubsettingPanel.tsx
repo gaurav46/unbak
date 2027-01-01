@@ -1,6 +1,6 @@
 import { memo, Suspense, useMemo, useState } from 'react';
 import { GitBranch } from 'lucide-react';
-import type { CatalogTable, PolicySubsettingConfig } from '../api/types';
+import type { CatalogTable, PolicySubsettingConfig, PolicyVirtualForeignKey } from '../api/types';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { SubsetTableSummary } from '../lib/subsetGraph';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -16,8 +16,14 @@ export interface SubsettingPanelProps {
   tables: readonly SubsetTableSummary[];
   catalogTables: readonly CatalogTable[];
   subsetting: PolicySubsettingConfig | null | undefined;
+  policyVirtualForeignKeys?: readonly PolicyVirtualForeignKey[] | null;
   editable: boolean;
   onChange: (next: PolicySubsettingConfig | null) => void;
+  onChangePolicyVirtualForeignKeys?: (next: PolicyVirtualForeignKey[]) => void;
+  onMigrateLegacyVirtualForeignKey?: (
+    nextSubsetting: PolicySubsettingConfig,
+    nextPolicyVirtualForeignKeys: PolicyVirtualForeignKey[],
+  ) => void;
   /** Optional policy ID enabling live server-side volume estimation via `POST /api/policies/{id}/subset-estimate`. */
   policyId?: string | null;
   /** Optional catalog snapshot ID passed to the subset estimator. */
@@ -30,8 +36,11 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   tables,
   catalogTables,
   subsetting,
+  policyVirtualForeignKeys,
   editable,
   onChange,
+  onChangePolicyVirtualForeignKeys,
+  onMigrateLegacyVirtualForeignKey,
   policyId = null,
   snapshotId = null,
   snapshotReady = true,
@@ -128,8 +137,11 @@ export const SubsettingPanel = memo(function SubsettingPanel({
               tables={tables}
               catalogTables={catalogTables}
               subsetting={subsetting}
+              policyVirtualForeignKeys={policyVirtualForeignKeys}
               editable={editable}
               onChange={onChange}
+              onChangePolicyVirtualForeignKeys={onChangePolicyVirtualForeignKeys}
+              onMigrateLegacyVirtualForeignKey={onMigrateLegacyVirtualForeignKey}
               policyId={policyId}
               snapshotId={snapshotId}
               snapshotReady={snapshotReady}
