@@ -974,14 +974,13 @@ where
         "leased snapshot discovery job"
     );
 
-    let exec_fut = executor(
+    let mut exec_fut = std::pin::pin!(executor(
         worker_id.to_owned(),
         leased.connection,
         leased.custom_rule_packs,
         budget,
         cancel.clone(),
-    );
-    tokio::pin!(exec_fut);
+    ));
 
     let heartbeat_secs = u64::try_from((lease_ttl_secs / 2).max(1)).unwrap_or(1);
     let mut ticker = tokio::time::interval(Duration::from_secs(heartbeat_secs));

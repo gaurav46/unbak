@@ -373,7 +373,8 @@ export function SystemStatusPanel({ onNavigate }: SystemStatusPanelProps = {}) {
               <p className="leading-relaxed text-amber-900">
                 Connection probes, snapshot discovery scans, and pipeline runs require at least one
                 running <code className="font-mono font-semibold">unbak-worker</code> polling this
-                control plane. Start a worker with an operator API token from{' '}
+                control plane. Start a worker with a platform admin or worker service account token
+                (<code className="font-mono font-semibold">worker:execute</code>) from{' '}
                 {onNavigate ? (
                   <button
                     type="button"

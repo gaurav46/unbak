@@ -209,6 +209,7 @@ impl McpToolPolicy {
 
 /// Static list of all tool names in the MCP catalog (used for validation without allocations).
 const ALL_TOOL_NAMES: &[&str] = &[
+    "list_workspaces",
     "list_connections",
     "get_connection",
     "create_connection",
@@ -868,6 +869,10 @@ impl McpServer {
             }
 
             // ---- System & governance ----
+            "list_workspaces" => {
+                let items = self.client.list_workspaces().await?;
+                Ok(json!({ "workspaces": items }))
+            }
             "get_system_status" => {
                 let status = self.client.get_system_status().await?;
                 to_json_value(&status)
@@ -1147,6 +1152,14 @@ fn id_schema(description: &str) -> Value {
 #[must_use]
 pub fn all_tool_definitions() -> Vec<McpToolDefinition> {
     vec![
+        // ---- Workspaces (read-only) ----
+        McpToolDefinition {
+            name: "list_workspaces".to_owned(),
+            description: "List workspaces accessible to the authenticated caller (read-only; MCP session workspace remains fixed for process lifetime).".to_owned(),
+            input_schema: empty_schema(),
+            annotations: ann_read_only("List Workspaces"),
+        },
+
         // ---- Connections ----
         McpToolDefinition {
             name: "list_connections".to_owned(),
@@ -1565,6 +1578,10 @@ mod tests {
             "create_key",
             "delete_key",
             "rotate_key",
+            "create_workspace",
+            "update_workspace",
+            "archive_workspace",
+            "set_workspace_member_roles",
         ] {
             assert!(
                 !names.contains(forbidden),

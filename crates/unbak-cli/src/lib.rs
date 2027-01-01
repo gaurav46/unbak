@@ -41,7 +41,7 @@ pub use crate::config::{RemoteContextEnv, RemoteOverrides};
 pub use crate::mcp::McpArgs;
 pub use crate::remote::{
     AuthArgs, ConnectionsArgs, KeysArgs, PipelinesArgs, PoliciesArgs, RunsArgs, SinksArgs,
-    SystemArgs,
+    SystemArgs, WorkspacesArgs,
 };
 
 /// Top-level `unbak` CLI arguments.
@@ -63,6 +63,10 @@ pub struct Cli {
     /// Named CLI profile override (falls back to `UNBAK_PROFILE` or config default).
     #[arg(long, global = true)]
     pub profile: Option<String>,
+
+    /// Target workspace slug or UUID override (falls back to `UNBAK_WORKSPACE` or active profile).
+    #[arg(long, global = true)]
+    pub workspace: Option<String>,
 
     /// Path to the CLI profile config file (falls back to `UNBAK_CONFIG` or `~/.config/unbak/config.json`).
     #[arg(long, global = true)]
@@ -94,6 +98,8 @@ pub enum Command {
     Lake(LakeArgs),
     /// Authenticate and manage remote CLI profiles and `unbak_pqt_` API tokens.
     Auth(AuthArgs),
+    /// List accessible workspaces or switch the active profile workspace on a live `unbak-server`.
+    Workspaces(WorkspacesArgs),
     /// Manage remote source connections on a live `unbak-server`.
     Connections(ConnectionsArgs),
     /// Manage remote target sinks on a live `unbak-server`.
@@ -250,6 +256,7 @@ pub async fn execute_with_env(cli: Cli, env: RemoteContextEnv) -> anyhow::Result
     let overrides = RemoteOverrides {
         server_url: cli.server,
         profile: cli.profile,
+        workspace: cli.workspace,
         config_path: cli.config,
         allow_insecure_http: cli.allow_insecure_http,
     };
@@ -263,6 +270,7 @@ pub async fn execute_with_env(cli: Cli, env: RemoteContextEnv) -> anyhow::Result
             command: LakeCommand::Views(args),
         }) => run_lake_views(args),
         Command::Auth(args) => remote::run_auth(args, &overrides, &env).await,
+        Command::Workspaces(args) => remote::run_workspaces(args, &overrides, &env).await,
         Command::Connections(args) => remote::run_connections(args, &overrides, &env).await,
         Command::Sinks(args) => remote::run_sinks(args, &overrides, &env).await,
         Command::Policies(args) => remote::run_policies(args, &overrides, &env).await,

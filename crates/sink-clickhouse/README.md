@@ -10,9 +10,10 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `FixedString(N)`, `Date32`, `DateTime64(6/9, 'UTC')`, `UUID`, `Nullable(...)`, and
   `Array(Nullable(...))` for 1D `LogicalType::List` without an outer `Nullable(...)` wrapper, since
   ClickHouse forbids `Nullable(Array(...))`), validates and backtick-quotes SQL identifiers, and
-  generates `MergeTree()` (`WriteMode::Raw`) and `ReplacingMergeTree(_version)` (with nullable
-  non-PK columns and `_version UInt64 DEFAULT 0` for both `WriteMode::Lake` and
-  `WriteMode::Incremental`) table DDL.
+  generates `MergeTree()` for `WriteMode::Raw` and `WriteMode::FullRefreshAppend` (with nullable
+  non-PK columns and no `_version` column for `WriteMode::FullRefreshAppend`), and
+  `ReplacingMergeTree(_version)` (with nullable non-PK columns and `_version UInt64 DEFAULT 0` for
+  both `WriteMode::Lake` and `WriteMode::Incremental`) table DDL.
 - **Native Binary Encoder (`native.rs`):** pure-Rust encoder from Arrow `RecordBatch` to ClickHouse
   `FORMAT Native` wire blocks, including LEB128 varints, exact ClickHouse `Decimal32/64/128` byte
   widths, ClickHouse two-half little-endian `UUID` layout, and Arrow `ListArray` encoding for 1D
@@ -31,7 +32,9 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `WriteMode::Lake` swap once per run with atomic `EXCHANGE TABLES`, whereas
   `WriteMode::Incremental` appends staged rows into the target table via
   `INSERT INTO <db>.<target> ... SELECT ... FROM <db>.<stage>` (populating `_version` when not
-  explicitly present in the staged columns), followed by staging cleanup.
+  explicitly present in the staged columns), and `WriteMode::FullRefreshAppend` appends staged rows
+  into the target table via `INSERT INTO <db>.<target> ... SELECT ... FROM <db>.<stage>` with query
+  prefix `ch-full-refresh-append` (without `_version`), followed by staging cleanup.
 - **Post-Commit SQL (`sink.rs`):** `ClickHouseSink::execute_post_commit_sql` is disabled by default
   and rejects execution unless `ClickHouseConfig::post_commit_sql_enabled` is `true`. When enabled,
   it splits multi-statement post-job SQL scripts and executes each statement sequentially against

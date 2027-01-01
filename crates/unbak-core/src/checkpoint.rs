@@ -64,25 +64,6 @@ pub fn format_pg_lsn(lsn: u64) -> String {
     format!("{hi:X}/{lo:X}")
 }
 
-/// Parse a PostgreSQL WAL LSN string (`X/Y` hexadecimal) into its 64-bit offset.
-#[must_use]
-pub fn parse_pg_lsn(raw: &str) -> Option<u64> {
-    let trimmed = raw.trim();
-    let (hi_str, lo_str) = trimmed.split_once('/')?;
-    if hi_str.is_empty()
-        || lo_str.is_empty()
-        || hi_str.len() > 8
-        || lo_str.len() > 8
-        || !hi_str.bytes().all(|b| b.is_ascii_hexdigit())
-        || !lo_str.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        return None;
-    }
-    let hi = u64::from_str_radix(hi_str, 16).ok()?;
-    let lo = u64::from_str_radix(lo_str, 16).ok()?;
-    Some((hi << 32) | lo)
-}
-
 /// Value-free partition progress checkpoint persisted on worker lease heartbeats.
 ///
 /// Advances strictly after the sink durably flushes the corresponding batch or Parquet file to
@@ -670,13 +651,6 @@ mod tests {
     #[test]
     fn pg_wal_lsn_cursor_validates_formats_and_tracks_flushes() {
         assert_eq!(format_pg_lsn(0x0000_0000_1A4F_8B20), "0/1A4F8B20");
-        assert_eq!(parse_pg_lsn("0/1A4F8B20"), Some(0x0000_0000_1A4F_8B20));
-        assert_eq!(parse_pg_lsn("1/000000FF"), Some(0x0000_0001_0000_00FF));
-        assert_eq!(parse_pg_lsn("invalid"), None);
-        assert_eq!(parse_pg_lsn("0/"), None);
-        assert_eq!(parse_pg_lsn("+0/1"), None);
-        assert_eq!(parse_pg_lsn("0/+1"), None);
-        assert_eq!(parse_pg_lsn("-0/1"), None);
 
         let zero_lsn = PartitionCheckpoint {
             cursor: CheckpointCursor::PgWalLsn { lsn: 0 },

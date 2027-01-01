@@ -101,25 +101,6 @@ impl ClassificationLabel {
             _ => None,
         }
     }
-
-    /// Returns `true` if this label represents direct, quasi, or possible free-text PHI.
-    #[must_use]
-    pub const fn is_phi(self) -> bool {
-        matches!(
-            self,
-            Self::PhiDirect | Self::PhiQuasi | Self::FreeTextPossiblePhi
-        )
-    }
-
-    /// Returns `true` if raw `keep` is forbidden on this label in lower environments
-    /// (`phi.direct`, `secret`, and `free_text_possible_phi`).
-    #[must_use]
-    pub const fn is_forbidden_to_keep_in_lower_env(self) -> bool {
-        matches!(
-            self,
-            Self::PhiDirect | Self::Secret | Self::FreeTextPossiblePhi
-        )
-    }
 }
 
 impl fmt::Display for ClassificationLabel {
@@ -145,37 +126,25 @@ mod tests {
     #[test]
     fn canonical_wire_strings_and_helpers_roundtrip() {
         let expected = [
-            (ClassificationLabel::PhiDirect, "phi.direct", true, true),
-            (ClassificationLabel::PhiQuasi, "phi.quasi", true, false),
-            (ClassificationLabel::Pii, "pii", false, false),
-            (ClassificationLabel::Secret, "secret", false, true),
-            (
-                ClassificationLabel::Confidential,
-                "confidential",
-                false,
-                false,
-            ),
-            (ClassificationLabel::Public, "public", false, false),
+            (ClassificationLabel::PhiDirect, "phi.direct"),
+            (ClassificationLabel::PhiQuasi, "phi.quasi"),
+            (ClassificationLabel::Pii, "pii"),
+            (ClassificationLabel::Secret, "secret"),
+            (ClassificationLabel::Confidential, "confidential"),
+            (ClassificationLabel::Public, "public"),
             (
                 ClassificationLabel::FreeTextPossiblePhi,
                 "free_text_possible_phi",
-                true,
-                true,
             ),
         ];
 
         assert_eq!(ClassificationLabel::ALL.len(), expected.len());
-        for (idx, (label, wire, is_phi, forbidden_lower_env)) in expected.into_iter().enumerate() {
+        for (idx, (label, wire)) in expected.into_iter().enumerate() {
             assert_eq!(ClassificationLabel::ALL[idx], label);
             assert_eq!(label.as_str(), wire);
             assert_eq!(label.to_string(), wire);
             assert_eq!(ClassificationLabel::from_wire_str(wire), Some(label));
             assert_eq!(ClassificationLabel::from_str(wire), Ok(label));
-            assert_eq!(label.is_phi(), is_phi);
-            assert_eq!(
-                label.is_forbidden_to_keep_in_lower_env(),
-                forbidden_lower_env
-            );
         }
 
         assert_eq!(ClassificationLabel::from_wire_str("unknown.label"), None);

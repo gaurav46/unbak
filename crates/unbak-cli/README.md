@@ -24,11 +24,16 @@ Local utility commands (no `--demo` required):
 - `unbak lake views` — generate DuckDB SQL views over Iceberg `iceberg_scan(...)` metadata.
 
 Remote control-plane commands (aligned with `docs/api/openapi.json`; configure via `--server` /
-`--profile` / `--config` or `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`, `UNBAK_CONFIG`):
+`--profile` / `--workspace` / `--config` or `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`,
+`UNBAK_WORKSPACE`, `UNBAK_CONFIG`):
 
 - `unbak auth login|status|logout` and `unbak auth token create|list|revoke` — authenticate against
-  a live `unbak-server`, manage named CLI profiles (`0600` permissions), and mint `unbak_pqt_`
-  personal API tokens persisted to `--output-file` or `--save-profile` without printing secrets.
+  a live `unbak-server`, manage named CLI profiles (`0600` permissions) with optional default
+  workspace pinning (`--workspace <slug-or-uuid>`), and mint `unbak_pqt_` personal API tokens
+  (optionally pinned to a single workspace via `--workspace <slug-or-uuid>`) persisted to
+  `--output-file` or `--save-profile` without printing secrets.
+- `unbak workspaces list|use <slug-or-uuid>` — list accessible workspaces and verify/save the
+  active CLI profile's default workspace (sent automatically via `X-Unbak-Workspace`).
 - `unbak connections list|get|create|update|delete` — manage source connections.
 - `unbak sinks list|get|create|update|delete` — manage target sinks.
 - `unbak policies list|get|create|update` and `unbak policies versions list|create|submit` — manage
@@ -42,13 +47,15 @@ Remote control-plane commands (aligned with `docs/api/openapi.json`; configure v
   `--secret-stdin` (sealed client-side with ML-KEM-768 before upload) or an external
   `--storage-backend` with `--external-ref`.
 - `unbak system status|readiness` — inspect live server status and governance readiness.
-- `unbak mcp [--read-only] [--allow-tools ...] [--deny-tools ...] [--allow-destructive]` — run the
-  built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents (Claude Desktop,
-  Claude Code, Cursor, VS Code Copilot) using the active CLI profile or `UNBAK_TOKEN`. Destructive
-  (`delete_*`) tools are disabled by default, every tool carries MCP safety annotations
-  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), high-risk identity/role/
-  secret-mutation/unmask/approval endpoints are excluded, and `unbak-server` RBAC is enforced on
-  every request.
+- `unbak mcp [--workspace <slug-or-uuid>] [--read-only] [--allow-tools ...] [--deny-tools ...] [--allow-destructive]` —
+  run the built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents (Claude
+  Desktop, Claude Code, Cursor, VS Code Copilot) using the active CLI profile or `UNBAK_TOKEN`.
+  Workspace binding (`--workspace`, `UNBAK_WORKSPACE`, or profile workspace) is fixed for the
+  lifetime of the MCP process and exposes read-only `list_workspaces` without workspace-mutation
+  tools. Destructive (`delete_*`) tools are disabled by default, every tool carries MCP safety
+  annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), high-risk
+  identity/role/secret-mutation/unmask/approval endpoints are excluded, and `unbak-server` RBAC is
+  enforced on every request.
 
 ## Invariants
 

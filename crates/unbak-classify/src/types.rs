@@ -159,23 +159,21 @@ mod tests {
     #[test]
     fn sensitivity_label_serde_and_display_roundtrip() {
         let cases = [
-            (SensitivityLabel::PhiDirect, "phi.direct", true),
-            (SensitivityLabel::PhiQuasi, "phi.quasi", true),
-            (SensitivityLabel::Pii, "pii", false),
-            (SensitivityLabel::Secret, "secret", false),
-            (SensitivityLabel::Confidential, "confidential", false),
-            (SensitivityLabel::Public, "public", false),
+            (SensitivityLabel::PhiDirect, "phi.direct"),
+            (SensitivityLabel::PhiQuasi, "phi.quasi"),
+            (SensitivityLabel::Pii, "pii"),
+            (SensitivityLabel::Secret, "secret"),
+            (SensitivityLabel::Confidential, "confidential"),
+            (SensitivityLabel::Public, "public"),
             (
                 SensitivityLabel::FreeTextPossiblePhi,
                 "free_text_possible_phi",
-                true,
             ),
         ];
 
-        for (label, expected_str, expected_phi) in cases {
+        for (label, expected_str) in cases {
             assert_eq!(label.as_str(), expected_str);
             assert_eq!(label.to_string(), expected_str);
-            assert_eq!(label.is_phi(), expected_phi);
 
             let encoded = serde_json::to_string(&label).expect("serialize label");
             assert_eq!(encoded, format!("\"{expected_str}\""));

@@ -144,6 +144,7 @@ import {
 import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { usePickerQueryStatus } from './PickerQueryState';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
@@ -489,6 +490,8 @@ export function GuidedPipelineSetupWizard({
   const workersQuery = useSystemWorkers();
   const keysQuery = useKeys(canReadKeys);
   const credentialKeysQuery = useCredentialKeys(canManageConnections && !canReadKeys);
+  const activeKeysQuery = canReadKeys ? keysQuery : credentialKeysQuery;
+  const keysQueryStatus = usePickerQueryStatus(activeKeysQuery, canReadCredentialKeys);
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
@@ -1937,6 +1940,7 @@ export function GuidedPipelineSetupWizard({
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    keysQueryStatus={keysQueryStatus}
                     workers={workers}
                     workersLoaded={workersQuery.isSuccess}
                     onCreateSecret={() => openSecretDialog('source')}
@@ -2232,6 +2236,7 @@ export function GuidedPipelineSetupWizard({
                     canReadKeys={canReadCredentialKeys}
                     canManageKeys={canManageKeys}
                     keys={keys}
+                    keysQueryStatus={keysQueryStatus}
                     workers={workers}
                     workersLoaded={workersQuery.isSuccess}
                     onCreateSecret={() => openSecretDialog('sink')}

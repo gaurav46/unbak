@@ -27,6 +27,8 @@ pub struct RemoteContextEnv {
     pub token: Option<Sensitive<String>>,
     /// Value of `UNBAK_PROFILE`, if set.
     pub profile: Option<String>,
+    /// Value of `UNBAK_WORKSPACE` (workspace slug or UUID), if set.
+    pub workspace: Option<String>,
     /// Value of `UNBAK_CONFIG`, if set.
     pub config_path: Option<PathBuf>,
     /// Value of `HOME` (used to resolve `~/.config/unbak/config.json`), if set.
@@ -41,6 +43,7 @@ impl fmt::Debug for RemoteContextEnv {
             .field("server_url", &self.server_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("profile", &self.profile)
+            .field("workspace", &self.workspace)
             .field("config_path", &self.config_path)
             .field("home_dir", &self.home_dir)
             .field("allow_insecure_http", &self.allow_insecure_http)
@@ -55,6 +58,8 @@ pub struct RemoteOverrides {
     pub server_url: Option<String>,
     /// Explicit `--profile` name override.
     pub profile: Option<String>,
+    /// Explicit `--workspace` slug or UUID override.
+    pub workspace: Option<String>,
     /// Explicit `--config` file path override.
     pub config_path: Option<PathBuf>,
     /// Explicit `--allow-insecure-http` opt-in for non-loopback plain `http://`.
@@ -72,6 +77,9 @@ pub struct CliProfile {
     /// Optional authenticated username recorded on login.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub username: Option<String>,
+    /// Optional default workspace slug or UUID recorded for this profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 impl fmt::Debug for CliProfile {
@@ -80,6 +88,7 @@ impl fmt::Debug for CliProfile {
             .field("server_url", &self.server_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("username", &self.username)
+            .field("workspace", &self.workspace)
             .finish()
     }
 }
@@ -128,6 +137,8 @@ pub struct ResolvedRemoteContext {
     pub token: Option<Sensitive<String>>,
     /// Source of the bearer token (`"env"`, `"profile"`, or `"none"`).
     pub token_source: &'static str,
+    /// Optional resolved workspace slug or UUID (`--workspace` > `UNBAK_WORKSPACE` > profile).
+    pub workspace: Option<String>,
     /// Whether non-loopback plain `http://` endpoints are explicitly permitted.
     pub allow_insecure_http: bool,
 }
@@ -140,6 +151,7 @@ impl fmt::Debug for ResolvedRemoteContext {
             .field("server_url", &self.server_url)
             .field("token", &self.token.as_ref().map(|_| "<redacted>"))
             .field("token_source", &self.token_source)
+            .field("workspace", &self.workspace)
             .field("allow_insecure_http", &self.allow_insecure_http)
             .finish()
     }
@@ -284,12 +296,32 @@ pub fn resolve_remote_context(
         (None, "none")
     };
 
+    let workspace = overrides
+        .workspace
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            env.workspace
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .or_else(|| {
+            stored
+                .and_then(|p| p.workspace.as_deref())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .map(ToOwned::to_owned);
+
     Ok(ResolvedRemoteContext {
         profile_name,
         config_path,
         server_url,
         token,
         token_source,
+        workspace,
         allow_insecure_http: overrides.allow_insecure_http || env.allow_insecure_http,
     })
 }
@@ -422,5 +454,80 @@ mod tests {
                 url
             );
         }
+    }
+
+    #[test]
+    fn resolve_remote_context_workspace_precedence() {
+        let base =
+            std::env::temp_dir().join(format!("unbak-cli-ws-prec-test-{}", uuid::Uuid::new_v4()));
+        let cfg_path = base.join("config.json");
+        let mut cfg = CliConfigFile::default();
+        cfg.profiles.insert(
+            DEFAULT_PROFILE_NAME.to_owned(),
+            CliProfile {
+                server_url: "http://127.0.0.1:8080".to_owned(),
+                token: None,
+                username: Some("admin".to_owned()),
+                workspace: Some("profile-ws".to_owned()),
+            },
+        );
+        save_config(&cfg_path, &cfg).expect("save_config");
+
+        // 1. Falls back to profile workspace when neither flag nor env is set.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path.clone()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv::default(),
+        )
+        .expect("resolve profile");
+        assert_eq!(ctx.workspace.as_deref(), Some("profile-ws"));
+
+        // 2. UNBAK_WORKSPACE overrides profile workspace.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path.clone()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv {
+                workspace: Some("env-ws".to_owned()),
+                ..RemoteContextEnv::default()
+            },
+        )
+        .expect("resolve env");
+        assert_eq!(ctx.workspace.as_deref(), Some("env-ws"));
+
+        // 3. --workspace flag overrides both UNBAK_WORKSPACE and profile workspace.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path.clone()),
+                workspace: Some("flag-ws".to_owned()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv {
+                workspace: Some("env-ws".to_owned()),
+                ..RemoteContextEnv::default()
+            },
+        )
+        .expect("resolve flag");
+        assert_eq!(ctx.workspace.as_deref(), Some("flag-ws"));
+
+        // 4. Empty/whitespace overrides fall through cleanly.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path),
+                workspace: Some("   ".to_owned()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv {
+                workspace: Some("".to_owned()),
+                ..RemoteContextEnv::default()
+            },
+        )
+        .expect("resolve whitespace fallthrough");
+        assert_eq!(ctx.workspace.as_deref(), Some("profile-ws"));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

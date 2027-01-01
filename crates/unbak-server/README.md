@@ -59,6 +59,14 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **Four-eyes enforcement:** a policy version author (`author_id`) can never approve their own
     policy version (`author_id != approver_id`), even if a custom role or override grants both
     `policies:author` and `policies:approve`.
+  - **Platform-admin enforcement (`AuthUser::require_platform_admin`):** `crates/unbak-server/src/auth.rs`
+    enforces an instance-level platform administrator check (rejecting non-platform-admin callers
+    and OAuth2 application tokens) on `GET /api/users`, `GET /api/roles`, and workspace
+    administration mutations (`create_workspace`, `update_workspace`, and workspace member/group role
+    mutations: `POST /api/workspaces`, `PATCH /api/workspaces/{id}`,
+    `PUT`/`DELETE /api/workspaces/{id}/members/{user_id}`, and
+    `PUT`/`DELETE /api/workspaces/{id}/groups/{group_id}`), in addition to the global admin routes
+    noted below.
 - **Real-time WebSocket event stream (`GET /api/events/ws`, ADR 0013):**
   - **Handshake `Origin` validation:** before acquiring any concurrency permit, `ws_events_handler`
     validates present `Origin` headers against `--cors-origin` (`allowed_origins`) and the request
@@ -180,7 +188,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     to matching worker pools.
 - **End-to-end NIST Post-Quantum Cryptography:**
   - `GET /api/crypto/pqc-keys` publishes active `ML-KEM-768` and `ML-DSA-65` public keys (plus
-    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage`) rotates keys cleanly
+    retired verifying keys); `POST /api/crypto/pqc-keys/rotate` (`keys:manage` and
+    `user.require_platform_admin()`) rotates keys cleanly
     and invalidates all pending KEM challenges on `rotate_kem`.
   - `POST /api/crypto/pqc-challenge` (public, capped at `PQC_CHALLENGE_MAX_BODY_BYTES` and
     `DEFAULT_PQC_CHALLENGE_CONCURRENCY_LIMIT`) issues a stateless, HMAC-SHA256-authenticated
@@ -243,7 +252,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     `auth.sessions_revoked_other`); both revocation routes broadcast `UserSessionsRevoked`
     realtime events.
   - **User invitations & self-service password resets:**
-    - `GET /api/users/invitations` and `POST /api/users/invitations` (`users:manage`, HTTP `201`),
+    - `GET /api/users/invitations` (`users:manage` and `user.require_platform_admin()`),
+      `POST /api/users/invitations` (`users:manage`, HTTP `201`),
       `POST /api/users/invitations/{id}/resend` (`users:manage`), and
       `POST /api/users/invitations/{id}/revoke` (`users:manage`) manage pending user invitations
       (emitting `user_updated`). Creation and resend check `is_sso_required` (returning HTTP
@@ -282,7 +292,8 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - **OpenID Connect (OIDC) SSO (`crates/unbak-server/src/oidc.rs`):**
     - Registers `/api/auth/oidc/status` (`GET`, public), `/api/auth/oidc/authorize` (`GET`,
       public), `/api/auth/oidc/callback` (`GET`, public), `/api/auth/oidc/exchange` (`POST`,
-      public), and `/api/auth/oidc/config` (`GET`, requires `users:manage`), all sharing the
+      public), and `/api/auth/oidc/config` (`GET`, requires `users:manage` and
+      `user.require_platform_admin()`), all sharing the
       `LOGIN_MAX_BODY_BYTES` (`16 KiB`) body cap and `DEFAULT_LOGIN_REQUEST_TIMEOUT` (`10 s`)
       timeout.
     - Implements PKCE (`S256`), `state`/`nonce`/`unbak_oidc_tx` cookie CSRF verification,
@@ -302,10 +313,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
       `UNBAK_OIDC_REQUIRE_SSO_AUTH` is active), while `POST /api/auth/signup` enforces
       `is_sso_required` (returning HTTP `403 Forbidden` when SSO-only mode is active) and registers
       accounts with a PQC-encrypted password bound to AAD `auth.signup:<username>:<challenge>`.
-    - Administrators with `users:manage` inspect and update workspace signup policy via
-      `GET /api/settings/signup` and `PUT /api/settings/signup`, which return
-      `WorkspaceSignupSettings` including `overridden_by_sso` to indicate when `require_sso_auth`
-      currently overrides and blocks self-service signup.
+    - Administrators with `users:manage` and `user.require_platform_admin()` inspect and update
+      workspace signup policy via `GET /api/settings/signup` and `PUT /api/settings/signup`, which
+      return `WorkspaceSignupSettings` including `overridden_by_sso` to indicate when
+      `require_sso_auth` currently overrides and blocks self-service signup.
     - Startup defaults can be configured with `--signup-enabled` (`UNBAK_SIGNUP_ENABLED`),
       repeatable `--signup-allowed-domain` (`UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`, comma-separated),
       and `--signup-default-role` (`UNBAK_SIGNUP_DEFAULT_ROLE`, defaulting to `viewer`).
@@ -317,27 +328,31 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     - Interactive administrators holding `users:manage` manage workspace applications via
       `GET`/`POST /api/auth/applications`, `PATCH`/`DELETE /api/auth/applications/{id}`, and
       `POST /api/auth/applications/{id}/rotate-secret` (all enforcing
-      `AuthUser::require_interactive_session`).
+      `AuthUser::require_interactive_session`, with `GET /api/auth/applications` additionally
+      enforcing `user.require_platform_admin()`).
     - Because OAuth2 applications are non-human machine principals,
       `is_oauth_application_allowed_permission` (`crates/unbak-server/src/auth.rs`) unconditionally
-      forbids granting `users:manage`, `roles:manage`, or `samples:unmask` to any application.
+      forbids granting `users:manage`, `roles:manage`, `samples:unmask`, or `worker:execute` to any
+      application.
   - **Native user groups (`/api/groups*`):**
     - `GET`/`POST /api/groups`, `GET`/`PATCH`/`DELETE /api/groups/{id}`,
       `POST /api/groups/{id}/members`, `DELETE /api/groups/{id}/members/{user_id}`, and
       `PUT /api/groups/{id}/roles` (`migrations/0037_user_groups.up.sql`) manage native user groups
       with optional OIDC `external_claim` bindings and RBAC role inheritance
       (`resolve_effective_permissions_with_groups` unions direct and group-inherited roles before
-      applying per-user overrides). Reading groups requires `users:manage` or `roles:manage`;
+      applying per-user overrides). Reading groups (`GET /api/groups`, `GET /api/groups/{id}`)
+      requires `user.require_platform_admin()` alongside `users:manage` or `roles:manage`;
       creating/updating metadata or memberships requires `users:manage`, while binding or updating
       group roles requires `roles:manage`. Group mutations broadcast `group_created`,
-      `group_updated`, and `group_deleted` realtime events (gated on `users:manage`,
-      `roles:manage`, or `audit:read`).
+      `group_updated`, and `group_deleted` realtime events (gated on `user.is_platform_admin`
+      alongside `users:manage`, `roles:manage`, or `audit:read`).
   - **SCIM 2.0 directory provisioning (`/api/scim/*`, `/scim/v2/*`):**
     - Admin management routes (`migrations/0038_scim_provisioning.up.sql`):
-      `GET /api/scim/tokens` (`users:manage`), `POST /api/scim/tokens` and
-      `DELETE /api/scim/tokens/{id}` (`users:manage` + `roles:manage`), `GET /api/scim/groups` and
+      `GET /api/scim/tokens` (`users:manage` and `user.require_platform_admin()`),
+      `POST /api/scim/tokens` and `DELETE /api/scim/tokens/{id}` (`users:manage` + `roles:manage`),
+      `GET /api/scim/groups` (`users:manage` and `user.require_platform_admin()`),
       `PUT /api/scim/groups/{id}/mapping` (`users:manage`), and `GET /api/scim/activity`
-      (`users:manage`).
+      (`users:manage` and `user.require_platform_admin()`).
     - RFC 7643 / RFC 7644 protocol routes mounted by `scim::build_scim_router()`
       (`crates/unbak-server/src/scim.rs`): `GET /scim/v2/ServiceProviderConfig`,
       `GET /scim/v2/ResourceTypes`, `GET /scim/v2/Schemas`, `GET`/`POST /scim/v2/Users`,
@@ -390,16 +405,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `entity_type`), and subsetting `virtual_foreign_keys` integrity (unique edge names, selected
   child/parent tables, and equal-length non-empty column lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
-  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_options`,
-  `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array` for
-  `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for `csv_mask`, `character_scramble_array`,
-  `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
-  `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
-  `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
-  `random_boolean_array`, `random_timestamp_array`, `event_timestamps_sequence_arrays`,
-  `geo_pair_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
-  while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
-  pipeline execution time) on `tokio::task::spawn_blocking` with
+  `unbak-deid` transforms (`tokenize_array`, `integer_key_array`, `date_shift_array`,
+  `fake_array_with_options`, `redact_array`, `generalize_array`, `null_array`, `cast_array`,
+  `mask_semi_structured_array` for `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for
+  `csv_mask`, `character_scramble_array`, `character_substitution_array`, `regex_mask_array`,
+  `find_and_replace_array`, `noise_array`, `constant_array`, `categorical_array`,
+  `categorical_array_partitioned`, `continuous_arrays_partitioned`, `custom_categorical_array`,
+  `sequential_integer_array`, `random_number_array`, `random_boolean_array`,
+  `random_timestamp_array`, `event_timestamps_sequence_arrays`, `geo_pair_arrays`,
+  `evaluate_template_row`, `evaluate_algebraic_preview_row`, and element-wise `array_map` for
+  `ColumnRule::ArrayMap`, while emitting a warning and omitting output for `cross_table_sum`, which
+  aggregates child rows at pipeline execution time) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached
@@ -734,14 +750,16 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     - `AlwaysBlocked`: explains that probing link-local, cloud metadata, and reserved addresses is
       unconditionally blocked by control-plane security policy.
 - **Outbound notification channels, SMTP relay & delivery retry (`notifications:manage`):**
-  - `GET` / `PUT` / `DELETE /api/notifications/smtp` (`notifications:manage`) inspect, configure,
+  - `GET` / `PUT` / `DELETE /api/notifications/smtp` (`notifications:manage` and
+    `user.require_platform_admin()`) inspect, configure,
     and clear workspace SMTP relay settings (`WorkspaceSmtpSettings`), storing SMTP passwords
     envelope-encrypted at rest under purpose `smtp_credential`. Workspace SMTP powers both outbound
     `NotificationChannelKind::Email` (`email`) alert channels (alongside `generic_webhook` and
     `slack_webhook` channels) and synchronous transactional user invitation and password reset
     emails sent via `send_transactional_email` (`TransactionalEmailOutcome`, applying the same
     `ProbePolicy` SSRF and TLS validation). `POST /api/notifications/smtp/test`
-    (`notifications:manage`) validates draft SMTP settings, `keys:manage` secret-binding rules, and
+    (`notifications:manage` and `user.require_platform_admin()`) validates draft SMTP settings,
+    `keys:manage` secret-binding rules, and
     `ProbePolicy` SSRF checks before running a TLS/STARTTLS/AUTH `NOOP` connection check (or
     sending a metadata-only synthetic test email when `test_recipient` is supplied).
   - `GET` / `POST /api/notifications/channels`, `GET` / `PATCH` / `DELETE /api/notifications/channels/{id}`,
@@ -785,7 +803,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - `GET /healthz` is unauthenticated and returns `HealthResponse` (`{ status, version, storage_mode }`, with `storage_mode: "in_memory"`), intentionally omitting environment configuration flags.
   - `GET /api/system/status` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `SystemStatusResponse` (`{ storage_mode, ephemeral, ignored_database_url, active_workers_count, stale_workers_count, fleet_status, last_worker_seen_at }`).
   - `GET /api/system/workers` requires `AuthUser` (returning HTTP `401 Unauthorized` when unauthenticated and allowing any authenticated role, including `viewer`) and returns `Vec<WorkerStatus>` listing passively tracked `unbak-worker` instances with health status, activity, uptime, last-seen timestamps, and optional memory limit telemetry (`default_memory_limit_bytes`, `effective_memory_ceiling_bytes`).
-  - `GET /api/system/settings`, `PUT /api/system/settings/{key}`, and `DELETE /api/system/settings/{key}` require `system:settings_manage` to inspect, override, and reset live runtime environment settings without restarting `unbak-server`.
+  - `GET /api/system/settings`, `PUT /api/system/settings/{key}`, and `DELETE /api/system/settings/{key}` require `system:settings_manage` and `user.require_platform_admin()` to inspect, override, and reset live runtime environment settings without restarting `unbak-server`.
   - **Dedicated Prometheus `/metrics` listener (`--metrics-bind`, `UNBAK_METRICS_BIND`):** when configured via `--metrics-bind` (falling back to `UNBAK_METRICS_BIND` when omitted), `unbak-server` binds a separate OpenMetrics text exposition router (`ServerMetrics` / `build_metrics_router` in `crates/unbak-server/src/metrics.rs`) serving `GET /metrics` with normalized HTTP request counters, latency histograms, and worker fleet gauges; when unset, no metrics port is opened.
   - `GET /api/governance/readiness` (`catalog:read`) returns lightweight O(1) `GovernanceReadiness` flags (`{ has_connections, has_snapshots, has_approver }`, where `has_approver` is `true` when at least one active user holds `policies:approve`) for the governance workflow bar without loading full connection or snapshot lists.
   - On startup, `log_in_memory_storage_warnings` (`crates/unbak-server/src/main.rs`) emits a `WARN` log noting that `unbak-server` runs with ephemeral `InMemoryStore` (state resets on restart) and emits a second `WARN` log listing `ignored_env_vars` whenever `DATABASE_URL` or `UNBAK_DB_MAX_CONNECTIONS` is set to a non-empty value.

@@ -339,7 +339,7 @@ pub enum Role {
     DataSteward,
     /// Approve or reject policy versions and classifications; view unmasked samples (audited).
     Approver,
-    /// Configure connections and sinks; run and schedule pipelines; operate workers.
+    /// Configure connections and sinks; run and schedule pipelines.
     Operator,
     /// Manage users, roles, keys, retention, and audit inspection.
     Admin,
@@ -401,7 +401,7 @@ impl Role {
                 "Approve or reject policy versions (four-eyes), review classifications, view unmasked samples (audited), and inspect keys and audit logs."
             }
             Self::Operator => {
-                "Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers."
+                "Configure connections and sinks, manage and dry-run pipelines, and execute runs."
             }
             Self::Admin => {
                 "Manage users, custom roles, granular permissions, encryption and PQC keys, and governance operations."

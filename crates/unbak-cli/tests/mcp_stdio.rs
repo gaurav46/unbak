@@ -902,3 +902,184 @@ async fn unbak_mcp_binary_stdout_is_strictly_valid_jsonrpc_stdio() {
         "stdout must never contain raw tokens"
     );
 }
+
+#[tokio::test]
+async fn mcp_workspace_pinning_isolates_resources_and_exposes_read_only_list_workspaces() {
+    use unbak_server::AuthUser;
+    use unbak_server::models::{CreateConnectionRequest, CreateWorkspaceRequest};
+
+    let (base_url, store, admin_pw, _approver_pw) = spawn_live_server().await;
+
+    // Create a second workspace (`analytics`) and seed distinct connections in each workspace.
+    let users = store.list_users().await.expect("list users");
+    let admin_profile = users
+        .into_iter()
+        .find(|u| u.username == "mcp_admin")
+        .expect("find mcp_admin");
+    let admin_actor = AuthUser::interactive(admin_profile);
+    let analytics_ws = store
+        .create_workspace(
+            &admin_actor,
+            CreateWorkspaceRequest {
+                slug: "analytics".to_owned(),
+                display_name: "MCP Analytics".to_owned(),
+                description: "Synthetic MCP analytics workspace".to_owned(),
+            },
+        )
+        .await
+        .expect("create analytics workspace");
+
+    let login_client = UnbakClient::new(&base_url, None).expect("login client");
+    let admin_login = login_client
+        .login(&LoginRequest {
+            username: "mcp_admin".to_owned(),
+            password: Some(admin_pw),
+            pqc_encrypted_password: None,
+        })
+        .await
+        .expect("admin login");
+    let token = admin_login.access_token.clone();
+
+    let default_client =
+        UnbakClient::new(&base_url, Some(Sensitive::new(token.clone()))).expect("default client");
+    default_client
+        .create_connection(&CreateConnectionRequest {
+            name: "mcp-default-conn".to_owned(),
+            kind: "postgres".to_owned(),
+            config: json!({}),
+            secret_id: None,
+            ssh_tunnel_secret_id: None,
+            worker_zone: None,
+        })
+        .await
+        .expect("create default conn");
+
+    let analytics_client = UnbakClient::new(&base_url, Some(Sensitive::new(token.clone())))
+        .expect("analytics client")
+        .with_workspace(Some("analytics".to_owned()));
+    analytics_client
+        .create_connection(&CreateConnectionRequest {
+            name: "mcp-analytics-conn".to_owned(),
+            kind: "postgres".to_owned(),
+            config: json!({}),
+            secret_id: None,
+            ssh_tunnel_secret_id: None,
+            worker_zone: None,
+        })
+        .await
+        .expect("create analytics conn");
+
+    // 1. Spawn the real `unbak mcp --workspace analytics --read-only` binary over stdio.
+    let bin = env!("CARGO_BIN_EXE_unbak").to_owned();
+    let base_url_clone = base_url.clone();
+    let token_clone = token.clone();
+    let output = tokio::task::spawn_blocking(move || {
+        let mut child = Command::new(&bin)
+            .args([
+                "--server",
+                &base_url_clone,
+                "mcp",
+                "--workspace",
+                "analytics",
+                "--read-only",
+            ])
+            .env("UNBAK_TOKEN", &token_clone)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unbak mcp --workspace analytics");
+
+        {
+            let mut stdin = child.stdin.take().expect("child stdin");
+            let payload = concat!(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}\n",
+                "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"list_workspaces\",\"arguments\":{}}}\n",
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"list_connections\",\"arguments\":{}}}\n"
+            );
+            stdin.write_all(payload.as_bytes()).expect("write stdin");
+        }
+
+        child.wait_with_output().expect("wait unbak mcp")
+    })
+    .await
+    .expect("spawn_blocking");
+    assert!(
+        output.status.success(),
+        "unbak mcp --workspace analytics failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8(output.stdout).expect("utf8 stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "expected 3 JSON-RPC responses: {stdout:?}");
+
+    let ws_resp: Value = serde_json::from_str(lines[1]).expect("parse list_workspaces");
+    let ws_payload = parse_tool_result_json(&ws_resp);
+    let slugs: Vec<&str> = ws_payload["workspaces"]
+        .as_array()
+        .expect("workspaces array")
+        .iter()
+        .filter_map(|w| w["slug"].as_str())
+        .collect();
+    assert!(slugs.contains(&"default"));
+    assert!(slugs.contains(&"analytics"));
+
+    let conns_resp: Value = serde_json::from_str(lines[2]).expect("parse list_connections");
+    let conns_payload = parse_tool_result_json(&conns_resp);
+    let conn_names: Vec<&str> = conns_payload["connections"]
+        .as_array()
+        .expect("connections array")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(
+        conn_names,
+        vec!["mcp-analytics-conn"],
+        "MCP server pinned to `analytics` must only see analytics connections"
+    );
+
+    // 2. Verify write tool (`create_connection`) via analytics-pinned MCP server writes to `analytics`, not `default`.
+    let write_server = McpServer::new(
+        analytics_client,
+        McpToolPolicy::from_args(&McpArgs::default()).expect("default policy"),
+    );
+    let write_responses = send_messages(
+        &write_server,
+        &[
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_connection",
+                    "arguments": {
+                        "name": "mcp-analytics-created",
+                        "kind": "postgres"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": { "name": "list_connections", "arguments": {} }
+            }),
+        ],
+    )
+    .await;
+    let created = parse_tool_result_json(&write_responses[0]);
+    assert_eq!(created["workspace_id"], analytics_ws.id.to_string());
+
+    let default_conns = default_client
+        .list_connections()
+        .await
+        .expect("default list_connections");
+    let default_names: Vec<&str> = default_conns.iter().map(|c| c.name.as_str()).collect();
+    assert_eq!(
+        default_names,
+        vec!["mcp-default-conn"],
+        "default workspace must remain isolated from analytics MCP writes"
+    );
+}

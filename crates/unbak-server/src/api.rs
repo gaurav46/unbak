@@ -2760,6 +2760,80 @@ fn classify_upsert_error(err: &ServerError) -> OidcErrorCode {
     }
 }
 
+struct OidcRejection {
+    code: OidcErrorCode,
+    reason: String,
+    subject: Option<String>,
+    return_to: Option<String>,
+    rollback_session: Option<Box<(AuthUser, [u8; 32])>>,
+    exchange_code: Option<String>,
+}
+
+impl OidcRejection {
+    fn new(code: OidcErrorCode, reason: impl Into<String>) -> Self {
+        Self {
+            code,
+            reason: reason.into(),
+            subject: None,
+            return_to: None,
+            rollback_session: None,
+            exchange_code: None,
+        }
+    }
+
+    fn with_return_to(mut self, return_to: Option<String>) -> Self {
+        self.return_to = return_to;
+        self
+    }
+
+    fn with_subject(mut self, subject: impl Into<String>) -> Self {
+        self.subject = Some(subject.into());
+        self
+    }
+
+    fn with_rollback(mut self, actor: AuthUser, token_hash: [u8; 32]) -> Self {
+        self.rollback_session = Some(Box::new((actor, token_hash)));
+        self
+    }
+
+    fn with_exchange_code(mut self, exchange_code: String) -> Self {
+        self.exchange_code = Some(exchange_code);
+        self
+    }
+}
+
+async fn finalize_oidc_rejection(
+    state: &AppState,
+    oidc: &OidcRuntime,
+    effective_public_url: Option<&str>,
+    clear_cookie: Option<&str>,
+    rejection: OidcRejection,
+) -> Response {
+    if let Some(exchange_code) = rejection.exchange_code.as_deref() {
+        let _ = oidc.consume_exchange_code(exchange_code);
+    }
+    if let Some(rollback) = rejection.rollback_session {
+        let (rollback_actor, token_hash) = *rollback;
+        let _ = state
+            .store
+            .logout_session(&rollback_actor, &token_hash)
+            .await;
+    }
+    append_oidc_rejected_audit(
+        state,
+        &oidc.config.issuer_url,
+        &rejection.reason,
+        rejection.subject.as_deref(),
+    )
+    .await;
+    build_oidc_error_redirect(
+        effective_public_url,
+        rejection.code,
+        rejection.return_to.as_deref(),
+        clear_cookie,
+    )
+}
+
 async fn oidc_authorize(
     State(state): State<AppState>,
     query: Result<ApiQuery<OidcAuthorizeQuery>>,
@@ -2778,46 +2852,43 @@ async fn oidc_authorize(
         );
     };
 
-    let redirect = match oidc.begin_authorize(return_to.as_deref()).await {
-        Ok(r) => r,
-        Err(err) => {
-            let code = classify_authorize_error(&err);
-            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
-                .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                code,
-                return_to.as_deref(),
-                None,
-            );
+    match oidc_authorize_inner(oidc, return_to).await {
+        Ok(resp) => resp,
+        Err(rejection) => {
+            finalize_oidc_rejection(&state, oidc, effective_public_url, None, rejection).await
         }
-    };
+    }
+}
 
-    let (Ok(location), Ok(set_cookie)) = (
-        HeaderValue::from_str(&redirect.authorize_url),
-        HeaderValue::from_str(&redirect.set_cookie_header),
-    ) else {
-        append_oidc_rejected_audit(
-            &state,
-            &oidc.config.issuer_url,
-            "invalid OIDC authorize redirect or cookie header",
-            None,
-        )
-        .await;
-        return build_oidc_error_redirect(
-            effective_public_url,
+async fn oidc_authorize_inner(
+    oidc: &OidcRuntime,
+    return_to: Option<String>,
+) -> std::result::Result<Response, OidcRejection> {
+    let redirect = oidc
+        .begin_authorize(return_to.as_deref())
+        .await
+        .map_err(|err| {
+            OidcRejection::new(classify_authorize_error(&err), err.to_string())
+                .with_return_to(return_to.clone())
+        })?;
+
+    let invalid_header = || {
+        OidcRejection::new(
             OidcErrorCode::ProviderError,
-            return_to.as_deref(),
-            None,
-        );
+            "invalid OIDC authorize redirect or cookie header",
+        )
+        .with_return_to(return_to.clone())
     };
+    let location = HeaderValue::from_str(&redirect.authorize_url).map_err(|_| invalid_header())?;
+    let set_cookie =
+        HeaderValue::from_str(&redirect.set_cookie_header).map_err(|_| invalid_header())?;
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
     resp.headers_mut().insert(header::SET_COOKIE, set_cookie);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    Ok(resp)
 }
 
 async fn append_oidc_rejected_audit(
@@ -2888,19 +2959,42 @@ async fn oidc_callback(
     };
     let clear_cookie = oidc.clear_tx_cookie_header();
 
-    let ApiQuery(query) = match query {
-        Ok(q) => q,
-        Err(err) => {
-            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &err.to_string(), None)
-                .await;
-            return build_oidc_error_redirect(
+    match oidc_callback_inner(
+        &state,
+        oidc,
+        effective_public_url,
+        &clear_cookie,
+        &headers,
+        connect_info,
+        query,
+    )
+    .await
+    {
+        Ok(resp) => resp,
+        Err(rejection) => {
+            finalize_oidc_rejection(
+                &state,
+                oidc,
                 effective_public_url,
-                OidcErrorCode::ProviderError,
-                None,
                 Some(&clear_cookie),
-            );
+                rejection,
+            )
+            .await
         }
-    };
+    }
+}
+
+async fn oidc_callback_inner(
+    state: &AppState,
+    oidc: &OidcRuntime,
+    effective_public_url: Option<&str>,
+    clear_cookie: &str,
+    headers: &HeaderMap,
+    connect_info: Option<SocketAddr>,
+    query: Result<ApiQuery<OidcCallbackQuery>>,
+) -> std::result::Result<Response, OidcRejection> {
+    let ApiQuery(query) =
+        query.map_err(|err| OidcRejection::new(OidcErrorCode::ProviderError, err.to_string()))?;
 
     let tx_cookie = headers
         .get(header::COOKIE)
@@ -2917,74 +3011,39 @@ async fn oidc_callback(
                 |desc| format!("identity provider rejected sign-in ({idp_error}: {desc})"),
             );
         let return_to = oidc.take_return_to_for_error(query.state.as_deref(), tx_cookie);
-        append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &detail, None).await;
-        return build_oidc_error_redirect(
-            effective_public_url,
-            classify_idp_error(idp_error),
-            return_to.as_deref(),
-            Some(&clear_cookie),
+        return Err(
+            OidcRejection::new(classify_idp_error(idp_error), detail).with_return_to(return_to)
         );
     }
 
     let code = query.code.as_deref().unwrap_or("");
     let state_param = query.state.as_deref().unwrap_or("");
 
-    let verified = match oidc.verify_callback(code, state_param, tx_cookie).await {
-        Ok(v) => v,
-        Err(failure) => {
-            append_oidc_rejected_audit(&state, &oidc.config.issuer_url, &failure.detail, None)
-                .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                failure.code,
-                failure.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
+    let verified = oidc
+        .verify_callback(code, state_param, tx_cookie)
+        .await
+        .map_err(|failure| {
+            OidcRejection::new(failure.code, failure.detail).with_return_to(failure.return_to)
+        })?;
+
+    let verified_rejection = |code: OidcErrorCode, reason: String| {
+        OidcRejection::new(code, reason)
+            .with_subject(verified.user_upsert.subject.clone())
+            .with_return_to(verified.return_to.clone())
     };
 
-    let user = match state
+    let user = state
         .store
         .upsert_oidc_user(verified.user_upsert.clone())
         .await
-    {
-        Ok(u) => u,
-        Err(err) => {
-            let err_code = classify_upsert_error(&err);
-            append_oidc_rejected_audit(
-                &state,
-                &oidc.config.issuer_url,
-                &err.to_string(),
-                Some(&verified.user_upsert.subject),
-            )
-            .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                err_code,
-                verified.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
-    };
+        .map_err(|err| verified_rejection(classify_upsert_error(&err), err.to_string()))?;
 
-    let has_runtime_max_length_override = match state.store.list_runtime_setting_overrides().await {
-        Ok(overrides) => overrides.contains_key("session_max_length_hours"),
-        Err(err) => {
-            append_oidc_rejected_audit(
-                &state,
-                &oidc.config.issuer_url,
-                &err.to_string(),
-                Some(&verified.user_upsert.subject),
-            )
-            .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                OidcErrorCode::ProviderError,
-                verified.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
-    };
+    let has_runtime_max_length_override = state
+        .store
+        .list_runtime_setting_overrides()
+        .await
+        .map_err(|err| verified_rejection(OidcErrorCode::ProviderError, err.to_string()))?
+        .contains_key("session_max_length_hours");
     let effective_ttl_hours = if has_runtime_max_length_override {
         state.runtime_settings_snapshot().session_max_length_hours
     } else {
@@ -2994,56 +3053,25 @@ async fn oidc_callback(
     let expires_at = Timestamp::now()
         .checked_add(SignedDuration::from_hours(ttl_hours))
         .unwrap_or(Timestamp::MAX);
-    let session_meta = extract_session_client_metadata(&headers, connect_info);
-    let token = match state
+    let session_meta = extract_session_client_metadata(headers, connect_info);
+    let token = state
         .store
         .mint_pqc_session_token_with_metadata(user.id, "oidc_session", expires_at, session_meta)
         .await
-    {
-        Ok(t) => t,
-        Err(err) => {
-            append_oidc_rejected_audit(
-                &state,
-                &oidc.config.issuer_url,
-                &err.to_string(),
-                Some(&verified.user_upsert.subject),
-            )
-            .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                classify_authorize_error(&err),
-                verified.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
-    };
+        .map_err(|err| verified_rejection(classify_authorize_error(&err), err.to_string()))?;
     let token_hash = hash_bearer_token(&token);
     let rollback_actor = AuthUser::interactive(user.clone());
-
-    let refreshed_user = match state.store.get_user(user.id).await {
-        Ok(u) => u,
-        Err(err) => {
-            let _ = state
-                .store
-                .logout_session(&rollback_actor, &token_hash)
-                .await;
-            append_oidc_rejected_audit(
-                &state,
-                &oidc.config.issuer_url,
-                &err.to_string(),
-                Some(&verified.user_upsert.subject),
-            )
-            .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                OidcErrorCode::ProviderError,
-                verified.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
+    let post_mint_rejection = |code: OidcErrorCode, reason: String| {
+        verified_rejection(code, reason).with_rollback(rollback_actor.clone(), token_hash)
     };
+
+    let refreshed_user = state
+        .store
+        .get_user(user.id)
+        .await
+        .map_err(|err| post_mint_rejection(OidcErrorCode::ProviderError, err.to_string()))?;
     let primary_role = AuthUser::interactive(refreshed_user.clone()).primary_role_label();
-    if let Err(err) = state
+    state
         .store
         .append_audit(AuditEvent {
             actor_id: Some(refreshed_user.id),
@@ -3063,25 +3091,7 @@ async fn oidc_callback(
             ..Default::default()
         })
         .await
-    {
-        let _ = state
-            .store
-            .logout_session(&rollback_actor, &token_hash)
-            .await;
-        append_oidc_rejected_audit(
-            &state,
-            &oidc.config.issuer_url,
-            &err.to_string(),
-            Some(&verified.user_upsert.subject),
-        )
-        .await;
-        return build_oidc_error_redirect(
-            effective_public_url,
-            OidcErrorCode::ProviderError,
-            verified.return_to.as_deref(),
-            Some(&clear_cookie),
-        );
-    }
+        .map_err(|err| post_mint_rejection(OidcErrorCode::ProviderError, err.to_string()))?;
 
     let login_response = LoginResponse {
         access_token: token.expose_secret().as_str().to_owned(),
@@ -3092,28 +3102,9 @@ async fn oidc_callback(
         user: refreshed_user,
     };
 
-    let exchange_code = match oidc.store_exchange_code(login_response) {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = state
-                .store
-                .logout_session(&rollback_actor, &token_hash)
-                .await;
-            append_oidc_rejected_audit(
-                &state,
-                &oidc.config.issuer_url,
-                &err.to_string(),
-                Some(&verified.user_upsert.subject),
-            )
-            .await;
-            return build_oidc_error_redirect(
-                effective_public_url,
-                classify_authorize_error(&err),
-                verified.return_to.as_deref(),
-                Some(&clear_cookie),
-            );
-        }
-    };
+    let exchange_code = oidc
+        .store_exchange_code(login_response)
+        .map_err(|err| post_mint_rejection(classify_authorize_error(&err), err.to_string()))?;
     let mut callback_url = format!(
         "{}/auth/oidc/callback",
         effective_public_url.unwrap_or("").trim_end_matches('/')
@@ -3132,29 +3123,15 @@ async fn oidc_callback(
         }
     }
 
-    let (Ok(location), Ok(clear_cookie_header)) = (
-        HeaderValue::from_str(&callback_url),
-        HeaderValue::from_str(&clear_cookie),
-    ) else {
-        let _ = oidc.consume_exchange_code(&exchange_code);
-        let _ = state
-            .store
-            .logout_session(&rollback_actor, &token_hash)
-            .await;
-        append_oidc_rejected_audit(
-            &state,
-            &oidc.config.issuer_url,
-            "invalid OIDC callback redirect URL or clear-cookie header",
-            Some(&verified.user_upsert.subject),
-        )
-        .await;
-        return build_oidc_error_redirect(
-            effective_public_url,
+    let invalid_header = || {
+        post_mint_rejection(
             OidcErrorCode::ProviderError,
-            verified.return_to.as_deref(),
-            Some(&clear_cookie),
-        );
+            "invalid OIDC callback redirect URL or clear-cookie header".to_owned(),
+        )
+        .with_exchange_code(exchange_code.clone())
     };
+    let location = HeaderValue::from_str(&callback_url).map_err(|_| invalid_header())?;
+    let clear_cookie_header = HeaderValue::from_str(clear_cookie).map_err(|_| invalid_header())?;
 
     let mut resp = StatusCode::FOUND.into_response();
     resp.headers_mut().insert(header::LOCATION, location);
@@ -3162,7 +3139,7 @@ async fn oidc_callback(
         .insert(header::SET_COOKIE, clear_cookie_header);
     resp.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    resp
+    Ok(resp)
 }
 
 async fn oidc_exchange(
