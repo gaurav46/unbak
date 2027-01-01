@@ -389,7 +389,7 @@ function createInitialRoles(): RoleRecord[] {
       name: 'operator',
       display_name: 'Operator',
       description:
-        'Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers.',
+        'Configure connections and sinks, manage and dry-run pipelines, and execute runs.',
       built_in: true,
       permissions: [
         'catalog:read',
@@ -605,15 +605,24 @@ export function toProfile(u: MockUser, state?: MockState): UserProfile {
     }
   }
   userGroups.sort((a, b) => a.slug.localeCompare(b.slug));
+  const isPlatformAdmin = u.is_platform_admin ?? u.roles.includes('admin');
+  const permissions = resolveEffectivePermissions(combinedRoles, u.permission_overrides, roles);
+  const hasExplicitWorkerDeny = u.permission_overrides.some(
+    (ov) => ov.permission === 'worker:execute' && ov.effect === 'deny',
+  );
+  if (isPlatformAdmin && !hasExplicitWorkerDeny && !permissions.includes('worker:execute')) {
+    permissions.push('worker:execute');
+    permissions.sort((a, b) => (PERMISSION_ORDER.get(a) ?? 99) - (PERMISSION_ORDER.get(b) ?? 99));
+  }
   return {
     id: u.id,
     username: u.username,
     display_name: u.display_name,
     email: u.email,
     roles: [...u.roles],
-    is_platform_admin: u.is_platform_admin ?? u.roles.includes('admin'),
+    is_platform_admin: isPlatformAdmin,
     groups: userGroups,
-    permissions: resolveEffectivePermissions(combinedRoles, u.permission_overrides, roles),
+    permissions,
     permission_overrides: u.permission_overrides.map((ov) => ({ ...ov })),
     active: u.active,
     active_sessions: activeSessions,

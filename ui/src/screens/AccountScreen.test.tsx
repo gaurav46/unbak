@@ -56,7 +56,8 @@ describe('AccountScreen', () => {
     expect(await screen.findByText(/personal api tokens can be scoped/i)).toHaveTextContent(
       /personal api tokens can be scoped to any subset of your \d+ effective permissions/i,
     );
-    expect(screen.getByText(/worker eligible \(runs:execute\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/rest api only \(no worker:execute\)/i)).toBeInTheDocument();
+    expect(screen.queryByText(/worker eligible/i)).not.toBeInTheDocument();
     expect(screen.queryByText(/cli scripts|cli automation/i)).not.toBeInTheDocument();
 
     // Seeded operator tokens are listed.
@@ -85,14 +86,11 @@ describe('AccountScreen', () => {
     await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
     expect(writeText).toHaveBeenCalledWith(revealedValue);
 
-    await user.click(within(banner).getByRole('button', { name: /^copy worker snippet$/i }));
-    expect(writeText).toHaveBeenLastCalledWith(
-      buildTokenFileSnippet(revealedValue, window.location.origin),
-    );
-    expect(writeText).toHaveBeenLastCalledWith(
-      expect.stringContaining(
-        `unbak-worker --server-url '${window.location.origin}' --token-file ~/.unbak-token`,
-      ),
+    expect(
+      within(banner).queryByRole('button', { name: /^copy worker snippet$/i }),
+    ).not.toBeInTheDocument();
+    expect(within(banner).getByTestId('worker-permission-notice')).toHaveTextContent(
+      /worker:execute.*platform admin or worker service account/i,
     );
 
     await user.click(within(banner).getByRole('button', { name: /^copy curl example$/i }));
@@ -153,7 +151,7 @@ describe('AccountScreen', () => {
 
     renderAppAs('casey.admin', 'account');
     await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
-    expect(screen.getByText(/worker eligible \(runs:execute\)/i)).toBeInTheDocument();
+    expect(screen.getByText(/worker eligible \(worker:execute\)/i)).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /create api token/i }));
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
@@ -216,11 +214,12 @@ describe('AccountScreen', () => {
   });
 
   it.each([
+    ['riley.operator', 'Operator'],
     ['morgan.approver', 'Approver'],
     ['alex.steward', 'Data Steward'],
     ['pat.viewer', 'Viewer'],
   ])(
-    'hides worker snippet and shows runs:execute notice and curl example for non-worker role %s (%s)',
+    'hides worker snippet and shows worker:execute notice and curl example for non-worker role %s (%s)',
     async (username) => {
       const user = userEvent.setup();
       const writeText = vi.fn().mockResolvedValue(undefined);
@@ -231,7 +230,7 @@ describe('AccountScreen', () => {
 
       renderAppAs(username, 'account');
       await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
-      expect(screen.getByText(/rest api only \(no runs:execute\)/i)).toBeInTheDocument();
+      expect(screen.getByText(/rest api only \(no worker:execute\)/i)).toBeInTheDocument();
       expect(screen.queryByText(/worker eligible/i)).not.toBeInTheDocument();
       expect(screen.queryByText(/cli scripts|cli automation/i)).not.toBeInTheDocument();
 
@@ -251,8 +250,9 @@ describe('AccountScreen', () => {
       expect(within(banner).queryByTestId('worker-command-preview')).not.toBeInTheDocument();
       const notice = within(banner).getByTestId('worker-permission-notice');
       expect(notice).toHaveTextContent(/unbak-worker/i);
-      expect(notice).toHaveTextContent(/runs:execute/i);
-      expect(notice).toHaveTextContent(/operator or admin/i);
+      expect(notice).toHaveTextContent(/worker:execute/i);
+      expect(notice).toHaveTextContent(/platform admin or worker service account/i);
+      expect(notice).not.toHaveTextContent(/operator or admin/i);
 
       await user.click(within(banner).getByRole('button', { name: /^copy token$/i }));
       expect(writeText).toHaveBeenLastCalledWith(revealedValue);
@@ -295,7 +295,9 @@ describe('AccountScreen', () => {
     ).toBeVisible();
     expect(await screen.findByText(/no personal api tokens yet/i)).toBeInTheDocument();
     expect(
-      screen.getByText(/authenticate unbak-worker \(requires runs:execute\) or rest api clients/i),
+      screen.getByText(
+        /authenticate unbak-worker \(requires worker:execute\) or rest api clients/i,
+      ),
     ).toBeInTheDocument();
     expect(screen.queryByText(/cli automation/i)).not.toBeInTheDocument();
   });
@@ -735,8 +737,8 @@ describe('AccountScreen', () => {
       value: { writeText },
     });
 
-    renderAppAs('riley.operator', 'account');
-    await screen.findByText('nightly-iceberg-ci');
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
 
     await user.click(screen.getByRole('button', { name: /create api token/i }));
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
@@ -900,8 +902,8 @@ describe('AccountScreen', () => {
       value: { writeText },
     });
 
-    renderAppAs('riley.operator', 'account');
-    await screen.findByText('nightly-iceberg-ci');
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
 
     // Leave without copying clears the guard and navigates.
     await user.click(screen.getByRole('button', { name: /create api token/i }));
@@ -925,7 +927,7 @@ describe('AccountScreen', () => {
     ] as const) {
       const signedInRegion = screen.getByRole('region', { name: /signed-in user/i });
       await user.click(
-        within(signedInRegion).getByRole('button', { name: /^riley\.operator account menu$/i }),
+        within(signedInRegion).getByRole('button', { name: /^casey\.admin account menu$/i }),
       );
       await user.click(
         within(screen.getByRole('menu', { name: /^account menu$/i })).getByRole('menuitem', {
@@ -1169,8 +1171,8 @@ describe('AccountScreen', () => {
     await user.click(screen.getByRole('button', { name: /create api token/i }));
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
 
-    // Defaults to All my permissions (17 scopes for mock Admin).
-    expect(within(dialog).getByText('17 scopes selected')).toBeInTheDocument();
+    // Defaults to All my permissions (18 scopes for mock Platform Admin, including worker:execute).
+    expect(within(dialog).getByText('18 scopes selected')).toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /^all my permissions$/i })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -1184,23 +1186,21 @@ describe('AccountScreen', () => {
     );
     expect(within(dialog).getByText('5 scopes selected')).toBeInTheDocument();
 
-    // Click Worker preset -> selects only runs:execute.
+    // Click Worker preset -> selects only worker:execute.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
     expect(within(dialog).getByRole('button', { name: /^worker$/i })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
     expect(within(dialog).getByText('1 scope selected')).toBeInTheDocument();
-    expect(await within(dialog).findByLabelText('Execute Runs')).toBeChecked();
+    expect(await within(dialog).findByLabelText('Execute Platform Workers')).toBeChecked();
+    expect(within(dialog).getByLabelText('Execute Runs')).not.toBeChecked();
     expect(within(dialog).getByLabelText('Manage Users & Sessions')).not.toBeChecked();
-    expect(within(dialog).getByText('runs:execute')).toBeInTheDocument();
-    expect(
-      within(dialog).getByText(/start, commit, and abort pipeline runs within a workspace/i),
-    ).toBeInTheDocument();
+    expect(within(dialog).getByText('worker:execute')).toBeInTheDocument();
     expect(within(dialog).getAllByText('High risk').length).toBeGreaterThan(0);
 
     // Unchecking the last scope and submitting triggers inline validation error.
-    await user.click(within(dialog).getByLabelText('Execute Runs'));
+    await user.click(within(dialog).getByLabelText('Execute Platform Workers'));
     expect(within(dialog).getByText('0 scopes selected')).toBeInTheDocument();
     await user.type(within(dialog).getByLabelText(/token name/i), 'worker-eu-2');
     await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
@@ -1214,29 +1214,44 @@ describe('AccountScreen', () => {
 
     const banner = await screen.findByTestId('one-time-token-banner');
     expect(banner).toHaveTextContent(/token created: worker-eu-2/i);
+    expect(within(banner).getByRole('button', { name: /^copy worker snippet$/i })).toBeEnabled();
+    expect(within(banner).queryByTestId('worker-permission-notice')).not.toBeInTheDocument();
 
     const table = screen.getByRole('table', { name: /personal api tokens/i });
     const row = within(table).getByText('worker-eu-2').closest('tr')!;
-    expect(within(row).getByText('runs:execute')).toBeInTheDocument();
+    expect(within(row).getByText('worker:execute')).toBeInTheDocument();
     expect(within(row).getByText('Never used')).toBeInTheDocument();
   });
 
-  it('filters modal scope checkboxes to the caller effective permissions and disables Worker preset for Viewer', async () => {
-    const user = userEvent.setup();
-    renderAppAs('pat.viewer', 'account');
-    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+  it.each([
+    ['pat.viewer', 'Viewer', false],
+    ['riley.operator', 'Operator', true],
+  ])(
+    'filters modal scope checkboxes to the caller effective permissions and disables Worker preset for %s (%s)',
+    async (username, _roleLabel, hasExecuteRuns) => {
+      const user = userEvent.setup();
+      renderAppAs(username, 'account');
+      await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
 
-    await user.click(screen.getByRole('button', { name: /create api token/i }));
-    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+      await user.click(screen.getAllByRole('button', { name: /create api token/i })[0]!);
+      const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
 
-    const workerPresetBtn = within(dialog).getByRole('button', { name: /^worker$/i });
-    expect(workerPresetBtn).not.toBeDisabled();
-    expect(workerPresetBtn).toHaveAttribute('aria-disabled', 'true');
-    expect(workerPresetBtn).toHaveAccessibleDescription('Requires runs:execute permission');
-    expect(await within(dialog).findByLabelText('Read Catalog')).toBeChecked();
-    expect(within(dialog).queryByLabelText('Execute Runs')).not.toBeInTheDocument();
-    expect(within(dialog).queryByLabelText('Manage Users & Sessions')).not.toBeInTheDocument();
-  });
+      const workerPresetBtn = within(dialog).getByRole('button', { name: /^worker$/i });
+      expect(workerPresetBtn).not.toBeDisabled();
+      expect(workerPresetBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(workerPresetBtn).toHaveAccessibleDescription(
+        'Requires worker:execute permission (platform admin or worker service account)',
+      );
+      expect(await within(dialog).findByLabelText('Read Catalog')).toBeChecked();
+      expect(within(dialog).queryByLabelText('Execute Platform Workers')).not.toBeInTheDocument();
+      if (hasExecuteRuns) {
+        expect(within(dialog).getByLabelText('Execute Runs')).toBeChecked();
+      } else {
+        expect(within(dialog).queryByLabelText('Execute Runs')).not.toBeInTheDocument();
+      }
+      expect(within(dialog).queryByLabelText('Manage Users & Sessions')).not.toBeInTheDocument();
+    },
+  );
 
   it('renders All permissions badge and Never used text with remapped amber classes and no dark: overrides', async () => {
     server.use(
@@ -1270,7 +1285,7 @@ describe('AccountScreen', () => {
     expect(neverUsed.className).not.toContain('dark:');
   });
 
-  it('shows scope-based worker-permission-notice for Operator/Admin when a revealed scoped token omits runs:execute', async () => {
+  it('shows scope-based worker-permission-notice for Platform Admin when a revealed scoped token omits worker:execute', async () => {
     const user = userEvent.setup();
     renderAppAs('casey.admin', 'account');
     await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
@@ -1286,9 +1301,54 @@ describe('AccountScreen', () => {
       within(banner).queryByRole('button', { name: /copy worker snippet/i }),
     ).not.toBeInTheDocument();
     const notice = within(banner).getByTestId('worker-permission-notice');
-    expect(notice).toHaveTextContent(/running unbak-worker requires runs:execute/i);
-    expect(notice).toHaveTextContent(/this scoped token omits runs:execute/i);
+    expect(notice).toHaveTextContent(/running unbak-worker requires worker:execute/i);
+    expect(notice).toHaveTextContent(/this scoped token omits worker:execute/i);
     expect(notice).not.toHaveTextContent(/operator or admin role/i);
+  });
+
+  it('hides worker snippet when a revealed token is workspace-pinned even for a Platform Admin', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json(
+          {
+            token: {
+              id: '00000000-0000-4000-8032-000000000099',
+              name: 'ws-pinned-ci',
+              pqc_key_id: 'pqc-token-v1',
+              scopes: null,
+              workspace_id: '00000000-0000-4000-8000-000000000001',
+              created_at: '2026-12-20T10:00:00Z',
+              last_used_at: null,
+              expires_at: '2027-03-20T10:00:00Z',
+              revoked_at: null,
+              status: 'active',
+            },
+            access_token: 'unbak_pqt_pinned_token_example',
+            token_type: 'Bearer',
+            token_signature_algorithm: 'ML-DSA-65',
+          },
+          { status: 201 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'account');
+    await screen.findByRole('heading', { name: 'Account Settings', level: 1 });
+
+    await user.click(screen.getByRole('button', { name: /create api token/i }));
+    const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
+    await user.type(within(dialog).getByLabelText(/token name/i), 'ws-pinned-ci');
+    await user.click(within(dialog).getByRole('button', { name: /^create token$/i }));
+
+    const banner = await screen.findByTestId('one-time-token-banner');
+    expect(
+      within(banner).queryByRole('button', { name: /copy worker snippet/i }),
+    ).not.toBeInTheDocument();
+    expect(within(banner).queryByTestId('worker-command-preview')).not.toBeInTheDocument();
+    const notice = within(banner).getByTestId('worker-permission-notice');
+    expect(notice).toHaveTextContent(/unpinned token with worker:execute/i);
+    expect(notice).toHaveTextContent(/workspace-pinned token/i);
   });
 
   it('opens an accessible multi-scope popover with catalog labels and slugs, closing on Escape or outside click', async () => {
@@ -1487,7 +1547,7 @@ describe('AccountScreen', () => {
 
     // Trigger empty-scope validation error.
     await user.click(within(dialog).getByRole('button', { name: /^worker$/i }));
-    await user.click(runsCheckbox);
+    await user.click(within(dialog).getByLabelText('Execute Platform Workers'));
     const nameInput = within(dialog).getByLabelText(/token name/i);
     await user.click(nameInput);
     await user.paste('scoped-check');

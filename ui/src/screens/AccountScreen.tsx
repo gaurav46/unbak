@@ -99,7 +99,7 @@ const MS_PER_HOUR = 60 * MS_PER_MINUTE;
 const MS_PER_DAY = 24 * MS_PER_HOUR;
 const EXPIRING_SOON_DAYS = 14;
 
-const WORKER_PRESET_PERMISSIONS: readonly Permission[] = ['runs:execute'];
+const WORKER_PRESET_PERMISSIONS: readonly Permission[] = ['worker:execute'];
 
 const READ_ONLY_PRESET_PERMISSIONS: readonly Permission[] = [
   'catalog:read',
@@ -746,7 +746,7 @@ interface AccountScreenProps {
 export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {}) {
   const user = useCurrentUser();
   const { hasPermission } = useSession();
-  const canExecuteRuns = hasPermission('runs:execute');
+  const canExecuteWorker = hasPermission('worker:execute');
   const announce = useLiveAnnounce();
   const tokensQuery = useApiTokens();
   const permissionsQuery = usePermissions();
@@ -809,19 +809,21 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     'Allowed backup directory',
   );
   const showViteProxyWarning = serverUrlValidation.ok && isViteDevProxyUrl(serverUrlValidation.url);
-  const revealedCanExecuteRuns = revealedToken
-    ? revealedToken.token.scopes === null || revealedToken.token.scopes === undefined
-      ? canExecuteRuns
-      : revealedToken.token.scopes.includes('runs:execute')
-    : canExecuteRuns;
+  const revealedIsWorkspacePinned = Boolean(revealedToken?.token.workspace_id);
+  const revealedCanExecuteWorker = revealedToken
+    ? !revealedIsWorkspacePinned &&
+      (revealedToken.token.scopes === null || revealedToken.token.scopes === undefined
+        ? canExecuteWorker
+        : revealedToken.token.scopes.includes('worker:execute'))
+    : canExecuteWorker;
   const canCopyWorkerSnippet =
-    revealedCanExecuteRuns &&
+    revealedCanExecuteWorker &&
     serverUrlValidation.ok &&
     kekFileValidation.ok &&
     allowedBackupDirValidation.ok;
   const workerCommandPreview =
     revealedToken &&
-    revealedCanExecuteRuns &&
+    revealedCanExecuteWorker &&
     serverUrlValidation.ok &&
     kekFileValidation.ok &&
     allowedBackupDirValidation.ok
@@ -1108,7 +1110,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     } else {
       if (!serverUrlValidation.ok) return;
       if (mode === 'worker') {
-        if (!revealedCanExecuteRuns || !kekFileValidation.ok || !allowedBackupDirValidation.ok)
+        if (!revealedCanExecuteWorker || !kekFileValidation.ok || !allowedBackupDirValidation.ok)
           return;
         text = buildTokenFileSnippet(revealedToken.access_token, serverUrlValidation.url, {
           kekFile: kekFileValidation.value,
@@ -1254,13 +1256,13 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               </ul>
             </div>
           </div>
-          {canExecuteRuns ? (
+          {canExecuteWorker ? (
             <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-100 px-2.5 py-0.5 text-xs font-medium text-emerald-900">
-              Worker eligible (runs:execute)
+              Worker eligible (worker:execute)
             </span>
           ) : (
             <span className="inline-flex items-center rounded-full border border-outline-variant bg-surface-container-low px-2.5 py-0.5 text-xs font-medium text-on-surface-variant">
-              REST API only (no runs:execute)
+              REST API only (no worker:execute)
             </span>
           )}
         </div>
@@ -1541,7 +1543,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               Personal API Tokens
             </Heading>
             <p className="text-xs text-on-surface-variant mt-0.5">
-              Create named bearer tokens for unbak-worker (requires runs:execute) and REST API
+              Create named bearer tokens for unbak-worker (requires worker:execute) and REST API
               clients ({activeCount}/{MAX_ACTIVE_TOKENS} active)
             </p>
           </div>
@@ -1706,7 +1708,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </OutlinedButton>
               </div>
 
-              {revealedCanExecuteRuns ? (
+              {revealedCanExecuteWorker ? (
                 <div
                   className={`border-t pt-3 space-y-3 ${
                     copyError ? 'border-amber-200' : 'border-emerald-200'
@@ -1925,24 +1927,31 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </div>
               )}
 
-              {!revealedCanExecuteRuns && (
+              {!revealedCanExecuteWorker && (
                 <p
                   data-testid="worker-permission-notice"
                   className="rounded-lg border border-emerald-200 bg-white px-3 py-2 text-xs text-on-surface-variant"
                 >
-                  {canExecuteRuns ? (
+                  {revealedIsWorkspacePinned ? (
+                    <>
+                      Running <code className="font-mono text-[11px]">unbak-worker</code> requires
+                      an unpinned token with{' '}
+                      <code className="font-mono text-[11px]">worker:execute</code>. This
+                      workspace-pinned token can authenticate permitted REST API requests only.
+                    </>
+                  ) : canExecuteWorker ? (
                     <>
                       Running <code className="font-mono text-[11px]">unbak-worker</code> requires{' '}
-                      <code className="font-mono text-[11px]">runs:execute</code>. This scoped token
-                      omits <code className="font-mono text-[11px]">runs:execute</code> and can
-                      authenticate permitted REST API requests only.
+                      <code className="font-mono text-[11px]">worker:execute</code>. This scoped
+                      token omits <code className="font-mono text-[11px]">worker:execute</code> and
+                      can authenticate permitted REST API requests only.
                     </>
                   ) : (
                     <>
                       Running <code className="font-mono text-[11px]">unbak-worker</code> requires
-                      the <code className="font-mono text-[11px]">runs:execute</code> permission
-                      (Operator or Admin role). This token can still authenticate REST API requests
-                      permitted by your role.
+                      the <code className="font-mono text-[11px]">worker:execute</code> permission
+                      (platform admin or worker service account). This token can still authenticate
+                      REST API requests permitted by your role.
                     </>
                   )}
                 </p>
@@ -1986,7 +1995,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             <EmptyState
               icon={KeyRound}
               title="No personal API tokens yet"
-              description="Create a named ML-DSA-65 token to authenticate unbak-worker (requires runs:execute) or REST API clients without re-logging in every 12 hours."
+              description="Create a named ML-DSA-65 token to authenticate unbak-worker (requires worker:execute) or REST API clients without re-logging in every 12 hours."
               action={
                 <ActionButton
                   type="button"
@@ -2264,12 +2273,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     pending={createToken.isPending}
                     disabledReason={
                       workerPresetScopes.length === 0
-                        ? 'Requires runs:execute permission'
+                        ? 'Requires worker:execute permission (platform admin or worker service account)'
                         : undefined
                     }
                     title={
                       workerPresetScopes.length > 0
-                        ? 'Select only runs:execute for unbak-worker'
+                        ? 'Select only worker:execute for unbak-worker'
                         : undefined
                     }
                     onClick={() => applyPreset('worker', workerPresetScopes)}
