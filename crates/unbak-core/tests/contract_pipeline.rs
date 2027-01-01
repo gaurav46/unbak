@@ -478,16 +478,10 @@ async fn end_to_end_contract_pipeline_enforces_all_invariants() {
         RunId::new("run-contract-001"),
         Arc::clone(&budget),
         CancellationToken::new(),
-    )
-    .with_key_provider(Arc::new(StubKeyProvider));
+    );
 
-    // Verify KeyProvider wiring and redaction.
-    let key = ctx
-        .key_provider()
-        .expect("kp")
-        .get_key("tok-v1")
-        .await
-        .expect("key");
+    // Verify KeyProvider contract and redaction.
+    let key = StubKeyProvider.get_key("tok-v1").await.expect("key");
     assert_eq!(format!("{key:?}"), "<redacted>");
     assert_eq!(key.expose_secret().len(), 32);
 

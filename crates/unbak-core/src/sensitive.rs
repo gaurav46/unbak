@@ -9,8 +9,8 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 ///
 /// `Sensitive<T>` intentionally omits `Clone`, `PartialEq`, and `Eq` to prevent accidental
 /// copying or non-constant-time comparison of secret material. Access to the inner value is
-/// always explicit via [`Self::expose_secret`], [`Self::expose_secret_mut`], or
-/// [`Self::into_inner`], making sensitive-data flows easy to audit in review and static analysis.
+/// always explicit via [`Self::expose_secret`] or [`Self::into_inner`], making sensitive-data
+/// flows easy to audit in review and static analysis.
 ///
 /// # Examples
 /// ```
@@ -32,11 +32,6 @@ impl<T> Sensitive<T> {
     /// Explicitly borrow the wrapped value.
     pub fn expose_secret(&self) -> &T {
         &self.0
-    }
-
-    /// Explicitly borrow the wrapped value mutably.
-    pub fn expose_secret_mut(&mut self) -> &mut T {
-        &mut self.0
     }
 
     /// Consume the wrapper and return the underlying value.
@@ -75,8 +70,8 @@ impl<T: ZeroizeOnDrop> ZeroizeOnDrop for Sensitive<T> {}
 /// [`crate::KeyProvider`].
 ///
 /// Stores `Zeroizing<Box<[u8]>>` so the underlying allocation can never grow/reallocate and leave
-/// unzeroized copies behind on the heap. Intentionally omits `Clone`, `PartialEq`, `Eq`,
-/// `expose_secret_mut`, and `into_inner`.
+/// unzeroized copies behind on the heap. Intentionally omits `Clone`, `PartialEq`, `Eq`, and
+/// `into_inner`.
 pub struct SecretBytes(Zeroizing<Box<[u8]>>);
 
 impl SecretBytes {
@@ -170,9 +165,8 @@ mod tests {
         let exact = SecretBytes::new(vec![9_u8, 8, 7]);
         assert_eq!(exact.expose_secret(), &[9, 8, 7]);
 
-        // Sensitive::from, expose_secret_mut, and into_inner.
-        let mut wrapped: Sensitive<String> = Sensitive::from("initial".to_owned());
-        wrapped.expose_secret_mut().push_str("-mutated");
-        assert_eq!(wrapped.into_inner(), "initial-mutated");
+        // Sensitive::from and into_inner.
+        let wrapped: Sensitive<String> = Sensitive::from("initial".to_owned());
+        assert_eq!(wrapped.into_inner(), "initial");
     }
 }

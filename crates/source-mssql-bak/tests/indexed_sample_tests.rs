@@ -817,10 +817,10 @@ async fn v2_sample_lazy_lob_resolves_row_overflow_and_multilevel_trees_under_tig
     // Projecting all columns resolves RowOverflow + 3-level InRowLobRoot -> Internal -> Data,
     // skips unreferenced LOB chunks, and stays strictly within the tight ByteBudget.
     reader.reset();
-    tight_ctx.budget().reset_peak();
+    let tight_all_ctx = make_ctx(tight_budget_bytes);
     let s_all = source
         .sample(
-            &tight_ctx,
+            &tight_all_ctx,
             sample_req("docs", &["id", "overflow_col", "tree_col"], 2),
         )
         .await
@@ -849,7 +849,7 @@ async fn v2_sample_lazy_lob_resolves_row_overflow_and_multilevel_trees_under_tig
             "must never decompress unreferenced LOB chunk {c_idx}"
         );
     }
-    let stats = tight_ctx.budget().stats();
+    let stats = tight_all_ctx.budget().stats();
     assert!(stats.peak_in_use <= tight_budget_bytes);
     assert_eq!(stats.in_use, 0);
 }
