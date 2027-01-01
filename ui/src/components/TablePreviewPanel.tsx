@@ -21,6 +21,8 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
+import { normalizeTableWhereFilter } from '../lib/previewTableRule';
+import { collectTableLinkGroups, type TableLinkGroupSummary } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { DetailPopover } from './DetailPopover';
 import {
@@ -134,6 +136,23 @@ const UnmaskReasonForm = memo(function UnmaskReasonForm({
   );
 });
 
+function linkGroupPillClasses(action: TableLinkGroupSummary['action'], active: boolean): string {
+  switch (action) {
+    case 'continuous':
+      return active
+        ? 'border-emerald-600 bg-emerald-100 font-semibold text-emerald-900'
+        : 'border-emerald-600 bg-emerald-50 text-emerald-900 hover:bg-emerald-100/70';
+    case 'mixed':
+      return active
+        ? 'border-amber-600 bg-amber-100 font-semibold text-amber-900'
+        : 'border-amber-600 bg-amber-50 text-amber-900 hover:bg-amber-100/70';
+    case 'fake':
+      return active
+        ? 'border-violet-600 bg-violet-100 font-semibold text-violet-900'
+        : 'border-violet-600 bg-violet-50 text-violet-900 hover:bg-violet-100/70';
+  }
+}
+
 export function TablePreviewPanel({
   policyId,
   snapshotId,
@@ -223,19 +242,18 @@ export function TablePreviewPanel({
     [selectedColumn, tableRule.columns],
   );
 
-  // Build map of link_group -> list of column names for the Linked groups summary strip.
-  const linkedGroups = useMemo(() => {
-    const groups = new Map<string, string[]>();
-    for (const col of tableRule.columns) {
-      const group = col.action === 'fake' ? col.transform_params?.link_group?.trim() : undefined;
-      if (group) {
-        const list = groups.get(group) ?? [];
-        list.push(col.column);
-        groups.set(group, list);
-      }
-    }
-    return Array.from(groups.entries()).map(([name, columns]) => ({ name, columns }));
-  }, [tableRule.columns]);
+  const activeWhereFilter = normalizeTableWhereFilter(tableRule.where_filter);
+
+  const excludedRowCount = useMemo(
+    () => (preview ? preview.rows.filter((row) => row.excluded).length : null),
+    [preview],
+  );
+
+  // Collect link_group metadata across both `fake` and `continuous` columns for the summary strip.
+  const linkedGroups = useMemo(
+    () => collectTableLinkGroups(tableRule.columns),
+    [tableRule.columns],
+  );
 
   const columnWindowByName = useMemo(() => {
     const map = new Map<string, number>();
@@ -255,6 +273,7 @@ export function TablePreviewPanel({
     if (columnWindow.windowCount <= 1) return [];
     const results: {
       name: string;
+      action: TableLinkGroupSummary['action'];
       outsidePeers: { column: string; windowLabel: string }[];
     }[] = [];
     for (const group of linkedGroups) {
@@ -263,6 +282,7 @@ export function TablePreviewPanel({
       if (hasVisible && outside.length > 0) {
         results.push({
           name: group.name,
+          action: group.action,
           outsidePeers: outside.map((colName) => {
             const wIdx = columnWindowByName.get(colName) ?? 0;
             const start = wIdx * MAX_PREVIEW_COLUMNS + 1;
@@ -585,6 +605,32 @@ export function TablePreviewPanel({
               </span>
             </p>
           )}
+
+          {activeWhereFilter && (
+            <div
+              data-testid="table-preview-where-filter-strip"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs"
+            >
+              <div className="flex min-w-0 flex-wrap items-center gap-2">
+                <span className="font-medium text-slate-600">Table WHERE filter:</span>
+                <code className="break-all rounded border border-slate-200 bg-white px-2 py-0.5 font-mono text-[11px] text-slate-900">
+                  {activeWhereFilter}
+                </code>
+              </div>
+              {excludedRowCount !== null && (
+                <span
+                  data-testid="table-preview-excluded-count"
+                  className={`whitespace-nowrap rounded border px-2 py-0.5 font-mono text-[11px] font-medium ${
+                    excludedRowCount > 0
+                      ? 'border-rose-200 bg-rose-50 text-rose-800'
+                      : 'border-slate-200 bg-white text-slate-600'
+                  }`}
+                >
+                  {excludedRowCount} {excludedRowCount === 1 ? 'row' : 'rows'} excluded
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Synthetic rows fallback notice */}
@@ -614,11 +660,13 @@ export function TablePreviewPanel({
             </span>
             {linkedGroups.map((group) => {
               const active = highlightedGroup === group.name;
+              const actionLabel = group.action === 'mixed' ? 'fake + continuous' : group.action;
               return (
                 <button
                   key={group.name}
                   type="button"
                   data-testid={`table-preview-link-group-${group.name}`}
+                  data-link-action={group.action}
                   aria-pressed={active}
                   onClick={() => {
                     setHighlightedGroup((prev) => {
@@ -638,14 +686,16 @@ export function TablePreviewPanel({
                       return next;
                     });
                   }}
-                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${
-                    active
-                      ? 'border-primary bg-indigo-100 font-semibold text-indigo-900'
-                      : 'border-outline bg-white text-slate-700 hover:border-primary hover:bg-indigo-50/50'
-                  }`}
+                  className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-[11px] transition-colors ${linkGroupPillClasses(
+                    group.action,
+                    active,
+                  )}`}
                 >
-                  <span className="font-semibold text-indigo-700">{group.name}</span>
-                  <span className="text-slate-500">({group.columns.join(', ')})</span>
+                  <LinkHorizontal className="h-3 w-3 shrink-0" aria-hidden="true" />
+                  <span className="font-semibold">{group.name}</span>
+                  <span className="opacity-80">({group.columns.join(', ')})</span>
+                  <span aria-hidden="true">·</span>
+                  <span>{actionLabel}</span>
                 </button>
               );
             })}
@@ -664,7 +714,7 @@ export function TablePreviewPanel({
               {splitLinkedGroups
                 .map(
                   (g) =>
-                    `${g.name} (${g.outsidePeers
+                    `${g.name} [${g.action === 'mixed' ? 'fake + continuous' : g.action}] (${g.outsidePeers
                       .map((p) => `${p.column} in ${p.windowLabel}`)
                       .join(', ')})`,
                 )

@@ -218,6 +218,82 @@ function diffContinuousLinkSettings(
   return mismatched;
 }
 
+export type LinkGroupAction = 'fake' | 'continuous';
+
+export interface ColumnLinkGroupInfo {
+  name: string;
+  action: LinkGroupAction;
+}
+
+export interface TableLinkGroupSummary {
+  /** Trimmed `link_group` identifier. */
+  name: string;
+  /** Transform action kind (`fake`, `continuous`, or `mixed` when a cross-action collision exists). */
+  action: LinkGroupAction | 'mixed';
+  /** Allow-listed column names participating in this link group (in table column order). */
+  columns: string[];
+  /** Participating columns using `fake`. */
+  fakeColumns: string[];
+  /** Participating columns using `continuous`. */
+  continuousColumns: string[];
+}
+
+/**
+ * Extract the trimmed `link_group` metadata for a single column rule.
+ * Supports both `fake` and `continuous` actions, matching `validateTableLinkGroupConflicts`.
+ */
+export function getColumnLinkGroup(col: PolicyColumnRule): ColumnLinkGroupInfo | null {
+  if (col.action !== 'fake' && col.action !== 'continuous') return null;
+  const name = col.transform_params?.link_group?.trim();
+  if (!name) return null;
+  return { name, action: col.action };
+}
+
+/**
+ * Collect table-level `link_group` metadata across both `fake` and `continuous` columns,
+ * preserving first-seen group order and table column order.
+ */
+export function collectTableLinkGroups(
+  columns: readonly PolicyColumnRule[],
+): TableLinkGroupSummary[] {
+  const grouped = new Map<
+    string,
+    { columns: string[]; fakeColumns: string[]; continuousColumns: string[] }
+  >();
+
+  for (const col of columns) {
+    const info = getColumnLinkGroup(col);
+    if (!info) continue;
+    let bucket = grouped.get(info.name);
+    if (!bucket) {
+      bucket = { columns: [], fakeColumns: [], continuousColumns: [] };
+      grouped.set(info.name, bucket);
+    }
+    bucket.columns.push(col.column);
+    if (info.action === 'fake') {
+      bucket.fakeColumns.push(col.column);
+    } else {
+      bucket.continuousColumns.push(col.column);
+    }
+  }
+
+  return Array.from(grouped.entries()).map(([name, bucket]) => {
+    const action: TableLinkGroupSummary['action'] =
+      bucket.fakeColumns.length > 0 && bucket.continuousColumns.length > 0
+        ? 'mixed'
+        : bucket.continuousColumns.length > 0
+          ? 'continuous'
+          : 'fake';
+    return {
+      name,
+      action,
+      columns: bucket.columns,
+      fakeColumns: bucket.fakeColumns,
+      continuousColumns: bucket.continuousColumns,
+    };
+  });
+}
+
 /**
  * Validate cross-column `link_group` conflicts within a single table rule.
  * Mirrors `register_continuous_link_group` in `crates/unbak-policy/src/compiler.rs`
@@ -235,15 +311,14 @@ export function validateTableLinkGroupConflicts(
   const grouped = new Map<string, { fake: PolicyColumnRule[]; continuous: PolicyColumnRule[] }>();
 
   for (const col of columns) {
-    if (col.action !== 'fake' && col.action !== 'continuous') continue;
-    const group = col.transform_params?.link_group?.trim();
-    if (!group) continue;
-    let bucket = grouped.get(group);
+    const info = getColumnLinkGroup(col);
+    if (!info) continue;
+    let bucket = grouped.get(info.name);
     if (!bucket) {
       bucket = { fake: [], continuous: [] };
-      grouped.set(group, bucket);
+      grouped.set(info.name, bucket);
     }
-    if (col.action === 'fake') {
+    if (info.action === 'fake') {
       bucket.fake.push(col);
     } else {
       bucket.continuous.push(col);
