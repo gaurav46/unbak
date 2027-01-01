@@ -906,6 +906,31 @@ fn charge_budget_bytes(
     Ok(())
 }
 
+/// Compute the next geometric capacity target for a `Vec` that needs room for `additional`
+/// elements beyond `len`, optionally capping the growth step `target - cap` via halving when
+/// budget headroom is tight (while always covering at least `len + additional`).
+#[must_use]
+pub(crate) fn geometric_target_capacity(
+    len: usize,
+    cap: usize,
+    additional: usize,
+    max_add_elems: Option<usize>,
+) -> usize {
+    let min_target = len.saturating_add(additional);
+    if min_target <= cap {
+        return cap;
+    }
+    let min_add = min_target.saturating_sub(cap);
+    let desired_target = cap.saturating_mul(2).max(min_target);
+    let mut add = desired_target.saturating_sub(cap);
+    if let Some(limit) = max_add_elems {
+        while add > min_add && add > limit {
+            add = (add / 2).max(min_add);
+        }
+    }
+    cap.saturating_add(add)
+}
+
 /// Reserve additional capacity for `vec` against an optional [`ByteBudget`], consuming pre-reserved
 /// headroom first and acquiring only the deficit into `permit` before allocating.
 fn reserve_budgeted<T>(
@@ -931,6 +956,10 @@ fn reserve_budgeted<T>(
         vec.reserve(desired_add);
         return Ok(());
     };
+    if elem_size == 0 {
+        vec.reserve(desired_add);
+        return Ok(());
+    }
 
     let permit_bytes = permit.as_ref().map_or(0, BudgetPermit::bytes);
     let headroom = permit_bytes.saturating_sub(*total_tracked_bytes);
@@ -960,18 +989,27 @@ fn reserve_budgeted<T>(
         }
     };
 
-    let (actual_add, delta_bytes, extra_permit) =
-        if let Some((bytes, extra)) = acquire_add(desired_add)? {
-            (desired_add, bytes, extra)
-        } else if let Some((bytes, extra)) = acquire_add(1)? {
-            (1, bytes, extra)
-        } else {
-            let deficit = elem_size.saturating_sub(headroom);
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: permit_bytes.saturating_add(deficit),
-                capacity: budget.capacity(),
-            }));
-        };
+    let avail_elems = headroom.saturating_add(budget.available()) / elem_size;
+    let mut step = desired_add;
+    while step > 1 && step > avail_elems {
+        step /= 2;
+    }
+    let mut acquired = None;
+    while step > 0 {
+        if let Some((bytes, extra)) = acquire_add(step)? {
+            acquired = Some((step, bytes, extra));
+            break;
+        }
+        step /= 2;
+    }
+
+    let Some((actual_add, delta_bytes, extra_permit)) = acquired else {
+        let deficit = elem_size.saturating_sub(headroom);
+        return Err(BakError::Core(CoreError::BudgetExceeded {
+            requested: permit_bytes.saturating_add(deficit),
+            capacity: budget.capacity(),
+        }));
+    };
 
     if let Some(extra) = extra_permit {
         if let Some(active) = permit.as_mut() {
@@ -1037,23 +1075,51 @@ impl AllocationIndexBuilder {
         self.permit.as_ref().map_or(0, BudgetPermit::bytes)
     }
 
-    /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve capacity for
-    /// `additional_pages` upcoming page observations (plus modest IAM/PFS headroom).
-    #[must_use]
-    pub(crate) fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
-        if self.budget.is_none() || additional_pages == 0 {
-            return 0;
-        }
-        // Worst case: no page continues the previous run.
-        let target_runs = self.page_runs.len().saturating_add(additional_pages);
-        let runs_bytes = target_runs
-            .saturating_sub(self.page_runs.capacity())
-            .saturating_mul(std::mem::size_of::<PageRun>());
+    /// Compute `(target_runs_capacity, extra_headroom_bytes)` for `additional_pages` upcoming
+    /// observations, optionally bounding total growth bytes to `max_total_bytes`.
+    fn target_runs_for_pages(
+        &self,
+        additional_pages: usize,
+        max_total_bytes: Option<usize>,
+    ) -> (usize, usize) {
         let headroom = self.permit_bytes().saturating_sub(self.tracked_bytes);
         let needed_headroom = additional_pages
             .saturating_mul(ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE)
             .min(ALLOC_METADATA_HEADROOM_CAP_BYTES);
-        runs_bytes.saturating_add(needed_headroom.saturating_sub(headroom))
+        let extra_headroom = needed_headroom.saturating_sub(headroom);
+        let max_runs_add = self.budget.as_deref().map(|budget| {
+            let budget_limit = budget.capacity().saturating_sub(self.permit_bytes());
+            let effective_limit =
+                max_total_bytes.map_or(budget_limit, |limit| limit.min(budget_limit));
+            effective_limit.saturating_sub(extra_headroom) / std::mem::size_of::<PageRun>()
+        });
+        let target_runs = geometric_target_capacity(
+            self.page_runs.len(),
+            self.page_runs.capacity(),
+            additional_pages,
+            max_runs_add,
+        );
+        (target_runs, extra_headroom)
+    }
+
+    /// Compute the exact additional [`ByteBudget`] bytes required to pre-reserve geometric
+    /// capacity for `additional_pages` upcoming page observations (plus modest IAM/PFS headroom),
+    /// optionally bounding geometric over-reservation to `max_total_bytes` via halving.
+    #[must_use]
+    pub(crate) fn additional_budget_bytes_for_pages(
+        &self,
+        additional_pages: usize,
+        max_total_bytes: Option<usize>,
+    ) -> usize {
+        if self.budget.is_none() || additional_pages == 0 {
+            return 0;
+        }
+        let (target_runs, extra_headroom) =
+            self.target_runs_for_pages(additional_pages, max_total_bytes);
+        let runs_bytes = target_runs
+            .saturating_sub(self.page_runs.capacity())
+            .saturating_mul(std::mem::size_of::<PageRun>());
+        runs_bytes.saturating_add(extra_headroom)
     }
 
     /// Pre-reserve internal buffer capacity for up to `additional_pages` upcoming observations
@@ -1062,9 +1128,10 @@ impl AllocationIndexBuilder {
     pub(crate) fn reserve_with_permit(
         &mut self,
         additional_pages: usize,
+        max_total_bytes: Option<usize>,
         permit: BudgetPermit,
     ) -> BakResult<()> {
-        let target_runs = self.page_runs.len().saturating_add(additional_pages);
+        let (target_runs, _) = self.target_runs_for_pages(additional_pages, max_total_bytes);
         let runs_add = target_runs.saturating_sub(self.page_runs.capacity());
         let runs_bytes = runs_add.saturating_mul(std::mem::size_of::<PageRun>());
 
@@ -1075,8 +1142,10 @@ impl AllocationIndexBuilder {
         }
         self.tracked_bytes = self.tracked_bytes.saturating_add(runs_bytes);
         if runs_add > 0 {
-            // `reserve_exact` counts from `len`, so this grows capacity by exactly `runs_add`.
-            self.page_runs.reserve_exact(additional_pages);
+            // `reserve_exact` counts from `len`, so reserving `target_runs - len` grows capacity
+            // to `target_runs` (adding exactly `runs_add`).
+            let reserve_from_len = target_runs.saturating_sub(self.page_runs.len());
+            self.page_runs.reserve_exact(reserve_from_len);
         }
         Ok(())
     }
@@ -3961,5 +4030,102 @@ mod tests {
         .expect("bench windows");
         assert_eq!(metrics.chunks_decompressed, 4);
         assert_eq!(metrics.run_buffer_allocations, 1);
+    }
+
+    #[test]
+    fn allocation_index_builder_window_reservation_grows_page_runs_geometrically() {
+        let budget = Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget"));
+        let mut builder = AllocationIndexBuilder::with_budget(Arc::clone(&budget));
+        let windows = 64usize;
+        let pages_per_window = 64usize;
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+        let mut raw_page = [0u8; PAGE_SIZE];
+        raw_page[0] = 1; // header_version
+        raw_page[1] = 1; // PageType::Data
+        raw_page[36..38].copy_from_slice(&1i16.to_le_bytes());
+
+        for w in 0..windows {
+            let needed = builder.additional_budget_bytes_for_pages(pages_per_window, None);
+            if needed > 0 {
+                let permit = budget
+                    .try_acquire(needed)
+                    .expect("try_acquire")
+                    .expect("permit");
+                builder
+                    .reserve_with_permit(pages_per_window, None, permit)
+                    .expect("reserve_with_permit");
+            }
+            if builder.page_runs.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = builder.page_runs.capacity();
+            }
+            for p in 0..pages_per_window {
+                // Non-contiguous page IDs (step by 2) prevent run coalescing.
+                let page_id = i32::try_from((w * pages_per_window + p) * 2).expect("i32");
+                raw_page[32..36].copy_from_slice(&page_id.to_le_bytes());
+                let page = Page::parse(&raw_page).expect("page");
+                let mtf_off = u64::try_from((w * pages_per_window + p) * PAGE_SIZE).expect("u64");
+                builder.observe_page(mtf_off, &page).expect("observe_page");
+            }
+        }
+
+        let total_pages = windows * pages_per_window;
+        assert_eq!(builder.page_runs.len(), total_pages);
+        assert!(
+            reallocs <= 10,
+            "expected O(log W) reallocations across {windows} windows, got {reallocs}"
+        );
+        assert!(
+            builder.permit_bytes() >= builder.page_runs.capacity() * std::mem::size_of::<PageRun>()
+        );
+        let index = builder.finish(None);
+        assert_eq!(index.page_runs.len(), total_pages);
+        assert_eq!(index.page_runs.capacity(), total_pages);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn reserve_budgeted_halves_near_cap_before_single_entry_fallback() {
+        let max_entries = 1_500usize;
+        let elem_size = std::mem::size_of::<PageRun>();
+        let budget = ByteBudget::new(max_entries * elem_size).expect("budget");
+        let mut permit = None;
+        let mut tracked = 0usize;
+        let mut runs: Vec<PageRun> = Vec::new();
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+
+        for i in 0..max_entries {
+            reserve_budgeted(&mut runs, Some(&budget), &mut permit, &mut tracked)
+                .expect("fits budget");
+            if runs.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = runs.capacity();
+            }
+            runs.push(PageRun {
+                start: PageId::new(1, i32::try_from(i).expect("i32")),
+                pages: 1,
+                seq: u32::try_from(i).expect("u32"),
+                mtf_offset: 0,
+                data_or_lob_au: None,
+            });
+        }
+
+        assert!(
+            reallocs <= 20,
+            "halving fallback should avoid reserve_exact(1) thrashing, got {reallocs} reallocs"
+        );
+        assert!(budget.stats().peak_in_use <= budget.capacity());
+        assert_eq!(tracked, max_entries * elem_size);
+
+        let err = reserve_budgeted(&mut runs, Some(&budget), &mut permit, &mut tracked)
+            .expect_err("must reject when budget is full");
+        assert!(matches!(
+            err,
+            BakError::Core(CoreError::BudgetExceeded { .. })
+        ));
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

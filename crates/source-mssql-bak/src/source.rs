@@ -60,7 +60,7 @@ use crate::selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, PageId,
     SelectedChunksPlan, SelectiveDecompressScratch, SelectiveReadStats,
     chunk_range_overlapping_page_with_hint, decompress_selected_chunks_with_permit,
-    plan_selected_chunk_runs, slice_page_from_runs,
+    geometric_target_capacity, plan_selected_chunk_runs, slice_page_from_runs,
 };
 use crate::xpress::XpressHuffmanDecoder;
 use crate::zstd_codec::ZstdChunkDecoder;
@@ -6375,14 +6375,32 @@ impl MetadataScanAccumulator {
             .saturating_add(self.permit.as_ref().map_or(0, BudgetPermit::bytes))
     }
 
-    fn additional_lob_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
+    fn target_lob_capacity_for_pages(
+        &self,
+        additional_pages: usize,
+        max_lob_bytes: Option<usize>,
+    ) -> usize {
+        let elem_size = std::mem::size_of::<(PageId, LobPageLocation)>();
+        let budget_limit = self.budget.capacity().saturating_sub(self.permit_bytes());
+        let effective_limit = max_lob_bytes.map_or(budget_limit, |limit| limit.min(budget_limit));
+        let max_add_elems = effective_limit / elem_size;
+        geometric_target_capacity(
+            self.lob_page_locations.len(),
+            self.lob_page_locations.capacity(),
+            additional_pages,
+            Some(max_add_elems),
+        )
+    }
+
+    fn additional_lob_budget_bytes_for_pages(
+        &self,
+        additional_pages: usize,
+        max_lob_bytes: Option<usize>,
+    ) -> usize {
         if additional_pages == 0 {
             return 0;
         }
-        let target_lobs = self
-            .lob_page_locations
-            .len()
-            .saturating_add(additional_pages);
+        let target_lobs = self.target_lob_capacity_for_pages(additional_pages, max_lob_bytes);
         let lob_add = target_lobs.saturating_sub(self.lob_page_locations.capacity());
         lob_add.saturating_mul(std::mem::size_of::<(PageId, LobPageLocation)>())
     }
@@ -6398,18 +6416,51 @@ impl MetadataScanAccumulator {
         needed_headroom.saturating_sub(headroom)
     }
 
-    fn additional_budget_bytes_for_pages(&self, additional_pages: usize) -> usize {
+    fn window_alloc_and_lob_limits(
+        &self,
+        additional_pages: usize,
+        fixed_bytes: usize,
+        max_index_bytes: Option<usize>,
+    ) -> (Option<usize>, Option<usize>) {
+        let Some(limit) = max_index_bytes else {
+            return (None, None);
+        };
+        let flex_limit = limit.saturating_sub(fixed_bytes);
+        let lob_min_bytes = self
+            .lob_page_locations
+            .len()
+            .saturating_add(additional_pages)
+            .saturating_sub(self.lob_page_locations.capacity())
+            .saturating_mul(std::mem::size_of::<(PageId, LobPageLocation)>());
+        let alloc_limit = flex_limit.saturating_sub(lob_min_bytes);
+        let alloc_bytes = self
+            .alloc_index
+            .additional_budget_bytes_for_pages(additional_pages, Some(alloc_limit));
+        let lob_limit = flex_limit.saturating_sub(alloc_bytes);
+        (Some(alloc_limit), Some(lob_limit))
+    }
+
+    fn additional_budget_bytes_for_pages(
+        &self,
+        additional_pages: usize,
+        max_index_bytes: Option<usize>,
+    ) -> usize {
         if additional_pages == 0 {
             return 0;
         }
-        self.catalog
-            .additional_budget_bytes_for_pages(additional_pages)
+        let catalog_bytes = self
+            .catalog
+            .additional_budget_bytes_for_pages(additional_pages);
+        let sample_bytes = self.additional_sample_budget_bytes_for_pages(additional_pages);
+        let fixed_bytes = catalog_bytes.saturating_add(sample_bytes);
+        let (alloc_limit, lob_limit) =
+            self.window_alloc_and_lob_limits(additional_pages, fixed_bytes, max_index_bytes);
+        fixed_bytes
             .saturating_add(
                 self.alloc_index
-                    .additional_budget_bytes_for_pages(additional_pages),
+                    .additional_budget_bytes_for_pages(additional_pages, alloc_limit),
             )
-            .saturating_add(self.additional_lob_budget_bytes_for_pages(additional_pages))
-            .saturating_add(self.additional_sample_budget_bytes_for_pages(additional_pages))
+            .saturating_add(self.additional_lob_budget_bytes_for_pages(additional_pages, lob_limit))
     }
 
     fn merge_permit(&mut self, permit: BudgetPermit) -> BakResult<()> {
@@ -6427,37 +6478,40 @@ impl MetadataScanAccumulator {
     fn reserve_with_permit(
         &mut self,
         additional_pages: usize,
+        max_index_bytes: Option<usize>,
         mut permit: BudgetPermit,
     ) -> BakResult<()> {
         let catalog_bytes = self
             .catalog
             .additional_budget_bytes_for_pages(additional_pages);
+        let sample_bytes = self.additional_sample_budget_bytes_for_pages(additional_pages);
+        let fixed_bytes = catalog_bytes.saturating_add(sample_bytes);
+        let (alloc_limit, lob_limit) =
+            self.window_alloc_and_lob_limits(additional_pages, fixed_bytes, max_index_bytes);
+        let alloc_bytes = self
+            .alloc_index
+            .additional_budget_bytes_for_pages(additional_pages, alloc_limit);
+        let target_lobs = self.target_lob_capacity_for_pages(additional_pages, lob_limit);
+        let lob_add = target_lobs.saturating_sub(self.lob_page_locations.capacity());
+        let lob_bytes = lob_add.saturating_mul(std::mem::size_of::<(PageId, LobPageLocation)>());
+
         if catalog_bytes > 0 {
             let catalog_permit = permit.split(catalog_bytes).map_err(BakError::Core)?;
             self.catalog.reserve_with_permit(catalog_permit)?;
         }
 
-        let alloc_bytes = self
-            .alloc_index
-            .additional_budget_bytes_for_pages(additional_pages);
         if alloc_bytes > 0 {
             let alloc_permit = permit.split(alloc_bytes).map_err(BakError::Core)?;
             self.alloc_index
-                .reserve_with_permit(additional_pages, alloc_permit)?;
+                .reserve_with_permit(additional_pages, alloc_limit, alloc_permit)?;
         }
-
-        let target_lobs = self
-            .lob_page_locations
-            .len()
-            .saturating_add(additional_pages);
-        let lob_add = target_lobs.saturating_sub(self.lob_page_locations.capacity());
-        let lob_bytes = lob_add.saturating_mul(std::mem::size_of::<(PageId, LobPageLocation)>());
-        let sample_bytes = self.additional_sample_budget_bytes_for_pages(additional_pages);
 
         self.merge_permit(permit)?;
         if lob_add > 0 {
-            // `reserve_exact` counts from `len`, so this grows capacity by exactly `lob_add`.
-            self.lob_page_locations.reserve_exact(additional_pages);
+            // `reserve_exact` counts from `len`, so reserving `target_lobs - len` grows capacity
+            // to `target_lobs` (adding exactly `lob_add`).
+            let reserve_from_len = target_lobs.saturating_sub(self.lob_page_locations.len());
+            self.lob_page_locations.reserve_exact(reserve_from_len);
             self.lob_budgeted_bytes = self.lob_budgeted_bytes.saturating_add(lob_bytes);
         }
         if sample_bytes > 0 {
@@ -6517,11 +6571,20 @@ impl MetadataScanAccumulator {
             }
         };
 
-        let (actual_add, extra) = if let Some(p) = try_acquire_add(desired_add)? {
-            (desired_add, p)
-        } else if let Some(p) = try_acquire_add(1)? {
-            (1, p)
-        } else {
+        let avail_elems = self.budget.available() / elem_size;
+        let mut step = desired_add;
+        while step > 1 && step > avail_elems {
+            step /= 2;
+        }
+        let mut acquired = None;
+        while step > 0 {
+            if let Some(p) = try_acquire_add(step)? {
+                acquired = Some((step, p));
+                break;
+            }
+            step /= 2;
+        }
+        let Some((actual_add, extra)) = acquired else {
             return Err(BakError::Core(CoreError::BudgetExceeded {
                 requested: self.permit_bytes().saturating_add(elem_size),
                 capacity: self.budget.capacity(),
@@ -7056,15 +7119,18 @@ fn scan_metadata_v2_windows(
 
         let max_pages_in_window =
             plan.window_uncomp.saturating_add(MTF_CARRY_BUFFER_BYTES) / PAGE_SIZE;
+        let max_index_bytes = remaining_budget_cap.saturating_sub(plan.permit_bytes);
         let index_budget_bytes = state
             .acc
-            .additional_budget_bytes_for_pages(max_pages_in_window);
+            .additional_budget_bytes_for_pages(max_pages_in_window, Some(max_index_bytes));
         if let Some(index_permit) =
             buffers.prepare_window(&plan, index_budget_bytes, acc_held, rt)?
         {
-            state
-                .acc
-                .reserve_with_permit(max_pages_in_window, index_permit)?;
+            state.acc.reserve_with_permit(
+                max_pages_in_window,
+                Some(max_index_bytes),
+                index_permit,
+            )?;
         }
 
         if rt.cancel.is_cancelled() {
@@ -7145,15 +7211,20 @@ fn scan_metadata_uncompressed_windows(
                 })?;
 
         let max_pages_in_window = read_len.saturating_add(MTF_CARRY_BUFFER_BYTES) / PAGE_SIZE;
+        let max_index_bytes = budget_cap
+            .saturating_sub(acc_held)
+            .saturating_sub(permit_bytes);
         let index_budget_bytes = state
             .acc
-            .additional_budget_bytes_for_pages(max_pages_in_window);
+            .additional_budget_bytes_for_pages(max_pages_in_window, Some(max_index_bytes));
         if let Some(index_permit) =
             buffer.prepare_window(read_len, permit_bytes, index_budget_bytes, acc_held, rt)?
         {
-            state
-                .acc
-                .reserve_with_permit(max_pages_in_window, index_permit)?;
+            state.acc.reserve_with_permit(
+                max_pages_in_window,
+                Some(max_index_bytes),
+                index_permit,
+            )?;
         }
 
         if rt.cancel.is_cancelled() {
@@ -14402,5 +14473,94 @@ mod tests {
                 expected.len()
             );
         }
+    }
+
+    #[test]
+    fn metadata_scan_accumulator_window_reservation_grows_lob_locations_geometrically() {
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let mut acc = MetadataScanAccumulator::new(Arc::clone(&budget));
+        let windows = 64usize;
+        let pages_per_window = 64usize;
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+        let mut lob_page = build_test_lob_page_raw(1, 100, "lob");
+
+        for w in 0..windows {
+            let needed = acc.additional_budget_bytes_for_pages(pages_per_window, None);
+            if needed > 0 {
+                let permit = budget
+                    .try_acquire(needed)
+                    .expect("try_acquire")
+                    .expect("permit");
+                acc.reserve_with_permit(pages_per_window, None, permit)
+                    .expect("reserve_with_permit");
+            }
+            if acc.lob_page_locations.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = acc.lob_page_locations.capacity();
+            }
+            for p in 0..pages_per_window {
+                let idx = w * pages_per_window + p;
+                let pid = i32::try_from(idx + 1).expect("i32");
+                lob_page[32..36].copy_from_slice(&pid.to_le_bytes());
+                let off = u64::try_from(idx * PAGE_SIZE).expect("u64");
+                let _ = acc.observe_page(off, &lob_page).expect("observe lob");
+            }
+        }
+
+        assert_eq!(acc.lob_page_locations.len(), windows * pages_per_window);
+        assert!(
+            reallocs <= 10,
+            "expected O(log W) reallocations across {windows} windows, got {reallocs}"
+        );
+        assert!(
+            acc.permit_bytes()
+                >= acc.lob_page_locations.capacity()
+                    * std::mem::size_of::<(PageId, LobPageLocation)>()
+        );
+        drop(acc);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn reserve_lob_slot_budgeted_halves_near_cap_and_rejects_when_full() {
+        let max_entries = 1_500usize;
+        let elem_size = std::mem::size_of::<(PageId, LobPageLocation)>();
+        let budget = Arc::new(ByteBudget::new(max_entries * elem_size).expect("budget"));
+        let mut acc = MetadataScanAccumulator::new(Arc::clone(&budget));
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+
+        for i in 0..max_entries {
+            acc.reserve_lob_slot_budgeted().expect("fits cap");
+            if acc.lob_page_locations.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = acc.lob_page_locations.capacity();
+            }
+            acc.lob_page_locations.push((
+                PageId::new(1, i32::try_from(i).expect("i32")),
+                LobPageLocation {
+                    au_id: 1,
+                    mtf_offset: 0,
+                },
+            ));
+        }
+
+        assert!(
+            reallocs <= 20,
+            "halving fallback should avoid reserve_exact(1) thrashing, got {reallocs} reallocs"
+        );
+        assert!(budget.stats().peak_in_use <= budget.capacity());
+        assert_eq!(acc.lob_budgeted_bytes, max_entries * elem_size);
+
+        let err = acc
+            .reserve_lob_slot_budgeted()
+            .expect_err("must reject when budget is full");
+        assert!(matches!(
+            err,
+            BakError::Core(CoreError::BudgetExceeded { .. })
+        ));
+        drop(acc);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }
