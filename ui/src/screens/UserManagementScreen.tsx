@@ -13,8 +13,19 @@ import type {
 } from '../lib/dirtyGuard';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AccessTab } from '../lib/router';
-import { OidcStatusCard } from './user-management/OidcStatusCard';
-import { UsersTab } from './user-management/UsersTab';
+
+const UsersTab = lazyWithRetry(
+  () => import('./user-management/UsersTab').then((m) => ({ default: m.UsersTab })),
+  { id: 'user-management-users-tab' },
+);
+
+const OidcStatusCard = lazyWithRetry(
+  () =>
+    import('./user-management/OidcStatusCard').then((m) => ({
+      default: m.OidcStatusCard,
+    })),
+  { id: 'user-management-oidc-status-card' },
+);
 
 const GroupsTab = lazyWithRetry(
   () => import('./user-management/GroupsTab').then((m) => ({ default: m.GroupsTab })),
@@ -200,16 +211,28 @@ export function UserManagementScreen({
                 if (tabId === 'users' && canManageUsers) {
                   return (
                     <div className="space-y-5">
-                      <UsersTab
-                        currentUserId={currentUser.id}
-                        callerPermissions={currentUser.permissions}
-                        permissions={permissions}
-                        selectedUserId={selectedUserId}
-                        onSelectUser={onSelectUser}
-                        onRegisterDirtyGuard={onRegisterDirtyGuard}
-                        onRequestNavigation={onRequestNavigation}
-                      />
-                      <OidcStatusCard />
+                      <LazyInlineSection
+                        loader={UsersTab}
+                        title="Unable to load Users tab."
+                        loadingLabel="Loading users…"
+                      >
+                        <UsersTab
+                          currentUserId={currentUser.id}
+                          callerPermissions={currentUser.permissions}
+                          permissions={permissions}
+                          selectedUserId={selectedUserId}
+                          onSelectUser={onSelectUser}
+                          onRegisterDirtyGuard={onRegisterDirtyGuard}
+                          onRequestNavigation={onRequestNavigation}
+                        />
+                      </LazyInlineSection>
+                      <LazyInlineSection
+                        loader={OidcStatusCard}
+                        title="Unable to load Single Sign-On configuration."
+                        loadingLabel="Loading Single Sign-On configuration…"
+                      >
+                        <OidcStatusCard />
+                      </LazyInlineSection>
                     </div>
                   );
                 }
