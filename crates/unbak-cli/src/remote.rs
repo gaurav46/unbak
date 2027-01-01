@@ -1,4 +1,4 @@
-//! Remote control-plane subcommands (`auth`, `connections`, `sinks`, `policies`,
+//! Remote control-plane subcommands (`auth`, `workspaces`, `connections`, `sinks`, `policies`,
 //! `pipelines`, `runs`, `keys`, and `system`) for `unbak-cli`.
 //!
 //! All commands emit deterministic [`CliOutput`] (`schema_version = "1"`) when
@@ -107,6 +107,32 @@ pub struct AuthTokenCreateArgs {
     /// Save the minted `unbak_pqt_` token into the named CLI profile (never printed to stdout).
     #[arg(long)]
     pub save_profile: Option<String>,
+}
+
+// ---------------- Workspaces ----------------
+
+/// Arguments for `unbak workspaces`.
+#[derive(Debug, Args)]
+pub struct WorkspacesArgs {
+    /// Workspace subcommand.
+    #[command(subcommand)]
+    pub command: WorkspacesCommand,
+}
+
+/// Supported `unbak workspaces` subcommands.
+#[derive(Debug, Subcommand)]
+pub enum WorkspacesCommand {
+    /// List workspaces accessible to the authenticated caller (`GET /api/workspaces`).
+    List,
+    /// Verify access to a workspace and save it as the active CLI profile's default workspace.
+    Use(WorkspaceUseArgs),
+}
+
+/// Arguments for `unbak workspaces use`.
+#[derive(Debug, Args)]
+pub struct WorkspaceUseArgs {
+    /// Target workspace slug or UUID.
+    pub workspace: String,
 }
 
 // ---------------- Shared ID arg ----------------
@@ -581,9 +607,26 @@ pub(crate) fn build_client(
             .as_ref()
             .map(|t| Sensitive::new(t.expose_secret().clone())),
         ctx.allow_insecure_http,
-    )?;
+    )?
+    .with_workspace(ctx.workspace.clone());
     warn_if_insecure_http(client.base_url(), ctx.allow_insecure_http);
     Ok(client)
+}
+
+async fn resolve_workspace_id(client: &UnbakClient, selector: &str) -> anyhow::Result<Uuid> {
+    let trimmed = selector.trim();
+    if trimmed.is_empty() {
+        bail!("workspace slug or UUID must not be empty");
+    }
+    if let Ok(id) = Uuid::parse_str(trimmed) {
+        return Ok(id);
+    }
+    let workspaces = client.list_workspaces().await?;
+    workspaces
+        .into_iter()
+        .find(|ws| ws.slug.eq_ignore_ascii_case(trimmed))
+        .map(|ws| ws.id)
+        .ok_or_else(|| anyhow::anyhow!("workspace `{trimmed}` not found or not accessible"))
 }
 
 fn read_password(args: &AuthLoginArgs) -> anyhow::Result<Sensitive<String>> {
@@ -709,6 +752,14 @@ pub async fn run_auth(
                 })
                 .await?;
 
+            let authed_client = UnbakClient::new_with_options(
+                &normalized,
+                Some(Sensitive::new(resp.access_token.clone())),
+                ctx.allow_insecure_http,
+            )?
+            .with_workspace(ctx.workspace.clone());
+            let me = authed_client.me().await?;
+
             let mut cfg = load_config(&ctx.config_path)?;
             cfg.default_profile = ctx.profile_name.clone();
             cfg.profiles.insert(
@@ -717,6 +768,7 @@ pub async fn run_auth(
                     server_url: normalized.clone(),
                     token: Some(resp.access_token),
                     username: Some(resp.user.username.clone()),
+                    workspace: ctx.workspace.clone(),
                 },
             );
             save_config(&ctx.config_path, &cfg)?;
@@ -727,13 +779,21 @@ pub async fn run_auth(
                 "server_url": normalized,
                 "username": resp.user.username,
                 "roles": resp.user.roles,
+                "workspace": ctx.workspace,
+                "active_workspace_id": me.active_workspace_id,
                 "expires_at": resp.expires_at,
                 "token_signature_algorithm": resp.token_signature_algorithm,
                 "config_path": ctx.config_path.display().to_string()
             });
+            let workspace_note = match (&ctx.workspace, me.active_workspace_id) {
+                (Some(ws), Some(ws_id)) => format!(", workspace `{ws}` ({ws_id})"),
+                (None, Some(ws_id)) => format!(", active workspace {ws_id}"),
+                (Some(ws), None) => format!(", workspace `{ws}`"),
+                (None, None) => String::new(),
+            };
             let human = format!(
-                "Logged in as {} on {} (profile `{}`; token saved with 0600 permissions)",
-                resp.user.username, normalized, ctx.profile_name
+                "Logged in as {} on {} (profile `{}`{}; token saved with 0600 permissions)",
+                resp.user.username, normalized, ctx.profile_name, workspace_note
             );
             Ok(ok_output("auth.login", data, human))
         }
@@ -748,11 +808,21 @@ pub async fn run_auth(
                     "server_url": url,
                     "token_source": ctx.token_source,
                     "has_token": has_token,
+                    "workspace": ctx.workspace,
+                    "active_workspace_id": me.active_workspace_id,
                     "user": me
                 });
+                let workspace_note = match (&ctx.workspace, me.active_workspace_id) {
+                    (Some(ws), Some(ws_id)) => {
+                        format!(", workspace: `{ws}`, active workspace: {ws_id}")
+                    }
+                    (None, Some(ws_id)) => format!(", active workspace: {ws_id}"),
+                    (Some(ws), None) => format!(", workspace: `{ws}`"),
+                    (None, None) => String::new(),
+                };
                 let human = format!(
-                    "Authenticated as {} on {} (profile `{}`, token source: {})",
-                    me.username, url, ctx.profile_name, ctx.token_source
+                    "Authenticated as {} on {} (profile `{}`, token source: {}{})",
+                    me.username, url, ctx.profile_name, ctx.token_source, workspace_note
                 );
                 Ok(ok_output("auth.status", data, human))
             } else {
@@ -761,12 +831,19 @@ pub async fn run_auth(
                     "profile": ctx.profile_name,
                     "server_url": ctx.server_url,
                     "token_source": ctx.token_source,
-                    "has_token": has_token
+                    "has_token": has_token,
+                    "workspace": ctx.workspace
                 });
+                let workspace_note = ctx
+                    .workspace
+                    .as_deref()
+                    .map(|ws| format!(", workspace: `{ws}`"))
+                    .unwrap_or_default();
                 let human = format!(
-                    "Not authenticated (profile `{}`, server: {})",
+                    "Not authenticated (profile `{}`, server: {}{})",
                     ctx.profile_name,
-                    ctx.server_url.as_deref().unwrap_or("<unset>")
+                    ctx.server_url.as_deref().unwrap_or("<unset>"),
+                    workspace_note
                 );
                 Ok(ok_output("auth.status", data, human))
             }
@@ -820,12 +897,16 @@ async fn run_auth_token(
                 }
                 None => None,
             };
+            let workspace_id = match ctx.workspace.as_deref() {
+                Some(selector) => Some(resolve_workspace_id(&client, selector).await?),
+                None => None,
+            };
             let created = client
                 .create_api_token(&CreateApiTokenRequest {
                     name: create_args.name,
                     expires_in_days: create_args.expires_in_days,
                     scopes,
-                    workspace_id: None,
+                    workspace_id,
                 })
                 .await?;
 
@@ -844,6 +925,7 @@ async fn run_auth_token(
                         server_url: client.base_url().to_owned(),
                         token: Some(minted.expose_secret().clone()),
                         username: None,
+                        workspace: ctx.workspace.clone(),
                     },
                 );
                 save_config(&ctx.config_path, &cfg)?;
@@ -857,9 +939,14 @@ async fn run_auth_token(
                 "saved_to_file": saved_to_file,
                 "saved_to_profile": saved_to_profile
             });
+            let ws_note = created
+                .token
+                .workspace_id
+                .map(|ws_id| format!(" pinned to workspace {ws_id}"))
+                .unwrap_or_default();
             let human = format!(
-                "Created personal API token `{}` ({}) [secret persisted with 0600 permissions; redacted from stdout]",
-                created.token.name, created.token.id
+                "Created personal API token `{}` ({}){} [secret persisted with 0600 permissions; redacted from stdout]",
+                created.token.name, created.token.id, ws_note
             );
             Ok(ok_output("auth.token.create", data, human))
         }
@@ -882,6 +969,94 @@ async fn run_auth_token(
                     revoked.name, revoked.id
                 ),
             ))
+        }
+    }
+}
+
+/// Execute `unbak workspaces ...`.
+pub async fn run_workspaces(
+    args: WorkspacesArgs,
+    overrides: &RemoteOverrides,
+    env: &RemoteContextEnv,
+) -> anyhow::Result<CliOutput> {
+    let ctx = resolve_remote_context(overrides, env)?;
+    match args.command {
+        WorkspacesCommand::List => {
+            let client = build_client(&ctx, true)?;
+            let items = client.list_workspaces().await?;
+            let human = if items.is_empty() {
+                "Found 0 accessible workspace(s)".to_owned()
+            } else {
+                let mut lines = Vec::with_capacity(items.len() + 1);
+                lines.push(format!("Found {} accessible workspace(s):", items.len()));
+                for ws in &items {
+                    lines.push(format!(
+                        "  {} ({}) — {} [{}]",
+                        ws.slug, ws.id, ws.display_name, ws.primary_role
+                    ));
+                }
+                lines.join("\n")
+            };
+            Ok(ok_output(
+                "workspaces.list",
+                json!({
+                    "workspaces": items,
+                    "configured_workspace": ctx.workspace
+                }),
+                human,
+            ))
+        }
+        WorkspacesCommand::Use(use_args) => {
+            let target = use_args.workspace.trim().to_owned();
+            if target.is_empty() {
+                bail!("workspace slug or UUID must not be empty");
+            }
+            let verify_ctx = ResolvedRemoteContext {
+                profile_name: ctx.profile_name.clone(),
+                config_path: ctx.config_path.clone(),
+                server_url: ctx.server_url.clone(),
+                token: ctx
+                    .token
+                    .as_ref()
+                    .map(|t| Sensitive::new(t.expose_secret().clone())),
+                token_source: ctx.token_source,
+                workspace: Some(target.clone()),
+                allow_insecure_http: ctx.allow_insecure_http,
+            };
+            let client = build_client(&verify_ctx, true)?;
+            let me = client.me().await?;
+
+            let mut cfg = load_config(&ctx.config_path)?;
+            if let Some(profile) = cfg.profiles.get_mut(&ctx.profile_name) {
+                profile.workspace = Some(target.clone());
+            } else {
+                cfg.profiles.insert(
+                    ctx.profile_name.clone(),
+                    CliProfile {
+                        server_url: client.base_url().to_owned(),
+                        token: None,
+                        username: Some(me.username.clone()),
+                        workspace: Some(target.clone()),
+                    },
+                );
+            }
+            save_config(&ctx.config_path, &cfg)?;
+
+            let data = json!({
+                "profile": ctx.profile_name,
+                "workspace": target,
+                "active_workspace_id": me.active_workspace_id,
+                "config_path": ctx.config_path.display().to_string()
+            });
+            let id_note = me
+                .active_workspace_id
+                .map(|id| format!(" ({id})"))
+                .unwrap_or_default();
+            let human = format!(
+                "Switched profile `{}` to workspace `{}`{}",
+                ctx.profile_name, target, id_note
+            );
+            Ok(ok_output("workspaces.use", data, human))
         }
     }
 }

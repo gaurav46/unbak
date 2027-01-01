@@ -132,20 +132,23 @@ cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
 Other local subcommands: `catalog --demo`, `verify --policy-file <file>` /
 `verify --audit-file <file>`, and `lake views`. Run any of them with `--help` for its options.
 
-**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 9 remote
+**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 10 remote
 subcommands — `auth` (`login`, `status`, `logout`, `token create`, `token list`, `token revoke`),
-`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, `system`, and `mcp`. Remote commands
-never print raw passwords, `unbak_pqt_` tokens, or secret material to stdout or stderr.
+`workspaces` (`list`, `use`), `connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`,
+`system`, and `mcp`. Remote commands never print raw passwords, `unbak_pqt_` tokens, or secret
+material to stdout or stderr.
 
 - **Global remote flags**: `--server <URL>` (override server base URL), `--profile <NAME>` (select
-  a named CLI profile), `--config <PATH>` (profile config path; defaults to
-  `~/.config/unbak/config.json`), and `--allow-insecure-http` (permit plain `http://` to
-  non-loopback hosts for isolated dev/test environments).
-- **Environment variables**: `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`, `UNBAK_CONFIG`,
-  and `UNBAK_ALLOW_INSECURE_HTTP`.
+  a named CLI profile), `--workspace <SLUG_OR_UUID>` (target workspace sent via `X-Unbak-Workspace`,
+  overriding `UNBAK_WORKSPACE` and the active profile workspace), `--config <PATH>` (profile config
+  path; defaults to `~/.config/unbak/config.json`), and `--allow-insecure-http` (permit plain
+  `http://` to non-loopback hosts for isolated dev/test environments).
+- **Environment variables**: `UNBAK_SERVER_URL`, `UNBAK_TOKEN`, `UNBAK_PROFILE`, `UNBAK_WORKSPACE`,
+  `UNBAK_CONFIG`, and `UNBAK_ALLOW_INSECURE_HTTP`.
 
-Authenticate against a local server started in [5.2](#52-the-control-plane-server) and mint a
-personal API token written to a `0600` file (never printed to stdout):
+Authenticate against a local server started in [5.2](#52-the-control-plane-server), inspect or
+select a workspace, and mint a personal API token (optionally pinned to a single workspace via
+`--workspace`) written to a `0600` file (never printed to stdout):
 
 ```bash
 cargo run -p unbak-cli -- auth login \
@@ -155,14 +158,28 @@ cargo run -p unbak-cli -- auth login \
 ```
 
 ```bash
+cargo run -p unbak-cli -- workspaces list
+cargo run -p unbak-cli -- workspaces use default
+```
+
+```bash
 cargo run -p unbak-cli -- --json auth token create \
   --name local-dev \
+  --workspace default \
   --output-file .dev-secrets/admin.pat
 ```
 
 ```bash
 UNBAK_SERVER_URL=http://127.0.0.1:8080 UNBAK_TOKEN="$(tr -d '\r\n' < .dev-secrets/admin.pat)" \
+  UNBAK_WORKSPACE=default \
   cargo run -p unbak-cli -- --json system status
+```
+
+To launch the MCP stdio server pinned to a specific workspace for the lifetime of the session:
+
+```bash
+UNBAK_SERVER_URL=http://127.0.0.1:8080 UNBAK_TOKEN="$(tr -d '\r\n' < .dev-secrets/admin.pat)" \
+  cargo run -p unbak-cli -- mcp --workspace default --read-only
 ```
 
 ### 5.2 The control-plane server

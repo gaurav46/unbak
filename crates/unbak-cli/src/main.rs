@@ -36,6 +36,7 @@ async fn main() -> anyhow::Result<()> {
         server_url: env_string("UNBAK_SERVER_URL"),
         token: env_string("UNBAK_TOKEN").map(Sensitive::new),
         profile: env_string("UNBAK_PROFILE"),
+        workspace: env_string("UNBAK_WORKSPACE"),
         config_path: env_path("UNBAK_CONFIG"),
         home_dir: env_path("HOME"),
         allow_insecure_http: env_bool("UNBAK_ALLOW_INSECURE_HTTP"),
