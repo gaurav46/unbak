@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -47,7 +48,17 @@ def _fake_connection(
 
 
 def test_provider_info_metadata() -> None:
-    info = get_provider_info()
+    entry_points = importlib.metadata.entry_points(group="apache_airflow_provider")
+    matches = [
+        ep
+        for ep in entry_points
+        if ep.name == "provider_info"
+        and ep.value == "airflow.providers.unbak.get_provider_info:get_provider_info"
+    ]
+    assert len(matches) == 1
+    loaded = matches[0].load()
+    assert loaded is get_provider_info
+    info = loaded()
     assert info["package-name"] == "apache-airflow-providers-unbak"
     assert info["connection-types"][0]["connection-type"] == "unbak"
     assert "airflow.providers.unbak.hooks.unbak.UnbakHook" in info["hook-class-names"]
