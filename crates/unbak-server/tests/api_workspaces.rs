@@ -5712,3 +5712,106 @@ async fn pipeline_lifecycle_api_enforces_workspace_ownership() {
     );
     assert_eq!(cloned_b["name"], "ws-a-pipe");
 }
+
+#[tokio::test]
+async fn workspace_scoped_admin_omits_platform_only_permissions_while_platform_admin_retains_all() {
+    let fx = setup_fixture().await;
+
+    // Platform admin creates Tenant B and assigns Alice (global viewer, is_platform_admin=false)
+    // the built-in `admin` role in Tenant B.
+    let (status, ws_b) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/workspaces",
+        Some(&fx.admin_token),
+        None,
+        Some(json!({
+            "slug": "tenant-perm-proj",
+            "display_name": "Tenant Permission Projection"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create workspace: {ws_b}");
+    let ws_b_id = ws_b["id"].as_str().expect("ws_b id").to_owned();
+
+    let (status, body) = send_json(
+        &fx.app,
+        Method::PUT,
+        &format!("/api/workspaces/{ws_b_id}/members/{}", fx.alice_id),
+        Some(&fx.admin_token),
+        None,
+        Some(json!({ "roles": ["admin"] })),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "assign alice workspace admin: {body}"
+    );
+
+    // Workspace-scoped admin querying /api/auth/me in Tenant B must have is_platform_admin == false,
+    // retain hybrid workspace permissions (keys:manage, notifications:manage), and omit
+    // platform-only permissions (users:manage, roles:manage, system:settings_manage, worker:execute).
+    let (status, alice_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&fx.alice_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "alice /api/auth/me: {alice_me}");
+    assert_eq!(alice_me["is_platform_admin"], json!(false));
+    let alice_perms: Vec<&str> = alice_me["permissions"]
+        .as_array()
+        .expect("alice permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert!(
+        alice_perms.contains(&"keys:manage"),
+        "workspace admin must retain keys:manage: {alice_perms:?}"
+    );
+    assert!(
+        alice_perms.contains(&"notifications:manage"),
+        "workspace admin must retain notifications:manage: {alice_perms:?}"
+    );
+    for forbidden_perm in [
+        "users:manage",
+        "roles:manage",
+        "system:settings_manage",
+        "worker:execute",
+    ] {
+        assert!(
+            !alice_perms.contains(&forbidden_perm),
+            "workspace-scoped admin must omit platform-only permission `{forbidden_perm}`: {alice_perms:?}"
+        );
+    }
+
+    // Global platform administrator must retain is_platform_admin == true and all built-in Role::Admin permissions.
+    let (status, admin_me) = send_json(
+        &fx.app,
+        Method::GET,
+        "/api/auth/me",
+        Some(&fx.admin_token),
+        Some(&ws_b_id),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin /api/auth/me: {admin_me}");
+    assert_eq!(admin_me["is_platform_admin"], json!(true));
+    let admin_perms: Vec<&str> = admin_me["permissions"]
+        .as_array()
+        .expect("admin permissions array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    for perm in Role::Admin.default_permissions() {
+        assert!(
+            admin_perms.contains(&perm.as_str()),
+            "global platform admin must retain `{}`: {admin_perms:?}",
+            perm.as_str()
+        );
+    }
+}

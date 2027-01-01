@@ -4694,4 +4694,32 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     );
     expect(screen.getByText(azureSmtpRef)).toBeInTheDocument();
   });
+
+  it('skips GET /api/notifications/smtp, shows platform-managed SMTP notice, and suppresses Configure SMTP action for non-platform-admins', async () => {
+    const user = userEvent.setup();
+    const smtpSpy = vi.fn();
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () => {
+        smtpSpy();
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'alerts');
+
+    expect(await screen.findByText(/platform-managed smtp relay/i)).toBeVisible();
+    expect(screen.queryByRole('region', { name: /workspace smtp relay/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /configure smtp/i })).not.toBeInTheDocument();
+
+    // Selecting Email channel kind must not expose the Configure SMTP button either.
+    const emailTypeBtn = await screen.findByRole('button', { name: /^email$/i });
+    await user.click(emailTypeBtn);
+    expect(screen.queryByRole('button', { name: /configure smtp/i })).not.toBeInTheDocument();
+    expect(smtpSpy).not.toHaveBeenCalled();
+  });
 });
