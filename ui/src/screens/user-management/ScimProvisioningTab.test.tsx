@@ -30,7 +30,9 @@ describe('SCIM 2.0 Provisioning UI', () => {
   it('hides the SCIM Provisioning tab from users without users:manage', async () => {
     renderAppAs('pat.viewer', 'users');
 
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /scim provisioning/i })).not.toBeInTheDocument();
   });
 

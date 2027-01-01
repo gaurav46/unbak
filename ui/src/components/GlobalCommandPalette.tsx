@@ -71,6 +71,7 @@ export interface GlobalCommandPaletteProps {
   onNavigate: (route: AppRoute) => void;
   activeScreen: ScreenId;
   permissions: readonly Permission[];
+  isPlatformAdmin?: boolean;
   returnFocusRef?: RefObject<HTMLElement | null>;
   restoreFocusRef?: RefObject<boolean>;
 }
@@ -389,6 +390,7 @@ interface CommandPaletteDialogContentProps {
   onNavigate: (route: AppRoute) => void;
   activeScreen: ScreenId;
   permissions: readonly Permission[];
+  isPlatformAdmin: boolean;
   canReadCatalog: boolean;
   pipelinesData: readonly Pipeline[] | undefined;
   pipelinesLoading: boolean;
@@ -420,6 +422,7 @@ function CommandPaletteDialogContent({
   onNavigate,
   activeScreen,
   permissions,
+  isPlatformAdmin,
   canReadCatalog,
   pipelinesData,
   pipelinesLoading,
@@ -475,10 +478,10 @@ function CommandPaletteDialogContent({
 
   const screenOptions = useMemo<readonly PaletteOption[]>(
     () =>
-      ALL_CONSOLE_SCREENS.filter((screen) => canAccessScreen(screen.id, permissions)).map(
-        (screen) => toScreenOption(screen, activeScreen),
-      ),
-    [activeScreen, permissions],
+      ALL_CONSOLE_SCREENS.filter((screen) =>
+        canAccessScreen(screen.id, permissions, isPlatformAdmin),
+      ).map((screen) => toScreenOption(screen, activeScreen)),
+    [activeScreen, isPlatformAdmin, permissions],
   );
 
   const sections = useMemo<readonly PaletteSection[]>(() => {
@@ -1007,6 +1010,7 @@ export function GlobalCommandPalette({
   onNavigate,
   activeScreen,
   permissions,
+  isPlatformAdmin = false,
   returnFocusRef,
   restoreFocusRef,
 }: GlobalCommandPaletteProps) {
@@ -1045,6 +1049,7 @@ export function GlobalCommandPalette({
       onNavigate={onNavigate}
       activeScreen={activeScreen}
       permissions={permissions}
+      isPlatformAdmin={isPlatformAdmin}
       canReadCatalog={canReadCatalog}
       pipelinesData={pipelinesQuery.data}
       pipelinesLoading={pipelinesQuery.isLoading}

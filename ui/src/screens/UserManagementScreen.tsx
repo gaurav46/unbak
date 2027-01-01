@@ -13,6 +13,8 @@ import type {
 } from '../lib/dirtyGuard';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AccessTab } from '../lib/router';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
 import { OidcStatusCard } from './user-management/OidcStatusCard';
 import { UsersTab } from './user-management/UsersTab';
 
@@ -65,6 +67,7 @@ export interface UserManagementScreenProps {
   onSelectUser?: (userId: string | null) => void;
   onSelectGroup?: (groupId: string | null) => void;
   onSelectRole?: (roleId: string | null) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
   onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
@@ -83,6 +86,7 @@ export function UserManagementScreen({
   onSelectUser,
   onSelectGroup,
   onSelectRole,
+  onSelectScreen,
   onRegisterDirtyGuard,
   onRequestNavigation,
   onRequestWorkspaceSwitch,
@@ -90,17 +94,18 @@ export function UserManagementScreen({
   const currentUser = useCurrentUser();
   const { hasPermission, isPlatformAdmin } = useSession();
 
-  const canManageUsers = hasPermission('users:manage');
-  const canManageRoles = hasPermission('roles:manage');
+  const canManageUsers = isPlatformAdmin && hasPermission('users:manage');
+  const canManageRoles = isPlatformAdmin && hasPermission('roles:manage');
 
-  const permissionsQuery = usePermissions();
+  const permissionsQuery = usePermissions(canManageUsers || canManageRoles);
 
   const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
+    if (!isPlatformAdmin) return [];
     const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageUsers || canManageRoles) tabs.push({ id: 'groups', label: 'Groups' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
-    if (isPlatformAdmin) tabs.push({ id: 'workspaces', label: 'Workspaces' });
+    tabs.push({ id: 'workspaces', label: 'Workspaces' });
     if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
     if (canManageUsers) tabs.push({ id: 'scim', label: 'SCIM Provisioning' });
     return tabs;
@@ -161,16 +166,31 @@ export function UserManagementScreen({
   };
 
   const permissions = permissionsQuery.data ?? [];
+  const defaultScreenAction = buildDefaultScreenAction(
+    'users',
+    currentUser.permissions,
+    onSelectScreen,
+    isPlatformAdmin,
+  );
+  const systemStatusAction = onSelectScreen
+    ? {
+        label: 'View System Status',
+        onClick: () => onSelectScreen('system'),
+      }
+    : undefined;
 
   return (
     <div className="space-y-5">
       {availableTabs.length === 0 ? (
         <PermissionGateNotice
-          title="Administrator permissions required"
-          actionDescription="Managing users, custom roles, and granular permissions"
+          title="Platform administrator access required"
+          actionDescription="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces"
+          platformAdminScopeMessage="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient for instance-wide administration (enforced server-side)."
           requiredPermissions={['users:manage', 'roles:manage']}
           username={currentUser.username}
           effectivePermissions={currentUser.permissions}
+          primaryAction={defaultScreenAction}
+          secondaryAction={systemStatusAction}
         />
       ) : (
         <>

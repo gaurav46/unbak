@@ -581,7 +581,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
 
     // Screen immediately revokes access cleanly with PermissionGateNotice and marks nav restricted.
     expect(
-      await screen.findByRole('heading', { name: /administrator permissions required/i }),
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
     ).toBeInTheDocument();
     expect(
       screen.getByRole('link', { name: /users & access \(restricted\)/i }),

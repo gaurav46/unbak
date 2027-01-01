@@ -26,10 +26,12 @@ async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTML
 }
 
 describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
-  it('blocks non-admin Viewer with clear notice and no cryptography banner while displaying own effective permissions', async () => {
+  it('blocks non-admin Viewer with clear notice and no cryptography banner while displaying own workspace permissions', async () => {
     renderAppAs('pat.viewer', 'users');
 
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -37,7 +39,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
     ).not.toBeInTheDocument();
 
-    const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
+    const myPerms = screen.getByRole('list', { name: /your workspace permissions/i });
     expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /^users$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /roles & permissions/i })).not.toBeInTheDocument();
@@ -46,7 +48,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
   it('blocks Approver on Users & Access with no cryptography banner (audit lives in Security & Audit)', async () => {
     renderAppAs('morgan.approver', 'users');
 
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -3919,45 +3923,89 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       },
     };
 
+    const forbiddenPathsRequested: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/users`, () => {
+        forbiddenPathsRequested.push('/users');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/groups`, () => {
+        forbiddenPathsRequested.push('/groups');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, () => {
+        forbiddenPathsRequested.push('/roles');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/oauth/applications`, () => {
+        forbiddenPathsRequested.push('/oauth/applications');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/scim/activity`, () => {
+        forbiddenPathsRequested.push('/scim/activity');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+    );
+
     try {
       // 1. Direct URL to /users?tab=workspaces&openCreate=true for a workspace-scoped admin
-      //    omits the Workspaces tab, falls back to Users, and never renders WorkspacesTab or the create modal.
+      //    renders the platform-admin PermissionGateNotice with a return button and sends zero
+      //    requests to platform-admin identity endpoints.
       window.history.replaceState(null, '', '/users?tab=workspaces&openCreate=true');
       const wsAdminRender = render(<App initialSession={workspaceScopedAdminSession} />);
 
-      const tabs = await screen.findAllByRole('tab');
-      expect(tabs.map((t) => t.textContent)).toEqual([
-        'Users',
-        'Groups',
-        'Roles & Permissions',
-        'Applications',
-        'SCIM Provisioning',
-      ]);
-      expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
-      expect(screen.getByRole('tab', { name: /^users$/i })).toHaveAttribute(
-        'aria-selected',
-        'true',
-      );
+      expect(
+        await screen.findByRole('heading', { name: /platform administrator access required/i }),
+      ).toBeVisible();
+      expect(screen.queryAllByRole('tab')).toHaveLength(0);
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
-      await waitFor(() => {
-        expect(window.location.search).toBe('?tab=users');
-      });
+      expect(screen.getByRole('button', { name: /go to connections & snapshots/i })).toBeVisible();
+      expect(forbiddenPathsRequested).toEqual([]);
       wsAdminRender.unmount();
 
       // 2. Direct URL to /users?tab=workspaces for a user without admin permissions shows PermissionGateNotice.
       window.history.replaceState(null, '', '/users?tab=workspaces');
       const viewerRender = render(<App initialSession={patSession} />);
-      expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+      expect(
+        await screen.findByRole('heading', { name: /platform administrator access required/i }),
+      ).toBeInTheDocument();
       expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      expect(forbiddenPathsRequested).toEqual([]);
       viewerRender.unmount();
 
-      // 3. Platform admin (is_platform_admin: true) retains full access to the Workspaces tab.
+      // Reset MSW overrides before platform-admin verification so default mock handlers serve data.
+      server.resetHandlers();
+
+      // 3. Platform admin (is_platform_admin: true) retains full access to all six identity tabs.
       window.history.replaceState(null, '', '/users?tab=workspaces');
       renderAppAs('casey.admin');
       const workspacesTab = await screen.findByRole('tab', { name: /^workspaces$/i });
       expect(workspacesTab).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual([
+        'Users',
+        'Groups',
+        'Roles & Permissions',
+        'Workspaces',
+        'Applications',
+        'SCIM Provisioning',
+      ]);
       expect(await screen.findByRole('heading', { name: /^workspaces$/i })).toBeInTheDocument();
 
       // Verify MSW /auth/me scopes workspace-admin roles without setting is_platform_admin,

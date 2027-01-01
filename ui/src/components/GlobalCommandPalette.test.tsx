@@ -99,6 +99,7 @@ function renderPalette(overrides: Partial<GlobalCommandPaletteProps> = {}) {
     onNavigate,
     activeScreen: 'connections',
     permissions: defaultPermissions,
+    isPlatformAdmin: true,
     ...overrides,
   };
 
@@ -113,6 +114,27 @@ function renderPalette(overrides: Partial<GlobalCommandPaletteProps> = {}) {
 describe('GlobalCommandPalette', () => {
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it('omits Users & Access for workspace-scoped admins even when they hold users:manage and roles:manage', async () => {
+    const user = userEvent.setup();
+    renderPalette({
+      isPlatformAdmin: false,
+      permissions: [
+        'catalog:read',
+        'keys:manage',
+        'audit:read',
+        'users:manage',
+        'roles:manage',
+        'system:settings_manage',
+        'notifications:manage',
+      ],
+    });
+
+    const input = await screen.findByRole('combobox');
+    await user.type(input, 'Users & Access');
+
+    expect(screen.queryByRole('option', { name: /users & access/i })).not.toBeInTheDocument();
   });
 
   it('keeps resource queries disabled while closed', () => {
