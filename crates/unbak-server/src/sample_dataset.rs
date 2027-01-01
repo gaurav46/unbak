@@ -26,13 +26,6 @@ pub const SAMPLE_CONNECTION_ID: Uuid = Uuid::from_u128(0x5a00_0000_0000_4000_800
 /// Deterministic ID for the seeded synthetic target sink.
 pub const SAMPLE_SINK_ID: Uuid = Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_0002);
 
-/// Deterministic ID for the seeded synthetic source snapshot.
-pub const SAMPLE_SNAPSHOT_ID: Uuid = Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_0003);
-
-/// Deterministic ID for the seeded synthetic completed discovery job.
-pub const SAMPLE_DISCOVERY_JOB_ID: Uuid =
-    Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_0004);
-
 /// Human-readable name for the seeded synthetic source connection.
 pub const SAMPLE_CONNECTION_NAME: &str = "sample-clinical-bak";
 
@@ -95,7 +88,7 @@ pub fn sample_sink_id(workspace_id: Uuid) -> Uuid {
 
 /// Deterministic sample source snapshot ID for `workspace_id`.
 ///
-/// Preserves [`SAMPLE_SNAPSHOT_ID`] for [`DEFAULT_WORKSPACE_ID`].
+/// Preserves the legacy singleton sample snapshot UUID for [`DEFAULT_WORKSPACE_ID`].
 #[must_use]
 pub fn sample_snapshot_id(workspace_id: Uuid) -> Uuid {
     workspace_sample_uuid(workspace_id, 0x0000, 3)
@@ -103,7 +96,7 @@ pub fn sample_snapshot_id(workspace_id: Uuid) -> Uuid {
 
 /// Deterministic sample completed discovery job ID for `workspace_id`.
 ///
-/// Preserves [`SAMPLE_DISCOVERY_JOB_ID`] for [`DEFAULT_WORKSPACE_ID`].
+/// Preserves the legacy singleton sample discovery job UUID for [`DEFAULT_WORKSPACE_ID`].
 #[must_use]
 pub fn sample_discovery_job_id(workspace_id: Uuid) -> Uuid {
     workspace_sample_uuid(workspace_id, 0x0000, 4)
@@ -919,6 +912,11 @@ pub fn build_sample_table_rows(tables: &[CatalogTableDto]) -> Vec<SampleTableRow
 mod tests {
     use super::*;
 
+    const LEGACY_SAMPLE_SNAPSHOT_ID: Uuid =
+        Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_0003);
+    const LEGACY_SAMPLE_DISCOVERY_JOB_ID: Uuid =
+        Uuid::from_u128(0x5a00_0000_0000_4000_8000_0000_0000_0004);
+
     #[test]
     fn default_workspace_preserves_legacy_singleton_sample_ids() {
         assert_eq!(
@@ -926,17 +924,20 @@ mod tests {
             SAMPLE_CONNECTION_ID
         );
         assert_eq!(sample_sink_id(DEFAULT_WORKSPACE_ID), SAMPLE_SINK_ID);
-        assert_eq!(sample_snapshot_id(DEFAULT_WORKSPACE_ID), SAMPLE_SNAPSHOT_ID);
+        assert_eq!(
+            sample_snapshot_id(DEFAULT_WORKSPACE_ID),
+            LEGACY_SAMPLE_SNAPSHOT_ID
+        );
         assert_eq!(
             sample_discovery_job_id(DEFAULT_WORKSPACE_ID),
-            SAMPLE_DISCOVERY_JOB_ID
+            LEGACY_SAMPLE_DISCOVERY_JOB_ID
         );
 
         let now = Timestamp::now();
         let conn = build_sample_connection(DEFAULT_WORKSPACE_ID, now, None);
         assert_eq!(conn.id, SAMPLE_CONNECTION_ID);
         assert_eq!(conn.workspace_id, DEFAULT_WORKSPACE_ID);
-        assert_eq!(conn.latest_snapshot_id, Some(SAMPLE_SNAPSHOT_ID));
+        assert_eq!(conn.latest_snapshot_id, Some(LEGACY_SAMPLE_SNAPSHOT_ID));
 
         let sink = build_sample_sink(DEFAULT_WORKSPACE_ID, now, None);
         assert_eq!(sink.id, SAMPLE_SINK_ID);
@@ -957,8 +958,11 @@ mod tests {
         // Distinct from Default Workspace and from another non-default workspace.
         assert_ne!(sample_connection_id(ws_b), SAMPLE_CONNECTION_ID);
         assert_ne!(sample_sink_id(ws_b), SAMPLE_SINK_ID);
-        assert_ne!(sample_snapshot_id(ws_b), SAMPLE_SNAPSHOT_ID);
-        assert_ne!(sample_discovery_job_id(ws_b), SAMPLE_DISCOVERY_JOB_ID);
+        assert_ne!(sample_snapshot_id(ws_b), LEGACY_SAMPLE_SNAPSHOT_ID);
+        assert_ne!(
+            sample_discovery_job_id(ws_b),
+            LEGACY_SAMPLE_DISCOVERY_JOB_ID
+        );
         assert_ne!(sample_connection_id(ws_b), sample_connection_id(ws_c));
 
         // Table, column, and suggestion IDs are also distinct per workspace.

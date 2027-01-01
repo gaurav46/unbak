@@ -42,17 +42,6 @@ pub fn secret_string(value: impl Into<String>) -> ZeroizingSecret {
 /// Post-quantum (`ML-DSA-65` signed) bearer token prefix.
 pub const PQC_TOKEN_PREFIX: &str = "unbak_pqt_";
 
-/// Compute effective permissions under deny-by-default resolution (`(role_perms U grants) \ denies`).
-///
-/// Explicit `deny` overrides unconditionally win over role permissions and `grant` overrides
-/// (ADR 0006 & ADR 0012).
-pub fn resolve_effective_permissions(
-    role_permissions: impl IntoIterator<Item = Permission>,
-    overrides: &[PermissionOverride],
-) -> Vec<Permission> {
-    resolve_effective_permissions_with_groups(role_permissions, std::iter::empty(), overrides)
-}
-
 /// Compute effective permissions combining direct role permissions, inherited group role
 /// permissions, and per-user overrides under deny-by-default resolution
 /// (`(direct_role_perms U group_role_perms U grants) \ denies`).
@@ -230,10 +219,6 @@ impl AuthUser {
         }
     }
 
-    /// Returns `true` when the caller authenticated as a workspace OAuth2 application principal.
-    pub fn is_oauth_application(&self) -> bool {
-        self.oauth_application_id.is_some()
-    }
     /// Enforce that the caller authenticated with an interactive login session rather than a
     /// personal API token or workspace OAuth2 application bearer token.
     ///
@@ -897,8 +882,9 @@ mod tests {
 
     #[test]
     fn effective_permission_resolution_enforces_deny_over_grant() {
-        let effective = resolve_effective_permissions(
+        let effective = resolve_effective_permissions_with_groups(
             [Permission::CatalogRead, Permission::PoliciesAuthor],
+            std::iter::empty(),
             &[
                 PermissionOverride {
                     permission: Permission::AuditRead,

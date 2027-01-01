@@ -47,8 +47,8 @@ pub use auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX,
     ZeroizingSecret, argon2_max_concurrency, authenticate_bearer_token, authenticate_token_hash,
     default_login_concurrency_limit, dummy_password_hash_async, enforce_four_eyes,
-    hash_bearer_token, hash_password, hash_password_async, mint_pqc_bearer_token,
-    resolve_effective_permissions, secret_string, verify_password, verify_pqc_bearer_token_decoded,
+    hash_bearer_token, hash_password, hash_password_async, mint_pqc_bearer_token, secret_string,
+    verify_password, verify_pqc_bearer_token_decoded,
 };
 pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES};
 pub use error::{ApiJson, ApiPath, ApiQuery, ErrorBody, ErrorEnvelope, Result, ServerError};
