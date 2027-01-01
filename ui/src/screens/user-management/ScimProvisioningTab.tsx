@@ -45,7 +45,7 @@ import { ScrollableRegion } from '../../components/ScrollableRegion';
 import { formatRoleLabel } from '../../context/SessionContext';
 import type { RegisterDirtyGuard } from '../../lib/dirtyGuard';
 import { formatRowActionLabel } from '../../lib/format';
-import { useCopyFeedback } from '../../lib/useCopyFeedback';
+import { useUncopiedCredentialGuard } from '../../lib/useUncopiedCredentialGuard';
 import { missingGrantablePermissions } from './shared';
 
 interface SectionFeedback {
@@ -136,61 +136,47 @@ export function ScimProvisioningTab({
   const isCreateFormOpen = canManageRoles && showCreateForm;
   const hasUncopiedRevealedToken = revealedToken !== null && !hasCopiedRevealedToken;
 
-  const guardCopy = useCopyFeedback({ allowExecCommandFallback: true });
-
   const clearRevealedToken = () => {
     setRevealedToken(null);
     setHasCopiedRevealedToken(false);
     setConfirmingDismissToken(false);
   };
 
-  const copyRevealedTokenForGuard = async () => {
-    if (!revealedToken) return;
-    const copied = await guardCopy.copy(revealedToken.bearer_token);
-    if (!copied) {
-      throw new Error(
-        'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
-      );
-    }
-    setHasCopiedRevealedToken(true);
-    setConfirmingDismissToken(false);
-    setTokenFeedback({
-      tone: 'success',
-      text: 'SCIM bearer token copied to clipboard.',
-    });
-  };
-
   const revealedTokenRef = useRef(revealedToken);
-  const clearRevealedTokenRef = useRef(clearRevealedToken);
-  const copyRevealedTokenForGuardRef = useRef(copyRevealedTokenForGuard);
   useEffect(() => {
     revealedTokenRef.current = revealedToken;
-    clearRevealedTokenRef.current = clearRevealedToken;
-    copyRevealedTokenForGuardRef.current = copyRevealedTokenForGuard;
-  });
+  }, [revealedToken]);
 
-  useEffect(() => {
-    if (!onRegisterDirtyGuard) return;
-    if (!hasUncopiedRevealedToken || !revealedToken) {
-      onRegisterDirtyGuard(null);
-      return;
-    }
-    onRegisterDirtyGuard({
-      title: 'Uncopied SCIM bearer token',
-      description: (
+  const uncopiedTokenDescription = useMemo(
+    () =>
+      revealedToken ? (
         <>
           You have not copied <strong>{revealedToken.token.name}</strong> yet. Once you leave this
           tab, the token secret will not be shown again.
         </>
-      ),
-      discardLabel: 'Leave without copying',
-      saveLabel: 'Copy token & continue',
-      canSave: true,
-      discard: () => clearRevealedTokenRef.current(),
-      save: () => copyRevealedTokenForGuardRef.current(),
-    });
-    return () => onRegisterDirtyGuard(null);
-  }, [hasUncopiedRevealedToken, onRegisterDirtyGuard, revealedToken]);
+      ) : null,
+    [revealedToken],
+  );
+
+  useUncopiedCredentialGuard({
+    onRegisterDirtyGuard,
+    hasUncopiedCredential: hasUncopiedRevealedToken,
+    secretValue: revealedToken?.bearer_token,
+    title: 'Uncopied SCIM bearer token',
+    description: uncopiedTokenDescription,
+    saveLabel: 'Copy token & continue',
+    clipboardUnavailableMessage:
+      'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
+    onDiscard: clearRevealedToken,
+    onCopySuccess: () => {
+      setHasCopiedRevealedToken(true);
+      setConfirmingDismissToken(false);
+      setTokenFeedback({
+        tone: 'success',
+        text: 'SCIM bearer token copied to clipboard.',
+      });
+    },
+  });
 
   const getMissingPermissionsForRole = (roleName: string | null): Permission[] => {
     if (!roleName || callerPermissions === undefined) return [];
