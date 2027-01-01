@@ -8,14 +8,14 @@
 
 use std::collections::BTreeSet;
 use std::mem::size_of;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use arrow_array::{
     Array, ArrayRef, BinaryArray, LargeBinaryArray, LargeStringArray, ListArray, RecordBatch,
     RecordBatchOptions, StringArray, UInt32Array,
 };
 use arrow_buffer::{NullBuffer, OffsetBuffer, ScalarBuffer};
-use arrow_schema::{DataType, FieldRef, Schema};
+use arrow_schema::{DataType, FieldRef, Schema, SchemaRef};
 use arrow_select::take::take;
 use unbak_core::{BudgetPermit, ByteBudget};
 use unbak_types::LogicalType;
@@ -28,11 +28,12 @@ pub(crate) struct FlattenedList {
     pub flat_values: ArrayRef,
     /// Zero-based offsets of length `num_rows + 1`.
     pub normalized_offsets: OffsetBuffer<i32>,
-    /// Element-to-source-batch-row index map of length `M` for broadcasting row-level keys.
-    pub elem_to_row: UInt32Array,
+    /// Optional element-to-source-batch-row index map of length `M` for broadcasting row-level keys.
+    /// Populated only when `need_elem_to_row` is `true`.
+    pub elem_to_row: Option<UInt32Array>,
     /// Original row-level null bitmap of the `ListArray`.
     pub row_nulls: Option<NullBuffer>,
-    /// Budget permit covering `normalized_offsets` and `elem_to_row` allocations.
+    /// Budget permit covering any allocated `normalized_offsets` and `elem_to_row` buffers.
     _budget_permit: Option<BudgetPermit>,
 }
 
@@ -167,14 +168,18 @@ fn estimate_broadcast_bytes(
 }
 
 /// Flatten `list_array` into its contiguous child values, normalized zero-based offsets, and
-/// element-to-row index mapping, charging offset and index buffer allocations against
-/// `byte_budget`.
+/// optional element-to-row index mapping, charging only actually allocated offset and index
+/// buffers against `byte_budget`.
 ///
+/// When `first_offset == 0`, reuses `list_array.offsets()` without copying. When
+/// `need_elem_to_row` is `false`, skips allocating and filling `elem_to_row`.
 /// Handles sliced `ListArray`s whose first offset is non-zero and conditional-rule `row_indices`
 /// where `list_array` row `r` corresponds to source batch row `row_indices[r]`.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn flatten_list_array(
     list_array: &ListArray,
     row_indices: Option<&[usize]>,
+    need_elem_to_row: bool,
     column: &str,
     byte_budget: Option<&ByteBudget>,
 ) -> Result<FlattenedList> {
@@ -202,42 +207,50 @@ pub(crate) fn flatten_list_array(
     let total_elems = last_usize - first_usize;
     let flat_values = list_array.values().slice(first_usize, total_elems);
 
-    let offsets_len = num_rows
-        .checked_add(1)
-        .ok_or_else(|| DeidError::IntegerOverflow {
-            operation: "array_map",
-            column: column.to_owned(),
-        })?;
-    let offsets_bytes =
-        offsets_len
-            .checked_mul(size_of::<i32>())
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
-    let elem_map_bytes =
+    let need_offsets_alloc = first_offset != 0;
+    if !need_offsets_alloc && !need_elem_to_row {
+        return Ok(FlattenedList {
+            flat_values,
+            normalized_offsets: offsets.clone(),
+            elem_to_row: None,
+            row_nulls: list_array.nulls().cloned(),
+            _budget_permit: None,
+        });
+    }
+
+    let overflow = || DeidError::IntegerOverflow {
+        operation: "array_map",
+        column: column.to_owned(),
+    };
+    let offsets_len = if need_offsets_alloc {
+        num_rows.checked_add(1).ok_or_else(overflow)?
+    } else {
+        0
+    };
+    let offsets_bytes = offsets_len
+        .checked_mul(size_of::<i32>())
+        .ok_or_else(overflow)?;
+    let elem_map_bytes = if need_elem_to_row {
         total_elems
             .checked_mul(size_of::<u32>())
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
-    let flatten_bytes =
-        offsets_bytes
-            .checked_add(elem_map_bytes)
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
+            .ok_or_else(overflow)?
+    } else {
+        0
+    };
+    let flatten_bytes = offsets_bytes
+        .checked_add(elem_map_bytes)
+        .ok_or_else(overflow)?;
     let budget_permit = acquire_budget(byte_budget, flatten_bytes)?;
 
-    let mut norm_offsets = Vec::with_capacity(offsets_len);
-    let mut elem_to_row_vec = Vec::with_capacity(total_elems);
-    norm_offsets.push(0i32);
+    let mut norm_offsets = need_offsets_alloc.then(|| {
+        let mut v = Vec::with_capacity(offsets_len);
+        v.push(0i32);
+        v
+    });
+    let mut elem_to_row_vec = need_elem_to_row.then(|| Vec::with_capacity(total_elems));
 
     for row_idx in 0..num_rows {
-        let start = offsets[row_idx];
-        let end = offsets[row_idx + 1];
+        let (start, end) = (offsets[row_idx], offsets[row_idx + 1]);
         if end < start {
             return Err(DeidError::UnsupportedType {
                 operation: "array_map",
@@ -245,55 +258,78 @@ pub(crate) fn flatten_list_array(
                 data_type: "non-monotonic ListArray offsets".to_owned(),
             });
         }
-        let norm_end = end
-            .checked_sub(first_offset)
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
-        norm_offsets.push(norm_end);
-
-        let elem_count = end
-            .checked_sub(start)
-            .and_then(|d| usize::try_from(d).ok())
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
-        let batch_row = row_indices.map_or(row_idx, |indices| indices[row_idx]);
-        let batch_row_u32 = u32::try_from(batch_row).map_err(|_| DeidError::UnsupportedType {
-            operation: "array_map",
-            column: column.to_owned(),
-            data_type: format!("row index {batch_row} exceeds u32::MAX"),
-        })?;
-        let new_len = elem_to_row_vec
-            .len()
-            .checked_add(elem_count)
-            .ok_or_else(|| DeidError::IntegerOverflow {
-                operation: "array_map",
-                column: column.to_owned(),
-            })?;
-        elem_to_row_vec.resize(new_len, batch_row_u32);
+        if let Some(norm) = norm_offsets.as_mut() {
+            norm.push(end.checked_sub(first_offset).ok_or_else(overflow)?);
+        }
+        if let Some(elem_map) = elem_to_row_vec.as_mut() {
+            let elem_count = end
+                .checked_sub(start)
+                .and_then(|d| usize::try_from(d).ok())
+                .ok_or_else(overflow)?;
+            let batch_row = row_indices.map_or(row_idx, |indices| indices[row_idx]);
+            let batch_row_u32 =
+                u32::try_from(batch_row).map_err(|_| DeidError::UnsupportedType {
+                    operation: "array_map",
+                    column: column.to_owned(),
+                    data_type: format!("row index {batch_row} exceeds u32::MAX"),
+                })?;
+            let new_len = elem_map
+                .len()
+                .checked_add(elem_count)
+                .ok_or_else(overflow)?;
+            elem_map.resize(new_len, batch_row_u32);
+        }
     }
 
     Ok(FlattenedList {
         flat_values,
-        normalized_offsets: OffsetBuffer::new(ScalarBuffer::from(norm_offsets)),
-        elem_to_row: UInt32Array::from(elem_to_row_vec),
+        normalized_offsets: norm_offsets.map_or_else(
+            || offsets.clone(),
+            |v| OffsetBuffer::new(ScalarBuffer::from(v)),
+        ),
+        elem_to_row: elem_to_row_vec.map(UInt32Array::from),
         row_nulls: list_array.nulls().cloned(),
         _budget_permit: budget_permit,
     })
 }
 
+fn empty_helper_schema() -> SchemaRef {
+    static EMPTY_SCHEMA: OnceLock<SchemaRef> = OnceLock::new();
+    Arc::clone(EMPTY_SCHEMA.get_or_init(|| Arc::new(Schema::empty())))
+}
+
 /// Broadcast row-level helper columns (such as entity key and `consistent_with` columns) from
 /// `batch` to element alignment using a single vectorized Arrow `take` per column, charging each
 /// broadcasted array allocation against `byte_budget`.
+///
+/// When `helper_columns` is empty, short-circuits and returns a row-counted empty [`RecordBatch`]
+/// backed by a shared cached empty [`SchemaRef`].
 pub(crate) fn broadcast_helper_batch(
     batch: &RecordBatch,
     helper_columns: &[&str],
-    elem_to_row: &UInt32Array,
+    elem_to_row: Option<&UInt32Array>,
+    row_count: usize,
     byte_budget: Option<&ByteBudget>,
 ) -> Result<BroadcastHelperBatch> {
+    if helper_columns.is_empty() {
+        let options = RecordBatchOptions::new().with_row_count(Some(row_count));
+        let helper_batch =
+            RecordBatch::try_new_with_options(empty_helper_schema(), Vec::new(), &options)
+                .map_err(|err| DeidError::arrow("array_map_helper_batch", &err))?;
+        return Ok(BroadcastHelperBatch {
+            batch: helper_batch,
+            _budget_permits: Vec::new(),
+        });
+    }
+
+    let Some(elem_to_row) = elem_to_row else {
+        return Err(DeidError::UnsupportedType {
+            operation: "array_map_broadcast_helper",
+            column: helper_columns[0].to_owned(),
+            data_type: "missing elem_to_row index map for helper columns".to_owned(),
+        });
+    };
+
     let mut seen = BTreeSet::new();
     let mut fields: Vec<FieldRef> = Vec::with_capacity(helper_columns.len());
     let mut arrays: Vec<ArrayRef> = Vec::with_capacity(helper_columns.len());
@@ -318,8 +354,12 @@ pub(crate) fn broadcast_helper_batch(
         }
     }
 
-    let out_schema = Arc::new(Schema::new(fields));
-    let options = RecordBatchOptions::new().with_row_count(Some(elem_to_row.len()));
+    let out_schema = if fields.is_empty() {
+        empty_helper_schema()
+    } else {
+        Arc::new(Schema::new(fields))
+    };
+    let options = RecordBatchOptions::new().with_row_count(Some(row_count));
     let helper_batch = RecordBatch::try_new_with_options(out_schema, arrays, &options)
         .map_err(|err| DeidError::arrow("array_map_helper_batch", &err))?;
     Ok(BroadcastHelperBatch {
@@ -391,7 +431,7 @@ mod tests {
     use unbak_policy::{
         ClassificationLabel, ColumnPolicy, ColumnRule, EntityBinding, EntityType, EnvironmentTag,
         FakeKind, NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
-        PolicyState, RegexMaskRule, TableMode, TablePolicy,
+        PolicyState, RegexMaskRule, RowPredicate, RowRule, TableMode, TablePolicy,
     };
     use unbak_types::{LogicalType, NativeType};
 
@@ -731,6 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn array_map_enforces_byte_budget_and_does_not_swallow_budget_exceeded() {
         use unbak_core::ByteBudget;
 
@@ -784,9 +825,12 @@ mod tests {
                     ColumnPolicy::new(
                         "tags",
                         ColumnRule::ArrayMap {
-                            element_rule: Box::new(ColumnRule::Redact {
-                                mask_char: '*',
-                                keep_last: 0,
+                            element_rule: Box::new(ColumnRule::Fake {
+                                kind: FakeKind::Email,
+                                key_ref: "key-fake".to_owned(),
+                                email_domain: None,
+                                consistent_with: None,
+                                link_group: None,
                             }),
                             preserve_null_elements: true,
                             on_element_error: ParseErrorFallback::Null,
@@ -805,8 +849,11 @@ mod tests {
         kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
         let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
         let keys = EnvelopeKeyProvider::new(kek);
-        // Tiny budget (16 bytes) must reject flatten_list_array allocation and NOT be swallowed by
-        // `on_element_error: Null`.
+        keys.wrap_and_store("key-fake", "fake", &[0x55_u8; 32])
+            .await
+            .expect("wrap fake key");
+        // Tiny budget (16 bytes) must reject flatten_list_array elem_to_row allocation (8 * 4 = 32
+        // bytes) when helper columns exist and NOT be swallowed by `on_element_error: Null`.
         let tiny_budget = Arc::new(ByteBudget::new(16).expect("budget"));
         let transform = DeidTransform::from_plan(plan, &keys)
             .await
@@ -1272,5 +1319,449 @@ mod tests {
             err.to_string().contains("parse"),
             "expected parse error, got {err:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn array_map_zero_copy_fast_path_succeeds_under_tight_byte_budget_without_helpers() {
+        use unbak_core::ByteBudget;
+
+        let list_arr = make_string_list(&[
+            Some(vec![Some("alpha"), None, Some("beta")]),
+            Some(vec![]),
+            None,
+            Some(vec![Some("gamma"), Some("delta")]),
+        ]);
+        let tiny_budget = Arc::new(ByteBudget::new(1).expect("budget"));
+
+        // Direct flatten_list_array zero-copy check: reuses offsets buffer and skips elem_to_row.
+        let flattened = super::flatten_list_array(
+            list_arr.as_ref(),
+            None,
+            false,
+            "tags",
+            Some(tiny_budget.as_ref()),
+        )
+        .expect("unsliced list without helpers should not charge ByteBudget");
+        assert!(flattened.elem_to_row.is_none());
+        assert_eq!(
+            flattened.normalized_offsets.as_ptr(),
+            list_arr.offsets().as_ptr(),
+            "zero-based offsets should be cloned without copying"
+        );
+
+        // End-to-end transform without entity_binding succeeds under the 1-byte budget.
+        let table_id = TableId::new("public", "no_helper_tags");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![ColumnMeta {
+                name: "tags".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("text[]"),
+                logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: Some(4),
+            estimated_bytes: None,
+        };
+        let mut cls = BTreeMap::new();
+        cls.insert("tags".to_owned(), ClassificationLabel::PhiDirect);
+        let policy = PolicySpec {
+            id: "pol-zero-copy".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id,
+                mode: TableMode::default(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![ColumnPolicy::new(
+                    "tags",
+                    ColumnRule::ArrayMap {
+                        element_rule: Box::new(ColumnRule::Redact {
+                            mask_char: '*',
+                            keep_last: 0,
+                        }),
+                        preserve_null_elements: true,
+                        on_element_error: ParseErrorFallback::Null,
+                    },
+                )],
+                row_rules: vec![],
+                incremental: None,
+                where_filter: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        let mut kek_map = BTreeMap::new();
+        kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
+        let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
+        let keys = EnvelopeKeyProvider::new(kek);
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("transform")
+            .with_byte_budget(tiny_budget);
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![list_arr]).unwrap();
+        let out = transform
+            .apply(batch)
+            .expect("zero-copy ArrayMap should succeed under 1-byte budget");
+        let got = extract_string_lists(out.column(0).as_ref());
+        assert_eq!(
+            got,
+            vec![
+                Some(vec![
+                    Some("*****".to_owned()),
+                    None,
+                    Some("****".to_owned())
+                ]),
+                Some(vec![]),
+                None,
+                Some(vec![Some("*****".to_owned()), Some("*****".to_owned())]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn array_map_sliced_list_normalizes_offsets_and_charges_byte_budget() {
+        use unbak_core::ByteBudget;
+
+        let full_list = make_string_list(&[
+            Some(vec![Some("skip0"), Some("skip1")]),
+            Some(vec![Some("keepA"), None]),
+            Some(vec![Some("keepB"), Some("keepC")]),
+        ]);
+        // Slice skipping row 0 so first_offset == 2 (> 0).
+        let sliced_arr = full_list.slice(1, 2);
+        let sliced_list = sliced_arr
+            .as_any()
+            .downcast_ref::<ListArray>()
+            .expect("sliced ListArray");
+        assert_eq!(sliced_list.offsets()[0], 2);
+
+        // norm_offsets requires (2 + 1) * 4 = 12 bytes; budget of 8 must reject.
+        let too_small = ByteBudget::new(8).expect("budget");
+        let err = super::flatten_list_array(sliced_list, None, false, "tags", Some(&too_small))
+            .err()
+            .expect("sliced ListArray must charge norm_offsets against ByteBudget");
+        assert!(matches!(
+            err,
+            crate::DeidError::Core(unbak_core::Error::BudgetExceeded { requested: 12, .. })
+        ));
+
+        // Exact 12-byte budget succeeds when need_elem_to_row is false and normalizes offsets.
+        let exact_budget = ByteBudget::new(12).expect("budget");
+        let flattened =
+            super::flatten_list_array(sliced_list, None, false, "tags", Some(&exact_budget))
+                .expect("exact budget should succeed for sliced norm_offsets only");
+        assert!(flattened.elem_to_row.is_none());
+        assert_eq!(flattened.normalized_offsets.as_ref(), &[0_i32, 2, 4]);
+        assert_eq!(flattened.flat_values.len(), 4);
+
+        // End-to-end transform on sliced RecordBatch produces exact output.
+        let table_id = TableId::new("public", "sliced_tags");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![ColumnMeta {
+                name: "tags".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("text[]"),
+                logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: Some(2),
+            estimated_bytes: None,
+        };
+        let mut cls = BTreeMap::new();
+        cls.insert("tags".to_owned(), ClassificationLabel::PhiDirect);
+        let policy = PolicySpec {
+            id: "pol-sliced".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id,
+                mode: TableMode::default(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![ColumnPolicy::new(
+                    "tags",
+                    ColumnRule::ArrayMap {
+                        element_rule: Box::new(ColumnRule::Redact {
+                            mask_char: '#',
+                            keep_last: 1,
+                        }),
+                        preserve_null_elements: true,
+                        on_element_error: ParseErrorFallback::Null,
+                    },
+                )],
+                row_rules: vec![],
+                incremental: None,
+                where_filter: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        let mut kek_map = BTreeMap::new();
+        kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
+        let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
+        let keys = EnvelopeKeyProvider::new(kek);
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("transform");
+
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]));
+        let batch = RecordBatch::try_new(schema, vec![full_list])
+            .unwrap()
+            .slice(1, 2);
+        let out = transform.apply(batch).expect("sliced batch apply");
+        let got = extract_string_lists(out.column(0).as_ref());
+        assert_eq!(
+            got,
+            vec![
+                Some(vec![Some("####A".to_owned()), None]),
+                Some(vec![Some("####B".to_owned()), Some("####C".to_owned())]),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn array_map_conditional_override_with_helper_keys_uses_row_indices() {
+        let table_id = TableId::new("public", "cond_contacts");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int8"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "tier".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("text"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "tags".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("text[]"),
+                    logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(4),
+            estimated_bytes: None,
+        };
+        let mut cls = BTreeMap::new();
+        cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        cls.insert("tier".to_owned(), ClassificationLabel::Public);
+        cls.insert("tags".to_owned(), ClassificationLabel::PhiDirect);
+
+        let policy = PolicySpec {
+            id: "pol-cond-array-map".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id.clone(),
+                mode: TableMode::default(),
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                    ColumnPolicy::new("tier", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "tags",
+                        ColumnRule::ArrayMap {
+                            element_rule: Box::new(ColumnRule::Redact {
+                                mask_char: '*',
+                                keep_last: 0,
+                            }),
+                            preserve_null_elements: true,
+                            on_element_error: ParseErrorFallback::Null,
+                        },
+                    ),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("tier = 'vip'").expect("vip"),
+                    column: "tags".to_owned(),
+                    rule: ColumnRule::ArrayMap {
+                        element_rule: Box::new(ColumnRule::Fake {
+                            kind: FakeKind::Email,
+                            key_ref: "key-fake".to_owned(),
+                            email_domain: None,
+                            consistent_with: None,
+                            link_group: None,
+                        }),
+                        preserve_null_elements: true,
+                        on_element_error: ParseErrorFallback::Null,
+                    },
+                }],
+                incremental: None,
+                where_filter: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        let mut kek_map = BTreeMap::new();
+        kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
+        let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
+        let keys = EnvelopeKeyProvider::new(kek);
+        keys.wrap_and_store("key-fake", "fake", &[0x55_u8; 32])
+            .await
+            .expect("wrap fake key");
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("transform");
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Int64, false),
+            Field::new("tier", DataType::Utf8, false),
+            Field::new(
+                "tags",
+                DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+                true,
+            ),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(vec![10_i64, 42_i64, 99_i64, 42_i64])),
+                Arc::new(StringArray::from(vec!["std", "vip", "std", "vip"])),
+                make_string_list(&[
+                    Some(vec![Some("a@b.com")]),
+                    Some(vec![Some("x@y.com"), None]),
+                    Some(vec![Some("c@d.com")]),
+                    Some(vec![Some("x@y.com")]),
+                ]),
+            ],
+        )
+        .unwrap();
+        let out = transform.apply(batch).expect("conditional ArrayMap apply");
+        let got = extract_string_lists(out.column(2).as_ref());
+        // Non-vip rows use base Redact rule.
+        assert_eq!(got[0], Some(vec![Some("*@*.***".to_owned())]));
+        assert_eq!(got[2], Some(vec![Some("*@*.***".to_owned())]));
+        // Vip rows 1 and 3 share patient_id=42 -> identical deterministic fake email.
+        let r1 = got[1].as_ref().unwrap();
+        let r3 = got[3].as_ref().unwrap();
+        assert!(r1[0].as_deref().unwrap().contains('@'));
+        assert!(r1[1].is_none());
+        assert_eq!(r1[0], r3[0]);
+    }
+
+    #[tokio::test]
+    async fn array_map_bisect_error_recovery_with_empty_helpers() {
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "tags",
+            DataType::List(Arc::new(Field::new("item", DataType::Utf8, true))),
+            true,
+        )]));
+        let rows = vec![
+            Some(vec![Some(r#"{"mrn":"MRN-1001"}"#), Some("bad-json-a")]),
+            Some(vec![Some("bad-json-b"), Some(r#"{"mrn":"MRN-1002"}"#)]),
+        ];
+        let batch = RecordBatch::try_new(Arc::clone(&schema), vec![make_string_list(&rows)])
+            .expect("batch");
+
+        // Direct broadcast_helper_batch fast-path check: shares cached empty SchemaRef and preserves
+        // row_count so bisect_array_map_error_recovery can slice safely.
+        let h1 = super::broadcast_helper_batch(&batch, &[], None, 4, None).expect("empty helpers");
+        let h2 = super::broadcast_helper_batch(&batch, &[], None, 4, None).expect("empty helpers");
+        assert_eq!(h1.batch.num_rows(), 4);
+        assert_eq!(h1.batch.num_columns(), 0);
+        assert!(Arc::ptr_eq(&h1.batch.schema(), &h2.batch.schema()));
+        assert_eq!(h1.batch.slice(1, 2).num_rows(), 2);
+
+        // End-to-end bisection with entity_binding = None (empty helper columns).
+        let table_id = TableId::new("public", "empty_helper_bisect");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![ColumnMeta {
+                name: "tags".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("text[]"),
+                logical_type: LogicalType::list(LogicalType::Utf8).unwrap(),
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: Some(2),
+            estimated_bytes: None,
+        };
+        let mut cls = BTreeMap::new();
+        cls.insert("tags".to_owned(), ClassificationLabel::PhiDirect);
+        let policy = PolicySpec {
+            id: "pol-empty-helper-bisect".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id,
+                mode: TableMode::default(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![ColumnPolicy::new(
+                    "tags",
+                    make_json_array_map_rule(ParseErrorFallback::Null),
+                )],
+                row_rules: vec![],
+                incremental: None,
+                where_filter: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: vec![],
+        };
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        let mut kek_map = BTreeMap::new();
+        kek_map.insert("kek-unit".to_owned(), vec![0x44_u8; 32]);
+        let kek = Arc::new(FileKekProvider::from_map("kek-unit", kek_map).expect("kek"));
+        let keys = EnvelopeKeyProvider::new(kek);
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("transform");
+
+        let out = transform.apply(batch).expect("empty-helper bisect apply");
+        let got = extract_string_lists(out.column(0).as_ref());
+        let r0 = got[0].as_ref().unwrap();
+        let r1 = got[1].as_ref().unwrap();
+        assert!(!r0[0].as_deref().unwrap().contains("MRN-1001"));
+        assert_eq!(r0[1], None);
+        assert_eq!(r1[0], None);
+        assert!(!r1[1].as_deref().unwrap().contains("MRN-1002"));
     }
 }

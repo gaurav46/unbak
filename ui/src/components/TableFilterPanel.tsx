@@ -1,5 +1,5 @@
 import { useId, type Ref } from 'react';
-import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
+import type { IncrementalSourceConnection } from '../lib/incrementalTableMode';
 import { RowPredicateField } from './RowPredicateField';
 
 export interface TableFilterPanelProps {
