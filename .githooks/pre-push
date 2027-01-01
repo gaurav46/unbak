@@ -82,7 +82,7 @@ record_path() {
             ;;
     esac
     case "$path" in
-        .github/workflows/*|.github/actions/*|.github/dependabot.yml|.github/scripts/*|.githooks/*|Dockerfile|Dockerfile.release|deploy/docker-compose.yml)
+        .github/workflows/*|.github/actions/*|.github/dependabot.yml|.github/required-checks.yml|.github/scripts/*|.githooks/*|Dockerfile|Dockerfile.release|deploy/docker-compose.yml)
             check_workflows=1
             ;;
     esac
@@ -348,6 +348,11 @@ if [ "$check_workflows" -eq 1 ]; then
     if ! python3 .github/scripts/check_container_pins.py; then
         echo "pre-push: container image digest pin check failed." >&2
         echo "Fix container digest pins and re-run: python3 .github/scripts/check_container_pins.py" >&2
+        exit 1
+    fi
+    if ! python3 .github/scripts/check_branch_protection.py; then
+        echo "pre-push: required-checks manifest validation failed." >&2
+        echo "Align .github/required-checks.yml with workflow job names and re-run: python3 .github/scripts/check_branch_protection.py" >&2
         exit 1
     fi
     if ! python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v; then

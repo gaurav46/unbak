@@ -118,3 +118,22 @@ jobs:
           cache-save-if: 'true'
           artifact-name: fuzz-crashes-${{ matrix.target }}
           retention-days: 30
+
+  branch-protection-drift:
+    name: Branch protection · drift check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check live main branch protection against manifest
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_API_URL: ${{ github.api_url }}
+          RUNNER_CHECK_TOKEN: ${{ secrets.RUNNER_CHECK_TOKEN }}
+        run: |
+          if ! python3 -c "import yaml" 2>/dev/null; then
+            sudo apt-get update && sudo apt-get install -y --no-install-recommends python3-yaml
+          fi
+          python3 .github/scripts/check_branch_protection.py --check-live

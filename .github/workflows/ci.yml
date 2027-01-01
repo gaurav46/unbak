@@ -537,6 +537,7 @@ jobs:
           python3 .github/scripts/check_toolchain_sync.py
           python3 .github/scripts/check_release_version.py
           python3 .github/scripts/check_ignored_tests.py
+          python3 .github/scripts/check_branch_protection.py
           python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 
   compose:
