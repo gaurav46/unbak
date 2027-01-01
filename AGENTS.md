@@ -65,8 +65,10 @@ and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps);
 `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` on
 `deploy/docker-compose.yml` changes; `.github/scripts/` workflow/container policy checks and unit
 tests (including `prune_main_caches.py` retention of the newest two `v0-rust-integration-full-*`,
-`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, `setup-go-*`, `setup-python-*` (per `<os>-<arch>`), and `node-cache-Linux-x64-npm-*` entries on
-`refs/heads/main`, plus pruning of verified closed PR caches) on `.github/workflows/*`, `.github/actions/*`,
+`v0-rust-nightly-benchmarks-*`, `v0-rust-fuzz-*`, `setup-go-*`, `setup-python-*` (per `<os>-<arch>`), and `node-cache-Linux-x64-npm-*` entries
+and the newest one `v0-rust-build-binaries-release-*` entry per release target triple on
+`refs/heads/main`, deletion of legacy `v0-rust-sbom-*` entries on `refs/heads/main`, plus pruning
+of verified closed PR caches and `refs/tags/v*` release caches) on `.github/workflows/*`, `.github/actions/*`,
 `.github/dependabot.yml`, `.github/scripts/*`, `.githooks/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` changes; and `python3 deploy/helm/verify_render.py`).
 
 Before pushing or opening a PR, run the active checks enforced by [`.github/workflows/ci.yml`](.github/workflows/ci.yml)
