@@ -323,17 +323,26 @@ describe('CompositeLeafSubRuleControls', () => {
     ];
 
     for (const testCase of cases) {
-      const { unmount } = renderControls({
+      const { unmount: unmountEditable } = renderControls({
         action: testCase.action,
         keyName: undefined,
         transformParams: testCase.transformParams,
-        editable: false,
+        editable: true,
       });
 
       const alert = screen.getByTestId('composite-leaf-param-error');
       expect(alert).toHaveAttribute('role', 'alert');
       expect(alert).toHaveTextContent(testCase.expectedPattern);
-      unmount();
+      unmountEditable();
+
+      const { unmount: unmountReadOnly } = renderControls({
+        action: testCase.action,
+        keyName: undefined,
+        transformParams: testCase.transformParams,
+        editable: false,
+      });
+      expect(screen.queryByTestId('composite-leaf-param-error')).not.toBeInTheDocument();
+      unmountReadOnly();
     }
   });
 });

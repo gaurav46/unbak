@@ -1757,7 +1757,7 @@ export function JsonDocumentViewModal({
                       keysQueryStatus={keysQueryStatus}
                       editable={editable}
                       required={actionRequiresKeyName(inspectedRule.action)}
-                      error={inspectedLeafValidation?.keyError ?? null}
+                      error={editable ? (inspectedLeafValidation?.keyError ?? null) : null}
                       compact
                       showUnregisteredBadge
                       onChange={(nextKey) =>
@@ -1784,13 +1784,14 @@ export function JsonDocumentViewModal({
                     }
                   />
 
-                  {(inspectedLeafValidation?.paramError ??
-                    (!actionSupportsKeyName(
-                      inspectedRule.action,
-                      inspectedRule.transform_params ?? null,
-                    )
-                      ? inspectedLeafValidation?.keyError
-                      : null)) && (
+                  {editable &&
+                    (inspectedLeafValidation?.paramError ??
+                      (!actionSupportsKeyName(
+                        inspectedRule.action,
+                        inspectedRule.transform_params ?? null,
+                      )
+                        ? inspectedLeafValidation?.keyError
+                        : null)) && (
                     <p
                       role="alert"
                       data-testid="inspector-leaf-param-error"

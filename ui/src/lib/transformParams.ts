@@ -1473,10 +1473,14 @@ export function collectCompositeLeafValidationIssues(
   }
 
   if (action === 'csv_mask') {
+    const csvOptions: CompositeLeafValidationOptions = {
+      ...options,
+      requireFindAndReplaceParams: false,
+    };
     const indexRules = params?.index_rules ?? [];
     for (let idx = 0; idx < indexRules.length; idx += 1) {
       const sub = indexRules[idx]!;
-      const result = validateCompositeLeafRule(sub, options);
+      const result = validateCompositeLeafRule(sub, csvOptions);
       if (!result.valid && result.firstError !== null) {
         issues.push({
           location: `index_rules[${idx}] (field ${sub.index})`,
@@ -1488,7 +1492,7 @@ export function collectCompositeLeafValidationIssues(
       }
     }
     if (params?.default_rule) {
-      const result = validateCompositeLeafRule(params.default_rule, options);
+      const result = validateCompositeLeafRule(params.default_rule, csvOptions);
       if (!result.valid && result.firstError !== null) {
         issues.push({
           location: 'default_rule',
@@ -1531,7 +1535,8 @@ export function collectCompositeLeafValidationIssues(
       elem.action === 'xml_mask' ||
       elem.action === 'html_mask' ||
       elem.action === 'csv_mask' ||
-      elem.action === 'regex_mask'
+      elem.action === 'regex_mask' ||
+      elem.action === 'array_map'
     ) {
       const nested = collectCompositeLeafValidationIssues(
         elem.action,

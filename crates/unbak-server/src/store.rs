@@ -5635,18 +5635,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.action.as_str()
                 )));
             }
-            if action_requires_key_name(col.action)
-                && col
-                    .key_name
-                    .as_deref()
-                    .is_none_or(|key| key.trim().is_empty())
-            {
-                return Err(ServerError::Validation(format!(
-                    "column `{table_key}.{}` action `{}` requires a non-empty `key_name`",
-                    col.column,
-                    col.action.as_str(),
-                )));
-            }
+            validate_required_key_name(
+                &format!("column `{table_key}.{}`", col.column),
+                col.action,
+                col.key_name.as_deref(),
+            )?;
             if col.action == ColumnAction::ArrayMap
                 && col
                     .key_name
@@ -5930,16 +5923,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         label.as_str()
                     )));
                 }
-                if action_requires_key_name(override_action)
-                    && override_spec
-                        .key_name()
-                        .is_none_or(|key| key.trim().is_empty())
-                {
-                    return Err(ServerError::Validation(format!(
-                        "row rule override `{table_key}.{col_name}` action `{}` requires a non-empty `key_name`",
-                        override_action.as_str(),
-                    )));
-                }
+                validate_required_key_name(
+                    &format!("row rule override `{table_key}.{col_name}`"),
+                    override_action,
+                    override_spec.key_name(),
+                )?;
                 if let Some(key) = override_spec.key_name() {
                     let trimmed_key = key.trim();
                     if !trimmed_key.is_empty() {
@@ -7157,6 +7145,7 @@ pub fn validate_transform_params(
             )));
         }
         let elem_desc = format!("{target_desc} element_rule");
+        validate_required_key_name(&elem_desc, elem.action, elem.key_name.as_deref())?;
         if let Some(raw_key) = elem.key_name.as_deref() {
             let trimmed = raw_key.trim();
             if !trimmed.is_empty() {
@@ -7515,6 +7504,7 @@ fn validate_composite_leaf_rule(
         sub_desc,
     } = rule;
 
+    validate_required_key_name(sub_desc, action, key_name)?;
     if let Some(key) = key_name {
         if !action_supports_key_name_with_params(action, transform_params) {
             return Err(unsupported_key_name_error(sub_desc, action));
@@ -10470,6 +10460,20 @@ pub const fn action_requires_key_name(action: ColumnAction) -> bool {
     )
 }
 
+fn validate_required_key_name(
+    target_desc: &str,
+    action: ColumnAction,
+    key_name: Option<&str>,
+) -> Result<()> {
+    if action_requires_key_name(action) && key_name.is_none_or(|key| key.trim().is_empty()) {
+        return Err(ServerError::Validation(format!(
+            "{target_desc} action `{}` requires a non-empty `key_name`",
+            action.as_str(),
+        )));
+    }
+    Ok(())
+}
+
 /// Build the read-only built-in [`TransformPresetRecord`] entries returned alongside custom
 /// presets by `GET /api/transform-presets`.
 #[must_use]
@@ -10880,6 +10884,7 @@ pub fn validate_custom_transform_preset(
             "transform preset description exceeds maximum of {MAX_TRANSFORM_PRESET_DESCRIPTION_LEN} bytes"
         )));
     }
+    validate_required_key_name("transform preset", action, key_name)?;
     if let Some(key) = key_name {
         if !action_supports_key_name_with_params(action, transform_params) {
             return Err(unsupported_key_name_error("transform preset", action));
@@ -14909,6 +14914,34 @@ mod tests {
     }
 
     #[test]
+    fn validate_custom_transform_preset_requires_key_name() {
+        for action in [
+            ColumnAction::CharacterSubstitution,
+            ColumnAction::IntegerKey,
+        ] {
+            for key_name in [None, Some(""), Some("   ")] {
+                let err =
+                    validate_custom_transform_preset("Keyed Preset", "", action, key_name, None)
+                        .expect_err("top-level keyed preset without key_name must fail");
+                assert!(
+                    err.to_string().contains("requires a non-empty `key_name`"),
+                    "unexpected error for {action:?} / {key_name:?}: {err}"
+                );
+            }
+            assert!(
+                validate_custom_transform_preset(
+                    "Keyed Preset",
+                    "",
+                    action,
+                    Some("tenant-key"),
+                    None,
+                )
+                .is_ok()
+            );
+        }
+    }
+
+    #[test]
     fn apply_preset_params_strips_legacy_consistent_with_and_preserves_target_when_compatible() {
         use crate::models::TransformParams;
         use unbak_policy::{FiniteF64, NoiseMode};
@@ -16191,6 +16224,207 @@ mod tests {
                 )),
                 "unexpected row override error: {err}"
             );
+        }
+    }
+
+    #[test]
+    fn array_map_and_composite_leaf_rules_reject_missing_and_whitespace_required_keys() {
+        use crate::models::{
+            ArrayElementRuleParam, PolicyRowRule, RowColumnOverride, RowColumnOverrideSpec,
+        };
+
+        for action in [
+            ColumnAction::CharacterSubstitution,
+            ColumnAction::IntegerKey,
+        ] {
+            for blank_key in [None, Some(String::new()), Some("   ".to_owned())] {
+                let array_map_params = TransformParams {
+                    element_rule: Some(Box::new(ArrayElementRuleParam {
+                        action,
+                        key_name: blank_key.clone(),
+                        transform_params: None,
+                    })),
+                    ..Default::default()
+                };
+
+                // 1. Policy column rule with array_map element_rule.
+                let mut def =
+                    single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::ArrayMap);
+                def.tables[0].columns[0].transform_params = Some(array_map_params.clone());
+                let err = validate_policy_definition(PolicyEnvironment::ProdAnalytics, &def)
+                    .expect_err("blank array_map element_rule key_name must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("element_rule")
+                        && msg.contains(&format!(
+                            "action `{}` requires a non-empty `key_name`",
+                            action.as_str()
+                        )),
+                    "unexpected array_map column error: {msg}"
+                );
+
+                // 2. Row override with array_map element_rule.
+                let mut overrides = std::collections::BTreeMap::new();
+                overrides.insert(
+                    "col_a".to_owned(),
+                    RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                        action: ColumnAction::ArrayMap,
+                        key_name: None,
+                        transform_params: Some(array_map_params.clone()),
+                        preset_id: None,
+                    })),
+                );
+                let mut row_def =
+                    single_col_policy(Some(ClassificationLabel::PhiDirect), ColumnAction::Redact);
+                row_def.tables[0].rows.push(PolicyRowRule {
+                    exclude_when: None,
+                    when: Some("status = 1".to_owned()),
+                    column_overrides: overrides,
+                });
+                let err = validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_def)
+                    .expect_err(
+                        "blank array_map row override element_rule key_name must be rejected",
+                    );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("row rule override")
+                        && msg.contains("element_rule")
+                        && msg.contains(&format!(
+                            "action `{}` requires a non-empty `key_name`",
+                            action.as_str()
+                        )),
+                    "unexpected array_map row override error: {msg}"
+                );
+
+                // 3. Transform preset with array_map element_rule.
+                let err = validate_custom_transform_preset(
+                    "Array Element Key Preset",
+                    "desc",
+                    ColumnAction::ArrayMap,
+                    None,
+                    Some(&array_map_params),
+                )
+                .expect_err("blank array_map preset element_rule key_name must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("transform preset element_rule")
+                        && msg.contains(&format!(
+                            "action `{}` requires a non-empty `key_name`",
+                            action.as_str()
+                        )),
+                    "unexpected array_map preset error: {msg}"
+                );
+            }
+
+            // Valid non-empty key on array_map element_rule succeeds.
+            let valid_params = TransformParams {
+                element_rule: Some(Box::new(ArrayElementRuleParam {
+                    action,
+                    key_name: Some("patient-key".to_owned()),
+                    transform_params: None,
+                })),
+                ..Default::default()
+            };
+            validate_custom_transform_preset(
+                "Valid Array Element Key Preset",
+                "desc",
+                ColumnAction::ArrayMap,
+                None,
+                Some(&valid_params),
+            )
+            .expect("non-empty array_map element_rule key_name must succeed");
+        }
+
+        // Optional-key element actions (e.g. tokenize, fake) still allow blank keys.
+        for optional_action in [ColumnAction::Tokenize, ColumnAction::Fake] {
+            let optional_params = TransformParams {
+                element_rule: Some(Box::new(ArrayElementRuleParam {
+                    action: optional_action,
+                    key_name: None,
+                    transform_params: None,
+                })),
+                ..Default::default()
+            };
+            validate_custom_transform_preset(
+                "Optional Key Array Preset",
+                "desc",
+                ColumnAction::ArrayMap,
+                None,
+                Some(&optional_params),
+            )
+            .expect("optional-key array_map element_rule must allow blank key_name");
+        }
+
+        // Composite leaf rules (path_rules, regex_rules, csv_index, csv_default) reject blank
+        // character_substitution keys both standalone and nested inside array_map.
+        for kind in ["path_rules", "regex_rules", "csv_index", "csv_default"] {
+            for blank_key in [None, Some(String::new()), Some("  \t ".to_owned())] {
+                let (outer, params, expected_sub_desc) = build_composite_leaf_case(
+                    kind,
+                    ColumnAction::CharacterSubstitution,
+                    blank_key.clone(),
+                    None,
+                );
+                let err = validate_transform_params(
+                    outer,
+                    &params,
+                    Some(PolicyEnvironment::ProdAnalytics),
+                    None,
+                    "column `dbo.items.payload`",
+                )
+                .expect_err("blank composite leaf key_name must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains(expected_sub_desc)
+                        && msg.contains(
+                            "action `character_substitution` requires a non-empty `key_name`"
+                        ),
+                    "kind={kind} unexpected composite leaf error: {msg}"
+                );
+
+                // Nested inside array_map.element_rule.
+                let nested_array_params = TransformParams {
+                    element_rule: Some(Box::new(ArrayElementRuleParam {
+                        action: outer,
+                        key_name: None,
+                        transform_params: Some(Box::new(params)),
+                    })),
+                    ..Default::default()
+                };
+                let err = validate_custom_transform_preset(
+                    "Nested Composite Preset",
+                    "desc",
+                    ColumnAction::ArrayMap,
+                    None,
+                    Some(&nested_array_params),
+                )
+                .expect_err(
+                    "blank composite leaf key_name inside array_map preset must be rejected",
+                );
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("transform preset element_rule")
+                        && msg.contains(
+                            "action `character_substitution` requires a non-empty `key_name`"
+                        ),
+                    "kind={kind} unexpected nested array_map composite preset error: {msg}"
+                );
+            }
+
+            let (outer, valid_params, _) = build_composite_leaf_case(
+                kind,
+                ColumnAction::CharacterSubstitution,
+                Some("patient-key".to_owned()),
+                None,
+            );
+            validate_transform_params(
+                outer,
+                &valid_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            )
+            .expect("non-empty composite leaf key_name must succeed");
         }
     }
 }

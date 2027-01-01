@@ -195,7 +195,7 @@ export function CompositeLeafSubRuleControls({
       keysQueryStatus={keysQueryStatus}
       editable={editable}
       required={isKeyNameRequired}
-      error={leafValidation.keyError}
+      error={editable ? leafValidation.keyError : null}
       compact
       showUnregisteredBadge
       onChange={(nextKey) =>
@@ -288,7 +288,7 @@ export function CompositeLeafSubRuleControls({
         }
       />
 
-      {inlineLeafError && (
+      {editable && inlineLeafError && (
         <p
           role="alert"
           data-testid="composite-leaf-param-error"

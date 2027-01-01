@@ -3400,7 +3400,11 @@ function PolicyVersionEditor({
     let clearedIncrementalCount = 0;
     for (const tableRule of draft.tables) {
       if (!includedTargets.has(tableKey(tableRule))) continue;
-      const transition = applyTableModeTransition(tableRule, bulkTableMode);
+      const transition = applyTableModeTransition(
+        tableRule,
+        bulkTableMode,
+        catalogTableByKey.get(tableKey(tableRule)),
+      );
       if (transition.clearedWhereFilter) clearedFilterCount += 1;
       if (transition.clearedIncremental) clearedIncrementalCount += 1;
     }
@@ -3427,20 +3431,25 @@ function PolicyVersionEditor({
     const undoText = `${baseUndoText}${clearedSuffix}`;
     updateBulkTables((tables) => {
       const next = tables.map((t) =>
-        includedTargets.has(tableKey(t)) ? applyTableModeTransition(t, bulkTableMode).rule : t,
+        includedTargets.has(tableKey(t))
+          ? applyTableModeTransition(t, bulkTableMode, catalogTableByKey.get(tableKey(t))).rule
+          : t,
       );
       if (excludedTargets.length > 0) {
         const existing = new Set(next.map(tableKey));
         for (const key of excludedTargets) {
           if (existing.has(key)) continue;
           const { schemaName, tableName } = parseTableKey(key);
-          next.push({
+          const baseRule: PolicyTableRule = {
             schema_name: schemaName,
             table_name: tableName,
-            mode: bulkTableMode,
+            mode: 'de_identify',
             columns: [],
             rows: [],
-          });
+          };
+          next.push(
+            applyTableModeTransition(baseRule, bulkTableMode, catalogTableByKey.get(key)).rule,
+          );
         }
       }
       return next;
@@ -3454,6 +3463,7 @@ function PolicyVersionEditor({
     effectivePolicyOriginsByColumn,
     autoIncludeExcludedTables,
     bulkTableMode,
+    catalogTableByKey,
     draft.tables,
     updateBulkTables,
     setMessage,

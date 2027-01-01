@@ -2120,6 +2120,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
         }
       }
     } else {
+      if (editingTarget?.source === 'policy') return;
       const next =
         editingTarget !== null
           ? legacyVirtualForeignKeys.map((v, i) => (i === editingTarget.sourceIndex ? saved : v))
@@ -2574,7 +2575,10 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          disabled={!editable}
+                          disabled={
+                            !editable ||
+                            (entry.source === 'policy' && !onChangePolicyVirtualForeignKeys)
+                          }
                           aria-label={`Edit virtual FK ${vfk.name}`}
                           onClick={() => handleOpenEditVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
@@ -2584,7 +2588,10 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                         <button
                           ref={getVirtualFkRemoveBtnRef(idx)}
                           type="button"
-                          disabled={!editable}
+                          disabled={
+                            !editable ||
+                            (entry.source === 'policy' && !onChangePolicyVirtualForeignKeys)
+                          }
                           aria-label={`Remove virtual FK ${vfk.name}`}
                           onClick={() => handleRemoveVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
