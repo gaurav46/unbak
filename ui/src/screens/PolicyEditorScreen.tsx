@@ -257,6 +257,7 @@ import {
   actionSupportsKeyName,
   applyPresetTransformParams,
   applyRuleActionChange,
+  collectCompositeLeafValidationIssues,
   compactRowOverride,
   normalizeRowOverride,
   seedTransformParamsForAction,
@@ -3773,6 +3774,53 @@ function PolicyVersionEditor({
         ? `Select a tokenization key for ${missingRequiredKeyIssues[0]} before saving.`
         : `Select a tokenization key for ${missingRequiredKeyIssues.length} rules before saving (for example, ${missingRequiredKeyIssues[0]}).`;
 
+  const compositeLeafValidationIssues = useMemo(() => {
+    const issues: string[] = [];
+    for (const t of draft.tables) {
+      if (t.mode === 'preserve_destination') continue;
+      const tKey = `${t.schema_name}.${t.table_name}`;
+      const colClassificationByName = new Map<string, ClassificationLabel | null | undefined>();
+      for (const col of t.columns) {
+        colClassificationByName.set(col.column, col.classification);
+        const leafIssues = collectCompositeLeafValidationIssues(col.action, col.transform_params, {
+          columnContext: {
+            environment: policy.environment,
+            classification: col.classification,
+          },
+        });
+        for (const issue of leafIssues) {
+          issues.push(`${tKey}.${col.column} ${issue.location}: ${issue.message}`);
+        }
+      }
+      for (const row of t.rows ?? []) {
+        for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
+          const spec = normalizeRowOverride(rawOverride);
+          const leafIssues = collectCompositeLeafValidationIssues(
+            spec.action,
+            spec.transform_params,
+            {
+              columnContext: {
+                environment: policy.environment,
+                classification: colClassificationByName.get(colName),
+              },
+            },
+          );
+          for (const issue of leafIssues) {
+            issues.push(`${tKey}.${colName} (row override) ${issue.location}: ${issue.message}`);
+          }
+        }
+      }
+    }
+    return issues;
+  }, [draft.tables, policy.environment]);
+
+  const compositeLeafValidationReason =
+    compositeLeafValidationIssues.length === 0
+      ? undefined
+      : compositeLeafValidationIssues.length === 1
+        ? `Fix invalid nested rule in ${compositeLeafValidationIssues[0]} before saving.`
+        : `Fix ${compositeLeafValidationIssues.length} invalid nested rules before saving (for example, ${compositeLeafValidationIssues[0]}).`;
+
   const [pendingFilterFocus, setPendingFilterFocus] = useState<{
     tableKey: string;
     token: number;
@@ -3787,6 +3835,12 @@ function PolicyVersionEditor({
         if (missingRequiredKeyReason) {
           if (!options?.silent) {
             setMessage({ tone: 'error', text: missingRequiredKeyReason });
+          }
+          return undefined;
+        }
+        if (compositeLeafValidationReason) {
+          if (!options?.silent) {
+            setMessage({ tone: 'error', text: compositeLeafValidationReason });
           }
           return undefined;
         }
@@ -3904,6 +3958,7 @@ function PolicyVersionEditor({
     [
       runSaveVersion,
       missingRequiredKeyReason,
+      compositeLeafValidationReason,
       catalogTableByKey,
       handleSelectTable,
       createVersion,
@@ -4296,9 +4351,11 @@ function PolicyVersionEditor({
         ? inheritanceBlockedReason
         : missingRequiredKeyReason
           ? missingRequiredKeyReason
-          : !dirty
-            ? 'Make edits to the policy before saving a new draft version.'
-            : undefined;
+          : compositeLeafValidationReason
+            ? compositeLeafValidationReason
+            : !dirty
+              ? 'Make edits to the policy before saving a new draft version.'
+              : undefined;
 
   const submitDisabledReason = !canAuthor
     ? 'Submitting policy versions for approval requires the Data Steward or Admin role.'
@@ -4927,7 +4984,12 @@ function PolicyVersionEditor({
               ) : (
                 <>
                   <ActionButton
-                    disabled={!editable || !dirty || missingRequiredKeyIssues.length > 0}
+                    disabled={
+                      !editable ||
+                      !dirty ||
+                      missingRequiredKeyIssues.length > 0 ||
+                      compositeLeafValidationIssues.length > 0
+                    }
                     disabledReason={saveDisabledReason}
                     pending={saveVersionLock.isPending || createVersion.isPending}
                     pendingLabel="Saving…"

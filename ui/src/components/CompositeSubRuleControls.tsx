@@ -9,12 +9,14 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  actionRequiresKeyName,
   actionSupportsKeyName,
   COMPOSITE_LEAF_ACTIONS,
   formatParseErrorFallback,
   isCompositeLeafActionSupported,
   PARSE_ERROR_FALLBACKS,
   seedTransformParamsForAction,
+  validateCompositeLeafRule,
   type PolicyColumnContext,
 } from '../lib/transformParams';
 import { Select } from './FormControls';
@@ -122,6 +124,23 @@ export function CompositeLeafSubRuleControls({
   const subParams = transformParams ?? null;
   const isUnsupportedCompositeAction = !isCompositeLeafActionSupported(action);
   const hasActionError = isUnsupportedCompositeAction || isLeafActionBlocked;
+  const supportsKeyName = actionSupportsKeyName(action, subParams);
+  const isKeyNameRequired = actionRequiresKeyName(action);
+  const leafValidation = validateCompositeLeafRule(
+    {
+      action,
+      key_name: keyName,
+      transform_params: subParams,
+    },
+    {
+      columnContext: {
+        environment,
+        classification,
+      },
+    },
+  );
+  const inlineLeafError =
+    leafValidation.paramError ?? (!supportsKeyName ? leafValidation.keyError : null);
 
   const actionSelectElement = (
     <Select
@@ -165,16 +184,18 @@ export function CompositeLeafSubRuleControls({
     </label>
   );
 
-  const keyReferenceField = actionSupportsKeyName(action, subParams) ? (
+  const keyReferenceField = supportsKeyName ? (
     <KeyReferenceField
       label="Key reference"
-      emptyOptionLabel="Default preview key"
+      emptyOptionLabel={isKeyNameRequired ? 'Select key…' : 'Default preview key'}
       placeholder="patient-key"
       value={keyName}
       tokenizationKeys={tokenizationKeys}
       canReadKeys={canReadKeys}
       keysQueryStatus={keysQueryStatus}
       editable={editable}
+      required={isKeyNameRequired}
+      error={leafValidation.keyError}
       compact
       showUnregisteredBadge
       onChange={(nextKey) =>
@@ -266,6 +287,20 @@ export function CompositeLeafSubRuleControls({
           })
         }
       />
+
+      {inlineLeafError && (
+        <p
+          role="alert"
+          data-testid="composite-leaf-param-error"
+          className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+        >
+          <TriangleExclamationPoint
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+            aria-hidden="true"
+          />
+          <span>{inlineLeafError}</span>
+        </p>
+      )}
     </>
   );
 }

@@ -8454,4 +8454,109 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(savedPatients?.mode).toBe('preserve_destination');
     expect(savedPatients?.where_filter).toBeUndefined();
   });
+
+  it('blocks policy save and identifies table, column, and nested rule when a column rule or row override contains an invalid composite leaf rule', async () => {
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const clinicalId = '00000000-0000-4000-8008-000000000001';
+
+    // 1. Seed a dirty draft with an invalid nested composite leaf rule on a column rule.
+    savePolicyDraft(stewardId, null, {
+      policyId: clinicalId,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: '00000000-0000-4000-8009-000000000003',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'json_mask',
+                classification: 'phi.direct',
+                transform_params: {
+                  path_rules: [
+                    {
+                      path: '$.patient.ssn',
+                      action: 'random_number',
+                      transform_params: { min: 100, max: 50 },
+                    },
+                  ],
+                  on_parse_error: 'null',
+                },
+              },
+            ],
+            rows: [],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:00:00Z',
+    });
+
+    const firstRender = renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const saveBtnCol = await screen.findByRole('button', { name: /save as v4 \(draft\)/i });
+    expect(saveBtnCol).toHaveAttribute('aria-disabled', 'true');
+    const colDescribedBy = saveBtnCol.getAttribute('aria-describedby');
+    expect(colDescribedBy).toBeTruthy();
+    const colReason = document.getElementById(colDescribedBy!)?.textContent ?? '';
+    expect(colReason).toContain('dbo.Patients.mrn');
+    expect(colReason).toContain('path_rules[0] ($.patient.ssn)');
+    firstRender.unmount();
+
+    // 2. Seed a dirty draft with an invalid nested composite leaf rule inside a row override.
+    savePolicyDraft(stewardId, null, {
+      policyId: clinicalId,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: '00000000-0000-4000-8009-000000000003',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+                key_name: 'patient-token-key',
+              },
+            ],
+            rows: [
+              {
+                when: 'status = 1',
+                column_overrides: {
+                  mrn: {
+                    action: 'csv_mask',
+                    transform_params: {
+                      index_rules: [
+                        {
+                          index: 2,
+                          action: 'character_substitution',
+                        },
+                      ],
+                      on_parse_error: 'null',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:01:00Z',
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const saveBtnOverride = await screen.findByRole('button', { name: /save as v4 \(draft\)/i });
+    expect(saveBtnOverride).toHaveAttribute('aria-disabled', 'true');
+    const overrideDescribedBy = saveBtnOverride.getAttribute('aria-describedby');
+    expect(overrideDescribedBy).toBeTruthy();
+    const overrideReason = document.getElementById(overrideDescribedBy!)?.textContent ?? '';
+    expect(overrideReason).toContain('dbo.Patients.mrn (row override)');
+    expect(overrideReason).toContain('index_rules[0] (field 2)');
+  });
 });
