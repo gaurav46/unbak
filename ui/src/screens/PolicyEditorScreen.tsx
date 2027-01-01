@@ -391,6 +391,47 @@ function formatTableModeLabel(mode: TableMode): string {
   }
 }
 
+interface TableModeTransitionResult {
+  rule: PolicyTableRule;
+  clearedWhereFilter: boolean;
+  clearedIncremental: boolean;
+}
+
+function applyTableModeTransition(
+  rule: PolicyTableRule,
+  nextMode: TableMode,
+  catalog?: CatalogTable,
+): TableModeTransitionResult {
+  if (nextMode === 'incremental') {
+    return {
+      rule: {
+        ...rule,
+        mode: nextMode,
+        incremental: rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
+      },
+      clearedWhereFilter: false,
+      clearedIncremental: false,
+    };
+  }
+
+  const nextRule: PolicyTableRule = { ...rule, mode: nextMode };
+  const clearedIncremental = nextRule.incremental !== undefined && nextRule.incremental !== null;
+  delete nextRule.incremental;
+
+  let clearedWhereFilter = false;
+  if (nextMode === 'truncate' || nextMode === 'preserve_destination') {
+    clearedWhereFilter =
+      typeof nextRule.where_filter === 'string' && nextRule.where_filter.trim().length > 0;
+    delete nextRule.where_filter;
+  }
+
+  return {
+    rule: nextRule,
+    clearedWhereFilter,
+    clearedIncremental,
+  };
+}
+
 function parseTableKey(key: string): { schemaName: string; tableName: string } {
   const dotIdx = key.indexOf('.');
   if (dotIdx < 0) {
@@ -3327,17 +3368,38 @@ function PolicyVersionEditor({
       return;
     }
     const modeLabel = formatTableModeLabel(bulkTableMode);
+    let clearedFilterCount = 0;
+    let clearedIncrementalCount = 0;
+    for (const tableRule of draft.tables) {
+      if (!includedTargets.has(tableKey(tableRule))) continue;
+      const transition = applyTableModeTransition(tableRule, bulkTableMode);
+      if (transition.clearedWhereFilter) clearedFilterCount += 1;
+      if (transition.clearedIncremental) clearedIncrementalCount += 1;
+    }
     const lockedSuffix =
       skippedLockedCount > 0
         ? ` (skipped ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} with parent-locked columns)`
         : '';
-    const undoText =
+    const clearedParts: string[] = [];
+    if (clearedFilterCount > 0) {
+      clearedParts.push(
+        `${formatNumber(clearedFilterCount)} table ${clearedFilterCount === 1 ? 'filter' : 'filters'}`,
+      );
+    }
+    if (clearedIncrementalCount > 0) {
+      clearedParts.push(
+        `${formatNumber(clearedIncrementalCount)} incremental ${clearedIncrementalCount === 1 ? 'setting' : 'settings'}`,
+      );
+    }
+    const clearedSuffix = clearedParts.length > 0 ? ` Cleared ${clearedParts.join(' and ')}.` : '';
+    const baseUndoText =
       excludedTargets.length > 0
         ? `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel} (including ${formatNumber(excludedTargets.length)} previously excluded)${lockedSuffix}.`
         : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}${lockedSuffix}.`;
+    const undoText = `${baseUndoText}${clearedSuffix}`;
     updateBulkTables((tables) => {
       const next = tables.map((t) =>
-        includedTargets.has(tableKey(t)) ? { ...t, mode: bulkTableMode } : t,
+        includedTargets.has(tableKey(t)) ? applyTableModeTransition(t, bulkTableMode).rule : t,
       );
       if (excludedTargets.length > 0) {
         const existing = new Set(next.map(tableKey));
@@ -3364,6 +3426,7 @@ function PolicyVersionEditor({
     effectivePolicyOriginsByColumn,
     autoIncludeExcludedTables,
     bulkTableMode,
+    draft.tables,
     updateBulkTables,
     setMessage,
     announce,
@@ -3711,7 +3774,7 @@ function PolicyVersionEditor({
             if (!options?.silent) {
               setMessage({
                 tone: 'error',
-                text: `Table ${tKey} cannot set a table filter when mode is "${tableRule.mode}".`,
+                text: `Table ${tKey} cannot set a table filter when mode is "${formatTableModeLabel(tableRule.mode)}".`,
               });
             }
             handleSelectTable(tKey);
@@ -7820,21 +7883,7 @@ function TableRuleEditor({
                   onChange={(e) => {
                     if (tableModeLockReason) return;
                     const nextMode = e.target.value as TableMode;
-                    if (nextMode === 'incremental') {
-                      onChange({
-                        ...rule,
-                        mode: nextMode,
-                        incremental:
-                          rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
-                      });
-                    } else {
-                      const rest = { ...rule, mode: nextMode };
-                      delete rest.incremental;
-                      if (nextMode === 'truncate' || nextMode === 'preserve_destination') {
-                        delete rest.where_filter;
-                      }
-                      onChange(rest);
-                    }
+                    onChange(applyTableModeTransition(rule, nextMode, catalog).rule);
                   }}
                   className="rounded-md px-2.5 py-1 text-xs"
                 >
@@ -7915,6 +7964,45 @@ function TableRuleEditor({
                   }}
                 />
               )}
+              {(rule.mode === 'truncate' || rule.mode === 'preserve_destination') &&
+                typeof rule.where_filter === 'string' &&
+                rule.where_filter.trim().length > 0 && (
+                  <div
+                    data-testid="stale-table-filter-notice"
+                    className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+                  >
+                    <div role="alert" className="flex items-start gap-2 min-w-0">
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <p className="font-medium leading-relaxed">
+                          {formatTableModeLabel(rule.mode)} mode does not emit source rows, so the
+                          table filter must be cleared before saving.
+                        </p>
+                        <p className="text-amber-900 wrap-break-word">
+                          Stale filter:{' '}
+                          <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] text-amber-950">
+                            {rule.where_filter.trim()}
+                          </code>
+                        </p>
+                      </div>
+                    </div>
+                    <OutlinedButton
+                      type="button"
+                      size="sm"
+                      disabled={!editable}
+                      onClick={() => {
+                        const rest = { ...rule };
+                        delete rest.where_filter;
+                        onChange(rest);
+                      }}
+                    >
+                      Clear table filter
+                    </OutlinedButton>
+                  </div>
+                )}
               {rule.mode === 'truncate' && (
                 <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
                   Truncate mode skips source row scanning and emits an empty output table matching

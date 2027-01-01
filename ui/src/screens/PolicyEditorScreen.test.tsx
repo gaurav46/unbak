@@ -7986,4 +7986,255 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
       expect(versionPostCalls).toBe(1);
     });
   });
+
+  it('clears incompatible filters and incremental settings on bulk mode switch, reports counts, restores on Undo, and saves cleanly', async () => {
+    const user = userEvent.setup();
+    const savedDefinitions: Array<{
+      tables?: Array<{
+        schema_name: string;
+        table_name: string;
+        mode?: string;
+        where_filter?: string | null;
+        incremental?: unknown;
+      }>;
+    }> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          definition?: {
+            tables?: Array<{
+              schema_name: string;
+              table_name: string;
+              mode?: string;
+              where_filter?: string | null;
+              incremental?: unknown;
+            }>;
+          };
+        };
+        savedDefinitions.push(body.definition ?? {});
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000101',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body.definition ?? {},
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Configure dbo.Patients with both a where_filter and incremental mode.
+    const patientsFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Patients/i,
+    );
+    fireEvent.change(patientsFilterInput, { target: { value: 'mrn IS NOT NULL' } });
+    await user.selectOptions(screen.getByLabelText(/table mode for dbo\.Patients/i), 'incremental');
+    expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
+
+    // Configure dbo.Encounters with a where_filter.
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await user.click(within(tableList).getByRole('button', { name: 'dbo.Encounters' }));
+    const encountersFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Encounters/i,
+    );
+    fireEvent.change(encountersFilterInput, { target: { value: 'encounter_id IS NOT NULL' } });
+
+    // Select both included dbo tables and bulk-apply Preserve destination.
+    await user.click(
+      within(tableList).getByRole('checkbox', { name: /select all tables in schema dbo/i }),
+    );
+    const bulkBar = within(tableList).getByRole('region', { name: /bulk table actions/i });
+    await user.selectOptions(
+      within(bulkBar).getByLabelText(/bulk table mode/i),
+      'preserve_destination',
+    );
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    const expectedPreserveUndo =
+      'Set 2 tables to Preserve destination. Cleared 2 table filters and 1 incremental setting.';
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(expectedPreserveUndo);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(expectedPreserveUndo);
+
+    // TableFilterPanel and stale-filter notice stay hidden when cleanup succeeded.
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Encounters/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId('stale-table-filter-notice')).not.toBeInTheDocument();
+
+    // Clicking Undo restores previous modes, where_filter values, and incremental config.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i)).toHaveValue(
+      'encounter_id IS NOT NULL',
+    );
+
+    await user.click(within(tableList).getByRole('button', { name: 'dbo.Patients' }));
+    expect(screen.getByLabelText(/table mode for dbo\.Patients/i)).toHaveValue('incremental');
+    expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
+    expect(await screen.findByLabelText(/SQL WHERE predicate for dbo\.Patients/i)).toHaveValue(
+      'mrn IS NOT NULL',
+    );
+
+    // Bulk-apply Truncate and save immediately without validation errors.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk table mode/i), 'truncate');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(
+      'Set 2 tables to Truncate. Cleared 2 table filters and 1 incremental setting.',
+    );
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    await waitFor(() => {
+      expect(savedDefinitions).toHaveLength(1);
+    });
+    const savedTables = savedDefinitions[0]?.tables ?? [];
+    const savedPatients = savedTables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    const savedEncounters = savedTables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Encounters',
+    );
+    expect(savedPatients?.mode).toBe('truncate');
+    expect(savedPatients?.where_filter).toBeUndefined();
+    expect(savedPatients?.incremental).toBeUndefined();
+    expect(savedEncounters?.mode).toBe('truncate');
+    expect(savedEncounters?.where_filter).toBeUndefined();
+    expect(savedEncounters?.incremental).toBeUndefined();
+  });
+
+  it('reports human-readable mode labels on stale where_filter save blocks and recovers inline via Clear table filter', async () => {
+    const user = userEvent.setup();
+    const steward = MOCK_USERS.find((u) => u.username === 'alex.steward');
+    expect(steward).toBeDefined();
+    const savedDefinitions: Array<{
+      tables?: Array<{
+        schema_name: string;
+        table_name: string;
+        mode?: string;
+        where_filter?: string | null;
+      }>;
+    }> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          definition?: {
+            tables?: Array<{
+              schema_name: string;
+              table_name: string;
+              mode?: string;
+              where_filter?: string | null;
+            }>;
+          };
+        };
+        savedDefinitions.push(body.definition ?? {});
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000102',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body.definition ?? {},
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // Seed a draft where a Preserve destination table still carries a stale where_filter.
+    savePolicyDraft(steward!.id, null, {
+      policyId: POLICY_CLINICAL,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: 'ver-clin-3',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            mode: 'preserve_destination',
+            where_filter: 'mrn IS NOT NULL',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+                key_name: 'patient-token-key',
+              },
+            ],
+            rows: [],
+          },
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            mode: 'de_identify',
+            columns: [{ column: 'encounter_id', action: 'keep', classification: 'public' }],
+            rows: [],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:00:00Z',
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const tableList = await screen.findByRole('region', { name: /table allow-list/i });
+    const encountersBtn = await within(tableList).findByRole('button', { name: 'dbo.Encounters' });
+
+    // Select a different table before saving so we also verify auto-selection on save failure.
+    await user.click(encountersBtn);
+    await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    // Save is blocked with the human-readable mode label and selects dbo.Patients.
+    await waitFor(() => {
+      const alert = screen.getByTestId('policy-status-alert');
+      expect(alert).toHaveTextContent(
+        'Table dbo.Patients cannot set a table filter when mode is "Preserve destination".',
+      );
+      expect(alert).not.toHaveTextContent('preserve_destination');
+    });
+    expect(savedDefinitions).toHaveLength(0);
+
+    // Table detail displays the inline stale filter recovery notice while keeping TableFilterPanel hidden.
+    const staleNotice = await screen.findByTestId('stale-table-filter-notice');
+    expect(staleNotice).toHaveTextContent(/Preserve destination mode does not emit source rows/i);
+    expect(staleNotice).toHaveTextContent('mrn IS NOT NULL');
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Patients/i),
+    ).not.toBeInTheDocument();
+
+    // Clicking Clear table filter removes the stale filter without changing table mode.
+    await user.click(within(staleNotice).getByRole('button', { name: /^clear table filter$/i }));
+    expect(screen.queryByTestId('stale-table-filter-notice')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Patients/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/table mode for dbo\.Patients/i)).toHaveValue(
+      'preserve_destination',
+    );
+
+    // Save now succeeds with no where_filter attached.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(savedDefinitions).toHaveLength(1);
+    });
+    const savedPatients = savedDefinitions[0]?.tables?.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    expect(savedPatients?.mode).toBe('preserve_destination');
+    expect(savedPatients?.where_filter).toBeUndefined();
+  });
 });
