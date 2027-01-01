@@ -42,9 +42,16 @@ const IAM_SINGLE_SLOTS_OFFSET: usize = 46;
 /// Minimum length of IAM slot 0 (`46 + 48 = 94` bytes).
 const IAM_HEADER_RECORD_MIN_LEN: usize = IAM_SINGLE_SLOTS_OFFSET + IAM_SINGLE_PAGE_SLOTS * 6;
 
+/// Number of 8 KiB SQL Server database pages in one uniform extent (as `u64`).
+const PAGES_PER_EXTENT_U64: u64 = 8;
+
 /// Maximum extent-bitmap payload bytes in slot 1 of an allocation-map page (IAM / DCM:
 /// `7,988` bytes = `63,904` extents ≈ 4 GiB GAM interval).
 pub(crate) const EXTENT_BITMAP_MAX_BYTES: usize = 7988;
+
+/// Maximum number of uniform extents covered by one SQL Server IAM page's ~4 GiB GAM interval
+/// (`7,988 * 8 = 63,904` extents = `511,232` pages).
+const IAM_GAM_INTERVAL_EXTENTS: u64 = (EXTENT_BITMAP_MAX_BYTES as u64) * 8;
 
 /// Number of pages tracked by a single SQL Server `PFS` page (`m_type == 11`).
 pub const PFS_INTERVAL_PAGES: i32 = 8088;
@@ -988,13 +995,62 @@ fn reserve_budgeted<T>(
 /// Extracted allocation metadata and page-to-MTF-offset mapping collected during backup inspection.
 #[derive(Debug, Default, Clone)]
 pub struct AllocationIndex {
-    /// All parsed `IAM` pages (`m_type == 10`), sorted by `allocation_unit_id`.
+    /// All parsed `IAM` pages (`m_type == 10`), sorted by
+    /// `(allocation_unit_id, start_page, iam_page_id)`.
     iam_pages: Vec<IamPage>,
+    /// Sorted, deduplicated `(allocation_unit_id, PageId)` pairs for all mixed-extent
+    /// `single_page_slots` across `iam_pages`.
+    single_page_slots: Vec<(u64, PageId)>,
     /// All parsed `PFS` pages (`m_type == 11`).
     pub pfs_map: PfsMap,
     /// Sorted, non-overlapping page runs mapping `(file_id, page_id)` to its byte offset inside
     /// the uncompressed MTF stream.
     page_runs: Vec<PageRun>,
+}
+
+/// Build the sorted, deduplicated `(allocation_unit_id, PageId)` index of all mixed-extent
+/// single-page slots across `iam_pages`.
+fn build_single_page_slots(iam_pages: &[IamPage]) -> Vec<(u64, PageId)> {
+    let total_slots = iam_pages
+        .iter()
+        .try_fold(0usize, |acc, iam| {
+            acc.checked_add(iam.single_page_slots.len())
+        })
+        .unwrap_or(0);
+    let mut slots = Vec::with_capacity(total_slots);
+    for iam in iam_pages {
+        for &pid in &iam.single_page_slots {
+            slots.push((iam.allocation_unit_id, pid));
+        }
+    }
+    slots.sort_unstable();
+    slots.dedup();
+    slots.shrink_to_fit();
+    slots
+}
+
+/// Return the contiguous subslice of `iam_pages` (sorted by `start_page` for a single allocation
+/// unit) whose GAM interval (`IAM_GAM_INTERVAL_EXTENTS` extents starting at `start_page`) can
+/// cover uniform extent `ext` in `file_id`.
+fn iam_pages_covering_extent(iam_pages: &[IamPage], file_id: i16, ext: u64) -> &[IamPage] {
+    let min_base_extent = ext.saturating_sub(IAM_GAM_INTERVAL_EXTENTS - 1);
+    let min_start_page_id = if min_base_extent == 0 {
+        i32::MIN
+    } else {
+        i32::try_from(min_base_extent.saturating_mul(PAGES_PER_EXTENT_U64)).unwrap_or(i32::MAX)
+    };
+    let max_start_page_id = i32::try_from(
+        ext.saturating_mul(PAGES_PER_EXTENT_U64)
+            .saturating_add(PAGES_PER_EXTENT_U64 - 1),
+    )
+    .unwrap_or(i32::MAX);
+
+    let min_start = PageId::new(file_id, min_start_page_id);
+    let max_start = PageId::new(file_id, max_start_page_id);
+
+    let start = iam_pages.partition_point(|iam| iam.start_page < min_start);
+    let end = start + iam_pages[start..].partition_point(|iam| iam.start_page <= max_start);
+    &iam_pages[start..end]
 }
 
 const ALLOC_METADATA_HEADROOM_BYTES_PER_PAGE: usize = 64;
@@ -1140,6 +1196,19 @@ impl AllocationIndexBuilder {
                     &mut self.permit,
                     &mut self.tracked_bytes,
                 )?;
+                let slot_index_bytes = iam
+                    .single_page_slots
+                    .len()
+                    .checked_mul(std::mem::size_of::<(u64, PageId)>())
+                    .ok_or(BakError::Overflow {
+                        context: "iam_slot_index_budget_mul",
+                    })?;
+                charge_budget_bytes(
+                    self.budget.as_deref(),
+                    &mut self.permit,
+                    &mut self.tracked_bytes,
+                    slot_index_bytes,
+                )?;
                 self.iam_pages.push(iam);
             }
             PageType::Pfs if hdr.file_id > 0 && hdr.page_id >= 0 => {
@@ -1188,10 +1257,12 @@ impl AllocationIndexBuilder {
         self.iam_pages.reverse();
         self.iam_pages.dedup_by_key(|iam| iam.iam_page_id);
         self.iam_pages
-            .sort_by_key(|iam| (iam.allocation_unit_id, iam.iam_page_id));
+            .sort_by_key(|iam| (iam.allocation_unit_id, iam.start_page, iam.iam_page_id));
+        let single_page_slots = build_single_page_slots(&self.iam_pages);
 
         let mut index = AllocationIndex {
             iam_pages: self.iam_pages,
+            single_page_slots,
             pfs_map: self.pfs_map,
             page_runs: self.page_runs,
         };
@@ -1238,15 +1309,16 @@ fn push_coalesced_extent(
 
 impl AllocationIndex {
     /// Construct an [`AllocationIndex`] from pre-built components, sorting `iam_pages` by
-    /// `allocation_unit_id` and sorting/deduplicating `page_mtf_offsets` with last-writer-wins
-    /// semantics.
+    /// `(allocation_unit_id, start_page, iam_page_id)`, indexing mixed-extent single-page slots,
+    /// and sorting/deduplicating `page_mtf_offsets` with last-writer-wins semantics.
     #[must_use]
     pub fn from_parts(
         mut iam_pages: Vec<IamPage>,
         pfs_map: PfsMap,
         page_mtf_offsets: Vec<(PageId, u64)>,
     ) -> Self {
-        iam_pages.sort_by_key(|iam| (iam.allocation_unit_id, iam.iam_page_id));
+        iam_pages.sort_by_key(|iam| (iam.allocation_unit_id, iam.start_page, iam.iam_page_id));
+        let single_page_slots = build_single_page_slots(&iam_pages);
         let mut page_runs: Vec<PageRun> = Vec::new();
         for (pid, mtf_offset) in page_mtf_offsets {
             if let Some(last) = page_runs.last_mut()
@@ -1266,12 +1338,13 @@ impl AllocationIndex {
         sort_and_dedup_runs_last_writer_wins(&mut page_runs);
         Self {
             iam_pages,
+            single_page_slots,
             pfs_map,
             page_runs,
         }
     }
 
-    /// Return all parsed `IAM` pages sorted by `allocation_unit_id`.
+    /// Return all parsed `IAM` pages sorted by `(allocation_unit_id, start_page, iam_page_id)`.
     #[must_use]
     pub fn iam_pages(&self) -> &[IamPage] {
         &self.iam_pages
@@ -1327,14 +1400,22 @@ impl AllocationIndex {
             return false;
         }
         let iam_pages = self.iam_pages_for_au(allocation_unit_id);
-        iam_pages.is_empty()
-            || iam_pages.iter().any(|iam| {
-                iam.single_page_slots.contains(&pid)
-                    || (iam.start_page.file_id == pid.file_id
-                        && pid
-                            .extent_id()
-                            .is_some_and(|ext| iam.allocated_extents.binary_search(&ext).is_ok()))
-            })
+        if iam_pages.is_empty() {
+            return true;
+        }
+        if self
+            .single_page_slots
+            .binary_search(&(allocation_unit_id, pid))
+            .is_ok()
+        {
+            return true;
+        }
+        let Some(ext) = pid.extent_id() else {
+            return false;
+        };
+        iam_pages_covering_extent(iam_pages, pid.file_id, ext)
+            .iter()
+            .any(|iam| iam.allocated_extents.binary_search(&ext).is_ok())
     }
 
     /// Look up the uncompressed MTF byte offset for `pid` via binary search.
@@ -3961,5 +4042,382 @@ mod tests {
         .expect("bench windows");
         assert_eq!(metrics.chunks_decompressed, 4);
         assert_eq!(metrics.run_buffer_allocations, 1);
+    }
+
+    fn is_live_page_linear(
+        index: &AllocationIndex,
+        allocation_unit_id: u64,
+        pid: PageId,
+        mtf_offset: u64,
+    ) -> bool {
+        if index.page_mtf_offset(pid) != Some(mtf_offset) || !index.pfs_map.is_allocated(pid) {
+            return false;
+        }
+        let iam_pages = index.iam_pages_for_au(allocation_unit_id);
+        iam_pages.is_empty()
+            || iam_pages.iter().any(|iam| {
+                iam.single_page_slots.contains(&pid)
+                    || (iam.start_page.file_id == pid.file_id
+                        && pid
+                            .extent_id()
+                            .is_some_and(|ext| iam.allocated_extents.binary_search(&ext).is_ok()))
+            })
+    }
+
+    #[test]
+    fn iam_pages_sorted_by_au_start_page_and_iam_page_id_via_builder_and_from_parts() {
+        struct IamSpec<'a> {
+            fid: i16,
+            pid: i32,
+            obj: i32,
+            start: PageId,
+            slots: &'a [PageId],
+            extents: &'a [usize],
+        }
+        let gam_pages =
+            i32::try_from(IAM_GAM_INTERVAL_EXTENTS * PAGES_PER_EXTENT_U64).expect("i32");
+        let specs = [
+            IamSpec {
+                fid: 1,
+                pid: 50,
+                obj: 200,
+                start: PageId::new(1, gam_pages),
+                slots: &[PageId::new(1, 9)],
+                extents: &[1],
+            },
+            IamSpec {
+                fid: 1,
+                pid: 40,
+                obj: 200,
+                start: PageId::new(1, 0),
+                slots: &[PageId::new(1, 9), PageId::new(2, 12)],
+                extents: &[2],
+            },
+            IamSpec {
+                fid: 1,
+                pid: 30,
+                obj: 200,
+                start: PageId::new(1, 0),
+                slots: &[PageId::new(1, 8)],
+                extents: &[3],
+            },
+            IamSpec {
+                fid: 2,
+                pid: 10,
+                obj: 200,
+                start: PageId::new(2, 0),
+                slots: &[PageId::new(1, 8)],
+                extents: &[4],
+            },
+            IamSpec {
+                fid: 1,
+                pid: 20,
+                obj: 100,
+                start: PageId::new(1, gam_pages),
+                slots: &[PageId::new(1, 16)],
+                extents: &[5],
+            },
+        ];
+
+        let mut builder = AllocationIndexBuilder::new();
+        let mut parsed = Vec::with_capacity(specs.len());
+        for (i, s) in specs.iter().enumerate() {
+            let raw = craft_iam_page(s.fid, s.pid, s.obj, 1, s.start, s.slots, s.extents);
+            let page = Page::parse(&raw).expect("valid iam");
+            builder
+                .observe_page((i as u64) * PAGE_SIZE as u64, &page)
+                .expect("observe iam");
+            parsed.push(IamPage::parse(&page).expect("parse iam"));
+        }
+        let au100 = parsed[4].allocation_unit_id;
+        let au200 = parsed[0].allocation_unit_id;
+
+        let from_builder = builder.finish(None);
+        let from_parts = AllocationIndex::from_parts(parsed, PfsMap::default(), Vec::new());
+
+        let expected_au200_order = vec![
+            (PageId::new(1, 0), PageId::new(1, 30)),
+            (PageId::new(1, 0), PageId::new(1, 40)),
+            (PageId::new(1, gam_pages), PageId::new(1, 50)),
+            (PageId::new(2, 0), PageId::new(2, 10)),
+        ];
+        let expected_slots = vec![
+            (au100, PageId::new(1, 16)),
+            (au200, PageId::new(1, 8)),
+            (au200, PageId::new(1, 9)),
+            (au200, PageId::new(2, 12)),
+        ];
+
+        for index in [&from_builder, &from_parts] {
+            assert!(index.iam_pages().is_sorted_by_key(|p| (
+                p.allocation_unit_id,
+                p.start_page,
+                p.iam_page_id
+            )));
+            let actual_order: Vec<_> = index
+                .iam_pages_for_au(au200)
+                .iter()
+                .map(|p| (p.start_page, p.iam_page_id))
+                .collect();
+            assert_eq!(actual_order, expected_au200_order);
+            assert_eq!(index.single_page_slots, expected_slots);
+        }
+    }
+
+    #[test]
+    fn is_live_page_matches_linear_scan_across_intervals_files_overlaps_and_slots() {
+        let gam_ext = IAM_GAM_INTERVAL_EXTENTS;
+        let gam_pages = i32::try_from(gam_ext * PAGES_PER_EXTENT_U64).expect("i32");
+        let au = 42u64;
+        let au_no_iam = 99u64;
+
+        let iams = vec![
+            // Interval 0 on file 1, plus cross-interval and cross-file single-page slots.
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(1, 10),
+                next_iam_page: None,
+                start_page: PageId::new(1, 0),
+                single_page_slots: vec![PageId::new(1, gam_pages * 2 + 3), PageId::new(2, 25)],
+                allocated_extents: vec![2, gam_ext - 1],
+            },
+            // Duplicate start_page = (1, 0) with disjoint extent.
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(1, 11),
+                next_iam_page: None,
+                start_page: PageId::new(1, 0),
+                single_page_slots: vec![PageId::new(2, 25)],
+                allocated_extents: vec![5],
+            },
+            // Staggered overlapping GAM interval starting at extent 100 (page 800),
+            // covering extent `gam_ext` (page `gam_pages`) which interval 0 cannot cover.
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(1, 12),
+                next_iam_page: None,
+                start_page: PageId::new(1, 800),
+                single_page_slots: Vec::new(),
+                allocated_extents: vec![gam_ext],
+            },
+            // Interval 2 on file 1 (skipping interval 1 to test non-contiguous GAMs).
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(1, 13),
+                next_iam_page: None,
+                start_page: PageId::new(1, gam_pages * 2),
+                single_page_slots: Vec::new(),
+                allocated_extents: vec![gam_ext * 2, gam_ext * 3 - 1],
+            },
+            // File 2 interval 0.
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(2, 10),
+                next_iam_page: None,
+                start_page: PageId::new(2, 0),
+                single_page_slots: Vec::new(),
+                allocated_extents: vec![1],
+            },
+            // File 3 with unaligned start_page = (3, 5) (extent 0) covering page (3, 0).
+            IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(3, 10),
+                next_iam_page: None,
+                start_page: PageId::new(3, 5),
+                single_page_slots: Vec::new(),
+                allocated_extents: vec![0],
+            },
+        ];
+
+        // PFS for file 1 interval 0 marks page 16 allocated and page 17 freed (unallocated).
+        let pfs1 = PfsPage::parse(&Page::parse(&craft_pfs_page(1, &[16, 40])).expect("pfs1"))
+            .expect("parse pfs1");
+        let mut pfs_map = PfsMap::default();
+        pfs_map.insert(pfs1);
+
+        let probes = [
+            (PageId::new(1, 16), 1000u64), // ext 2, PFS allocated -> live
+            (PageId::new(1, 17), 2000u64), // ext 2, PFS freed -> not live
+            (PageId::new(1, 40), 3000u64), // ext 5 on second start_page=(1,0) IAM -> live
+            (PageId::new(1, gam_pages - 1), 4000u64), // ext gam_ext-1 boundary -> live
+            (PageId::new(1, gam_pages), 5000u64), // ext gam_ext on staggered IAM -> live
+            (PageId::new(1, gam_pages + 800), 6000u64), // ext gam_ext+100 (outside staggered IAM) -> not live
+            (PageId::new(1, gam_pages * 2), 7000u64),   // ext 2*gam_ext on interval 2 -> live
+            (PageId::new(1, gam_pages * 2 + 3), 8000u64), // cross-interval single-page slot -> live
+            (PageId::new(1, gam_pages * 3 - 1), 9000u64), // ext 3*gam_ext-1 boundary -> live
+            (PageId::new(1, gam_pages * 3), 10000u64), // ext 3*gam_ext beyond interval 2 -> not live
+            (PageId::new(2, 8), 11000u64),             // file 2 ext 1 -> live
+            (PageId::new(2, 25), 12000u64),            // cross-file single-page slot -> live
+            (PageId::new(2, 32), 13000u64),            // file 2 unallocated ext -> not live
+            (PageId::new(3, 0), 14000u64), // unaligned start_page (3,5) covers (3,0) -> live
+            (PageId::new(3, 8), 15000u64), // file 3 ext 1 not allocated -> not live
+        ];
+
+        let index = AllocationIndex::from_parts(iams, pfs_map, probes.to_vec());
+
+        for (pid, off) in probes {
+            for target_au in [au, au_no_iam] {
+                assert_eq!(
+                    index.is_live_page(target_au, pid, off),
+                    is_live_page_linear(&index, target_au, pid, off),
+                    "parity mismatch for au={target_au} pid={pid:?}"
+                );
+                // Wrong mtf_offset (superseded copy) must always be false.
+                assert!(!index.is_live_page(target_au, pid, off + 1));
+            }
+        }
+        assert!(index.is_live_page(au, PageId::new(1, 16), 1000));
+        assert!(!index.is_live_page(au, PageId::new(1, 17), 2000));
+        assert!(index.is_live_page(au, PageId::new(1, 40), 3000));
+        assert!(index.is_live_page(au, PageId::new(1, gam_pages - 1), 4000));
+        assert!(index.is_live_page(au, PageId::new(1, gam_pages), 5000));
+        assert!(!index.is_live_page(au, PageId::new(1, gam_pages + 800), 6000));
+        assert!(index.is_live_page(au, PageId::new(1, gam_pages * 2 + 3), 8000));
+        assert!(index.is_live_page(au, PageId::new(2, 25), 12000));
+        assert!(index.is_live_page(au, PageId::new(3, 0), 14000));
+        assert!(index.is_live_page(au_no_iam, PageId::new(2, 32), 13000));
+    }
+
+    #[test]
+    fn is_live_page_drops_freed_and_superseded_iam_single_page_slots() {
+        // IAM page (1, 10) is live and appears twice (slot 20 superseded by slot 21).
+        // IAM page (1, 11) is freed in PFS (its slot 22 must not be indexed).
+        let pfs = craft_pfs_page(1, &[10, 20, 21, 22]);
+        let iam10_old =
+            craft_iam_page(1, 10, 500, 1, PageId::new(1, 0), &[PageId::new(1, 20)], &[]);
+        let iam10_new =
+            craft_iam_page(1, 10, 500, 1, PageId::new(1, 0), &[PageId::new(1, 21)], &[]);
+        let iam11_freed =
+            craft_iam_page(1, 11, 500, 1, PageId::new(1, 0), &[PageId::new(1, 22)], &[]);
+
+        let mut builder = AllocationIndexBuilder::new();
+        for (i, raw) in [&pfs, &iam10_old, &iam10_new, &iam11_freed]
+            .into_iter()
+            .enumerate()
+        {
+            let page = Page::parse(raw).expect("valid page");
+            builder
+                .observe_page((i as u64) * PAGE_SIZE as u64, &page)
+                .expect("observe");
+        }
+        let au = IamPage::parse(&Page::parse(&iam10_new).expect("iam"))
+            .expect("parse")
+            .allocation_unit_id;
+        let base_off = 4 * PAGE_SIZE as u64;
+        for (j, pid) in [20i32, 21, 22].into_iter().enumerate() {
+            let mut data_raw = [0u8; PAGE_SIZE];
+            data_raw[0] = 1;
+            data_raw[1] = 1; // Data
+            data_raw[32..36].copy_from_slice(&pid.to_le_bytes());
+            data_raw[36..38].copy_from_slice(&1i16.to_le_bytes());
+            builder
+                .observe_page(
+                    base_off + (j as u64) * PAGE_SIZE as u64,
+                    &Page::parse(&data_raw).expect("data"),
+                )
+                .expect("observe data");
+        }
+        let index = builder.finish(None);
+
+        assert!(!index.is_live_page(au, PageId::new(1, 20), base_off));
+        assert!(index.is_live_page(au, PageId::new(1, 21), base_off + PAGE_SIZE as u64));
+        assert!(!index.is_live_page(au, PageId::new(1, 22), base_off + 2 * PAGE_SIZE as u64));
+    }
+
+    #[test]
+    fn iam_pages_covering_extent_slices_to_covering_gam_interval_at_scale() {
+        let gam_ext = IAM_GAM_INTERVAL_EXTENTS;
+        let gam_pages = i32::try_from(gam_ext * PAGES_PER_EXTENT_U64).expect("i32");
+        let au = 777u64;
+        let intervals = 256usize;
+
+        let mut iams = Vec::with_capacity(intervals + 1);
+        let mut offsets = Vec::with_capacity(intervals * 2);
+        for idx in 0..intervals {
+            let interval_idx = u64::try_from(idx).expect("u64");
+            let interval_num = i32::try_from(idx).expect("i32");
+            let base_ext = interval_idx * gam_ext;
+            let start_pg = interval_num * gam_pages;
+            iams.push(IamPage {
+                allocation_unit_id: au,
+                iam_page_id: PageId::new(1, start_pg + 1),
+                next_iam_page: None,
+                start_page: PageId::new(1, start_pg),
+                single_page_slots: Vec::new(),
+                allocated_extents: vec![base_ext + 4, base_ext + gam_ext - 1],
+            });
+            offsets.push((PageId::new(1, start_pg + 32), (interval_idx * 2) * 8192));
+            offsets.push((PageId::new(1, start_pg + 48), (interval_idx * 2 + 1) * 8192));
+        }
+        // Add an overlapping IAM page at interval 100.
+        iams.push(IamPage {
+            allocation_unit_id: au,
+            iam_page_id: PageId::new(1, 100 * gam_pages + 2),
+            next_iam_page: None,
+            start_page: PageId::new(1, 100 * gam_pages),
+            single_page_slots: Vec::new(),
+            allocated_extents: vec![100 * gam_ext + 6],
+        });
+
+        let index = AllocationIndex::from_parts(iams, PfsMap::default(), offsets);
+        let au_iams = index.iam_pages_for_au(au);
+        assert_eq!(au_iams.len(), intervals + 1);
+
+        for idx in 0..intervals {
+            let interval_idx = u64::try_from(idx).expect("u64");
+            let interval_num = i32::try_from(idx).expect("i32");
+            let base_ext = interval_idx * gam_ext;
+            let covering = iam_pages_covering_extent(au_iams, 1, base_ext + 4);
+            let expected_len = if idx == 100 { 2 } else { 1 };
+            assert_eq!(covering.len(), expected_len);
+
+            let live_pid = PageId::new(1, interval_num * gam_pages + 32);
+            let live_off = (interval_idx * 2) * 8192;
+            assert!(index.is_live_page(au, live_pid, live_off));
+            assert_eq!(
+                index.is_live_page(au, live_pid, live_off),
+                is_live_page_linear(&index, au, live_pid, live_off)
+            );
+
+            let other_pid = PageId::new(1, interval_num * gam_pages + 48);
+            let other_off = (interval_idx * 2 + 1) * 8192;
+            let expected_other = idx == 100;
+            assert_eq!(index.is_live_page(au, other_pid, other_off), expected_other);
+        }
+        assert_eq!(iam_pages_covering_extent(au_iams, 2, 0), []);
+    }
+
+    #[test]
+    fn allocation_index_builder_budgets_iam_single_page_slots_index() {
+        let slots: Vec<PageId> = (0..IAM_SINGLE_PAGE_SLOTS)
+            .map(|i| PageId::new(1, 100 + i32::try_from(i).expect("i32")))
+            .collect();
+        let raw_with_slots = craft_iam_page(1, 10, 333, 1, PageId::new(1, 0), &slots, &[]);
+        let raw_no_slots = craft_iam_page(1, 10, 333, 1, PageId::new(1, 0), &[], &[]);
+
+        let budget_slots = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let mut builder_slots = AllocationIndexBuilder::with_budget(Arc::clone(&budget_slots));
+        builder_slots
+            .observe_page(0, &Page::parse(&raw_with_slots).expect("iam"))
+            .expect("observe with slots");
+
+        let budget_empty = Arc::new(ByteBudget::new(64 * 1024).expect("budget"));
+        let mut builder_empty = AllocationIndexBuilder::with_budget(Arc::clone(&budget_empty));
+        builder_empty
+            .observe_page(0, &Page::parse(&raw_no_slots).expect("iam"))
+            .expect("observe without slots");
+
+        let expected_extra = IAM_SINGLE_PAGE_SLOTS
+            * (std::mem::size_of::<PageId>() + std::mem::size_of::<(u64, PageId)>());
+        assert_eq!(
+            budget_slots.stats().in_use - budget_empty.stats().in_use,
+            expected_extra
+        );
+
+        let idx = builder_slots.finish(None);
+        assert_eq!(idx.single_page_slots.len(), IAM_SINGLE_PAGE_SLOTS);
+        assert_eq!(budget_slots.stats().in_use, 0);
+        drop(builder_empty.finish(None));
+        assert_eq!(budget_empty.stats().in_use, 0);
     }
 }
