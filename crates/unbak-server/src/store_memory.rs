@@ -1482,26 +1482,16 @@ fn resolve_execution_limits(
     existing: Option<&Pipeline>,
 ) -> Result<ResolvedExecutionLimits> {
     let resolved = ResolvedExecutionLimits {
-        max_concurrent_partitions: match max_concurrent_partitions {
-            Some(v) => v,
-            None => existing.and_then(|p| p.max_concurrent_partitions),
-        },
-        run_timeout_secs: match run_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.run_timeout_secs),
-        },
-        partition_timeout_secs: match partition_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.partition_timeout_secs),
-        },
-        stall_timeout_secs: match stall_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.stall_timeout_secs),
-        },
-        memory_limit_bytes: match memory_limit_bytes {
-            Some(v) => v,
-            None => existing.and_then(|p| p.memory_limit_bytes),
-        },
+        max_concurrent_partitions: max_concurrent_partitions
+            .unwrap_or_else(|| existing.and_then(|p| p.max_concurrent_partitions)),
+        run_timeout_secs: run_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.run_timeout_secs)),
+        partition_timeout_secs: partition_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.partition_timeout_secs)),
+        stall_timeout_secs: stall_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.stall_timeout_secs)),
+        memory_limit_bytes: memory_limit_bytes
+            .unwrap_or_else(|| existing.and_then(|p| p.memory_limit_bytes)),
     };
     validate_execution_limits(
         resolved.max_concurrent_partitions,
@@ -1946,17 +1936,15 @@ fn validate_pipeline_schedule_policies(
     pipeline: &Pipeline,
     overrides: &PipelineSchedulePolicyOverrides,
 ) -> Result<ValidatedPipelineSchedulePolicies> {
-    let failure_warning_count = match overrides.failure_warning_count {
-        Some(v) => v,
-        None => pipeline.failure_warning_count,
-    };
+    let failure_warning_count = overrides
+        .failure_warning_count
+        .unwrap_or(pipeline.failure_warning_count);
     let failure_warning_window_hours = overrides
         .failure_warning_window_hours
         .unwrap_or(pipeline.failure_warning_window_hours);
-    let failure_auto_disable_count = match overrides.failure_auto_disable_count {
-        Some(v) => v,
-        None => pipeline.failure_auto_disable_count,
-    };
+    let failure_auto_disable_count = overrides
+        .failure_auto_disable_count
+        .unwrap_or(pipeline.failure_auto_disable_count);
     let failure_auto_disable_window_hours = overrides
         .failure_auto_disable_window_hours
         .unwrap_or(pipeline.failure_auto_disable_window_hours);
@@ -21535,14 +21523,10 @@ impl MetadataStore for InMemoryStore {
                 &next_config,
                 self.allowed_backup_dir.as_deref(),
             )?;
-            let next_secret_id = match req.secret_id {
-                Some(opt) => opt,
-                None => existing.secret_id,
-            };
-            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
-                Some(opt) => opt,
-                None => existing.ssh_tunnel_secret_id,
-            };
+            let next_secret_id = req.secret_id.unwrap_or(existing.secret_id);
+            let next_ssh_tunnel_secret_id = req
+                .ssh_tunnel_secret_id
+                .unwrap_or(existing.ssh_tunnel_secret_id);
             validate_connector_ssh_tunnel_fields(
                 ProbeJobTargetKind::Connection,
                 &next_kind,
@@ -21590,10 +21574,7 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
-                worker_zone: match next_worker_zone_patch {
-                    Some(zone) => zone,
-                    None => existing.worker_zone.clone(),
-                },
+                worker_zone: next_worker_zone_patch.unwrap_or_else(|| existing.worker_zone.clone()),
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
@@ -21867,20 +21848,15 @@ impl MetadataStore for InMemoryStore {
                 .map(str::trim)
                 .map(str::to_owned)
                 .unwrap_or_else(|| existing.kind.clone());
-            let next_object_store_url = match req.object_store_url {
-                Some(opt) => opt,
-                None => existing.object_store_url.clone(),
-            };
+            let next_object_store_url = req
+                .object_store_url
+                .unwrap_or_else(|| existing.object_store_url.clone());
             validate_sink_object_store_url(&next_kind, next_object_store_url.as_deref())?;
             let next_config = req.config.unwrap_or_else(|| existing.config.clone());
-            let next_secret_id = match req.secret_id {
-                Some(opt) => opt,
-                None => existing.secret_id,
-            };
-            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
-                Some(opt) => opt,
-                None => existing.ssh_tunnel_secret_id,
-            };
+            let next_secret_id = req.secret_id.unwrap_or(existing.secret_id);
+            let next_ssh_tunnel_secret_id = req
+                .ssh_tunnel_secret_id
+                .unwrap_or(existing.ssh_tunnel_secret_id);
             validate_connector_ssh_tunnel_fields(
                 ProbeJobTargetKind::Sink,
                 &next_kind,
@@ -21916,10 +21892,7 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
-                worker_zone: match next_worker_zone_patch {
-                    Some(zone) => zone,
-                    None => existing.worker_zone.clone(),
-                },
+                worker_zone: next_worker_zone_patch.unwrap_or_else(|| existing.worker_zone.clone()),
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 is_sample: existing.is_sample,
@@ -27010,16 +26983,15 @@ impl MetadataStore for InMemoryStore {
         let policy = guard
             .get_policy_in_workspace(policy_id, workspace_id)?
             .clone();
-        let target_ver = match version {
-            Some(v) => v,
-            None => guard
+        let target_ver = version.unwrap_or_else(|| {
+            guard
                 .policy_versions
                 .range((policy_id, 0)..=(policy_id, u32::MAX))
                 .rev()
                 .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
                 .map(|((_, v), _)| *v)
-                .unwrap_or(policy.latest_version),
-        };
+                .unwrap_or(policy.latest_version)
+        });
         guard
             .build_policy_export(&policy, target_ver)
             .ok_or(ServerError::NotFound {
