@@ -42,7 +42,11 @@ export interface UseRowPredicateValidationResult {
 
 export type RowPredicatePreflightResult =
   | { ok: true }
-  | { ok: false; kind: 'invalid' | 'rate_limited' | 'client_error' | 'unreachable'; message: string };
+  | {
+      ok: false;
+      kind: 'invalid' | 'rate_limited' | 'client_error' | 'unreachable';
+      message: string;
+    };
 
 function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';

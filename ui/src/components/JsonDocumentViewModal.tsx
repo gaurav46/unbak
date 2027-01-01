@@ -1792,20 +1792,20 @@ export function JsonDocumentViewModal({
                       )
                         ? inspectedLeafValidation?.keyError
                         : null)) && (
-                    <p
-                      role="alert"
-                      data-testid="inspector-leaf-param-error"
-                      className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
-                    >
-                      <TriangleExclamationPoint
-                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
-                        aria-hidden="true"
-                      />
-                      <span>
-                        {inspectedLeafValidation?.paramError ?? inspectedLeafValidation?.keyError}
-                      </span>
-                    </p>
-                  )}
+                      <p
+                        role="alert"
+                        data-testid="inspector-leaf-param-error"
+                        className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+                      >
+                        <TriangleExclamationPoint
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {inspectedLeafValidation?.paramError ?? inspectedLeafValidation?.keyError}
+                        </span>
+                      </p>
+                    )}
                 </div>
               )}
 
