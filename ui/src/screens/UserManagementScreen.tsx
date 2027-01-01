@@ -93,7 +93,7 @@ export function UserManagementScreen({
   const canManageUsers = isPlatformAdmin && hasPermission('users:manage');
   const canManageRoles = isPlatformAdmin && hasPermission('roles:manage');
 
-  const permissionsQuery = usePermissions(isPlatformAdmin);
+  const permissionsQuery = usePermissions(canManageUsers || canManageRoles);
 
   const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
     const tabs: TabItem<AccessTab>[] = [];

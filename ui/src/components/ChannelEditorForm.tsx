@@ -191,7 +191,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
   pipelineNameById,
   smtpConfigured,
   smtpIsSuccess,
-  canConfigureSmtp = true,
+  canConfigureSmtp = false,
   configureSmtpButtonRef,
   onOpenSmtpDialog,
   onEditingChannelIdChange,
