@@ -166,12 +166,12 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
     await user.click(rejectedTab);
 
     // Plain-language empty state with zero raw fail_partition text
-    expect(within(runDetailContainer).queryByText(/fail_partition/i)).not.toBeInTheDocument();
     expect(
-      within(runDetailContainer).getByText(
+      await within(runDetailContainer).findByText(
         /Dead-letter quarantine is off for this run\. Rows that fail validation stop the partition instead of being quarantined\./i,
       ),
     ).toBeInTheDocument();
+    expect(within(runDetailContainer).queryByText(/fail_partition/i)).not.toBeInTheDocument();
 
     const configureBtn = within(runDetailContainer).getByRole('button', {
       name: /configure dead-letter policy/i,
@@ -202,6 +202,11 @@ describe('Pipeline dead-letter policy controls and run recovery link', () => {
       name: /rejected records/i,
     });
     await user.click(viewerRejectedTab);
+    expect(
+      await within(viewerRunDetail).findByText(
+        /Dead-letter quarantine is off for this run\. Rows that fail validation stop the partition instead of being quarantined\./i,
+      ),
+    ).toBeInTheDocument();
     expect(within(viewerRunDetail).queryByText(/fail_partition/i)).not.toBeInTheDocument();
     expect(
       within(viewerRunDetail).queryByRole('button', { name: /configure dead-letter policy/i }),
