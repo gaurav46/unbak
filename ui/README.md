@@ -51,13 +51,13 @@ The console uses a Material 3 colour scheme seeded from teal, with Light (the de
 
 - `unbak.theme` (`src/context/ThemeContext.tsx`): selected theme preference (`light`, `dark`, or `system`).
 - `unbak.realtime.persistToasts` (`src/context/RealtimeContext.tsx`): Live Activity **Keep toasts open** preference for toast notifications.
-- `unbak.onboardingDismissed.v1:<userId>` (`src/lib/onboarding.ts`): per-user dismissal flag for the Getting Started checklist.
+- `unbak.onboardingDismissed.v2:<userId>:<workspaceId>` (`src/lib/onboarding.ts`): per-user, per-workspace dismissal flag for the Getting Started checklist.
 - `unbak.connectorSetupGuide.visible.v1` (`src/lib/connectorSetupGuideState.ts`): visibility preference for the contextual connector setup guide panel.
 
 `sessionStorage` stores only per-user unsaved policy rule drafts, persisted pipeline wizard state, and per-tab UI dismissal state (never credentials, bearer tokens, or unmasked sample values):
 
 - `unbak.policyDraft.v1:<userId>:<policyId>` (`src/lib/policyDraftStorage.ts`): unsaved Policy Editor draft definitions, cleared on sign-out or user switch (`src/App.tsx`).
-- `unbak.pipelineSetupWizard.v1:<userId>` (`src/lib/pipelineSetupWizard.ts`): persisted `GuidedPipelineSetupWizard` step and resource selection state.
+- `unbak.pipelineSetupWizard.v2:<userId>:<workspaceId>` (`src/lib/pipelineSetupWizard.ts`): persisted `GuidedPipelineSetupWizard` step and resource selection state, cleared on voluntary sign-out or user switch (`src/App.tsx`).
 - `unbak.ui.ephemeralStorageBannerDismissed` (`src/components/AppShell.tsx`): per-tab dismissal flag (`"true"`) for `ephemeral-storage-banner`, stored in `sessionStorage` rather than `localStorage` so new browser tabs still show the ephemeral-storage notice.
 
 Bearer tokens (`src/api/client.ts`) remain in memory only and are never written to `localStorage` or `sessionStorage`.

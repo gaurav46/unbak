@@ -415,8 +415,10 @@ export function GuidedPipelineSetupWizard({
   onExit,
   onCreated,
 }: GuidedPipelineSetupWizardProps) {
-  const { user, hasPermission } = useSession();
+  const { user, activeWorkspaceId, hasPermission } = useSession();
   const userId = user?.id ?? null;
+  const workspaceId = activeWorkspaceId ?? user?.active_workspace_id ?? null;
+  const mountedWorkspaceIdRef = useRef(workspaceId);
   const queryClient = useQueryClient();
   const announce = useLiveAnnounce();
   const realtimeState = useRealtimeConnectionState();
@@ -433,7 +435,7 @@ export function GuidedPipelineSetupWizard({
   const canManageKeys = hasPermission('keys:manage');
 
   const [wizardState, setWizardState] = useState<PipelineWizardPersistedState>(() =>
-    resolveInitialWizardState(userId, routeParams),
+    resolveInitialWizardState(userId, workspaceId, routeParams),
   );
 
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -448,7 +450,9 @@ export function GuidedPipelineSetupWizard({
   // Persist wizard state to sessionStorage and sync URL query params after commit.
   const lastSyncedUrlKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    saveWizardState(userId, wizardState);
+    // Avoid writing the previous workspace's draft under the target workspace while a switch is in flight.
+    if (workspaceId !== mountedWorkspaceIdRef.current) return;
+    saveWizardState(userId, workspaceId, wizardState);
     if (!onUpdateRouteParams) return;
     const stepParam = stepNumberToParam(wizardState.activeStep);
     const versionParam =
@@ -475,7 +479,7 @@ export function GuidedPipelineSetupWizard({
       policyId: wizardState.policyId,
       version: versionParam,
     });
-  }, [userId, wizardState, onUpdateRouteParams]);
+  }, [userId, workspaceId, wizardState, onUpdateRouteParams]);
 
   // Core workspace queries (gated on catalog:read to avoid 403s for restricted roles)
   const connectionsQuery = useConnections({ enabled: canReadCatalog });
@@ -1472,7 +1476,7 @@ export function GuidedPipelineSetupWizard({
   };
 
   const handleSaveAndResumeLater = () => {
-    saveWizardState(userId, wizardState);
+    saveWizardState(userId, workspaceId, wizardState);
     setResumeSavedNotice(true);
     announce('Wizard progress saved. You can return to this URL at any time to resume.');
   };
@@ -1604,7 +1608,7 @@ export function GuidedPipelineSetupWizard({
       },
       {
         onSuccess: (created) => {
-          clearWizardState(userId);
+          clearWizardState(userId, workspaceId);
           announce(`Created pipeline ${created.name}.`);
           onCreated(created);
         },
