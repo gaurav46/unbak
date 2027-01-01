@@ -31,17 +31,15 @@ The OpenAPI contract suite (`python/tests/test_openapi_contract.py`) verifies th
 
 ## CI hash-pinned environment
 
-The `python-sdk` CI job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) pins Python `3.14` on Linux (`x86_64-manylinux_2_17`) and installs hash-verified dependencies from [`requirements-ci.txt`](requirements-ci.txt) (compiled from [`requirements-ci.in`](requirements-ci.in)) instead of editable installs:
+The `python-sdk` CI job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) pins Python `3.14` on Linux (`x86_64-manylinux_2_17`), installs hash-verified third-party dependencies from [`requirements-ci.txt`](requirements-ci.txt) (compiled from [`requirements-ci.in`](requirements-ci.in)), and builds and installs the three local packages offline with `--no-deps --no-build-isolation`:
 
 ```bash
 python3 -m venv .venv-python-sdk
 .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
-SITE_PACKAGES="$(.venv-python-sdk/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-printf '%s\n' \
-  "$PWD/python/unbak-sdk/src" \
-  "$PWD/python/apache-airflow-providers-unbak/src" \
-  "$PWD/python/dagster-unbak/src" \
-  > "$SITE_PACKAGES/unbak_local.pth"
+.venv-python-sdk/bin/pip install --no-deps --no-build-isolation \
+  ./python/unbak-sdk \
+  ./python/apache-airflow-providers-unbak \
+  ./python/dagster-unbak
 ```
 
 Because `python/requirements-ci.txt` locks Linux `x86_64-manylinux_2_17` wheels for Python `3.14`, contributors on macOS or other non-Linux hosts should continue using the editable local setup above.
