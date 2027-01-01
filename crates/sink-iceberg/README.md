@@ -18,8 +18,7 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   `WriteMode::Lake`, `WriteMode::Incremental`, and `WriteMode::FullRefreshAppend` (preserving
   source field nullability for `WriteMode::Raw`).
 - **SQL Catalog (`catalog.rs`):** `LakeCatalog` async trait (`load_table`, `create_table`,
-  `commit_metadata_cas`, `list_tables`) and canonical Postgres SQL queries targeting
-  `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, plus
+  `commit_metadata_cas`, `list_tables`) with compare-and-swap (CAS) metadata updates, plus
   `InMemorySqlCatalog` (implementing exact CAS conflict detection) behind the `test-support`
   Cargo feature (or crate unit tests). Downstream crates can enable `features = ["test-support"]`
   in `[dev-dependencies]` to use `InMemorySqlCatalog` in integration tests.

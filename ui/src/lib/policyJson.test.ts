@@ -1886,6 +1886,7 @@ describe('parsePolicyImportJson', () => {
     if (!malformedTopLevel.ok) {
       expect(malformedTopLevel.error).toContain('virtual_foreign_keys must be an array');
     }
+  });
 
   it('validates action, key_name, and nested transform_params across all leaf rule branches', () => {
     const buildPolicy = (action: string, transformParams: Record<string, unknown>) =>

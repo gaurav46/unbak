@@ -37,7 +37,7 @@ export interface UseCopyFeedbackResult<TKey extends string = string> {
 
 const DEFAULT_RESET_MS = 1800;
 
-async function writeToClipboard(
+export async function writeToClipboard(
   text: string,
   allowExecCommandFallback: boolean,
 ): Promise<{ ok: true } | { ok: false; error: unknown }> {
