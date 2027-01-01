@@ -2,7 +2,7 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref } fr
 import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
 import { ClearableTextInput } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
-import { ApiClientError, validatePolicyPredicate } from '../api/client';
+import { formatPredicateValidationError, validatePolicyPredicate } from '../api/client';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 
 export interface TableFilterPanelProps {
@@ -16,8 +16,6 @@ export interface TableFilterPanelProps {
 }
 
 const RLIKE_VALIDATION_DEBOUNCE_MS = 250;
-const SERVER_UNREACHABLE_WARNING =
-  'Could not verify RLIKE pattern with the server right now. Check your connection or try Validate again.';
 
 type ServerValidationState =
   | { status: 'idle' }
@@ -67,7 +65,7 @@ export function TableFilterPanel({
   }, [trimmed, stableCatalogColumns, tableName]);
 
   const needsServerValidation = Boolean(
-    trimmed && localValidation?.ok && predicateContainsRlike(trimmed),
+    editable && trimmed && localValidation?.ok && predicateContainsRlike(trimmed),
   );
   const validationKey = `${tableName}\0${catalogColumnsKey}\0${trimmed}`;
 
@@ -125,12 +123,13 @@ export function TableFilterPanel({
           if (controller.signal.aborted || seq !== requestSeqRef.current || isAbortError(err)) {
             return;
           }
-          const isHttpClientError =
-            err instanceof ApiClientError && err.status >= 400 && err.status < 500;
           setServerValidation({
             status: 'warning',
             key,
-            message: isHttpClientError ? err.message : SERVER_UNREACHABLE_WARNING,
+            message: formatPredicateValidationError(err, {
+              context: 'panel',
+              tableName: targetTable,
+            }),
           });
         });
     },
@@ -179,6 +178,9 @@ export function TableFilterPanel({
   const isPostgresPushdown = sourceConnection?.kind === 'postgres';
 
   const handleValidate = () => {
+    if (!editable) {
+      return;
+    }
     if (!trimmed) {
       cancelPendingServerCheck();
       setServerValidation({ status: 'idle' });
@@ -294,7 +296,7 @@ export function TableFilterPanel({
         <button
           type="button"
           onClick={handleValidate}
-          disabled={!trimmed}
+          disabled={!editable || !trimmed}
           className="shrink-0 rounded-lg border border-outline bg-white px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
         >
           Validate

@@ -44,7 +44,11 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { errorMessage, validatePolicyPredicate } from '../api/client';
+import {
+  errorMessage,
+  formatPredicateValidationError,
+  validatePolicyPredicate,
+} from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import {
   restoreFocusOrFallback,
@@ -3750,11 +3754,14 @@ function PolicyVersionEditor({
                 columns: availableColumns.length > 0 ? availableColumns : undefined,
                 table_name: tKey,
               });
-            } catch {
+            } catch (err: unknown) {
               if (!options?.silent) {
                 setMessage({
                   tone: 'error',
-                  text: `Could not verify RLIKE table filter for ${tKey} because the validation endpoint is unreachable. Try again before saving.`,
+                  text: formatPredicateValidationError(err, {
+                    context: 'save',
+                    tableName: tKey,
+                  }),
                 });
               }
               handleSelectTable(tKey);
