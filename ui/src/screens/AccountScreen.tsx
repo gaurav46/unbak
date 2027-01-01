@@ -18,7 +18,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type KeyboardEvent,
   type SubmitEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
@@ -57,7 +56,7 @@ import {
   Heading,
   mergeDescribedBy,
 } from '../components/FormControls';
-import { InlineConfirmAction } from '../components/InlineConfirmAction';
+import { InlineConfirmAction, InlineConfirmStrip } from '../components/InlineConfirmAction';
 import {
   LiveStatusRegion,
   LoadingStatus,
@@ -72,6 +71,7 @@ import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { usePendingSet } from '../lib/usePendingSet';
+import { useUncopiedCredentialGuard } from '../lib/useUncopiedCredentialGuard';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
   escapePosixSingleQuoted,
@@ -835,7 +835,6 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const copyButtonRef = useRef<HTMLButtonElement | null>(null);
   const revealedTokenRef = useRef<HTMLElement | null>(null);
   const dismissButtonRef = useRef<HTMLButtonElement | null>(null);
-  const keepOpenButtonRef = useRef<HTMLButtonElement | null>(null);
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const restoreModalFocusRef = useRef(true);
   const mountedRef = useRef(true);
@@ -846,12 +845,6 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       mountedRef.current = false;
     };
   }, []);
-
-  useEffect(() => {
-    if (confirmingDismiss) {
-      keepOpenButtonRef.current?.focus();
-    }
-  }, [confirmingDismiss]);
 
   const tokens = tokensQuery.data ?? [];
   const activeCount = tokens.filter(
@@ -909,60 +902,34 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     setConfirmingDismiss(false);
   }
 
-  async function copyTokenForGuard(): Promise<void> {
-    if (!revealedToken) return;
-    const writeText =
-      typeof navigator !== 'undefined' && typeof navigator.clipboard?.writeText === 'function'
-        ? navigator.clipboard.writeText.bind(navigator.clipboard)
-        : null;
-    if (!writeText) {
-      throw new Error(
-        'Clipboard unavailable. Stay on this page to select and copy the token manually.',
-      );
-    }
-    try {
-      await writeText(revealedToken.access_token);
-    } catch {
-      throw new Error(
-        'Clipboard unavailable. Stay on this page to select and copy the token manually.',
-      );
-    }
-    if (!mountedRef.current) return;
-    setCopyError(null);
-    setHasCopied(true);
-    setConfirmingDismiss(false);
-    announce('API token copied to clipboard.');
-  }
-
-  const clearRevealedTokenRef = useRef(clearRevealedToken);
-  const copyTokenForGuardRef = useRef(copyTokenForGuard);
-  useEffect(() => {
-    clearRevealedTokenRef.current = clearRevealedToken;
-    copyTokenForGuardRef.current = copyTokenForGuard;
-  });
-
-  useEffect(() => {
-    if (!onRegisterDirtyGuard) return;
-    if (!hasUncopiedToken || !revealedToken) {
-      onRegisterDirtyGuard(null);
-      return;
-    }
-    onRegisterDirtyGuard({
-      title: 'Uncopied personal API token',
-      description: (
+  const uncopiedTokenDescription = useMemo(
+    () =>
+      revealedToken ? (
         <>
           You have not copied <strong>{revealedToken.token.name}</strong> yet. Once you leave this
           page, the token secret will not be shown again.
         </>
-      ),
-      discardLabel: 'Leave without copying',
-      saveLabel: 'Copy token & continue',
-      canSave: true,
-      discard: () => clearRevealedTokenRef.current(),
-      save: () => copyTokenForGuardRef.current(),
-    });
-    return () => onRegisterDirtyGuard(null);
-  }, [hasUncopiedToken, onRegisterDirtyGuard, revealedToken]);
+      ) : null,
+    [revealedToken],
+  );
+
+  useUncopiedCredentialGuard({
+    onRegisterDirtyGuard,
+    hasUncopiedCredential: hasUncopiedToken,
+    secretValue: revealedToken?.access_token,
+    title: 'Uncopied personal API token',
+    description: uncopiedTokenDescription,
+    saveLabel: 'Copy token & continue',
+    clipboardUnavailableMessage:
+      'Clipboard unavailable. Stay on this page to select and copy the token manually.',
+    onDiscard: clearRevealedToken,
+    onCopySuccess: () => {
+      setCopyError(null);
+      setHasCopied(true);
+      setConfirmingDismiss(false);
+      announce('API token copied to clipboard.');
+    },
+  });
 
   function selectRevealedTokenText() {
     const el = revealedTokenRef.current;
@@ -1178,28 +1145,6 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       return;
     }
     setConfirmingDismiss(true);
-  }
-
-  function handleCancelDismiss() {
-    setConfirmingDismiss(false);
-    window.requestAnimationFrame(() => {
-      if (mountedRef.current) {
-        dismissButtonRef.current?.focus();
-      }
-    });
-  }
-
-  function handleConfirmDismiss() {
-    clearRevealedToken();
-    restoreFocusOrFallback(tokensHeadingRef);
-  }
-
-  function handleDismissGroupKeyDown(event: KeyboardEvent<HTMLDivElement>) {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-      handleCancelDismiss();
-    }
   }
 
   async function handleRevoke(tok: ApiTokenSummary) {
@@ -2003,31 +1948,24 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                 </p>
               )}
 
-              {confirmingDismiss && (
-                // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-                <div
-                  role="group"
-                  aria-label="Confirm dismissing uncopied token"
-                  onKeyDown={handleDismissGroupKeyDown}
-                  className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-100/60 px-3 py-2.5 text-xs text-amber-950"
-                >
+              <InlineConfirmStrip
+                open={confirmingDismiss}
+                onCancel={() => setConfirmingDismiss(false)}
+                onConfirm={clearRevealedToken}
+                groupLabel="Confirm dismissing uncopied token"
+                summary={
                   <p className="font-medium">
                     You have not copied this token yet. Once dismissed, it cannot be viewed again.
                   </p>
-                  <div className="flex items-center gap-2 shrink-0">
-                    <OutlinedButton ref={keepOpenButtonRef} onClick={handleCancelDismiss} size="sm">
-                      Keep open
-                    </OutlinedButton>
-                    <button
-                      type="button"
-                      onClick={handleConfirmDismiss}
-                      className="h-8 rounded-full bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700 transition-colors"
-                    >
-                      Dismiss anyway
-                    </button>
-                  </div>
-                </div>
-              )}
+                }
+                cancelLabel="Keep open"
+                confirmLabel="Dismiss anyway"
+                returnFocusRef={dismissButtonRef}
+                fallbackFocusRef={tokensHeadingRef}
+                groupClassName="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-100/60 px-3 py-2.5 text-xs text-amber-950"
+                actionsClassName="flex items-center gap-2 shrink-0"
+                confirmClassName="h-8 rounded-full bg-rose-600 px-3 text-xs font-semibold text-white hover:bg-rose-700 transition-colors"
+              />
             </div>
           )}
 

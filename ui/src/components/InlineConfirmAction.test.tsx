@@ -2,7 +2,7 @@ import { useRef, useState } from 'react';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import { InlineConfirmAction } from './InlineConfirmAction';
+import { InlineConfirmAction, InlineConfirmStrip } from './InlineConfirmAction';
 
 function ConfirmListHarness() {
   const [items, setItems] = useState(['alpha', 'beta']);
@@ -550,5 +550,102 @@ describe('InlineConfirmAction', () => {
     expect(fallbackPendingBtn).not.toHaveAttribute('aria-label');
     expect(fallbackPendingBtn).toHaveAttribute('aria-busy', 'true');
     expect(fallbackPendingBtn).toHaveAttribute('aria-disabled', 'true');
+  });
+});
+
+describe('InlineConfirmStrip', () => {
+  function ExternalTriggerBannerHarness() {
+    const [bannerVisible, setBannerVisible] = useState(true);
+    const [confirming, setConfirming] = useState(false);
+    const dismissButtonRef = useRef<HTMLButtonElement | null>(null);
+    const fallbackHeadingRef = useRef<HTMLHeadingElement | null>(null);
+
+    return (
+      <div>
+        <h2 ref={fallbackHeadingRef} tabIndex={-1}>
+          Credentials
+        </h2>
+        {bannerVisible && (
+          <section aria-label="One-time secret banner">
+            <button
+              ref={dismissButtonRef}
+              type="button"
+              aria-label="Dismiss secret banner"
+              onClick={() => setConfirming(true)}
+            >
+              Dismiss
+            </button>
+            <button type="button" onClick={() => setConfirming(false)}>
+              Copy secret
+            </button>
+            <InlineConfirmStrip
+              open={confirming}
+              onCancel={() => setConfirming(false)}
+              onConfirm={() => {
+                setConfirming(false);
+                setBannerVisible(false);
+              }}
+              groupLabel="Confirm dismissing uncopied secret"
+              summary={<p>Secret not copied yet.</p>}
+              cancelLabel="Keep open"
+              confirmLabel="Dismiss anyway"
+              returnFocusRef={dismissButtonRef}
+              fallbackFocusRef={fallbackHeadingRef}
+            />
+          </section>
+        )}
+      </div>
+    );
+  }
+
+  it('focuses cancel on open, keeps external trigger mounted, restores focus on cancel/Escape, avoids stealing focus on external close, and focuses fallback on confirm', async () => {
+    const user = userEvent.setup();
+    render(<ExternalTriggerBannerHarness />);
+
+    const dismissBtn = screen.getByRole('button', { name: /dismiss secret banner/i });
+    await user.click(dismissBtn);
+
+    // External trigger stays mounted in place while confirmation strip opens.
+    expect(dismissBtn).toBeInTheDocument();
+    const confirmGroup = screen.getByRole('group', {
+      name: /confirm dismissing uncopied secret/i,
+    });
+    expect(confirmGroup).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^keep open$/i })).toHaveFocus();
+
+    // Clicking cancel closes the strip and restores focus to the external trigger.
+    await user.click(screen.getByRole('button', { name: /^keep open$/i }));
+    expect(
+      screen.queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
+    ).not.toBeInTheDocument();
+    expect(dismissBtn).toHaveFocus();
+
+    // Pressing Escape closes the strip and restores focus to the external trigger.
+    await user.click(dismissBtn);
+    expect(screen.getByRole('button', { name: /^keep open$/i })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
+    ).not.toBeInTheDocument();
+    expect(dismissBtn).toHaveFocus();
+
+    // Closing externally while focus moved to another button does not steal focus back to trigger.
+    await user.click(dismissBtn);
+    const copyBtn = screen.getByRole('button', { name: /^copy secret$/i });
+    await user.click(copyBtn);
+    expect(
+      screen.queryByRole('group', { name: /confirm dismissing uncopied secret/i }),
+    ).not.toBeInTheDocument();
+    expect(copyBtn).toHaveFocus();
+
+    // Confirming unmounts the banner and moves focus to fallbackFocusRef.
+    await user.click(dismissBtn);
+    await user.click(screen.getByRole('button', { name: /^dismiss anyway$/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('region', { name: /one-time secret banner/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByRole('heading', { name: /credentials/i })).toHaveFocus();
   });
 });
