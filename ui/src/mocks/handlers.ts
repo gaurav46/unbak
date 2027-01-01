@@ -10134,7 +10134,16 @@ export const handlers: HttpHandler[] = [
     }
     const matchedRows = filteredSourceRows.length;
 
-    // Pre-compile table_rule.rows predicates for row-aligned evaluation.
+    // Pre-compile table_rule.where_filter and table_rule.rows predicates for row-aligned evaluation.
+    const compiledWhereFilter =
+      tableRule.where_filter && tableRule.where_filter.trim().length > 0
+        ? compileMockRowPredicate(tableRule.where_filter.trim())
+        : null;
+    const whereFilterEvaluate =
+      compiledWhereFilter && !('error' in compiledWhereFilter)
+        ? compiledWhereFilter.evaluate
+        : null;
+
     const compiledRowRules = rowRules.map((rr) => {
       const excludeFn =
         rr.exclude_when && rr.exclude_when.trim()
@@ -10226,7 +10235,9 @@ export const handlers: HttpHandler[] = [
     })();
 
     const previewRows: PreviewRow[] = filteredSourceRows.map(({ rowIndex, values }) => {
-      const excluded = compiledRowRules.some((rr) => rr.exclude?.(values) === true);
+      const excluded =
+        (whereFilterEvaluate !== null && !whereFilterEvaluate(values)) ||
+        compiledRowRules.some((rr) => rr.exclude?.(values) === true);
       const cells: Record<string, PreviewRowCell> = {};
 
       for (const baseColRule of evalColumns) {

@@ -1,6 +1,7 @@
 import { memo } from 'react';
 import { LinkHorizontal, Pencil, TriangleExclamationPoint } from 'lucide-react';
 import type { ColumnAction, ColumnPreviewResult, PolicyColumnRule, PreviewRow } from '../api/types';
+import { getColumnLinkGroup } from '../lib/transformParams';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ScrollableRegion } from './ScrollableRegion';
 
@@ -39,6 +40,8 @@ function actionBadgeTone(action: ColumnAction): string {
       return 'border-indigo-200 bg-indigo-50 text-indigo-800';
     case 'fake':
       return 'border-violet-200 bg-violet-50 text-violet-800';
+    case 'continuous':
+      return 'border-emerald-200 bg-emerald-50 text-emerald-800';
     case 'redact':
     case 'generalize':
     case 'date_shift':
@@ -94,7 +97,9 @@ const TablePreviewRow = memo(function TablePreviewRow({
             : isSelected
               ? 'bg-indigo-50/25'
               : isLinkedHighlight
-                ? 'bg-violet-50/25'
+                ? col.action === 'continuous'
+                  ? 'bg-emerald-50/25'
+                  : 'bg-violet-50/25'
                 : '';
 
         return (
@@ -193,8 +198,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
               const isLinkedHighlight = highlightedColumnSet.has(col.column);
               const colResult = columnResultByName.get(col.column);
               const hasWarnings = (colResult?.warnings.length ?? 0) > 0;
-              const linkGroup =
-                col.action === 'fake' ? col.transform_params?.link_group?.trim() : undefined;
+              const linkGroup = getColumnLinkGroup(col);
               const trimmedOutputName = col.action !== 'drop' ? col.output_name?.trim() : undefined;
               const outputAlias =
                 trimmedOutputName &&
@@ -212,7 +216,13 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                   key={col.column}
                   scope="col"
                   className={`min-w-[148px] border-r border-slate-200/80 p-0 align-top last:border-r-0 ${
-                    isSelected ? 'bg-indigo-50/90' : isLinkedHighlight ? 'bg-violet-50/70' : ''
+                    isSelected
+                      ? 'bg-indigo-50/90'
+                      : isLinkedHighlight
+                        ? col.action === 'continuous'
+                          ? 'bg-emerald-50/70'
+                          : 'bg-violet-50/70'
+                        : ''
                   }`}
                 >
                   <button
@@ -256,6 +266,7 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                     )}
                     <span className="flex flex-wrap items-center gap-1">
                       <span
+                        data-testid={`table-preview-col-action-${col.column}`}
                         className={`inline-flex items-center rounded border px-1.5 py-0.25 font-mono text-[10px] font-semibold ${actionBadgeTone(
                           col.action,
                         )}`}
@@ -263,9 +274,16 @@ export const TablePreviewGrid = memo(function TablePreviewGrid({
                         {col.action}
                       </span>
                       {linkGroup && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-violet-100 px-1.5 py-0.25 font-mono text-[10px] font-medium text-violet-800">
+                        <span
+                          data-testid={`table-preview-col-link-group-${col.column}`}
+                          className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.25 font-mono text-[10px] font-medium ${
+                            linkGroup.action === 'continuous'
+                              ? 'bg-emerald-100 text-emerald-800'
+                              : 'bg-violet-100 text-violet-800'
+                          }`}
+                        >
                           <LinkHorizontal className="h-2.5 w-2.5" aria-hidden="true" />
-                          {linkGroup}
+                          {linkGroup.name}
                         </span>
                       )}
                     </span>
