@@ -118,6 +118,7 @@ export function ScimProvisioningTab({
   const tokenStatusRef = useRef<HTMLDivElement | null>(null);
   const groupsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const isCreatingTokenRef = useRef(false);
+  const tokenNameInputRef = useRef<HTMLInputElement | null>(null);
   const createTokenSubmitBtnRef = useRef<HTMLButtonElement | null>(null);
   const overwriteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const wasConfirmingOverwriteRef = useRef(false);
@@ -254,6 +255,7 @@ export function ScimProvisioningTab({
     if (!trimmed) {
       setCreateTokenError(null);
       setTokenNameError('Enter a descriptive name for this SCIM token.');
+      tokenNameInputRef.current?.focus();
       return null;
     }
     setTokenNameError(null);
@@ -321,8 +323,10 @@ export function ScimProvisioningTab({
     executeCreateToken(trimmed);
   };
 
-  const handleOverwriteConfirmKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
+  const handleOverwriteConfirmKeyDown = (
+    event: KeyboardEvent<HTMLInputElement | HTMLButtonElement>,
+  ) => {
+    if (event.key === 'Escape' && !event.defaultPrevented && showOverwriteConfirmation) {
       event.preventDefault();
       event.stopPropagation();
       if (createToken.isPending || isCreatingTokenRef.current) {
@@ -582,6 +586,7 @@ export function ScimProvisioningTab({
                       {(controlProps) => (
                         <TextInput
                           {...controlProps}
+                          ref={tokenNameInputRef}
                           type="text"
                           maxLength={120}
                           placeholder="e.g. IdP Production"
@@ -589,6 +594,7 @@ export function ScimProvisioningTab({
                           readOnly={createToken.isPending}
                           aria-disabled={createToken.isPending || undefined}
                           aria-busy={createToken.isPending || undefined}
+                          onKeyDown={handleOverwriteConfirmKeyDown}
                           onChange={(e) => {
                             if (createToken.isPending) return;
                             setTokenName(e.target.value);

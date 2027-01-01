@@ -988,17 +988,42 @@ describe('SCIM 2.0 Provisioning UI', () => {
       // Still displaying the first token because no POST was sent
       expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(/idp staging/i);
 
-      // 3. Clicking Cancel dismisses the warning without closing the form or losing the input value
-      await user.click(cancelOverwriteBtn);
+      // 3. Pressing Escape while focused on Token name dismisses only the overwrite warning (keeping form open)
+      const tokenNameInput = screen.getByLabelText(/token name/i);
+      tokenNameInput.focus();
+      expect(tokenNameInput).toHaveFocus();
+      await user.keyboard('{Escape}');
+      expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
+      expect(tokenNameInput).toHaveValue('Okta Rotation Q2');
+      expect(tokenNameInput).toHaveFocus();
+
+      // 3b. Clicking Cancel also dismisses the warning without closing the form or losing the input value
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      const cancelOverwriteBtnAgain = within(
+        screen.getByTestId('scim-overwrite-token-confirm'),
+      ).getByRole('button', { name: /^cancel$/i });
+      await user.click(cancelOverwriteBtnAgain);
       expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
       expect(screen.getByLabelText(/token name/i)).toHaveValue('Okta Rotation Q2');
       expect(screen.getByRole('button', { name: /create scim token/i })).toHaveFocus();
 
-      // 4. Re-submitting and clicking "Replace and create token" overwrites the uncopied token
+      // 4. Clearing Token name before clicking "Replace and create token" sets field error and moves focus to #scim-token-name
       await user.click(screen.getByRole('button', { name: /create scim token/i }));
       const secondConfirm = screen.getByTestId('scim-overwrite-token-confirm');
+      await user.clear(screen.getByLabelText(/token name/i));
       await user.click(
         within(secondConfirm).getByRole('button', { name: /replace and create token/i }),
+      );
+      expect(screen.getByLabelText(/token name/i)).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText(/token name/i)).toHaveFocus();
+      expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(/idp staging/i);
+
+      // Re-entering a valid name and clicking "Replace and create token" overwrites the uncopied token
+      await user.type(screen.getByLabelText(/token name/i), 'Okta Rotation Q2');
+      await user.click(
+        within(screen.getByTestId('scim-overwrite-token-confirm')).getByRole('button', {
+          name: /replace and create token/i,
+        }),
       );
 
       await waitFor(() => {
