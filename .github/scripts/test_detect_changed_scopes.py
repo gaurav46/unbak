@@ -922,6 +922,21 @@ class WorkflowWiringContractTest(unittest.TestCase):
         codeql_doc = yaml.safe_load(
             (REPO_ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
         )
+        triggers = codeql_doc.get(True, codeql_doc.get("on"))
+        self.assertIsInstance(triggers, dict)
+        self.assertIn("merge_group", triggers)
+        self.assertIn("pull_request", triggers)
+        self.assertIn("push", triggers)
+        self.assertIn("schedule", triggers)
+        self.assertIn("workflow_dispatch", triggers)
+
+        self.assertEqual(
+            codeql_doc["concurrency"],
+            {
+                "group": "codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}",
+                "cancel-in-progress": "${{ github.event_name == 'pull_request' }}",
+            },
+        )
         self.assertEqual(codeql_doc["permissions"], {"contents": "read"})
         self.assertEqual(codeql_doc["env"]["GIT_DEFAULT_HASH"], "sha256")
 
@@ -989,6 +1004,175 @@ class WorkflowWiringContractTest(unittest.TestCase):
             s for s in go_job["steps"] if str(s.get("uses", "")).startswith("github/codeql-action/analyze@")
         )
         self.assertEqual(go_analyze["with"]["category"], "/language:go")
+
+        self.assertIn("codeql-required", jobs)
+        gate = jobs["codeql-required"]
+        self.assertEqual(gate["name"], "CodeQL · required")
+        self.assertEqual(
+            gate["if"],
+            "always() && !cancelled() && vars.ENABLE_CODE_SCANNING == 'true'",
+        )
+        self.assertEqual(gate["runs-on"], "ubuntu-latest")
+        self.assertEqual(gate["timeout-minutes"], 5)
+        self.assertNotIn("permissions", gate)
+
+        expected_needs = [
+            "detect",
+            "actions",
+            "rust",
+            "typescript",
+            "python",
+            "go",
+        ]
+        self.assertEqual(gate["needs"], expected_needs)
+
+        steps = gate["steps"]
+        self.assertGreater(len(steps), 0)
+        for step in steps:
+            self.assertNotIn("uses", step)
+            self.assertNotIn("${{", step.get("run", ""))
+
+        path_filtered_jobs = {
+            job_id
+            for job_id, job_def in jobs.items()
+            if isinstance(job_def, dict)
+            and "needs.detect.outputs." in str(job_def.get("if", ""))
+        }
+        self.assertEqual(
+            sorted(path_filtered_jobs - set(gate["needs"])),
+            [],
+            msg="codeql-required must depend on every path-filtered CodeQL job",
+        )
+
+        step_env = steps[0]["env"]
+        for dep in expected_needs:
+            expected_expr = f"${{{{ needs.{dep}.result }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"codeql-required env must pass {expected_expr}",
+            )
+        for scope_output in ("actions", "rust", "fuzz", "ui", "python", "go"):
+            expected_expr = f"${{{{ needs.detect.outputs.{scope_output} }}}}"
+            self.assertIn(
+                expected_expr,
+                step_env.values(),
+                msg=f"codeql-required env must pass {expected_expr}",
+            )
+
+    def test_codeql_required_script_passes_on_valid_runs_and_fails_on_errors(self) -> None:
+        codeql_doc = yaml.safe_load(
+            (REPO_ROOT / ".github" / "workflows" / "codeql.yml").read_text(encoding="utf-8")
+        )
+        step_run = codeql_doc["jobs"]["codeql-required"]["steps"][0]["run"]
+
+        base_passing_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "DETECT_RESULT": "success",
+            "ACTIONS_RESULT": "skipped",
+            "RUST_RESULT": "skipped",
+            "TYPESCRIPT_RESULT": "skipped",
+            "PYTHON_RESULT": "skipped",
+            "GO_RESULT": "skipped",
+            "ACTIONS_ENABLED": "false",
+            "RUST_ENABLED": "false",
+            "FUZZ_ENABLED": "false",
+            "UI_ENABLED": "false",
+            "PYTHON_ENABLED": "false",
+            "GO_ENABLED": "false",
+        }
+
+        def run_gate(overrides: dict[str, str]) -> subprocess.CompletedProcess[str]:
+            env = {**base_passing_env, **overrides}
+            return subprocess.run(
+                ["bash", "-c", step_run],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+        # Unrelated PR (all scopes disabled and skipped) passes.
+        proc = run_gate({})
+        self.assertEqual(proc.returncode, 0, msg=proc.stdout + proc.stderr)
+
+        # Full run (all scopes enabled and succeeding) passes.
+        proc_full = run_gate(
+            {
+                "ACTIONS_ENABLED": "true",
+                "RUST_ENABLED": "true",
+                "FUZZ_ENABLED": "true",
+                "UI_ENABLED": "true",
+                "PYTHON_ENABLED": "true",
+                "GO_ENABLED": "true",
+                "ACTIONS_RESULT": "success",
+                "RUST_RESULT": "success",
+                "TYPESCRIPT_RESULT": "success",
+                "PYTHON_RESULT": "success",
+                "GO_RESULT": "success",
+            }
+        )
+        self.assertEqual(proc_full.returncode, 0, msg=proc_full.stdout + proc_full.stderr)
+
+        # Fuzz-only PR enables rust analysis and passes when rust succeeds.
+        proc_fuzz = run_gate(
+            {
+                "FUZZ_ENABLED": "true",
+                "RUST_RESULT": "success",
+            }
+        )
+        self.assertEqual(proc_fuzz.returncode, 0, msg=proc_fuzz.stdout + proc_fuzz.stderr)
+
+        # Failure / cancellation / unexpected skip cases all fail and name the offending job.
+        failure_cases = (
+            ("detect failed", {"DETECT_RESULT": "failure"}, "detect: failure"),
+            ("detect cancelled", {"DETECT_RESULT": "cancelled"}, "detect: cancelled"),
+            (
+                "enabled actions failed",
+                {"ACTIONS_ENABLED": "true", "ACTIONS_RESULT": "failure"},
+                "actions: failure",
+            ),
+            (
+                "enabled rust (via rust) cancelled",
+                {"RUST_ENABLED": "true", "RUST_RESULT": "cancelled"},
+                "rust: cancelled",
+            ),
+            (
+                "enabled rust (via fuzz) unexpectedly skipped",
+                {"FUZZ_ENABLED": "true", "RUST_RESULT": "skipped"},
+                "rust: skipped",
+            ),
+            (
+                "enabled typescript failed",
+                {"UI_ENABLED": "true", "TYPESCRIPT_RESULT": "failure"},
+                "typescript: failure",
+            ),
+            (
+                "enabled python unexpectedly skipped",
+                {"PYTHON_ENABLED": "true", "PYTHON_RESULT": "skipped"},
+                "python: skipped",
+            ),
+            (
+                "enabled go failed",
+                {"GO_ENABLED": "true", "GO_RESULT": "failure"},
+                "go: failure",
+            ),
+            (
+                "disabled go failed",
+                {"GO_ENABLED": "false", "GO_RESULT": "failure"},
+                "go: failure",
+            ),
+            (
+                "disabled python cancelled",
+                {"PYTHON_ENABLED": "false", "PYTHON_RESULT": "cancelled"},
+                "python: cancelled",
+            ),
+        )
+        for label, overrides, expected_text in failure_cases:
+            with self.subTest(case=label):
+                res = run_gate(overrides)
+                self.assertNotEqual(res.returncode, 0, msg=res.stdout + res.stderr)
+                self.assertIn(expected_text, res.stdout)
 
 
 if __name__ == "__main__":

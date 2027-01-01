@@ -212,9 +212,7 @@ class UnbakClient:
                     self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
-                raise UnbakTransportError(
-                    f"Request failed ({method} {path}): {safe_msg}"
-                ) from None
+                raise UnbakTransportError(f"Request failed ({method} {path}): {safe_msg}") from None
 
             if 200 <= response.status_code < 300:
                 return response.json()
@@ -425,9 +423,7 @@ class AsyncUnbakClient:
                     await self._sleep(self.retry_config.delay_for_attempt(attempt))
                     continue
                 safe_msg = redact_secrets(str(exc), token=self._api_token)
-                raise UnbakTransportError(
-                    f"Request failed ({method} {path}): {safe_msg}"
-                ) from None
+                raise UnbakTransportError(f"Request failed ({method} {path}): {safe_msg}") from None
 
             if 200 <= response.status_code < 300:
                 return response.json()
