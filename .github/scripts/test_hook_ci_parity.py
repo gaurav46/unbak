@@ -3,10 +3,11 @@
 
 Verifies that:
 - ``crates/unbak-policy/*`` triggers fuzz ``clippy`` and ``cargo deny`` in ``pre-push``.
-- ``python/*`` triggers ``ruff check .`` in ``pre-commit`` and ``ruff check .`` + ``pytest -v``
-  in ``pre-push``, preferring ``.venv-python-sdk/bin/`` when executable.
+- ``python/*`` triggers ``ruff format --check .`` + ``ruff check .`` in ``pre-commit`` and
+  ``ruff format --check .`` + ``ruff check .`` + ``pytest -v`` in ``pre-push``, preferring
+  ``.venv-python-sdk/bin/`` when executable.
 - ``terraform-provider-unbak/*`` triggers ``gofmt -l`` on staged ``.go`` files in ``pre-commit``
-  and ``go vet ./...`` + ``go test -count=1 ./...`` in ``pre-push``.
+  and ``gofmt -l .`` + ``go vet ./...`` + ``go test -count=1 ./...`` in ``pre-push``.
 - Unrelated paths skip these checks, and missing tools fail loudly with setup hints.
 """
 
@@ -108,6 +109,9 @@ class HookCiParityTest(unittest.TestCase):
                     "#!/usr/bin/env sh\n"
                     f'printf "%s %s\\n" "path-ruff:$(basename "$PWD")" "$*" >> "{log_path}"\n'
                     'if [ "${STUB_FAIL_RUFF:-0}" = "1" ]; then exit 1; fi\n'
+                    'if [ -n "${STUB_FAIL_RUFF_SUBCOMMAND:-}" ] && [ "${1:-}" = "$STUB_FAIL_RUFF_SUBCOMMAND" ]; then\n'
+                    "    exit 1\n"
+                    "fi\n"
                     "exit 0\n",
                 )
             elif tool == "pytest":
@@ -132,7 +136,11 @@ class HookCiParityTest(unittest.TestCase):
                 _write_executable(
                     stub,
                     "#!/usr/bin/env sh\n"
-                    f'printf "%s %s\\n" "gofmt" "$*" >> "{log_path}"\n'
+                    'if [ "$(basename "$PWD")" = "terraform-provider-unbak" ]; then\n'
+                    f'    printf "%s %s\\n" "gofmt:terraform-provider-unbak" "$*" >> "{log_path}"\n'
+                    "else\n"
+                    f'    printf "%s %s\\n" "gofmt" "$*" >> "{log_path}"\n'
+                    "fi\n"
                     'if [ -n "${STUB_GOFMT_OUTPUT:-}" ]; then\n'
                     '    printf "%s\\n" "$STUB_GOFMT_OUTPUT"\n'
                     "fi\n"
@@ -166,6 +174,7 @@ class HookCiParityTest(unittest.TestCase):
 
         for var in (
             "STUB_FAIL_RUFF",
+            "STUB_FAIL_RUFF_SUBCOMMAND",
             "STUB_FAIL_PYTEST",
             "STUB_FAIL_GO_SUBCOMMAND",
             "STUB_GOFMT_OUTPUT",
@@ -181,6 +190,9 @@ class HookCiParityTest(unittest.TestCase):
             "#!/usr/bin/env sh\n"
             f'printf "%s %s\\n" "venv-ruff:$(basename "$PWD")" "$*" >> "{log_path}"\n'
             'if [ "${STUB_FAIL_RUFF:-0}" = "1" ]; then exit 1; fi\n'
+            'if [ -n "${STUB_FAIL_RUFF_SUBCOMMAND:-}" ] && [ "${1:-}" = "$STUB_FAIL_RUFF_SUBCOMMAND" ]; then\n'
+            "    exit 1\n"
+            "fi\n"
             "exit 0\n",
         )
         _write_executable(
@@ -334,8 +346,13 @@ class HookCiParityTest(unittest.TestCase):
                         0,
                         msg=f"hook failed ({push_kind}): stderr={proc.stderr!r}",
                     )
+                    self.assertIn("path-ruff:python format --check .", invocations)
                     self.assertIn("path-ruff:python check .", invocations)
                     self.assertIn("path-pytest:python -v", invocations)
+                    self.assertLess(
+                        invocations.index("path-ruff:python format --check ."),
+                        invocations.index("path-ruff:python check ."),
+                    )
                     self.assertLess(
                         invocations.index("path-ruff:python check ."),
                         invocations.index("path-pytest:python -v"),
@@ -353,28 +370,53 @@ class HookCiParityTest(unittest.TestCase):
                 new_branch=False,
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
+            self.assertIn("venv-ruff:python format --check .", invocations)
             self.assertIn("venv-ruff:python check .", invocations)
             self.assertIn("venv-pytest:python -v", invocations)
+            self.assertLess(
+                invocations.index("venv-ruff:python format --check ."),
+                invocations.index("venv-ruff:python check ."),
+            )
+            self.assertNotIn("path-ruff:python format --check .", invocations)
             self.assertNotIn("path-ruff:python check .", invocations)
             self.assertNotIn("path-pytest:python -v", invocations)
 
-            # Verify ruff failure aborts before pytest.
-            failing_env = env.copy()
-            failing_env["STUB_FAIL_RUFF"] = "1"
+            # Verify ruff format failure aborts before ruff check and pytest.
+            failing_format_env = env.copy()
+            failing_format_env["STUB_FAIL_RUFF_SUBCOMMAND"] = "format"
             proc, invocations = self._run_pre_push_for_committed_path(
                 root,
                 base_oid,
                 log_path,
-                failing_env,
+                failing_format_env,
+                "python/tests/test_client.py",
+                content="def test_unformatted(): pass\n",
+                new_branch=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("venv-ruff:python format --check .", invocations)
+            self.assertNotIn("venv-ruff:python check .", invocations)
+            self.assertNotIn("venv-pytest:python -v", invocations)
+            self.assertIn("ruff format .", proc.stderr)
+
+            # Verify ruff check failure aborts before pytest.
+            failing_check_env = env.copy()
+            failing_check_env["STUB_FAIL_RUFF_SUBCOMMAND"] = "check"
+            proc, invocations = self._run_pre_push_for_committed_path(
+                root,
+                base_oid,
+                log_path,
+                failing_check_env,
                 "python/tests/test_client.py",
                 content="def test_bad(): pass\n",
                 new_branch=False,
             )
             self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("venv-ruff:python format --check .", invocations)
             self.assertIn("venv-ruff:python check .", invocations)
             self.assertNotIn("venv-pytest:python -v", invocations)
 
-    def test_pre_push_runs_go_vet_and_go_test_for_terraform_changes(self) -> None:
+    def test_pre_push_runs_gofmt_go_vet_and_go_test_for_terraform_changes(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             base_oid, log_path, _, env = self._init_temp_repo(root)
@@ -396,12 +438,52 @@ class HookCiParityTest(unittest.TestCase):
                         0,
                         msg=f"hook failed ({push_kind}): stderr={proc.stderr!r}",
                     )
+                    self.assertIn("gofmt:terraform-provider-unbak -l .", invocations)
                     self.assertIn("go:terraform-provider-unbak vet ./...", invocations)
                     self.assertIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
+                    self.assertLess(
+                        invocations.index("gofmt:terraform-provider-unbak -l ."),
+                        invocations.index("go:terraform-provider-unbak vet ./..."),
+                    )
                     self.assertLess(
                         invocations.index("go:terraform-provider-unbak vet ./..."),
                         invocations.index("go:terraform-provider-unbak test -count=1 ./..."),
                     )
+
+            # Verify unformatted gofmt output (exit 0) aborts before go vet and go test.
+            unformatted_env = env.copy()
+            unformatted_env["STUB_GOFMT_OUTPUT"] = "internal/provider/provider.go"
+            proc, invocations = self._run_pre_push_for_committed_path(
+                root,
+                base_oid,
+                log_path,
+                unformatted_env,
+                "terraform-provider-unbak/main.go",
+                content="package main\n",
+                new_branch=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("gofmt:terraform-provider-unbak -l .", invocations)
+            self.assertNotIn("go:terraform-provider-unbak vet ./...", invocations)
+            self.assertNotIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
+            self.assertIn("gofmt -w .", proc.stderr)
+
+            # Verify non-zero gofmt exit aborts before go vet and go test.
+            failing_gofmt_env = env.copy()
+            failing_gofmt_env["STUB_FAIL_GOFMT"] = "1"
+            proc, invocations = self._run_pre_push_for_committed_path(
+                root,
+                base_oid,
+                log_path,
+                failing_gofmt_env,
+                "terraform-provider-unbak/main.go",
+                content="package main\n",
+                new_branch=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("gofmt:terraform-provider-unbak -l .", invocations)
+            self.assertNotIn("go:terraform-provider-unbak vet ./...", invocations)
+            self.assertNotIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
 
             # Verify go vet failure aborts before go test.
             failing_env = env.copy()
@@ -416,6 +498,7 @@ class HookCiParityTest(unittest.TestCase):
                 new_branch=False,
             )
             self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("gofmt:terraform-provider-unbak -l .", invocations)
             self.assertIn("go:terraform-provider-unbak vet ./...", invocations)
             self.assertNotIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
 
@@ -443,7 +526,13 @@ class HookCiParityTest(unittest.TestCase):
                     self.assertNotIn(FUZZ_CLIPPY_CMD, invocations)
                     self.assertNotIn(CARGO_FUZZ_DENY_CMD, invocations)
                     self.assertFalse(
-                        any("ruff" in inv or "pytest" in inv or inv.startswith("go:") for inv in invocations),
+                        any(
+                            "ruff" in inv
+                            or "pytest" in inv
+                            or inv.startswith("go:")
+                            or inv.startswith("gofmt")
+                            for inv in invocations
+                        ),
                         msg=f"unexpected Python/Go invocation for {rel_path}: {invocations}",
                     )
 
@@ -480,12 +569,34 @@ class HookCiParityTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("docs/ci.md", proc.stderr)
 
+        # Verify missing gofmt fails loudly even when go is available.
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base_oid, log_path, _, env = self._init_temp_repo(
+                root,
+                omit_tools={"gofmt"},
+            )
+
+            proc, invocations = self._run_pre_push_for_committed_path(
+                root,
+                base_oid,
+                log_path,
+                env,
+                "terraform-provider-unbak/main.go",
+                content="package main\n",
+                new_branch=False,
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("gofmt", proc.stderr)
+            self.assertIn("docs/ci.md", proc.stderr)
+            self.assertNotIn("go:terraform-provider-unbak vet ./...", invocations)
+
     def test_pre_commit_runs_ruff_for_python_and_gofmt_for_terraform_go(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
             base_oid, log_path, _, env = self._init_temp_repo(root)
 
-            # Python staged file runs ruff via PATH fallback.
+            # Python staged file runs ruff format --check . then ruff check . via PATH fallback.
             proc, invocations = self._run_pre_commit_for_staged_path(
                 root,
                 base_oid,
@@ -495,8 +606,13 @@ class HookCiParityTest(unittest.TestCase):
                 content="x = 1\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
+            self.assertIn("path-ruff:python format --check .", invocations)
             self.assertIn("path-ruff:python check .", invocations)
-            self.assertFalse(any(inv.startswith("gofmt ") for inv in invocations))
+            self.assertLess(
+                invocations.index("path-ruff:python format --check ."),
+                invocations.index("path-ruff:python check ."),
+            )
+            self.assertFalse(any(inv.startswith("gofmt") for inv in invocations))
 
             # Python staged file prefers .venv-python-sdk/bin/ruff.
             self._install_venv_python_stubs(root, log_path)
@@ -509,6 +625,42 @@ class HookCiParityTest(unittest.TestCase):
                 content="x = 2\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
+            self.assertIn("venv-ruff:python format --check .", invocations)
+            self.assertIn("venv-ruff:python check .", invocations)
+            self.assertLess(
+                invocations.index("venv-ruff:python format --check ."),
+                invocations.index("venv-ruff:python check ."),
+            )
+
+            # Python ruff format failure aborts before ruff check with fix hint.
+            failing_format_env = env.copy()
+            failing_format_env["STUB_FAIL_RUFF_SUBCOMMAND"] = "format"
+            proc, invocations = self._run_pre_commit_for_staged_path(
+                root,
+                base_oid,
+                log_path,
+                failing_format_env,
+                "python/unbak-sdk/src/unbak/client.py",
+                content="x=3\n",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("venv-ruff:python format --check .", invocations)
+            self.assertNotIn("venv-ruff:python check .", invocations)
+            self.assertIn("ruff format .", proc.stderr)
+
+            # Python ruff check failure exits non-zero after ruff format succeeds.
+            failing_check_env = env.copy()
+            failing_check_env["STUB_FAIL_RUFF_SUBCOMMAND"] = "check"
+            proc, invocations = self._run_pre_commit_for_staged_path(
+                root,
+                base_oid,
+                log_path,
+                failing_check_env,
+                "python/unbak-sdk/src/unbak/client.py",
+                content="x = 4\n",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("venv-ruff:python format --check .", invocations)
             self.assertIn("venv-ruff:python check .", invocations)
 
             # Terraform Go staged file runs gofmt -l and succeeds when formatted.
@@ -550,7 +702,7 @@ class HookCiParityTest(unittest.TestCase):
                 content="# provider\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
-            self.assertFalse(any(inv.startswith("gofmt ") for inv in invocations))
+            self.assertFalse(any(inv.startswith("gofmt") for inv in invocations))
 
             # Unrelated staged path skips both ruff and gofmt.
             proc, invocations = self._run_pre_commit_for_staged_path(
@@ -562,7 +714,39 @@ class HookCiParityTest(unittest.TestCase):
                 content="fn main() {}\n",
             )
             self.assertEqual(proc.returncode, 0, msg=f"stderr={proc.stderr!r}")
-            self.assertFalse(any("ruff" in inv or inv.startswith("gofmt ") for inv in invocations))
+            self.assertFalse(any("ruff" in inv or inv.startswith("gofmt") for inv in invocations))
+
+    def test_pre_commit_missing_tools_fail_with_setup_hints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base_oid, log_path, _, env = self._init_temp_repo(
+                root,
+                omit_tools={"ruff", "gofmt"},
+            )
+
+            proc, _ = self._run_pre_commit_for_staged_path(
+                root,
+                base_oid,
+                log_path,
+                env,
+                "python/unbak-sdk/src/unbak/client.py",
+                content="x = 1\n",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("ruff", proc.stderr)
+            self.assertIn("python/README.md", proc.stderr)
+
+            proc, _ = self._run_pre_commit_for_staged_path(
+                root,
+                base_oid,
+                log_path,
+                env,
+                "terraform-provider-unbak/main.go",
+                content="package main\n",
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("gofmt", proc.stderr)
+            self.assertIn("docs/ci.md", proc.stderr)
 
 
 if __name__ == "__main__":

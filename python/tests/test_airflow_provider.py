@@ -54,9 +54,7 @@ def test_provider_info_metadata() -> None:
 
 
 def test_hook_connection_parsing_tls_defaults_and_test_connection() -> None:
-    transport = httpx.MockTransport(
-        lambda req: httpx.Response(200, json=[make_pipeline_payload()])
-    )
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=[make_pipeline_payload()]))
     hook = UnbakHook(unbak_conn_id="unbak_default", transport=transport)
 
     with patch.object(
@@ -114,7 +112,9 @@ def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> No
             body = json.loads(request.content.decode())
             assert body["partition_count"] == 8
             assert body["selected_tables"] == ["dbo.orders"]
-            return httpx.Response(201, json=make_run_payload(status="planned", data_committed=False))
+            return httpx.Response(
+                201, json=make_run_payload(status="planned", data_committed=False)
+            )
         if request.method == "GET" and request.url.path == f"/api/runs/{RUN_ID}":
             st = next(statuses)
             return httpx.Response(200, json=make_run_payload(status=st))

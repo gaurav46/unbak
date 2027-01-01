@@ -142,9 +142,7 @@ class UnbakHook(BaseHook):
             extra = {}
 
         verify = (
-            self._verify_override
-            if self._verify_override is not None
-            else _parse_verify_ssl(extra)
+            self._verify_override if self._verify_override is not None else _parse_verify_ssl(extra)
         )
         timeout = (
             self._timeout_override

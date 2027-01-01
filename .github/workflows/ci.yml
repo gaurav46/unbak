@@ -603,9 +603,12 @@ jobs:
       - name: Run Python SDK, orchestrator, and OpenAPI contract tests
         working-directory: python
         run: ../.venv-python-sdk/bin/pytest -v
-      - name: Lint Python packages with ruff
+      - name: Check Python formatting and lint with ruff
         working-directory: python
-        run: ../.venv-python-sdk/bin/ruff check .
+        run: |
+          set -euo pipefail
+          ../.venv-python-sdk/bin/ruff format --check .
+          ../.venv-python-sdk/bin/ruff check .
 
   terraform-and-openapi:
     name: OpenAPI contract · CLI & Terraform acceptance
@@ -639,10 +642,16 @@ jobs:
           ./target/debug/unbak openapi --output /tmp/openapi.generated.json
           diff -u docs/api/openapi.json /tmp/openapi.generated.json
           diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
-      - name: Go vet and unit/contract tests (terraform-provider-unbak)
+      - name: Go format, vet, and unit/contract tests (terraform-provider-unbak)
         working-directory: terraform-provider-unbak
         run: |
           set -euo pipefail
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files in terraform-provider-unbak:" >&2
+            printf '%s\n' "$unformatted" >&2
+            exit 1
+          fi
           go vet ./...
           go test -v -count=1 ./...
       - name: Run live CLI and Terraform provider acceptance tests

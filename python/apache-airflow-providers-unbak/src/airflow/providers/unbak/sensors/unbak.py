@@ -118,7 +118,9 @@ class UnbakRunSensor(BaseSensorOperator):
             suffix = f": {reason}" if reason else ""
             raise AirflowException(f"unbak run {run_id} terminated with status '{status}'{suffix}")
 
-        message = event.get("message") or f"unbak run {run_id} ended with unexpected status '{status}'"
+        message = (
+            event.get("message") or f"unbak run {run_id} ended with unexpected status '{status}'"
+        )
         raise AirflowException(str(message))
 
     def on_kill(self) -> None:
