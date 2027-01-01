@@ -136,6 +136,7 @@ import {
 } from '../lib/incrementalTableMode';
 import { TableFilterPanel } from '../components/TableFilterPanel';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
+import { LazyInlineSection } from '../components/LazyInlineSection';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
   LiveStatusRegion,
@@ -7866,34 +7867,25 @@ function TableRuleEditor({
                 </p>
               )}
               {rule.mode === 'incremental' && (
-                <ErrorBoundary
+                <LazyInlineSection
+                  key={`${policyId}:${tableKey(rule)}`}
+                  loader={IncrementalTableModeConfig}
                   title="Unable to load incremental configuration."
-                  description="Something went wrong while loading the incremental table configuration panel. Your policy edits are still intact."
-                  onReset={() => {
-                    IncrementalTableModeConfig.reset();
-                  }}
+                  loadingLabel="Loading incremental configuration…"
+                  headingLevel="h4"
                 >
-                  <Suspense
-                    fallback={
-                      <LoadingStatus as="p" className="text-xs text-slate-600">
-                        Loading incremental configuration…
-                      </LoadingStatus>
+                  <IncrementalTableModeConfig
+                    policyId={policyId}
+                    rule={rule}
+                    catalog={catalog}
+                    sourceConnection={sourceConnection}
+                    editable={editable}
+                    onOpenConnection={onOpenConnection}
+                    onChange={(nextIncremental) =>
+                      onChange({ ...rule, incremental: nextIncremental })
                     }
-                  >
-                    <IncrementalTableModeConfig
-                      key={`${policyId}:${tableKey(rule)}`}
-                      policyId={policyId}
-                      rule={rule}
-                      catalog={catalog}
-                      sourceConnection={sourceConnection}
-                      editable={editable}
-                      onOpenConnection={onOpenConnection}
-                      onChange={(nextIncremental) =>
-                        onChange({ ...rule, incremental: nextIncremental })
-                      }
-                    />
-                  </Suspense>
-                </ErrorBoundary>
+                  />
+                </LazyInlineSection>
               )}
               {rule.mode === 'full_refresh_append' && (
                 <div

@@ -7324,12 +7324,12 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     expect(staticSpecifiers).toContain('../lib/incrementalTableMode');
   });
 
-  it('lazy-loads IncrementalTableModeConfig on incremental mode switch, isolates chunk failures in ErrorBoundary, preserves unsaved edits, and recovers on retry', async () => {
+  it('lazy-loads IncrementalTableModeConfig in LazyInlineSection, resets on unmount and table switch, preserves unsaved edits, and recovers on retry', async () => {
     vi.spyOn(console, 'error').mockImplementation(() => undefined);
     resetAllLazyLoaders();
     const user = userEvent.setup();
 
-    let mode: 'pending' | 'fail' | 'pass' = 'pending';
+    let mode: 'pending' | 'fail' | 'pass' = 'fail';
     let attempts = 0;
     let resolvePending: (() => void) | null = null;
     setLazyImportInterceptor((id, importer) => {
@@ -7364,44 +7364,77 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     await user.type(entityType, 'unsaved_incremental_chunk_entity');
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
 
-    // Switch the active table to incremental mode while the chunk is pending.
-    const modeSelect = await screen.findByLabelText(/^Table mode for /i);
-    await user.selectOptions(modeSelect, 'incremental');
+    // Switch the active table (dbo.Patients) to incremental mode while the chunk is failing.
+    const patientsModeSelect = await screen.findByLabelText('Table mode for dbo.Patients');
+    await user.selectOptions(patientsModeSelect, 'incremental');
 
-    // Header badge evaluates synchronously via extracted helpers while the lazy panel shows LoadingStatus.
+    // Header badge evaluates synchronously via extracted helpers while LazyInlineSection catches failure.
     expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
-    expect(screen.getByText('Loading incremental configuration…')).toBeInTheDocument();
-    expect(attempts).toBe(1);
-
-    // Resolve the chunk and confirm the full panel renders cleanly.
-    mode = 'pass';
-    resolvePending!();
-    expect(await screen.findByRole('combobox', { name: /watermark column/i })).toBeInTheDocument();
-
-    // Now simulate a chunk failure on a fresh loader state: switch back, reset, and re-enter incremental mode.
-    await user.selectOptions(modeSelect, 'de_identify');
-    resetAllLazyLoaders();
-    attempts = 0;
-    mode = 'fail';
-
-    await user.selectOptions(modeSelect, 'incremental');
-
-    const alert = await screen.findByRole('alert');
+    const firstAlert = await screen.findByRole('alert');
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
-    expect(alert).toHaveTextContent('Unable to load incremental configuration.');
-    expect(alert).toHaveTextContent(/could not be loaded after a brief network interruption/i);
-    expect(alert).not.toHaveTextContent('IncrementalTableModeConfig-err123.js');
+    expect(
+      within(firstAlert).getByRole('heading', {
+        level: 4,
+        name: 'Unable to load incremental configuration.',
+      }),
+    ).toBeInTheDocument();
+    expect(firstAlert).toHaveTextContent(/could not be loaded after a brief network interruption/i);
+    expect(firstAlert).not.toHaveTextContent('IncrementalTableModeConfig-err123.js');
 
     // Unsaved edits remain intact.
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_incremental_chunk_entity');
 
-    // Clicking Try again calls IncrementalTableModeConfig.reset() and recovers cleanly.
+    // Switching mode away unmounts LazyInlineSection, which runs resetIfFailed() automatically.
+    await user.selectOptions(patientsModeSelect, 'de_identify');
+    attempts = 0;
+    await user.selectOptions(patientsModeSelect, 'incremental');
+
+    const secondAlert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(
+      within(secondAlert).getByRole('heading', {
+        level: 4,
+        name: 'Unable to load incremental configuration.',
+      }),
+    ).toBeInTheDocument();
+
+    // Switching to another table (dbo.Encounters) unmounts the keyed LazyInlineSection
+    // (resetting both the ErrorBoundary and failed loader) so enabling incremental mode
+    // on dbo.Encounters starts a fresh retry cycle.
+    await user.click(await screen.findByRole('button', { name: 'dbo.Encounters' }));
+    const encountersModeSelect = await screen.findByLabelText('Table mode for dbo.Encounters');
+    attempts = 0;
+    await user.selectOptions(encountersModeSelect, 'incremental');
+
+    const encountersAlert = await screen.findByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(
+      within(encountersAlert).getByRole('heading', {
+        level: 4,
+        name: 'Unable to load incremental configuration.',
+      }),
+    ).toBeInTheDocument();
+
+    // Clicking Try again calls IncrementalTableModeConfig.reset(), shows the polite
+    // loading status while pending, and renders the full panel cleanly once resolved.
+    attempts = 0;
+    mode = 'pending';
+    await user.click(within(encountersAlert).getByRole('button', { name: 'Try again' }));
+    expect(await screen.findByText('Loading incremental configuration…')).toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(attempts).toBe(1);
+
+    // Resolve the chunk and confirm the full panel renders cleanly with unsaved edits intact.
     mode = 'pass';
-    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+    resolvePending!();
     expect(await screen.findByRole('combobox', { name: /watermark column/i })).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Returning to dbo.Patients confirms its unsaved entity type edit and incremental panel are intact.
+    await user.click(await screen.findByRole('button', { name: 'dbo.Patients' }));
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_incremental_chunk_entity');
+    expect(await screen.findByRole('combobox', { name: /watermark column/i })).toBeInTheDocument();
   });
 
   it('isolates lazy drawer chunk failures in DialogErrorBoundary, preserves unsaved policy edits, and recovers on retry', async () => {
