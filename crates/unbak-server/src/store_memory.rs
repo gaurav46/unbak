@@ -15247,6 +15247,7 @@ struct CommitPrivacyReportInput {
 
 struct CommitPrivacyReportFingerprint {
     policy_version_id: Uuid,
+    policy_definition_hash: String,
     snapshot_id: Option<Uuid>,
     snapshot_hash: String,
     policy_environment: PolicyEnvironment,
@@ -15259,11 +15260,13 @@ impl CommitPrivacyReportFingerprint {
         &self,
         inner: &StoreInner,
         policy_version_id: Uuid,
+        policy_definition_hash: &str,
         snapshot_id: Option<Uuid>,
         snapshot_hash: &str,
         policy_environment: PolicyEnvironment,
     ) -> bool {
         if self.policy_version_id != policy_version_id
+            || self.policy_definition_hash != policy_definition_hash
             || self.snapshot_id != snapshot_id
             || self.snapshot_hash != snapshot_hash
             || self.policy_environment != policy_environment
@@ -15359,6 +15362,7 @@ fn capture_commit_privacy_report_inputs(
 
     let fingerprint = CommitPrivacyReportFingerprint {
         policy_version_id,
+        policy_definition_hash: pv.definition_hash.clone(),
         snapshot_id,
         snapshot_hash: snapshot_hash.clone(),
         policy_environment,
@@ -15389,7 +15393,7 @@ fn build_commit_privacy_report_off_lock(input: &CommitPrivacyReportInput) -> Run
                     && t_idx == table_idx
                     && c_idx == col_idx
                 {
-                    override_idx += 1;
+                    override_idx = override_idx.saturating_add(1);
                     Some(lbl)
                 } else {
                     None
@@ -32847,6 +32851,7 @@ impl MetadataStore for InMemoryStore {
                     && fingerprint.matches(
                         inner,
                         policy_version_id,
+                        &pv.definition_hash,
                         snapshot_id,
                         &snapshot_hash,
                         policy_environment,
@@ -90680,6 +90685,97 @@ mod tests {
             .expect_err("leak_scan_passed=false must fail validation");
         assert!(matches!(err, ServerError::Validation(_)), "got {err:?}");
         assert!(fx.store.get_privacy_report(fx.run_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn commit_run_recomputes_privacy_report_when_policy_definition_hash_changes_concurrently()
+    {
+        let fx = setup_commit_privacy_fixture().await;
+        {
+            let mut guard = fx.store.write().expect("write store");
+            let snap = guard
+                .snapshots
+                .get_mut(&fx.snapshot_id)
+                .expect("snapshot present");
+            snap.content_hash = Some("sha256:fixed-snapshot-content-hash".to_owned());
+        }
+
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+
+        let store_task = Arc::clone(&fx.store);
+        let op_task = fx.operator.clone();
+        let run_id = fx.run_id;
+        let commit_handle = tokio::spawn(async move {
+            store_task
+                .commit_run(
+                    &op_task,
+                    run_id,
+                    CommitRunRequest {
+                        commit_id: "commit-pv-rewrite-1".to_owned(),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: Vec::new(),
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("entered off-lock privacy report build");
+
+        {
+            let mut guard = fx.store.write().expect("write store");
+            let pv_key = guard
+                .policy_version_key_by_id
+                .get(&fx.policy_version.id)
+                .copied()
+                .expect("policy version key present");
+            let pv = guard
+                .policy_versions
+                .get_mut(&pv_key)
+                .expect("policy version present");
+            let ssn_col = pv.definition.tables[0]
+                .columns
+                .iter_mut()
+                .find(|c| c.column == "ssn")
+                .expect("ssn column rule");
+            ssn_col.action = ColumnAction::Keep;
+            pv.definition_hash = "sha256:rewritten-policy-definition-hash".to_owned();
+        }
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release off-lock privacy report build");
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(None);
+
+        commit_handle
+            .await
+            .expect("join commit")
+            .expect("commit_run succeeds with inline fallback");
+
+        let privacy_report = fx
+            .store
+            .get_privacy_report(fx.run_id)
+            .await
+            .expect("get privacy report");
+        let ssn_col = privacy_report
+            .columns
+            .iter()
+            .find(|c| c.column == "ssn")
+            .expect("ssn column present");
+        assert_eq!(
+            privacy_report.snapshot_hash,
+            "sha256:fixed-snapshot-content-hash"
+        );
+        assert_eq!(ssn_col.action, ColumnAction::Keep);
     }
 }
 
