@@ -170,7 +170,7 @@ UNBAK_SERVER_URL=http://127.0.0.1:8080 UNBAK_TOKEN="$(tr -d '\r\n' < .dev-secret
 The server currently keeps its state **in memory** (`InMemoryStore`); the Postgres-backed store is
 still to come, so data is lost on restart and no database is needed to run it.
 
-Create a dev-only shared KEK keyring (mode `0400`; rerunning preserves an existing key file) and throwaway bootstrap admin and approver passwords in files (never pass passwords on the command line):
+Create a dev-only shared KEK keyring (mode `0400`) and throwaway bootstrap admin, approver, and worker service account passwords (mode `0600`; rerunning preserves existing files, and never pass passwords on the command line):
 
 ```bash
 mkdir -p .dev-secrets
@@ -186,13 +186,24 @@ if [ ! -f .dev-secrets/kek.json ]; then
 EOF
 fi
 chmod 0400 .dev-secrets/kek.json
-openssl rand -base64 18 > .dev-secrets/admin-password && chmod 0600 .dev-secrets/admin-password && openssl rand -base64 18 > .dev-secrets/approver-password && chmod 0600 .dev-secrets/approver-password
+if [ ! -f .dev-secrets/admin-password ]; then
+  openssl rand -base64 18 > .dev-secrets/admin-password
+fi
+chmod 0600 .dev-secrets/admin-password
+if [ ! -f .dev-secrets/approver-password ]; then
+  openssl rand -base64 18 > .dev-secrets/approver-password
+fi
+chmod 0600 .dev-secrets/approver-password
+if [ ! -f .dev-secrets/worker-password ]; then
+  openssl rand -base64 18 > .dev-secrets/worker-password
+fi
+chmod 0600 .dev-secrets/worker-password
 ```
 
-`.dev-secrets/` is git-ignored. Start the server with `UNBAK_KEK_FILE=.dev-secrets/kek.json` (shared with `unbak-worker` for secret-backed probes) and both `Bootstrap Administrator` and `Bootstrap Approver` provisioned for four-eyes policy approval:
+`.dev-secrets/` is git-ignored. Start the server with `UNBAK_KEK_FILE=.dev-secrets/kek.json` (shared with `unbak-worker` for secret-backed probes), provisioning `Bootstrap Administrator`, `Bootstrap Approver` (for four-eyes policy approval), and the dedicated `worker` service account:
 
 ```bash
-UNBAK_KEK_FILE=.dev-secrets/kek.json RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173
+UNBAK_KEK_FILE=.dev-secrets/kek.json RUST_LOG=unbak_server=info cargo run -p unbak-server -- --bind 127.0.0.1:8080 --bootstrap-admin-user admin --bootstrap-admin-password-file .dev-secrets/admin-password --bootstrap-approver-user approver --bootstrap-approver-password-file .dev-secrets/approver-password --bootstrap-worker-user worker --bootstrap-worker-password-file .dev-secrets/worker-password --cors-origin http://localhost:5173 --cors-origin http://127.0.0.1:5173
 ```
 
 Check it from another terminal:
@@ -282,21 +293,24 @@ still use tokens for permitted control-plane REST API requests, but all `/api/wo
 return HTTP 403.
 
 Prefer running `unbak-worker` in credential mode (`--username` + `--password-file`) with the
-bootstrapped worker service account, or mint an instance-scoped personal API token from **Account
-Settings** (`/account`) for an account holding `worker:execute` (workspace-pinned tokens exclude
-`worker:execute`). For quick local testing, log in as the bootstrapped worker service account
-(short-lived session token; log in again when it expires):
-
-```bash
-jq -n --arg p "$(cat .dev-secrets/worker-password)" '{username:"worker",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
-```
-
-Pass `--server-url` explicitly whenever the control-plane server is not running on the default
+bootstrapped `worker` service account created in §5.2 — the worker exchanges credentials via
+`POST /api/auth/login` and re-authenticates automatically on HTTP 401. Pass `--server-url`
+explicitly whenever the control-plane server is not running on the default
 `http://127.0.0.1:8080`:
 
 ```bash
 mkdir -p .dev-backups
-RUST_LOG=unbak_worker=info,warn cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --token-file .dev-secrets/worker-token --memory-limit-bytes 268435456 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
+RUST_LOG=unbak_worker=info,warn cargo run -p unbak-worker -- --server-url http://127.0.0.1:8080 --worker-id worker-local-1 --username worker --password-file .dev-secrets/worker-password --memory-limit-bytes 268435456 --allowed-backup-dir "$(pwd)/.dev-backups" --kek-file .dev-secrets/kek.json
+```
+
+Alternatively, to run in static-token mode (`--token-file`, mutually exclusive with `--username` and
+`--password-file`), mint an instance-scoped personal API token from **Account Settings** (`/account`)
+for an account holding `worker:execute` (workspace-pinned tokens exclude `worker:execute`), or fetch
+a short-lived session token via `POST /api/auth/login` (log in again when it expires) and pass
+`--token-file .dev-secrets/worker-token` in place of `--username` and `--password-file`:
+
+```bash
+jq -n --arg p "$(cat .dev-secrets/worker-password)" '{username:"worker",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
 ```
 
 Pass the same `--allowed-backup-dir` path to `unbak-server` if you register absolute `file:///` backup URIs (relative paths such as `sample.bak` are always resolved inside the worker's `--allowed-backup-dir`). In the Docker Compose dev stack (`deploy/docker-compose.yml`), `.dev-backups/` (overridable via `UNBAK_BACKUPS_DIR`) is mounted read-only at `/var/lib/unbak/backups` into `unbak-worker` only, and both `unbak-server` and `unbak-worker` are started with `--allowed-backup-dir /var/lib/unbak/backups`.
