@@ -500,15 +500,17 @@ def compare_live_protection(
             )
             continue
 
-        # Succeed if at least one enforcement source satisfies the required app_id
-        # (or reports context-only without app_id metadata).
-        app_id_satisfied = any(
-            (not m.app_id_known) or (m.app_id == check.app_id) for m in matches
-        )
-        if not app_id_satisfied:
-            observed = ", ".join(f"{m.source}(app_id={m.app_id!r})" for m in matches)
+        # Fail closed: every enforcement source must report the required app_id.
+        mismatched = [
+            m for m in matches if (not m.app_id_known) or (m.app_id != check.app_id)
+        ]
+        if mismatched:
+            observed = ", ".join(
+                f"{m.source}(app_id={m.app_id!r}, known={m.app_id_known})"
+                for m in matches
+            )
             errors.append(
-                f"required status check {check.context!r} has wrong app_id: "
+                f"required status check {check.context!r} has missing or wrong app_id: "
                 f"expected {check.app_id}, observed {observed}"
             )
 
@@ -563,6 +565,10 @@ def fetch_live_protection(
                 rulesets_summary.append(item)
         if len(page_data) < PER_PAGE:
             break
+    else:
+        raise ValueError(
+            f"rulesets API pagination exceeded MAX_PAGES={MAX_PAGES} (PER_PAGE={PER_PAGE}); refusing truncated live check"
+        )
 
     full_rulesets: list[dict[str, Any]] = []
     for item in rulesets_summary:
@@ -576,8 +582,11 @@ def fetch_live_protection(
             continue
         detail_url = f"{base}/repos/{repo}/rulesets/{ruleset_id}"
         detail = requester("GET", detail_url, token, timeout, None)
-        if isinstance(detail, dict):
-            full_rulesets.append(detail)
+        if not isinstance(detail, dict):
+            raise ValueError(
+                f"expected JSON object from ruleset detail API for id={ruleset_id}"
+            )
+        full_rulesets.append(detail)
 
     return branch_data, full_rulesets
 
