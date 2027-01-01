@@ -50,7 +50,7 @@ changes; `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes including `crates/unbak-policy/*`; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
-`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` changes; `cd terraform-provider-unbak && go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
+`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` or `docs/api/openapi.json` changes; `cd terraform-provider-unbak && go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` or `docs/api/openapi.json` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
 `ui/package.json`, `ui/package-lock.json`, the Python package version files
 (`python/unbak-sdk/pyproject.toml`, `python/unbak-sdk/src/unbak_sdk/__init__.py`,
 `python/apache-airflow-providers-unbak/pyproject.toml`,

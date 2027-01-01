@@ -7,6 +7,8 @@ Verifies that:
   in ``pre-push``, preferring ``.venv-python-sdk/bin/`` when executable.
 - ``terraform-provider-unbak/*`` triggers ``gofmt -l`` on staged ``.go`` files in ``pre-commit``
   and ``go vet ./...`` + ``go test -count=1 ./...`` in ``pre-push``.
+- ``docs/api/openapi.json`` triggers ``ruff check .`` + ``pytest -v`` and ``go vet ./...`` +
+  ``go test -count=1 ./...`` in ``pre-push``.
 - Unrelated paths skip these checks, and missing tools fail loudly with setup hints.
 """
 
@@ -418,6 +420,43 @@ class HookCiParityTest(unittest.TestCase):
             self.assertNotEqual(proc.returncode, 0)
             self.assertIn("go:terraform-provider-unbak vet ./...", invocations)
             self.assertNotIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
+
+    def test_pre_push_runs_python_and_terraform_checks_for_openapi_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base_oid, log_path, _, env = self._init_temp_repo(root)
+            (root / "python").mkdir(parents=True, exist_ok=True)
+            (root / "terraform-provider-unbak").mkdir(parents=True, exist_ok=True)
+
+            for new_branch in (False, True):
+                push_kind = "new-branch" if new_branch else "update"
+                with self.subTest(push=push_kind):
+                    proc, invocations = self._run_pre_push_for_committed_path(
+                        root,
+                        base_oid,
+                        log_path,
+                        env,
+                        "docs/api/openapi.json",
+                        content='{"openapi": "3.1.0"}\n',
+                        new_branch=new_branch,
+                    )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed ({push_kind}): stderr={proc.stderr!r}",
+                    )
+                    self.assertIn("path-ruff:python check .", invocations)
+                    self.assertIn("path-pytest:python -v", invocations)
+                    self.assertLess(
+                        invocations.index("path-ruff:python check ."),
+                        invocations.index("path-pytest:python -v"),
+                    )
+                    self.assertIn("go:terraform-provider-unbak vet ./...", invocations)
+                    self.assertIn("go:terraform-provider-unbak test -count=1 ./...", invocations)
+                    self.assertLess(
+                        invocations.index("go:terraform-provider-unbak vet ./..."),
+                        invocations.index("go:terraform-provider-unbak test -count=1 ./..."),
+                    )
 
     def test_pre_push_skips_python_terraform_and_fuzz_on_unrelated_paths(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

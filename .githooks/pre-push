@@ -67,12 +67,12 @@ record_path() {
             ;;
     esac
     case "$path" in
-        python/*)
+        python/*|docs/api/openapi.json)
             check_python=1
             ;;
     esac
     case "$path" in
-        terraform-provider-unbak/*)
+        terraform-provider-unbak/*|docs/api/openapi.json)
             check_terraform=1
             ;;
     esac
