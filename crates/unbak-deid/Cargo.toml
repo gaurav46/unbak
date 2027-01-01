@@ -56,3 +56,6 @@ harness = false
 name = "geo_kdtree"
 harness = false
 
+[[bench]]
+name = "character_substitution_unicode"
+harness = false
