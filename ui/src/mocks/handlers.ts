@@ -3491,7 +3491,12 @@ function computeMockSubsetEstimate(
   let waveCount: number;
 
   if (subsetting) {
-    const preview = buildSubsetGraphPreview(definition.tables, catalogTables, subsetting);
+    const preview = buildSubsetGraphPreview(
+      definition.tables,
+      catalogTables,
+      subsetting,
+      definition.virtual_foreign_keys,
+    );
     if (!preview.valid) {
       throw validation(preview.error ?? 'invalid subsetting configuration');
     }

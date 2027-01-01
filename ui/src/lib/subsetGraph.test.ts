@@ -884,4 +884,138 @@ describe('buildSubsetGraphPreview', () => {
     expect(rolesRef.get('dbo.categories')).toBe('upstream_lookup');
     expect(rolesRef.get('dbo.unrelated_events')).toBe('truncate');
   });
+
+  it('merges policy-level and legacy virtual foreign keys for cascade waves, cycle detection, and orphan warnings', () => {
+    const tablesNoPhysicalFk: PolicyTableRule[] = [
+      { schema_name: 'dbo', table_name: 'patients', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'encounters', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'lab_results', columns: [], rows: [] },
+    ];
+    const catalogNoPhysicalFk: CatalogTable[] = [
+      {
+        id: 't1',
+        schema_name: 'dbo',
+        table_name: 'patients',
+        description: null,
+        estimated_rows: 1000,
+        estimated_bytes: 10000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 't2',
+        schema_name: 'dbo',
+        table_name: 'encounters',
+        description: null,
+        estimated_rows: 3000,
+        estimated_bytes: 30000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+      {
+        id: 't3',
+        schema_name: 'dbo',
+        table_name: 'lab_results',
+        description: null,
+        estimated_rows: 9000,
+        estimated_bytes: 90000,
+        primary_key: ['id'],
+        foreign_keys: [],
+        columns: [],
+      },
+    ];
+
+    const policyVfks = [
+      {
+        name: 'vfk_encounters_patients',
+        child_schema: 'dbo',
+        child_table: 'encounters',
+        child_columns: ['patient_id'],
+        parent_schema: 'dbo',
+        parent_table: 'patients',
+        parent_columns: ['id'],
+      },
+    ];
+    const legacyVfks = [
+      {
+        name: 'vfk_labs_encounters',
+        child_schema: 'dbo',
+        child_table: 'lab_results',
+        child_columns: ['encounter_id'],
+        parent_schema: 'dbo',
+        parent_table: 'encounters',
+        parent_columns: ['id'],
+      },
+    ];
+
+    const preview = buildSubsetGraphPreview(
+      tablesNoPhysicalFk,
+      catalogNoPhysicalFk,
+      {
+        targets: [{ target_schema: 'dbo', target_table: 'patients', sample_percent: 10 }],
+        seed_ref: 'seed-merged-vfk',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: legacyVfks,
+      },
+      policyVfks,
+    );
+
+    expect(preview.valid).toBe(true);
+    expect(preview.waves).toHaveLength(3);
+    expect(preview.waves[0]?.steps.map((s) => s.table)).toEqual(['dbo.patients']);
+    expect(preview.waves[1]?.steps.map((s) => s.table)).toEqual(['dbo.encounters']);
+    expect(preview.waves[2]?.steps.map((s) => s.table)).toEqual(['dbo.lab_results']);
+
+    const cyclicPreview = buildSubsetGraphPreview(
+      tablesNoPhysicalFk,
+      catalogNoPhysicalFk,
+      {
+        targets: [{ target_schema: 'dbo', target_table: 'patients', sample_percent: 10 }],
+        seed_ref: 'seed-cycle-vfk',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_patients_encounters',
+            child_schema: 'dbo',
+            child_table: 'patients',
+            child_columns: ['id'],
+            parent_schema: 'dbo',
+            parent_table: 'encounters',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      },
+      policyVfks,
+    );
+    expect(cyclicPreview.valid).toBe(false);
+    expect(cyclicPreview.cycleEdgeCandidates.map((c) => c.constraintName)).toEqual(
+      expect.arrayContaining(['vfk_encounters_patients', 'vfk_patients_encounters']),
+    );
+
+    const orphanedPreview = buildSubsetGraphPreview(
+      tablesNoPhysicalFk.slice(0, 1),
+      catalogNoPhysicalFk,
+      {
+        targets: [{ target_schema: 'dbo', target_table: 'patients', sample_percent: 10 }],
+        seed_ref: 'seed-orphan-vfk',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+      },
+      policyVfks,
+    );
+    expect(orphanedPreview.valid).toBe(false);
+    expect(orphanedPreview.orphanedVirtualFks).toEqual([
+      {
+        name: 'vfk_encounters_patients',
+        childTable: 'dbo.encounters',
+        parentTable: 'dbo.patients',
+        missingChild: true,
+        missingParent: false,
+      },
+    ]);
+  });
 });

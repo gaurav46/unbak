@@ -47,6 +47,7 @@ import { ClassificationBadge, PolicyStateBadge } from '../components/StatusBadge
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser, useSession } from '../context/SessionContext';
 import { formatRowActionLabel, formatTimestamp } from '../lib/format';
+import { getEffectiveVirtualForeignKeys } from '../lib/fkInheritance';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import {
   describeEntityBinding,
@@ -1211,109 +1212,122 @@ const ApprovalCard = memo(function ApprovalCard({
                 {(() => {
                   const subsetting = currentDefinition?.subsetting;
                   const cycleBreaks = subsetting?.cycle_break_edges ?? [];
-                  const virtualFks = subsetting?.virtual_foreign_keys ?? [];
+                  const virtualFks = getEffectiveVirtualForeignKeys(currentDefinition);
                   return (
-                    <section
-                      aria-label="Policy subsetting"
-                      data-testid="full-policy-subsetting"
-                      className="rounded-lg border border-slate-200 bg-white overflow-hidden"
-                    >
-                      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
-                        <span className="font-semibold text-slate-900">Subsetting</span>
-                        {subsetting ? (
-                          <span className="font-mono text-[11px] text-slate-700">
-                            {subsetting.targets
-                              .map(
-                                (t) =>
-                                  `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`,
-                              )
-                              .join(', ')}
-                          </span>
-                        ) : (
-                          <span className="text-[11px] text-slate-600">
-                            Disabled — all non-truncated tables copy 100% of rows
-                          </span>
-                        )}
-                      </div>
-                      {subsetting && (
-                        <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
-                          {subsetting.targets.length > 0 && (
-                            <ul className="space-y-1 font-mono text-[11px] text-slate-800">
-                              {subsetting.targets.map((t) => (
-                                <li
-                                  key={`${t.target_schema}.${t.target_table}`}
-                                  className="flex flex-wrap items-center gap-x-2"
-                                >
-                                  <span>
-                                    {t.target_schema}.{t.target_table} @ {t.sample_percent}%
-                                  </span>
-                                  {t.root_predicate && (
-                                    <span className="text-slate-600">where {t.root_predicate}</span>
-                                  )}
-                                </li>
-                              ))}
-                            </ul>
+                    <>
+                      <section
+                        aria-label="Policy subsetting"
+                        data-testid="full-policy-subsetting"
+                        className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                          <span className="font-semibold text-slate-900">Subsetting</span>
+                          {subsetting ? (
+                            <span className="font-mono text-[11px] text-slate-700">
+                              {subsetting.targets
+                                .map(
+                                  (t) =>
+                                    `${t.target_schema}.${t.target_table} @ ${t.sample_percent}%`,
+                                )
+                                .join(', ')}
+                            </span>
+                          ) : (
+                            <span className="text-[11px] text-slate-600">
+                              Disabled — all non-truncated tables copy 100% of rows
+                            </span>
                           )}
-                          <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-3 text-xs">
-                            <div className="min-w-0">
-                              <dt className="text-[11px] font-medium text-slate-600">
-                                Deterministic seed
-                              </dt>
-                              <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
-                                {subsetting.seed_ref}
-                              </dd>
-                            </div>
-                            <div className="min-w-0">
-                              <dt className="text-[11px] font-medium text-slate-600">
-                                Upstream lookup tables
-                              </dt>
-                              <dd className="mt-0.5 text-slate-900">
-                                {formatLookupTableMode(subsetting.lookup_mode)}
-                              </dd>
-                            </div>
-                            <div className="min-w-0">
-                              <dt className="text-[11px] font-medium text-slate-600">
-                                Out-of-subset tables
-                              </dt>
-                              <dd className="mt-0.5 text-slate-900">
-                                {formatOutOfSubsetTableMode(subsetting.out_of_subset_mode)}
-                              </dd>
-                            </div>
-                            {cycleBreaks.length > 0 && (
-                              <div className="min-w-0 sm:col-span-3">
-                                <dt className="text-[11px] font-medium text-slate-600">
-                                  Cycle-break edges
-                                </dt>
-                                <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
-                                  {cycleBreaks
-                                    .map(
-                                      (edge) =>
-                                        `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
-                                    )
-                                    .join(', ')}
-                                </dd>
-                              </div>
-                            )}
-                          </dl>
-                          {virtualFks.length > 0 && (
-                            <div>
-                              <span className="font-semibold text-slate-700">
-                                Virtual foreign keys ({virtualFks.length}):
-                              </span>
-                              <ul className="mt-1 space-y-1 font-mono text-[11px] text-slate-800">
-                                {virtualFks.map((vfk) => (
-                                  <li key={vfk.name}>
-                                    {vfk.name}: {vfk.child_schema}.{vfk.child_table}(
-                                    {vfk.child_columns.join(', ')}) → {vfk.parent_schema}.
-                                    {vfk.parent_table}({vfk.parent_columns.join(', ')})
+                        </div>
+                        {subsetting && (
+                          <div className="space-y-2 px-3.5 py-2.5 text-xs text-slate-700">
+                            {subsetting.targets.length > 0 && (
+                              <ul className="space-y-1 font-mono text-[11px] text-slate-800">
+                                {subsetting.targets.map((t) => (
+                                  <li
+                                    key={`${t.target_schema}.${t.target_table}`}
+                                    className="flex flex-wrap items-center gap-x-2"
+                                  >
+                                    <span>
+                                      {t.target_schema}.{t.target_table} @ {t.sample_percent}%
+                                    </span>
+                                    {t.root_predicate && (
+                                      <span className="text-slate-600">
+                                        where {t.root_predicate}
+                                      </span>
+                                    )}
                                   </li>
                                 ))}
                               </ul>
-                            </div>
-                          )}
-                        </div>
+                            )}
+                            <dl className="grid grid-cols-1 gap-x-6 gap-y-2 sm:grid-cols-3 text-xs">
+                              <div className="min-w-0">
+                                <dt className="text-[11px] font-medium text-slate-600">
+                                  Deterministic seed
+                                </dt>
+                                <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                  {subsetting.seed_ref}
+                                </dd>
+                              </div>
+                              <div className="min-w-0">
+                                <dt className="text-[11px] font-medium text-slate-600">
+                                  Upstream lookup tables
+                                </dt>
+                                <dd className="mt-0.5 text-slate-900">
+                                  {formatLookupTableMode(subsetting.lookup_mode)}
+                                </dd>
+                              </div>
+                              <div className="min-w-0">
+                                <dt className="text-[11px] font-medium text-slate-600">
+                                  Out-of-subset tables
+                                </dt>
+                                <dd className="mt-0.5 text-slate-900">
+                                  {formatOutOfSubsetTableMode(subsetting.out_of_subset_mode)}
+                                </dd>
+                              </div>
+                              {cycleBreaks.length > 0 && (
+                                <div className="min-w-0 sm:col-span-3">
+                                  <dt className="text-[11px] font-medium text-slate-600">
+                                    Cycle-break edges
+                                  </dt>
+                                  <dd className="mt-0.5 font-mono text-[11px] text-slate-900 wrap-break-word">
+                                    {cycleBreaks
+                                      .map(
+                                        (edge) =>
+                                          `${edge.from_schema}.${edge.from_table}:${edge.constraint_name}`,
+                                      )
+                                      .join(', ')}
+                                  </dd>
+                                </div>
+                              )}
+                            </dl>
+                          </div>
+                        )}
+                      </section>
+                      {virtualFks.length > 0 && (
+                        <section
+                          aria-label="Policy virtual foreign keys"
+                          data-testid="full-policy-virtual-foreign-keys"
+                          className="rounded-lg border border-slate-200 bg-white overflow-hidden"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
+                            <span className="font-semibold text-slate-900">
+                              Virtual foreign keys ({virtualFks.length})
+                            </span>
+                            <span className="text-[11px] text-slate-600">
+                              Applies to PK propagation &amp; subsetting
+                            </span>
+                          </div>
+                          <ul className="space-y-1 px-3.5 py-2.5 font-mono text-[11px] text-slate-800">
+                            {virtualFks.map((vfk, idx) => (
+                              <li key={`${vfk.name}-${idx}`}>
+                                {vfk.name}: {vfk.child_schema}.{vfk.child_table}(
+                                {vfk.child_columns.join(', ')}) → {vfk.parent_schema}.
+                                {vfk.parent_table}({vfk.parent_columns.join(', ')})
+                              </li>
+                            ))}
+                          </ul>
+                        </section>
                       )}
-                    </section>
+                    </>
                   );
                 })()}
 

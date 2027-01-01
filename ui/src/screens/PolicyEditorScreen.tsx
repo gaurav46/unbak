@@ -2925,6 +2925,9 @@ function PolicyVersionEditor({
           if (latest.definition.subsetting !== undefined) {
             baseDefinition.subsetting = latest.definition.subsetting;
           }
+          if (latest.definition.virtual_foreign_keys !== undefined) {
+            baseDefinition.virtual_foreign_keys = latest.definition.virtual_foreign_keys;
+          }
         } else {
           baseDefinition = { tables: [] };
         }
@@ -2969,6 +2972,19 @@ function PolicyVersionEditor({
       updateDraftState((current) => ({
         ...current,
         virtual_foreign_keys: nextVirtualFks.length > 0 ? nextVirtualFks : undefined,
+      }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
+
+  const updateSubsettingAndPolicyVirtualForeignKeys = useCallback(
+    (nextSubsetting: PolicySubsettingConfig, nextPolicyVirtualFks: PolicyVirtualForeignKey[]) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        subsetting: nextSubsetting,
+        virtual_foreign_keys: nextPolicyVirtualFks.length > 0 ? nextPolicyVirtualFks : undefined,
       }));
       setMessage(null);
     },
@@ -5836,8 +5852,11 @@ function PolicyVersionEditor({
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
+        policyVirtualForeignKeys={displayedDefinition.virtual_foreign_keys}
         editable={editable}
         onChange={updateSubsetting}
+        onChangePolicyVirtualForeignKeys={updatePolicyVirtualForeignKeys}
+        onMigrateLegacyVirtualForeignKey={updateSubsettingAndPolicyVirtualForeignKeys}
       />
 
       {!isViewingHistory &&

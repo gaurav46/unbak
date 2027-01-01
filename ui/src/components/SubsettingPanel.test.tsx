@@ -4466,4 +4466,142 @@ describe('SubsettingPanel', () => {
     expect(vfkToggle).not.toHaveAttribute('aria-controls');
     expect(document.getElementById(panelId!)).toBeNull();
   });
+
+  it('unifies policy-level and legacy virtual foreign keys, tags legacy rows, writes new entries to top-level, deletes legacy cleanly, and migrates edited legacy entries atomically', async () => {
+    const user = userEvent.setup();
+    const migrateSpy = vi.fn();
+
+    function UnifiedVfkHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'unified-vfk-seed',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_legacy_encounters',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+          {
+            name: 'vfk_legacy_audit_delete_me',
+            child_schema: 'dbo',
+            child_table: 'AuditLogs',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      const [policyVfks, setPolicyVfks] = useState([
+        {
+          name: 'vfk_policy_audit',
+          child_schema: 'dbo',
+          child_table: 'AuditLogs',
+          child_columns: ['encounter_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Encounters',
+          parent_columns: ['encounter_id'],
+        },
+      ]);
+
+      return (
+        <div>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            policyVirtualForeignKeys={policyVfks}
+            editable={true}
+            onChange={setSubsetting}
+            onChangePolicyVirtualForeignKeys={setPolicyVfks}
+            onMigrateLegacyVirtualForeignKey={(nextSub, nextPolicy) => {
+              migrateSpy(nextSub, nextPolicy);
+              setSubsetting(nextSub);
+              setPolicyVfks(nextPolicy);
+            }}
+          />
+          <output data-testid="policy-vfk-names">{policyVfks.map((v) => v.name).join(',')}</output>
+          <output data-testid="legacy-vfk-names">
+            {(subsetting?.virtual_foreign_keys ?? []).map((v) => v.name).join(',')}
+          </output>
+        </div>
+      );
+    }
+
+    render(<UnifiedVfkHarness />);
+
+    // Both policy-level and legacy rows appear in one unified list.
+    expect(screen.getByRole('button', { name: /virtual foreign keys \(3\)/i })).toBeInTheDocument();
+    const policyRow = screen.getByTestId('virtual-fk-row-vfk_policy_audit');
+    const legacyRow = screen.getByTestId('virtual-fk-row-vfk_legacy_encounters');
+    expect(within(policyRow).getByText('Virtual')).toBeInTheDocument();
+    expect(within(policyRow).queryByText('Legacy')).not.toBeInTheDocument();
+    expect(within(legacyRow).getByText('Virtual')).toBeInTheDocument();
+    expect(within(legacyRow).getByText('Legacy')).toBeInTheDocument();
+
+    // Deleting a legacy VFK removes it cleanly from subsetting.virtual_foreign_keys.
+    await user.click(
+      screen.getByRole('button', { name: 'Remove virtual FK vfk_legacy_audit_delete_me' }),
+    );
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('vfk_legacy_encounters');
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent('vfk_policy_audit');
+
+    // Adding a new VFK writes to top-level policyVirtualForeignKeys (not legacy subsetting).
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Child table' }),
+      'dbo.AuditLogs',
+    );
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Parent table' }),
+      'dbo.Patients',
+    );
+    const nameInput = within(editor).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(nameInput);
+    await user.type(nameInput, 'vfk_audit_patients');
+    await user.type(within(editor).getByRole('combobox', { name: 'Child column' }), 'patient_id');
+    await user.type(within(editor).getByRole('combobox', { name: 'Parent column' }), 'patient_id');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_audit_patients',
+    );
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('vfk_legacy_encounters');
+
+    // Editing the legacy VFK migrates it atomically to top-level virtual_foreign_keys.
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_legacy_encounters' }));
+    const editForm = screen.getByTestId('virtual-fk-editor');
+    const editName = within(editForm).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(editName);
+    await user.type(editName, 'vfk_migrated_encounters');
+    await user.click(within(editForm).getByRole('button', { name: 'Save' }));
+
+    expect(migrateSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('');
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_audit_patients,vfk_migrated_encounters',
+    );
+    const migratedRow = screen.getByTestId('virtual-fk-row-vfk_migrated_encounters');
+    expect(within(migratedRow).queryByText('Legacy')).not.toBeInTheDocument();
+
+    // Removing a policy-level VFK removes it from top-level policyVirtualForeignKeys.
+    await user.click(screen.getByRole('button', { name: 'Remove virtual FK vfk_audit_patients' }));
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_migrated_encounters',
+    );
+  });
 });
