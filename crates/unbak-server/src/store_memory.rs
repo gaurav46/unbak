@@ -11634,6 +11634,7 @@ impl AuditCandidates<'_> {
 /// `audit_read()` between bounded chunks and resume from an index cursor.
 enum AuditCandidatePlan {
     Range(Range<usize>),
+    WorkspaceId(Uuid),
     ActorId(Uuid),
     ActorRole(String),
     ResourceKind(String),
@@ -11655,6 +11656,7 @@ struct CandidateSelection<'a> {
 
 struct AuditLogState {
     entries: Vec<Arc<AuditEntry>>,
+    by_workspace_id: HashMap<Uuid, Vec<usize>>,
     by_actor_id: HashMap<Uuid, Vec<usize>>,
     by_actor_role: HashMap<String, Vec<usize>>,
     by_action: BTreeMap<String, Vec<usize>>,
@@ -11672,6 +11674,7 @@ impl Default for AuditLogState {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            by_workspace_id: HashMap::new(),
             by_actor_id: HashMap::new(),
             by_actor_role: HashMap::new(),
             by_action: BTreeMap::new(),
@@ -11702,6 +11705,10 @@ impl AuditLogState {
         {
             self.timestamps_monotonic = false;
         }
+        self.by_workspace_id
+            .entry(entry.workspace_id)
+            .or_default()
+            .push(idx);
         if let Some(actor_id) = entry.actor_id {
             self.by_actor_id.entry(actor_id).or_default().push(idx);
         }
@@ -11860,6 +11867,21 @@ impl AuditLogState {
 
         let mut best: Option<(AuditCandidates<'_>, AuditCandidatePlan)> = None;
 
+        if let Some(workspace_id) = params.workspace_id {
+            let slice = self
+                .by_workspace_id
+                .get(&workspace_id)
+                .map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice, || {
+                AuditCandidatePlan::WorkspaceId(workspace_id)
+            }) {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
+            }
+        }
         if let Some(actor_id) = params.actor_id {
             let slice = self
                 .by_actor_id
@@ -12010,8 +12032,7 @@ impl AuditLogState {
                 AuditCandidatePlan::Range(full),
             )
         });
-        let exact_match =
-            candidates.is_empty() || (active_filters <= 1 && params.workspace_id.is_none());
+        let exact_match = candidates.is_empty() || active_filters <= 1;
         CandidateSelection {
             candidates,
             plan,
@@ -12196,6 +12217,11 @@ impl AuditLogState {
     ) -> (Vec<Arc<AuditEntry>>, Option<usize>) {
         let candidates = match plan {
             AuditCandidatePlan::Range(range) => AuditCandidates::Range(range.clone()),
+            AuditCandidatePlan::WorkspaceId(workspace_id) => AuditCandidates::Slice(
+                self.by_workspace_id
+                    .get(workspace_id)
+                    .map_or(&[][..], Vec::as_slice),
+            ),
             AuditCandidatePlan::ActorId(actor_id) => AuditCandidates::Slice(
                 self.by_actor_id
                     .get(actor_id)
@@ -44332,6 +44358,272 @@ mod tests {
                 expected_asc[..120]
             );
         }
+    }
+
+    #[tokio::test]
+    async fn list_audit_workspace_only_uses_exact_match_and_paginates_both_orders() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let ws_a = crate::models::DEFAULT_WORKSPACE_ID;
+        let ws_b = Uuid::new_v4();
+        let ws_c = Uuid::new_v4();
+        let workspaces = [ws_a, ws_b, ws_c];
+
+        let mut seeded = Vec::with_capacity(30);
+        for idx in 0..30usize {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                workspace_id: workspaces[idx % workspaces.len()],
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: "policy.create".to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{idx}"),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed workspace entries");
+
+        let ws_query = AuditListParams {
+            workspace_id: Some(ws_b),
+            ..Default::default()
+        };
+        let normalized = ws_query.normalized().expect("normalize");
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert_eq!(expected_asc.len(), 10);
+
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&normalized);
+            assert!(selection.exact_match);
+            assert!(matches!(
+                selection.plan,
+                AuditCandidatePlan::WorkspaceId(id) if id == ws_b
+            ));
+            assert!(matches!(
+                selection.candidates,
+                AuditCandidates::Slice(slice) if slice.len() == 10
+            ));
+        }
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(3, 0), (3, 2), (4, 8), (20, 0), (5, 10)] {
+                let mut query = ws_query.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(page.total, 10);
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(ws_query, 6)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 10);
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            expected_asc[..6]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_audit_unknown_workspace_returns_exact_empty() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let seeded = (0..5usize)
+            .map(|idx| {
+                let seq = u64::try_from(idx + 1).expect("seq");
+                AuditEntry {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                    seq,
+                    id: Uuid::new_v4(),
+                    occurred_at: base_ts
+                        + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                    actor_id: None,
+                    actor_role: "admin".to_owned(),
+                    action: "run.start".to_owned(),
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("run-{idx}"),
+                    metadata: json!({ "seq": seq }),
+                    prev_hash: GENESIS_PREV_HASH.to_owned(),
+                    entry_hash: format!("hash-{seq}"),
+                    pqc_key_id: None,
+                    pqc_algorithm: None,
+                    pqc_signature_b64: None,
+                }
+            })
+            .collect();
+        store.seed_audit_entries(seeded).expect("seed entries");
+
+        let unknown_ws = Uuid::new_v4();
+        let query = AuditListParams {
+            workspace_id: Some(unknown_ws),
+            ..Default::default()
+        };
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&query);
+            assert!(selection.exact_match);
+            assert!(selection.candidates.is_empty());
+        }
+
+        for order in [AuditSortOrder::Asc, AuditSortOrder::Desc] {
+            let mut ordered = query.clone();
+            ordered.order = order;
+            let page = store.list_audit(ordered).await.expect("list_audit");
+            assert_eq!(page.total, 0);
+            assert!(!page.has_more);
+            assert!(page.entries.is_empty());
+        }
+
+        let exported = store
+            .list_audit_export(query, 100)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 0);
+        assert!(!exported.truncated);
+        assert!(exported.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_audit_workspace_multi_filter_chunked_scan_uses_workspace_plan() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let target_ws = Uuid::new_v4();
+        let other_ws = crate::models::DEFAULT_WORKSPACE_ID;
+        let actions = [
+            "policy.create",
+            "policy.approve",
+            "policy.archive",
+            "run.start",
+        ];
+
+        // Seed 3x total entries with 1/3 in target_ws (> 2 chunks) and 2/3 in other_ws so
+        // `by_workspace_id[target_ws]` is strictly smaller than `by_action["policy."]` (~3/4 of total),
+        // while `target_ws` contains both matching `policy.*` and non-matching `run.start` entries.
+        let target_count = AUDIT_FILTER_SCAN_CHUNK_SIZE * 2 + 123;
+        let total_entries = target_count * 3;
+        let mut seeded = Vec::with_capacity(total_entries);
+        for idx in 0..total_entries {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            let workspace_id = if idx % 3 == 0 { target_ws } else { other_ws };
+            seeded.push(AuditEntry {
+                workspace_id,
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: actions[idx % actions.len()].to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{}", idx % 13),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed multi-workspace chunked entries");
+
+        let base_case = AuditListParams {
+            workspace_id: Some(target_ws),
+            action: Some("policy.".to_owned()),
+            ..Default::default()
+        };
+        let normalized = base_case.normalized().expect("normalize");
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&normalized);
+            assert!(!selection.exact_match);
+            assert!(matches!(
+                selection.plan,
+                AuditCandidatePlan::WorkspaceId(id) if id == target_ws
+            ));
+        }
+
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert!(expected_asc.len() > AUDIT_FILTER_SCAN_CHUNK_SIZE);
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(25, 0), (25, 300), (50, expected.len().saturating_sub(15))] {
+                let mut query = base_case.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(
+                    page.total,
+                    u64::try_from(expected.len()).unwrap_or(u64::MAX)
+                );
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(base_case, 150)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(
+            exported.total_matching,
+            u64::try_from(expected_asc.len()).unwrap_or(u64::MAX)
+        );
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            expected_asc[..150]
+        );
     }
 
     #[tokio::test]
