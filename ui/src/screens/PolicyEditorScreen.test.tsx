@@ -21,6 +21,7 @@ import * as policyDraftStorage from '../lib/policyDraftStorage';
 import { loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import * as privacySummaryLib from '../lib/privacySummary';
 import {
+  applyTableModeTransition,
   BulkColumnActionBar,
   POLICY_DRAFT_SAVE_DEBOUNCE_MS,
   PolicyTableSidebarList,
@@ -8236,5 +8237,132 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     );
     expect(savedPatients?.mode).toBe('preserve_destination');
     expect(savedPatients?.where_filter).toBeUndefined();
+  });
+
+  it('initializes catalog-derived incremental config via applyTableModeTransition and routes auto-included excluded tables through bulk mode transitions', async () => {
+    // 1. Unit-verify applyTableModeTransition preserves catalog PKs and timestamp columns
+    //    for both existing rules and newly auto-included base rules.
+    const catalogWithPkAndTimestamp = {
+      id: 'tbl-feature-keys',
+      schema_name: 'dbo',
+      table_name: 'FeatureKeys',
+      primary_key: ['key_id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'col-key-id',
+          ordinal: 1,
+          name: 'key_id',
+          logical_type: 'int32',
+          native_type: 'int',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'col-updated-at',
+          ordinal: 2,
+          name: 'updated_at',
+          logical_type: 'timestamp[us]',
+          native_type: 'datetime2',
+          nullable: false,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+    const baseRule = {
+      schema_name: 'dbo',
+      table_name: 'FeatureKeys',
+      mode: 'incremental' as const,
+      columns: [],
+      rows: [],
+    };
+    const transitioned = applyTableModeTransition(
+      baseRule,
+      'incremental',
+      catalogWithPkAndTimestamp,
+    );
+    expect(transitioned.clearedWhereFilter).toBe(false);
+    expect(transitioned.clearedIncremental).toBe(false);
+    expect(transitioned.rule.incremental).toEqual({
+      watermark_column: 'updated_at',
+      write_strategy: 'upsert',
+      lookback_seconds: 300,
+    });
+
+    // 2. Integration-verify bulk table mode apply with autoIncludeExcludedTables enabled
+    //    auto-includes dbo.FeatureKeys and routes all targeted tables through applyTableModeTransition.
+    const user = userEvent.setup();
+    const savedDefinitions: Array<{
+      tables?: Array<{
+        schema_name: string;
+        table_name: string;
+        mode?: string;
+        where_filter?: string | null;
+        incremental?: unknown;
+      }>;
+    }> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          definition?: {
+            tables?: Array<{
+              schema_name: string;
+              table_name: string;
+              mode?: string;
+              where_filter?: string | null;
+              incremental?: unknown;
+            }>;
+          };
+        };
+        savedDefinitions.push(body.definition ?? {});
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000103',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body.definition ?? {},
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await within(tableList).findByRole('switch', { name: /include table dbo\.FeatureKeys/i });
+    // Select all dbo tables (included dbo.Patients, dbo.Encounters + excluded dbo.FeatureKeys).
+    await user.click(
+      within(tableList).getByRole('checkbox', { name: /select all tables in schema dbo/i }),
+    );
+    const bulkBar = within(tableList).getByRole('region', { name: /bulk table actions/i });
+    await user.click(within(bulkBar).getByLabelText(/auto-include excluded tables/i));
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk table mode/i), 'truncate');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(
+      'Set 3 tables to Truncate (including 1 previously excluded).',
+    );
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    await waitFor(() => {
+      expect(savedDefinitions).toHaveLength(1);
+    });
+
+    const savedTables = savedDefinitions[0]?.tables ?? [];
+    const savedFeatureKeys = savedTables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'FeatureKeys',
+    );
+    expect(savedFeatureKeys?.mode).toBe('truncate');
+    expect(savedFeatureKeys?.where_filter).toBeUndefined();
+    expect(savedFeatureKeys?.incremental).toBeUndefined();
   });
 });

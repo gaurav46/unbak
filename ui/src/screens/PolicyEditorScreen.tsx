@@ -397,7 +397,8 @@ interface TableModeTransitionResult {
   clearedIncremental: boolean;
 }
 
-function applyTableModeTransition(
+/** @testOnly */
+export function applyTableModeTransition(
   rule: PolicyTableRule,
   nextMode: TableMode,
   catalog?: CatalogTable,
@@ -3371,8 +3372,13 @@ function PolicyVersionEditor({
     let clearedFilterCount = 0;
     let clearedIncrementalCount = 0;
     for (const tableRule of draft.tables) {
-      if (!includedTargets.has(tableKey(tableRule))) continue;
-      const transition = applyTableModeTransition(tableRule, bulkTableMode);
+      const key = tableKey(tableRule);
+      if (!includedTargets.has(key)) continue;
+      const transition = applyTableModeTransition(
+        tableRule,
+        bulkTableMode,
+        catalogTableByKey.get(key),
+      );
       if (transition.clearedWhereFilter) clearedFilterCount += 1;
       if (transition.clearedIncremental) clearedIncrementalCount += 1;
     }
@@ -3398,21 +3404,27 @@ function PolicyVersionEditor({
         : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}${lockedSuffix}.`;
     const undoText = `${baseUndoText}${clearedSuffix}`;
     updateBulkTables((tables) => {
-      const next = tables.map((t) =>
-        includedTargets.has(tableKey(t)) ? applyTableModeTransition(t, bulkTableMode).rule : t,
-      );
+      const next = tables.map((t) => {
+        const key = tableKey(t);
+        return includedTargets.has(key)
+          ? applyTableModeTransition(t, bulkTableMode, catalogTableByKey.get(key)).rule
+          : t;
+      });
       if (excludedTargets.length > 0) {
         const existing = new Set(next.map(tableKey));
         for (const key of excludedTargets) {
           if (existing.has(key)) continue;
           const { schemaName, tableName } = parseTableKey(key);
-          next.push({
+          const baseRule: PolicyTableRule = {
             schema_name: schemaName,
             table_name: tableName,
             mode: bulkTableMode,
             columns: [],
             rows: [],
-          });
+          };
+          next.push(
+            applyTableModeTransition(baseRule, bulkTableMode, catalogTableByKey.get(key)).rule,
+          );
         }
       }
       return next;
@@ -3427,6 +3439,7 @@ function PolicyVersionEditor({
     autoIncludeExcludedTables,
     bulkTableMode,
     draft.tables,
+    catalogTableByKey,
     updateBulkTables,
     setMessage,
     announce,
