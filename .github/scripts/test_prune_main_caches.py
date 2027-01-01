@@ -682,7 +682,8 @@ class PruneMainCachesTest(unittest.TestCase):
         pr_urls = [u for u in requested_urls if "/pulls/" in u]
         self.assertEqual(len(pr_urls), 2)
 
-        # Disabling closed PR pruning restores ref filtering and skips PR API lookups.
+        # Disabling closed PR pruning skips PR API lookups; ref filtering is
+        # restored once release-tag pruning is also disabled.
         disabled_urls: list[str] = []
         disabled_deletes: list[str] = []
 
@@ -706,10 +707,40 @@ class PruneMainCachesTest(unittest.TestCase):
             )
         self.assertEqual(rc, 0)
         disabled_query = urllib.parse.parse_qs(urllib.parse.urlparse(disabled_urls[0]).query)
-        self.assertEqual(disabled_query.get("ref"), ["refs/heads/main"])
+        self.assertNotIn("ref", disabled_query)
         self.assertEqual(len(disabled_urls), 1)
         self.assertEqual(len(disabled_deletes), 1)
         self.assertTrue(disabled_deletes[0].endswith("/4"))
+
+        both_disabled_urls: list[str] = []
+        both_disabled_deletes: list[str] = []
+
+        def fake_fetch_both_disabled(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            both_disabled_urls.append(url)
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete_both_disabled(url: str, _token: str, _timeout: int) -> int:
+            both_disabled_deletes.append(url)
+            return 204
+
+        stdout_both = io.StringIO()
+        with contextlib.redirect_stdout(stdout_both):
+            rc_both = prune_main_caches.main(
+                ["--no-prune-closed-pr-caches", "--no-prune-release-tag-caches"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch_both_disabled,
+                deleter=fake_delete_both_disabled,
+            )
+        self.assertEqual(rc_both, 0)
+        both_disabled_query = urllib.parse.parse_qs(
+            urllib.parse.urlparse(both_disabled_urls[0]).query
+        )
+        self.assertEqual(both_disabled_query.get("ref"), ["refs/heads/main"])
+        self.assertEqual(len(both_disabled_urls), 1)
+        self.assertEqual(len(both_disabled_deletes), 1)
+        self.assertTrue(both_disabled_deletes[0].endswith("/4"))
 
     def test_pr_lookup_failure_warns_and_keeps_caches(self) -> None:
         cases: list[tuple[str, Exception, str]] = [
@@ -1164,6 +1195,271 @@ class PruneMainCachesTest(unittest.TestCase):
         )
         self.assertIsNone(cutoff)
 
+    def test_retains_newest_release_binaries_per_target_triple_and_fallback_group(self) -> None:
+        raw = [
+            # 3-hyphen target: x86_64-unknown-linux-gnu -> keep newest 1 (id=2), delete id=1
+            _make_cache(
+                1,
+                "v0-rust-build-binaries-release-x86_64-unknown-linux-gnu-aaaa1111",
+                "2026-12-22T10:00:00Z",
+            ),
+            _make_cache(
+                2,
+                "v0-rust-build-binaries-release-x86_64-unknown-linux-gnu-bbbb2222",
+                "2026-12-23T10:00:00Z",
+            ),
+            # 3-hyphen target: aarch64-unknown-linux-gnu -> keep newest 1 (id=4), delete id=3
+            _make_cache(
+                3,
+                "v0-rust-build-binaries-release-aarch64-unknown-linux-gnu-aaaa1111",
+                "2026-12-22T10:00:00Z",
+            ),
+            _make_cache(
+                4,
+                "v0-rust-build-binaries-release-aarch64-unknown-linux-gnu-bbbb2222",
+                "2026-12-23T10:00:00Z",
+            ),
+            # 2-hyphen target: aarch64-apple-darwin -> keep newest 1 (id=6), delete id=5
+            _make_cache(
+                5,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-aaaa1111",
+                "2026-12-22T10:00:00Z",
+            ),
+            _make_cache(
+                6,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-bbbb2222",
+                "2026-12-23T10:00:00Z",
+            ),
+            # 3-hyphen target: x86_64-pc-windows-gnu -> keep newest 1 (id=8), delete id=7
+            _make_cache(
+                7,
+                "v0-rust-build-binaries-release-x86_64-pc-windows-gnu-aaaa1111",
+                "2026-12-22T10:00:00Z",
+            ),
+            _make_cache(
+                8,
+                "v0-rust-build-binaries-release-x86_64-pc-windows-gnu-bbbb2222",
+                "2026-12-23T10:00:00Z",
+            ),
+            # Unknown target triple falls back to shared prefix -> keep newest 1 (id=10), delete id=9
+            _make_cache(
+                9,
+                "v0-rust-build-binaries-release-riscv64gc-unknown-linux-gnu-aaaa1111",
+                "2026-12-22T10:00:00Z",
+            ),
+            _make_cache(
+                10,
+                "v0-rust-build-binaries-release-custom-target-bbbb2222",
+                "2026-12-23T10:00:00Z",
+            ),
+            # Protected token overrides release binary prefix -> kept
+            _make_cache(
+                11,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-nightly-old",
+                "2026-12-20T10:00:00Z",
+            ),
+            # Non-main feature branch -> kept
+            _make_cache(
+                12,
+                "v0-rust-build-binaries-release-x86_64-unknown-linux-gnu-feature",
+                "2026-12-20T10:00:00Z",
+                ref="refs/heads/feature-release",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual({e.id for e in plan.keep}, {2, 4, 6, 8, 10, 11, 12})
+        self.assertEqual({e.id for e in plan.delete}, {1, 3, 5, 7, 9})
+
+    def test_release_binaries_keep_validation_and_cli_override(self) -> None:
+        raw = [
+            _make_cache(
+                1,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-1111",
+                "2026-12-23T10:00:00Z",
+            ),
+            _make_cache(
+                2,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-2222",
+                "2026-12-24T10:00:00Z",
+            ),
+            _make_cache(
+                3,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-3333",
+                "2026-12-25T10:00:00Z",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        with self.assertRaisesRegex(ValueError, "release_binaries_keep must be >= 1"):
+            prune_main_caches.plan_prune(entries, release_binaries_keep=0)
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected URL: {url}")
+
+        def fake_delete(_url: str, _token: str, _timeout: int) -> int:
+            raise AssertionError("dry-run must not call deleter")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            rc_invalid = prune_main_caches.main(
+                ["--dry-run", "--release-binaries-keep", "0"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_invalid, 1)
+        self.assertIn("release_binaries_keep must be >= 1", stderr.getvalue())
+
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            rc_override = prune_main_caches.main(
+                ["--dry-run", "--release-binaries-keep", "2"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        output = stdout.getvalue()
+        self.assertEqual(rc_override, 0)
+        self.assertIn(
+            "would delete: id=1 key=v0-rust-build-binaries-release-aarch64-apple-darwin-1111",
+            output,
+        )
+        self.assertNotIn("would delete: id=2", output)
+        self.assertNotIn("would delete: id=3", output)
+
+    def test_deletes_legacy_sbom_caches_on_main_while_respecting_guards(self) -> None:
+        raw = [
+            _make_cache(1, "v0-rust-sbom-Linux-x64-1111", "2026-12-23T10:00:00Z"),
+            _make_cache(2, "v0-rust-sbom-Linux-x64-2222", "2026-12-24T10:00:00Z"),
+            # Protected token -> kept
+            _make_cache(3, "v0-rust-sbom-playwright-3333", "2026-12-24T11:00:00Z"),
+            # Non-target branch -> kept
+            _make_cache(
+                4,
+                "v0-rust-sbom-Linux-x64-feature",
+                "2026-12-24T12:00:00Z",
+                ref="refs/heads/feature-sbom",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+        plan = prune_main_caches.plan_prune(entries)
+
+        self.assertEqual({e.id for e in plan.delete}, {1, 2})
+        self.assertEqual({e.id for e in plan.keep}, {3, 4})
+
+    def test_prunes_release_tag_caches_and_supports_disable_flag(self) -> None:
+        raw = [
+            # Release tag v0.1.0 release caches -> deleted when enabled
+            _make_cache(
+                1,
+                "v0-rust-build-binaries-release-x86_64-unknown-linux-gnu-1111",
+                "2026-12-24T10:00:00Z",
+                ref="refs/tags/v0.1.0",
+            ),
+            _make_cache(
+                2,
+                "v0-rust-sbom-Linux-x64-2222",
+                "2026-12-24T10:05:00Z",
+                ref="refs/tags/v0.1.0",
+            ),
+            # Unrelated / protected keys on refs/tags/v* -> kept
+            _make_cache(
+                3,
+                "node-cache-Linux-x64-npm-tag",
+                "2026-12-24T10:10:00Z",
+                ref="refs/tags/v0.1.0",
+            ),
+            _make_cache(
+                4,
+                "v0-rust-sbom-nightly-tag",
+                "2026-12-24T10:15:00Z",
+                ref="refs/tags/v0.1.0",
+            ),
+            # Non-release tags and branches -> kept even with release cache key prefixes
+            _make_cache(
+                5,
+                "v0-rust-build-binaries-release-aarch64-apple-darwin-3333",
+                "2026-12-24T10:20:00Z",
+                ref="refs/tags/release-0.1.0",
+            ),
+            _make_cache(
+                6,
+                "v0-rust-sbom-Linux-x64-4444",
+                "2026-12-24T10:25:00Z",
+                ref="refs/heads/v0.1.0",
+            ),
+        ]
+        entries = prune_main_caches.parse_cache_entries(raw)
+
+        plan_enabled = prune_main_caches.plan_prune(entries, prune_release_tag_caches=True)
+        self.assertEqual({e.id for e in plan_enabled.delete}, {1, 2})
+        self.assertEqual({e.id for e in plan_enabled.keep}, {3, 4, 5, 6})
+
+        plan_disabled = prune_main_caches.plan_prune(entries, prune_release_tag_caches=False)
+        self.assertEqual(plan_disabled.delete, [])
+        self.assertEqual({e.id for e in plan_disabled.keep}, {1, 2, 3, 4, 5, 6})
+
+        # CLI end-to-end: default deletes tag caches and omits `ref` even when
+        # closed-PR pruning is disabled; disabling release-tag pruning preserves
+        # tag caches.
+        requested_urls: list[str] = []
+        delete_calls: list[str] = []
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            requested_urls.append(url)
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete(url: str, _token: str, _timeout: int) -> int:
+            delete_calls.append(url)
+            return 204
+
+        stdout_enabled = io.StringIO()
+        with contextlib.redirect_stdout(stdout_enabled):
+            rc_enabled = prune_main_caches.main(
+                ["--no-prune-closed-pr-caches"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch,
+                deleter=fake_delete,
+            )
+        self.assertEqual(rc_enabled, 0)
+        query_enabled = urllib.parse.parse_qs(urllib.parse.urlparse(requested_urls[0]).query)
+        self.assertNotIn("ref", query_enabled)
+        self.assertEqual(len(delete_calls), 2)
+        self.assertTrue(any(u.endswith("/1") for u in delete_calls))
+        self.assertTrue(any(u.endswith("/2") for u in delete_calls))
+
+        disabled_urls: list[str] = []
+        disabled_deletes: list[str] = []
+
+        def fake_fetch_disabled(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            disabled_urls.append(url)
+            if "/actions/caches?" in url:
+                return {"total_count": len(raw), "actions_caches": raw}
+            raise AssertionError(f"unexpected GET {url}")
+
+        def fake_delete_disabled(url: str, _token: str, _timeout: int) -> int:
+            disabled_deletes.append(url)
+            return 204
+
+        stdout_disabled = io.StringIO()
+        with contextlib.redirect_stdout(stdout_disabled):
+            rc_disabled = prune_main_caches.main(
+                ["--no-prune-release-tag-caches"],
+                env={"GITHUB_REPOSITORY": "gaurav46/unbak", "GITHUB_TOKEN": "tok"},
+                fetcher=fake_fetch_disabled,
+                deleter=fake_delete_disabled,
+            )
+        self.assertEqual(rc_disabled, 0)
+        # Closed-PR pruning is still active, so `ref` remains omitted.
+        query_disabled = urllib.parse.parse_qs(urllib.parse.urlparse(disabled_urls[0]).query)
+        self.assertNotIn("ref", query_disabled)
+        self.assertEqual(disabled_deletes, [])
+
 
 class CachePruneWorkflowContractTest(unittest.TestCase):
     def test_cache_prune_workflow_guards_and_permissions(self) -> None:
@@ -1213,6 +1509,31 @@ class CachePruneWorkflowContractTest(unittest.TestCase):
         ]
         self.assertEqual(len(checkout_steps), 1)
         self.assertIs(checkout_steps[0]["with"]["persist-credentials"], False)
+
+    def test_release_workflow_guards_rust_cache_writes(self) -> None:
+        wf_path = REPO_ROOT / ".github" / "workflows" / "release.yml"
+        doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+
+        build_steps = doc["jobs"]["build-binaries"]["steps"]
+        build_rust_cache = [
+            s for s in build_steps if str(s.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(build_rust_cache), 1)
+        self.assertEqual(
+            build_rust_cache[0].get("with", {}).get("key"),
+            "release-${{ matrix.target }}",
+        )
+        self.assertEqual(
+            build_rust_cache[0].get("with", {}).get("save-if"),
+            "${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' }}",
+        )
+
+        sbom_steps = doc["jobs"]["sbom"]["steps"]
+        sbom_rust_cache = [
+            s for s in sbom_steps if str(s.get("uses", "")).startswith("Swatinem/rust-cache@")
+        ]
+        self.assertEqual(len(sbom_rust_cache), 1)
+        self.assertIs(sbom_rust_cache[0].get("with", {}).get("save-if"), False)
 
 
 if __name__ == "__main__":
