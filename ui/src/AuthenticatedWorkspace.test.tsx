@@ -39,7 +39,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'UNLOAD01'",
+        "zip_code = 'UNLOAD01'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -116,7 +116,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
       const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
       await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-      const editForm = within(alexCard).getByRole('form', {
+      const editForm = await within(alexCard).findByRole('form', {
         name: /edit access for alex\.steward/i,
       });
       const displayNameInput = within(editForm).getByLabelText(/display name/i);
@@ -195,7 +195,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'BACK01'",
+        "zip_code = 'BACK01'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -283,7 +283,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'SAVEBACK01'",
+        "zip_code = 'SAVEBACK01'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -325,7 +325,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'EXTERNAL01'",
+        "zip_code = 'EXTERNAL01'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -360,7 +360,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'CONFLICT01'",
+        "zip_code = 'CONFLICT01'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
       act(() => {
@@ -399,7 +399,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       await user.click(within(unsavedDialog).getByRole('button', { name: /^stay$/i }));
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       expect(window.location.pathname).toBe('/policies');
-      expect(screen.getByText(/exclude when facility_code = 'CONFLICT01'/i)).toBeInTheDocument();
+      expect(screen.getByText(/exclude when zip_code = 'CONFLICT01'/i)).toBeInTheDocument();
       expect(loadPolicyDraft(steward.id, null, POLICY_CLINICAL_ID)).not.toBeNull();
 
       // Trigger a password-reset link, click Sign out and continue, then confirm Discard changes.
@@ -436,7 +436,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
       await user.type(
         within(rowRulesSection).getByLabelText(/row rule expression/i),
-        "facility_code = 'CONFLICTSAVE'",
+        "zip_code = 'CONFLICTSAVE'",
       );
       await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 

@@ -108,14 +108,36 @@ export function useDisclosureFocus({
 
     if (!wasOpen && open) {
       dismissedByEscapeRef.current = false;
-      if (focusFirstOnOpen && panelRef.current) {
-        const firstInteractive =
-          panelRef.current.querySelector<HTMLElement>(FIRST_FOCUSABLE_SELECTOR);
+      const panel = panelRef.current;
+      if (focusFirstOnOpen && panel) {
+        const firstInteractive = panel.querySelector<HTMLElement>(FIRST_FOCUSABLE_SELECTOR);
         if (firstInteractive) {
           firstInteractive.focus();
+          return undefined;
+        }
+        // Panel opened without interactive controls yet (e.g. a Suspense/LazyInlineSection fallback).
+        // Focus the first interactive control once it mounts asynchronously unless the user moved
+        // focus elsewhere while waiting.
+        if (typeof MutationObserver !== 'undefined') {
+          const observer = new MutationObserver(() => {
+            const candidate = panel.querySelector<HTMLElement>(FIRST_FOCUSABLE_SELECTOR);
+            if (!candidate) return;
+            observer.disconnect();
+            const active = document.activeElement;
+            const userStillWaiting =
+              active === null ||
+              active === document.body ||
+              active === triggerRef.current ||
+              panel.contains(active);
+            if (userStillWaiting) {
+              candidate.focus();
+            }
+          });
+          observer.observe(panel, { childList: true, subtree: true });
+          return () => observer.disconnect();
         }
       }
-      return;
+      return undefined;
     }
 
     if (wasOpen && !open) {
@@ -133,6 +155,7 @@ export function useDisclosureFocus({
         }
       }
     }
+    return undefined;
   }, [open, focusFirstOnOpen, fallbackFocusRef]);
 
   return {

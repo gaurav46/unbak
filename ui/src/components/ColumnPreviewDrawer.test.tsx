@@ -2,11 +2,14 @@ import { useEffect, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
-import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
+import { API_BASE } from '../api/client';
+import type { PolicyColumnRule, PolicyPreviewResponse, PolicyTableRule } from '../api/types';
 import { SessionProvider, useSession } from '../context/SessionContext';
 import { POLICY_CLINICAL, SNAP_CLINICAL_FULL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { ColumnPreviewDrawer } from './ColumnPreviewDrawer';
 
 const SAMPLE_COLUMN_RULE: PolicyColumnRule = {
@@ -468,5 +471,111 @@ describe('ColumnPreviewDrawer', () => {
       expect(within(infoRegion!).getByTestId('column-preview-info')).toHaveTextContent(/audit /i);
     });
     expect(closeButton).toHaveFocus();
+  });
+
+  it('surfaces active table where_filter context and marks excluded sample rows with excl badge and strikethrough', async () => {
+    const filteredTableRule: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      where_filter: "status = 'active'",
+    };
+    const seenWhereFilters: Array<string | null | undefined> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as { table_rule: PolicyTableRule };
+        seenWhereFilters.push(body.table_rule.where_filter);
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: SNAP_CLINICAL_FULL,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 2,
+          matched_rows: 2,
+          audit_entry_id: null,
+          columns: [
+            {
+              column: 'mrn',
+              logical_type: 'utf8',
+              classification: 'phi.direct',
+              action: 'tokenize',
+              key_name: 'hipaa-token-key',
+              sample_source: 'catalog_masked',
+              dropped: false,
+              warnings: [],
+              samples: [
+                { input: 'MRN-****-4821', output: 'tok_active_1' },
+                { input: 'MRN-****-1094', output: 'tok_excluded_2' },
+              ],
+            },
+          ],
+          rows: [
+            {
+              row_index: 0,
+              excluded: false,
+              cells: {
+                mrn: {
+                  input: 'MRN-****-4821',
+                  output: 'tok_active_1',
+                  dropped: false,
+                  overridden: false,
+                },
+              },
+            },
+            {
+              row_index: 1,
+              excluded: true,
+              cells: {
+                mrn: {
+                  input: 'MRN-****-1094',
+                  output: 'tok_excluded_2',
+                  dropped: false,
+                  overridden: false,
+                },
+              },
+            },
+          ],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+    const session = issueMockSession('morgan.approver');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <ColumnPreviewDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            tableRule={filteredTableRule}
+            columnRule={SAMPLE_COLUMN_RULE}
+            onClose={vi.fn()}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const whereBanner = screen.getByTestId('column-preview-where-filter');
+    expect(whereBanner).toHaveTextContent('Table WHERE filter:');
+    expect(whereBanner).toHaveTextContent("status = 'active'");
+
+    await screen.findByTestId('column-preview-table');
+    expect(seenWhereFilters).toEqual(["status = 'active'"]);
+    expect(screen.getByTestId('column-preview-excluded-count')).toHaveTextContent('1 row excluded');
+
+    const includedRow = screen.getByTestId('column-preview-row-0');
+    expect(includedRow).not.toHaveClass('line-through');
+    expect(within(includedRow).queryByText('excl')).not.toBeInTheDocument();
+
+    const excludedRow = screen.getByTestId('column-preview-row-1');
+    expect(excludedRow).toHaveClass('line-through');
+    expect(within(excludedRow).getByText('excl')).toBeInTheDocument();
   });
 });

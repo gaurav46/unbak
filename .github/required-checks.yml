@@ -1,0 +1,31 @@
+# Declarative source of truth for required status checks on `main`.
+#
+# - Static validation against workflow job definitions runs in `.github/workflows/ci.yml`
+#   (`workflows` job): `python3 .github/scripts/check_branch_protection.py`
+# - Read-only live drift checks run in `.github/workflows/nightly.yml` using
+#   `RUNNER_CHECK_TOKEN` (`Administration: Read`):
+#   `python3 .github/scripts/check_branch_protection.py --check-live`
+# - Applying changes to live GitHub settings is human-only and never runs in CI:
+#   `GH_ADMIN_TOKEN=... GITHUB_REPOSITORY=gaurav46/unbak python3 .github/scripts/check_branch_protection.py --apply --dry-run`
+
+branch: main
+
+required_checks:
+  - context: CI · required
+    app_id: 15368
+    workflow: .github/workflows/ci.yml
+    job: ci-required
+  - context: PR title · Conventional Commits
+    app_id: 15368
+    workflow: .github/workflows/pr-title.yml
+    job: pr-title
+  - context: No internal names
+    app_id: 15368
+    workflow: .github/workflows/ci.yml
+    job: internal-terms
+
+redundant_checks:
+  - context: Detect components
+    reason: Aggregated by CI · required (ci-required) in .github/workflows/ci.yml
+  - context: Docs · deck up to date, links
+    reason: Aggregated by CI · required (ci-required) in .github/workflows/ci.yml

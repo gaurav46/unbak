@@ -438,7 +438,11 @@ export function AppShell({
           {NAV_ITEMS_BY_GROUP[group.id].map((item) => {
             const Icon = item.icon;
             const isActive = item.id === activeScreen;
-            const isRestricted = !canAccessScreen(item.id, user.permissions);
+            const isRestricted = !canAccessScreen(
+              item.id,
+              user.permissions,
+              Boolean(user.is_platform_admin),
+            );
             const href = hrefForScreen
               ? hrefForScreen(item.id)
               : serializeRoute({ screen: item.id, params: {} });
@@ -1195,6 +1199,7 @@ export function AppShell({
               onNavigate={handleCommandPaletteNavigate}
               activeScreen={activeScreen}
               permissions={user.permissions}
+              isPlatformAdmin={Boolean(user.is_platform_admin)}
               returnFocusRef={
                 commandPaletteOrigin === 'header'
                   ? headerSearchButtonRef

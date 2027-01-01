@@ -204,4 +204,80 @@ describe('TablePreviewGrid', () => {
     expect(within(droppedHeader).queryByText('should_not_show')).toBeNull();
     expect(within(droppedHeader).queryByText(/^from /)).toBeNull();
   });
+
+  it('renders dedicated continuous badge tone and link_group badges on continuous column headers alongside fake headers', () => {
+    const linkedColumns: readonly PolicyColumnRule[] = [
+      {
+        column: 'first_name',
+        action: 'fake',
+        classification: 'phi.direct',
+        key_name: 'patient-key',
+        transform_params: { kind: 'first_name', link_group: 'person' },
+      },
+      {
+        column: 'salary',
+        action: 'continuous',
+        classification: 'pii',
+        key_name: null,
+        transform_params: { link_group: 'comp_pair' },
+      },
+      {
+        column: 'bonus',
+        action: 'continuous',
+        classification: 'pii',
+        key_name: null,
+        transform_params: { link_group: 'comp_pair' },
+      },
+    ];
+    const linkedRows: readonly PreviewRow[] = [
+      {
+        row_index: 0,
+        excluded: false,
+        cells: {
+          first_name: { input: 'E***', output: 'Clara', dropped: false, overridden: false },
+          salary: { input: '124500', output: '118900', dropped: false, overridden: false },
+          bonus: { input: '18200', output: '16450', dropped: false, overridden: false },
+        },
+      },
+    ];
+
+    render(
+      <TablePreviewGrid
+        tableRef="hr.employees"
+        columns={linkedColumns}
+        rows={linkedRows}
+        columnResultByName={new Map()}
+        displayMode="preview"
+        showDiff={false}
+        selectedColumn={null}
+        highlightedColumnSet={new Set(['salary', 'bonus'])}
+        onSelectColumn={vi.fn()}
+      />,
+    );
+
+    const fakeAction = screen.getByTestId('table-preview-col-action-first_name');
+    expect(fakeAction).toHaveTextContent('fake');
+    expect(fakeAction).toHaveClass('bg-violet-50', 'text-violet-800');
+    const fakeLink = screen.getByTestId('table-preview-col-link-group-first_name');
+    expect(fakeLink).toHaveTextContent('person');
+    expect(fakeLink).toHaveClass('bg-violet-100', 'text-violet-800');
+
+    const salaryAction = screen.getByTestId('table-preview-col-action-salary');
+    expect(salaryAction).toHaveTextContent('continuous');
+    expect(salaryAction).toHaveClass('border-emerald-200', 'bg-emerald-50', 'text-emerald-800');
+    const salaryLink = screen.getByTestId('table-preview-col-link-group-salary');
+    expect(salaryLink).toHaveTextContent('comp_pair');
+    expect(salaryLink).toHaveClass('bg-emerald-100', 'text-emerald-800');
+
+    const bonusLink = screen.getByTestId('table-preview-col-link-group-bonus');
+    expect(bonusLink).toHaveTextContent('comp_pair');
+    expect(bonusLink).toHaveClass('bg-emerald-100', 'text-emerald-800');
+
+    expect(screen.getByTestId('table-preview-col-header-salary').closest('th')).toHaveClass(
+      'bg-emerald-50/70',
+    );
+    expect(screen.getByTestId('table-preview-col-header-bonus').closest('th')).toHaveClass(
+      'bg-emerald-50/70',
+    );
+  });
 });

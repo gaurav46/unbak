@@ -66,9 +66,7 @@ def validate_base_url(base_url: str) -> str:
     raw = base_url.strip()
     parts = urlsplit(raw)
     if parts.scheme not in {"http", "https"}:
-        raise UnbakConfigError(
-            f"base_url must use http or https scheme (got {parts.scheme!r})"
-        )
+        raise UnbakConfigError(f"base_url must use http or https scheme (got {parts.scheme!r})")
     if not parts.hostname:
         raise UnbakConfigError("base_url must include a valid hostname")
     if parts.username is not None or parts.password is not None:

@@ -113,7 +113,9 @@ class UnbakTriggerRunOperator(BaseOperator):
         try:
             run = hook.start_run(self.pipeline_id, request=request)
         except UnbakError as exc:
-            raise AirflowException(f"Failed to start unbak run for pipeline {self.pipeline_id}: {exc}") from None
+            raise AirflowException(
+                f"Failed to start unbak run for pipeline {self.pipeline_id}: {exc}"
+            ) from None
 
         run_id = str(run.id)
         self._active_run_id = run_id
@@ -187,7 +189,9 @@ class UnbakTriggerRunOperator(BaseOperator):
             suffix = f": {reason}" if reason else ""
             raise AirflowException(f"unbak run {run_id} terminated with status '{status}'{suffix}")
 
-        message = event.get("message") or f"unbak run {run_id} ended with unexpected status '{status}'"
+        message = (
+            event.get("message") or f"unbak run {run_id} ended with unexpected status '{status}'"
+        )
         raise AirflowException(str(message))
 
     def on_kill(self) -> None:

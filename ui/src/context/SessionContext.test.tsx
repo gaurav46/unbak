@@ -11,6 +11,12 @@ import {
   setBearerToken,
 } from '../api/client';
 import type { Permission } from '../api/types';
+import {
+  clearAllWizardStates,
+  defaultWizardState,
+  loadWizardState,
+  saveWizardState,
+} from '../lib/pipelineSetupWizard';
 import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import { MOCK_PASSWORD, MOCK_USERS, toProfile } from '../mocks/data';
 import { server } from '../mocks/server';
@@ -92,6 +98,7 @@ describe('SessionContext', () => {
   afterEach(() => {
     setBearerToken(null);
     clearAllPolicyDrafts();
+    clearAllWizardStates();
   });
 
   it('throws a clear error when useSession is called outside SessionProvider', () => {
@@ -181,7 +188,10 @@ describe('SessionContext', () => {
     await screen.findByText('morgan.approver');
 
     savePolicyDraft(morgan.id, null, sampleDraft);
+    const sampleWizard = { ...defaultWizardState(), activeStep: 3 as const, connectionId: 'c-1' };
+    saveWizardState(morgan.id, 'ws-a', sampleWizard);
     expect(loadPolicyDraft(morgan.id, null, policyId)).toEqual(sampleDraft);
+    expect(loadWizardState(morgan.id, 'ws-a')).toEqual(sampleWizard);
 
     // Involuntary revocation keeps morgan's draft and tracks last signed-in user.
     await user.click(screen.getByRole('button', { name: /^revoke$/i }));
@@ -190,6 +200,7 @@ describe('SessionContext', () => {
     expect(screen.getByTestId('last-user-id')).toHaveTextContent(morgan.id);
     expect(screen.getByTestId('last-username')).toHaveTextContent('last:morgan.approver');
     expect(loadPolicyDraft(morgan.id, null, policyId)).toEqual(sampleDraft);
+    expect(loadWizardState(morgan.id, 'ws-a')).toEqual(sampleWizard);
 
     // Signing in as a different user clears morgan's draft via clearOtherUserPolicyDrafts.
     await user.click(screen.getByRole('button', { name: /switch to steward/i }));
@@ -197,15 +208,18 @@ describe('SessionContext', () => {
     expect(loadPolicyDraft(morgan.id, null, policyId)).toBeNull();
     expect(screen.getByTestId('end-kind')).toHaveTextContent('');
 
-    // Voluntary logout clears all policy drafts and sets sessionEndKind to voluntary.
+    // Voluntary logout clears all policy drafts and wizard states and sets sessionEndKind to voluntary.
     const alex = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
     savePolicyDraft(alex.id, null, sampleDraft);
+    saveWizardState(alex.id, 'ws-a', sampleWizard);
     expect(loadPolicyDraft(alex.id, null, policyId)).toEqual(sampleDraft);
+    expect(loadWizardState(alex.id, 'ws-a')).toEqual(sampleWizard);
 
     await user.click(screen.getByRole('button', { name: /log out/i }));
     expect(screen.getByTestId('end-kind')).toHaveTextContent('voluntary');
     expect(screen.getByTestId('last-user-id')).toHaveTextContent('');
     expect(loadPolicyDraft(alex.id, null, policyId)).toBeNull();
+    expect(loadWizardState(alex.id, 'ws-a')).toBeNull();
   });
 
   it('invalidates auth tokens, auth sessions, users, and audit caches after rotating the bearer token on password change', async () => {

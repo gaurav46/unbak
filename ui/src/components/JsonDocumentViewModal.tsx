@@ -38,6 +38,7 @@ import {
 } from '../lib/jsonDocumentPreview';
 import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import {
+  actionRequiresKeyName,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
   COMPOSITE_LEAF_ACTIONS,
@@ -46,6 +47,7 @@ import {
   isLowerEnvLeafActionBlocked,
   MAX_PATH_RULES,
   pickPriorityDiscoveredJsonPath,
+  validateCompositeLeafRule,
   type PolicyColumnContext,
 } from '../lib/transformParams';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -697,6 +699,22 @@ export function JsonDocumentViewModal({
 
   const hasDuplicateDraftPath = duplicatePaths.size > 0;
 
+  let firstInvalidLeafRule: {
+    rule: (typeof draftRules)[number];
+    validation: ReturnType<typeof validateCompositeLeafRule>;
+  } | null = null;
+  for (const rule of draftRules) {
+    const validation = validateCompositeLeafRule(rule, { columnContext });
+    if (!validation.valid) {
+      firstInvalidLeafRule = { rule, validation };
+      break;
+    }
+  }
+
+  const inspectedLeafValidation = inspectedRule
+    ? validateCompositeLeafRule(inspectedRule, { columnContext })
+    : null;
+
   const hasInvalidDraftRule = useMemo(
     () =>
       draftRules.length === 0 ||
@@ -707,8 +725,9 @@ export function JsonDocumentViewModal({
           !r.path.trim().startsWith('$') ||
           !isCompositeLeafActionSupported(r.action) ||
           isLowerEnvLeafActionBlocked(r.action, columnContext),
-      ),
-    [draftRules, hasDuplicateDraftPath, columnContext],
+      ) ||
+      firstInvalidLeafRule !== null,
+    [draftRules, hasDuplicateDraftPath, columnContext, firstInvalidLeafRule],
   );
 
   const trimmedInspectedPath = inspectedPath.trim();
@@ -738,8 +757,22 @@ export function JsonDocumentViewModal({
     if (draftRules.some((r) => !isCompositeLeafActionSupported(r.action))) {
       return 'Replace unsupported leaf transform actions before applying.';
     }
-    return 'Replace blocked leaf transform actions before applying.';
-  }, [editable, hasInvalidDraftRule, draftRules, hasDuplicateDraftPath]);
+    if (draftRules.some((r) => isLowerEnvLeafActionBlocked(r.action, columnContext))) {
+      return 'Replace blocked leaf transform actions before applying.';
+    }
+    if (firstInvalidLeafRule?.validation.firstError) {
+      const pathLabel = firstInvalidLeafRule.rule.path.trim() || 'Draft rule';
+      return `${pathLabel}: ${firstInvalidLeafRule.validation.firstError}`;
+    }
+    return 'Fix invalid leaf transform parameters before applying.';
+  }, [
+    editable,
+    hasInvalidDraftRule,
+    draftRules,
+    hasDuplicateDraftPath,
+    columnContext,
+    firstInvalidLeafRule,
+  ]);
 
   const handleRequestClose = () => {
     if (editable && hasUnsavedChanges) {
@@ -1712,13 +1745,19 @@ export function JsonDocumentViewModal({
                   ) && (
                     <KeyReferenceField
                       label="Key reference"
-                      emptyOptionLabel="Default preview key"
+                      emptyOptionLabel={
+                        actionRequiresKeyName(inspectedRule.action)
+                          ? 'Select key…'
+                          : 'Default preview key'
+                      }
                       placeholder="patient-key"
                       value={inspectedRule.key_name}
                       tokenizationKeys={tokenizationKeys}
                       canReadKeys={canReadKeys}
                       keysQueryStatus={keysQueryStatus}
                       editable={editable}
+                      required={actionRequiresKeyName(inspectedRule.action)}
+                      error={editable ? (inspectedLeafValidation?.keyError ?? null) : null}
                       compact
                       showUnregisteredBadge
                       onChange={(nextKey) =>
@@ -1744,6 +1783,29 @@ export function JsonDocumentViewModal({
                       })
                     }
                   />
+
+                  {editable &&
+                    (inspectedLeafValidation?.paramError ??
+                      (!actionSupportsKeyName(
+                        inspectedRule.action,
+                        inspectedRule.transform_params ?? null,
+                      )
+                        ? inspectedLeafValidation?.keyError
+                        : null)) && (
+                      <p
+                        role="alert"
+                        data-testid="inspector-leaf-param-error"
+                        className="flex items-start gap-1.5 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-900"
+                      >
+                        <TriangleExclamationPoint
+                          className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {inspectedLeafValidation?.paramError ?? inspectedLeafValidation?.keyError}
+                        </span>
+                      </p>
+                    )}
                 </div>
               )}
 

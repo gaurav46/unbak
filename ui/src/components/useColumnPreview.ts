@@ -7,6 +7,7 @@ import type {
   PolicyPreviewResponse,
   PolicyTableRule,
 } from '../api/types';
+import { buildPreviewTableRule } from '../lib/previewTableRule';
 
 export const PREVIEW_DEBOUNCE_MS = 250;
 
@@ -105,16 +106,19 @@ export function useColumnPreview({
       columns = [columnRule];
     }
     return {
-      table_rule: {
-        schema_name: tableRule.schema_name,
-        table_name: tableRule.table_name,
-        ...(tableRule.mode !== undefined ? { mode: tableRule.mode } : {}),
-        ...(tableRule.incremental !== undefined ? { incremental: tableRule.incremental } : {}),
-        entity_type: tableRule.entity_type ?? null,
-        entity_key_column: tableRule.entity_key_column ?? null,
+      table_rule: buildPreviewTableRule(
+        {
+          schema_name: tableRule.schema_name,
+          table_name: tableRule.table_name,
+          mode: tableRule.mode,
+          incremental: tableRule.incremental,
+          entity_type: tableRule.entity_type,
+          entity_key_column: tableRule.entity_key_column,
+          where_filter: tableRule.where_filter,
+          rows: tableRule.rows,
+        },
         columns,
-        rows: tableRule.rows ?? [],
-      },
+      ),
       snapshot_id: snapshotId,
       column: hasLinkedGroup ? null : columnRule.column,
       ...(hasRowRuleIndex ? { row_rule_index: rowRuleIndex } : {}),
@@ -128,6 +132,7 @@ export function useColumnPreview({
     tableRule.incremental,
     tableRule.entity_type,
     tableRule.entity_key_column,
+    tableRule.where_filter,
     tableRule.columns,
     tableRule.rows,
     hasLinkedGroup,
