@@ -2,7 +2,15 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { apiCall, getBearerToken, setBearerToken } from '../api/client';
+import { http, HttpResponse } from 'msw';
+import {
+  API_BASE,
+  apiCall,
+  getActiveWorkspaceId,
+  getBearerToken,
+  setBearerToken,
+} from '../api/client';
+import type { Permission } from '../api/types';
 import {
   clearAllWizardStates,
   defaultWizardState,
@@ -11,6 +19,7 @@ import {
 } from '../lib/pipelineSetupWizard';
 import { clearAllPolicyDrafts, loadPolicyDraft, savePolicyDraft } from '../lib/policyDraftStorage';
 import { MOCK_PASSWORD, MOCK_USERS, toProfile } from '../mocks/data';
+import { server } from '../mocks/server';
 import { SessionProvider, useCurrentUser, useSession } from './SessionContext';
 
 function SessionConsumer() {
@@ -308,5 +317,201 @@ describe('SessionContext', () => {
       </QueryClientProvider>,
     );
     expect(screen.getByTestId('is-platform-admin')).toHaveTextContent('true');
+  });
+
+  it('retains activeWorkspaceId and workspace-scoped permissions across changePassword', async () => {
+    const user = userEvent.setup();
+    const financeWorkspaceId = '00000000-0000-0000-0000-000000000002';
+    const stewardSeed = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const scopedProfile = {
+      ...toProfile(stewardSeed),
+      active_workspace_id: financeWorkspaceId,
+      roles: ['operator'],
+      permissions: ['pipelines:read', 'pipelines:manage'] as Permission[],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/auth/change-password`, () =>
+        HttpResponse.json({
+          access_token: 'unbak_pqt_rotated_scoped_token',
+          token_type: 'Bearer',
+          expires_at: '2027-01-01T00:00:00Z',
+          pqc_transport: 'ml-kem-768',
+          token_signature_algorithm: 'ML-DSA-65',
+          revoked_sessions: 1,
+          revoked_api_tokens: 0,
+          user: scopedProfile,
+        }),
+      ),
+    );
+
+    function ScopedPasswordProbe() {
+      const { activeWorkspaceId, hasPermission, hasAnyRole, changePassword } = useSession();
+      return (
+        <div>
+          <span data-testid="scoped-ws">{activeWorkspaceId ?? ''}</span>
+          <span data-testid="scoped-role">{String(hasAnyRole('operator'))}</span>
+          <span data-testid="scoped-perm">{String(hasPermission('pipelines:manage'))}</span>
+          <button
+            type="button"
+            onClick={() => void changePassword(MOCK_PASSWORD, 'RotatedPassword!2026')}
+          >
+            Rotate scoped password
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <SessionProvider
+          initialSession={{ accessToken: 'unbak_pqt_initial_scoped', user: scopedProfile }}
+        >
+          <ScopedPasswordProbe />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /rotate scoped password/i }));
+
+    await waitFor(() => {
+      expect(getBearerToken()).toBe('unbak_pqt_rotated_scoped_token');
+    });
+    expect(screen.getByTestId('scoped-ws')).toHaveTextContent(financeWorkspaceId);
+    expect(getActiveWorkspaceId()).toBe(financeWorkspaceId);
+    expect(screen.getByTestId('scoped-role')).toHaveTextContent('true');
+    expect(screen.getByTestId('scoped-perm')).toHaveTextContent('true');
+  });
+
+  it('clears activeWorkspaceId, sets workspaceAccessRevoked, and clears non-workspaces queries when changePassword returns active_workspace_id: null', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const financeWorkspaceId = '00000000-0000-0000-0000-000000000002';
+    const stewardSeed = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const initialProfile = {
+      ...toProfile(stewardSeed),
+      active_workspace_id: financeWorkspaceId,
+      roles: ['operator'],
+      permissions: ['pipelines:read', 'pipelines:manage'] as Permission[],
+    };
+    const revokedProfile = {
+      ...initialProfile,
+      active_workspace_id: null,
+      roles: [],
+      permissions: [] as Permission[],
+    };
+
+    queryClient.setQueryData(['pipelines'], [{ id: 'pipe-1' }]);
+    queryClient.setQueryData(['workspaces'], [{ id: 'ws-other', slug: 'other' }]);
+
+    server.use(
+      http.post(`${API_BASE}/auth/change-password`, () =>
+        HttpResponse.json({
+          access_token: 'unbak_pqt_rotated_null_ws_token',
+          token_type: 'Bearer',
+          expires_at: '2027-01-01T00:00:00Z',
+          pqc_transport: 'ml-kem-768',
+          token_signature_algorithm: 'ML-DSA-65',
+          revoked_sessions: 1,
+          revoked_api_tokens: 0,
+          user: revokedProfile,
+        }),
+      ),
+    );
+
+    function NullWorkspacePasswordProbe() {
+      const { activeWorkspaceId, workspaceAccessRevoked, changePassword } = useSession();
+      return (
+        <div>
+          <span data-testid="null-ws">{activeWorkspaceId ?? 'none'}</span>
+          <span data-testid="null-ws-flag">{String(workspaceAccessRevoked)}</span>
+          <button
+            type="button"
+            onClick={() => void changePassword(MOCK_PASSWORD, 'RotatedPassword!2026')}
+          >
+            Rotate null-ws password
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider
+          initialSession={{ accessToken: 'unbak_pqt_initial_null_ws', user: initialProfile }}
+        >
+          <NullWorkspacePasswordProbe />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /rotate null-ws password/i }));
+
+    await waitFor(() => {
+      expect(getBearerToken()).toBe('unbak_pqt_rotated_null_ws_token');
+    });
+    expect(screen.getByTestId('null-ws')).toHaveTextContent('none');
+    expect(getActiveWorkspaceId()).toBeNull();
+    expect(screen.getByTestId('null-ws-flag')).toHaveTextContent('true');
+    expect(queryClient.getQueryData(['pipelines'])).toBeUndefined();
+    expect(queryClient.getQueryData(['workspaces'])).toEqual([{ id: 'ws-other', slug: 'other' }]);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
+  });
+
+  it('clears activeWorkspaceId, removes non-workspaces cached queries, and invalidates workspaces on handleWorkspaceAccessRevoked without signing out', async () => {
+    const user = userEvent.setup();
+    const queryClient = new QueryClient();
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const stewardSeed = MOCK_USERS.find((u) => u.username === 'alex.steward')!;
+    const scopedProfile = {
+      ...toProfile(stewardSeed),
+      active_workspace_id: '00000000-0000-0000-0000-000000000002',
+    };
+
+    queryClient.setQueryData(['pipelines'], [{ id: 'revoked-pipeline' }]);
+    queryClient.setQueryData(['runs'], [{ id: 'revoked-run' }]);
+    queryClient.setQueryData(['workspaces'], [{ id: 'ws-backup', slug: 'backup' }]);
+
+    function RecoveryProbe() {
+      const {
+        user: u,
+        activeWorkspaceId,
+        workspaceAccessRevoked,
+        handleWorkspaceAccessRevoked,
+      } = useSession();
+      return (
+        <div>
+          <span data-testid="rec-user">{u?.username ?? 'none'}</span>
+          <span data-testid="rec-ws">{activeWorkspaceId ?? 'none'}</span>
+          <span data-testid="rec-flag">{String(workspaceAccessRevoked)}</span>
+          <button type="button" onClick={() => handleWorkspaceAccessRevoked('revoked')}>
+            Trigger workspace revocation
+          </button>
+        </div>
+      );
+    }
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider
+          initialSession={{ accessToken: 'unbak_pqt_keep_alive', user: scopedProfile }}
+        >
+          <RecoveryProbe />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.click(screen.getByRole('button', { name: /trigger workspace revocation/i }));
+
+    expect(screen.getByTestId('rec-user')).toHaveTextContent('alex.steward');
+    expect(getBearerToken()).toBe('unbak_pqt_keep_alive');
+    expect(screen.getByTestId('rec-ws')).toHaveTextContent('none');
+    expect(getActiveWorkspaceId()).toBeNull();
+    expect(screen.getByTestId('rec-flag')).toHaveTextContent('true');
+    expect(queryClient.getQueryData(['pipelines'])).toBeUndefined();
+    expect(queryClient.getQueryData(['runs'])).toBeUndefined();
+    expect(queryClient.getQueryData(['workspaces'])).toEqual([{ id: 'ws-backup', slug: 'backup' }]);
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
   });
 });

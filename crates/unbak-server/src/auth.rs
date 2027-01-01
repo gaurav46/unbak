@@ -406,21 +406,49 @@ pub async fn authenticate_bearer_token(
     Ok(auth_user)
 }
 
+fn extract_bearer_token(parts: &Parts) -> Result<&str> {
+    let header = parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
+        })?;
+
+    header.strip_prefix("Bearer ").ok_or_else(|| {
+        ServerError::Unauthorized("Authorization header must use Bearer scheme".to_owned())
+    })
+}
+
+/// Authenticated caller extracted from `Authorization: Bearer <token>` without enforcing
+/// `X-Unbak-Workspace` access.
+///
+/// Used by workspace-agnostic endpoints (`GET /api/workspaces`, `POST /api/auth/logout`) so
+/// authenticated users can discover accessible workspaces or sign out even when their active
+/// workspace membership was revoked or the workspace was archived.
+#[derive(Debug, Clone)]
+pub struct AuthenticatedSessionUser(pub AuthUser);
+
+impl FromRequestParts<AppState> for AuthenticatedSessionUser {
+    type Rejection = ServerError;
+
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
+        let raw_token = extract_bearer_token(parts)?;
+        let inactivity_timeout_secs = state
+            .runtime_settings_snapshot()
+            .session_inactivity_timeout_secs;
+        let auth_user =
+            authenticate_bearer_token(state.store.as_ref(), raw_token, inactivity_timeout_secs)
+                .await?;
+        Ok(Self(auth_user))
+    }
+}
+
 impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ServerError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self> {
-        let header = parts
-            .headers
-            .get(AUTHORIZATION)
-            .and_then(|v| v.to_str().ok())
-            .ok_or_else(|| {
-                ServerError::Unauthorized("missing Authorization Bearer header".to_owned())
-            })?;
-
-        let raw_token = header.strip_prefix("Bearer ").ok_or_else(|| {
-            ServerError::Unauthorized("Authorization header must use Bearer scheme".to_owned())
-        })?;
+        let raw_token = extract_bearer_token(parts)?;
 
         let requested_workspace = parts
             .headers

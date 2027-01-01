@@ -32,8 +32,8 @@ use uuid::Uuid;
 use crate::api_docs::{get_api_docs, get_api_docs_css, get_api_docs_js};
 use crate::audit::AuditEvent;
 use crate::auth::{
-    Argon2Limiter, AuthUser, ZeroizingSecret, default_login_concurrency_limit, hash_bearer_token,
-    secret_string,
+    Argon2Limiter, AuthUser, AuthenticatedSessionUser, ZeroizingSecret,
+    default_login_concurrency_limit, hash_bearer_token, secret_string,
 };
 use crate::error::{ApiJson, ApiPath, ApiQuery, OptionalApiJson, Result, ServerError};
 use crate::events::{
@@ -2625,7 +2625,8 @@ async fn login(
         .mint_pqc_session_token_with_metadata(authenticated.id, "session", expires_at, session_meta)
         .await?;
 
-    let user = state.store.get_user(authenticated.id).await?;
+    let user =
+        resolve_user_profile_for_workspace(state.store.as_ref(), authenticated.id, None).await?;
     let primary_role = AuthUser::interactive(user.clone()).primary_role_label();
     state
         .store
@@ -3065,9 +3066,7 @@ async fn oidc_callback_inner(
         verified_rejection(code, reason).with_rollback(rollback_actor.clone(), token_hash)
     };
 
-    let refreshed_user = state
-        .store
-        .get_user(user.id)
+    let refreshed_user = resolve_user_profile_for_workspace(state.store.as_ref(), user.id, None)
         .await
         .map_err(|err| post_mint_rejection(OidcErrorCode::ProviderError, err.to_string()))?;
     let primary_role = AuthUser::interactive(refreshed_user.clone()).primary_role_label();
@@ -3511,7 +3510,13 @@ async fn change_password(
         .store
         .mint_pqc_session_token_with_metadata(user.id(), "session", expires_at, session_meta)
         .await?;
-    let refreshed_user = state.store.get_user(user.id()).await?;
+    let active_workspace = user.workspace_id.to_string();
+    let refreshed_user = resolve_user_profile_for_workspace(
+        state.store.as_ref(),
+        user.id(),
+        Some(active_workspace.as_str()),
+    )
+    .await?;
 
     emit_event(
         &state,
@@ -3540,8 +3545,31 @@ async fn change_password(
     }))
 }
 
+async fn resolve_user_profile_for_workspace(
+    store: &dyn crate::store::MetadataStore,
+    user_id: Uuid,
+    requested_workspace: Option<&str>,
+) -> Result<UserProfile> {
+    let raw_user = store.get_user(user_id).await?;
+    let interactive = AuthUser::interactive(raw_user.clone());
+    match store
+        .resolve_workspace_context(&interactive, requested_workspace)
+        .await
+    {
+        Ok(scoped) => Ok(scoped.profile),
+        Err(ServerError::Forbidden(_)) => {
+            let mut unscoped = raw_user;
+            unscoped.active_workspace_id = None;
+            unscoped.roles.clear();
+            unscoped.permissions.clear();
+            Ok(unscoped)
+        }
+        Err(other) => Err(other),
+    }
+}
+
 async fn logout(
-    user: AuthUser,
+    AuthenticatedSessionUser(user): AuthenticatedSessionUser,
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<LogoutResponse>> {
@@ -4673,7 +4701,7 @@ struct ListWorkspacesQuery {
 }
 
 async fn list_workspaces(
-    user: AuthUser,
+    AuthenticatedSessionUser(user): AuthenticatedSessionUser,
     State(state): State<AppState>,
     ApiQuery(query): ApiQuery<ListWorkspacesQuery>,
 ) -> Result<Json<Vec<WorkspaceSummary>>> {

@@ -18,6 +18,7 @@ import { InvalidationCoalescer, resolveRealtimeInvalidations } from './invalidat
 import { canUserReceiveEvent, emitSimulatedRemotePacket } from './mockRealtimeBus';
 import {
   WS_CLOSE_UNAUTHORIZED,
+  WS_CLOSE_WORKSPACE_FORBIDDEN,
   WS_READY_STATE_OPEN,
   type PortLike,
   type TabPortLike,
@@ -1636,5 +1637,97 @@ describe('canUserReceiveEvent RBAC parity', () => {
         `event ${kind} should match registry key ${registryKey} plus scoped timeline`,
       ).toEqual(expected);
     }
+  });
+
+  it('handles 4403 close, workspace_access_revoked, and workspace_forbidden error frames without emitting session_revoked or reconnecting', () => {
+    vi.useFakeTimers();
+    const sockets: FakeWebSocket[] = [];
+    const hub = new SharedWorkerHub({
+      transport: 'shared-worker',
+      createWebSocket: (url) => {
+        const ws = new FakeWebSocket(url);
+        sockets.push(ws);
+        return ws;
+      },
+    });
+
+    // 1. Initial auth rejected with error { code: "workspace_forbidden" } followed by 4403 close.
+    const tab1 = createFakePortPair();
+    hub.attachPort(tab1.workerPort);
+    tab1.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'unbak_pqt_ws_test_1',
+      sessionKey: deriveSessionKey('user-1', 'unbak_pqt_ws_test_1', 'ws-revoked'),
+      workspaceId: 'ws-revoked',
+    });
+    expect(sockets).toHaveLength(1);
+    sockets[0]!.simulateOpen();
+    sockets[0]!.simulateFrame({
+      type: 'error',
+      code: 'workspace_forbidden',
+      message: 'workspace access denied',
+    });
+    sockets[0]!.simulateClose(WS_CLOSE_WORKSPACE_FORBIDDEN, 'workspace access denied');
+
+    const wsRevokedMsgs1 = tab1.receivedByTab.filter((m) => m.type === 'workspace_access_revoked');
+    expect(wsRevokedMsgs1).toEqual([
+      { type: 'workspace_access_revoked', reason: 'workspace access denied' },
+    ]);
+    expect(tab1.receivedByTab.some((m) => m.type === 'session_revoked')).toBe(false);
+
+    // Must not auto-reconnect onto the forbidden workspace.
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(1);
+
+    // 2. Live revalidation emits workspace_access_revoked frame + 4403 close.
+    const tab2 = createFakePortPair();
+    hub.attachPort(tab2.workerPort);
+    tab2.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'unbak_pqt_ws_test_2',
+      sessionKey: deriveSessionKey('user-2', 'unbak_pqt_ws_test_2', 'ws-alpha'),
+      workspaceId: 'ws-alpha',
+    });
+    expect(sockets).toHaveLength(2);
+    sockets[1]!.simulateOpen();
+    sockets[1]!.simulateFrame({
+      type: 'authenticated',
+      user_id: 'user-2',
+      connection_id: 'conn-2',
+    });
+    sockets[1]!.simulateFrame({
+      type: 'workspace_access_revoked',
+      reason: 'Your access to this workspace was revoked by an administrator.',
+    });
+    sockets[1]!.simulateClose(WS_CLOSE_WORKSPACE_FORBIDDEN, 'workspace access revoked');
+
+    expect(tab2.receivedByTab.filter((m) => m.type === 'workspace_access_revoked')).toEqual([
+      {
+        type: 'workspace_access_revoked',
+        reason: 'Your access to this workspace was revoked by an administrator.',
+      },
+    ]);
+    expect(tab2.receivedByTab.some((m) => m.type === 'session_revoked')).toBe(false);
+
+    // 3. Direct 4403 close without preceding server frame still emits workspace_access_revoked only.
+    const tab3 = createFakePortPair();
+    hub.attachPort(tab3.workerPort);
+    tab3.tabPort.postMessage({
+      type: 'connect',
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      token: 'unbak_pqt_ws_test_3',
+      sessionKey: deriveSessionKey('user-3', 'unbak_pqt_ws_test_3', 'ws-beta'),
+      workspaceId: 'ws-beta',
+    });
+    expect(sockets).toHaveLength(3);
+    sockets[2]!.simulateOpen();
+    sockets[2]!.simulateClose(WS_CLOSE_WORKSPACE_FORBIDDEN, 'workspace access denied');
+
+    expect(tab3.receivedByTab.filter((m) => m.type === 'workspace_access_revoked')).toHaveLength(1);
+    expect(tab3.receivedByTab.some((m) => m.type === 'session_revoked')).toBe(false);
+    vi.advanceTimersByTime(60_000);
+    expect(sockets).toHaveLength(3);
   });
 });

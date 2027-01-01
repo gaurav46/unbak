@@ -17,7 +17,12 @@ import {
 } from '../lib/realtime/classificationReviewEchoRegistry';
 import { resolveRealtimeInvalidations } from '../lib/realtime/invalidationCoalescer';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
-import { WS_READY_STATE_OPEN, type WebSocketLike, type WsServerFrame } from '../lib/realtime/types';
+import {
+  WS_CLOSE_WORKSPACE_FORBIDDEN,
+  WS_READY_STATE_OPEN,
+  type WebSocketLike,
+  type WsServerFrame,
+} from '../lib/realtime/types';
 import { MOCK_USERS, PIPELINE_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
@@ -2727,6 +2732,126 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       vi.advanceTimersByTime(2_000);
     });
     expect(invalidateSpy).not.toHaveBeenCalled();
+
+    unmount();
+    setBearerToken(null);
+  });
+
+  it('preserves the authenticated session, clears activeWorkspaceId, and refetches workspaces on WebSocket 4403 / workspace_access_revoked', async () => {
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const session = issueMockSession('pat.viewer');
+    const scopedSession = {
+      ...session,
+      user: {
+        ...session.user,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+
+    const sockets: Array<{
+      readyState: number;
+      onopen: ((ev: Event) => void) | null;
+      onmessage: ((ev: MessageEvent<unknown>) => void) | null;
+      onerror: ((ev: Event) => void) | null;
+      onclose: ((ev: CloseEvent) => void) | null;
+      send: (data: string) => void;
+      close: (code?: number, reason?: string) => void;
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+      simulateClose: (code: number, reason?: string) => void;
+    }> = [];
+
+    const clientOptions = {
+      useMockBus: false,
+      wsUrl: 'ws://localhost:5173/api/events/ws',
+      createWebSocket: () => {
+        const ws = {
+          readyState: 0,
+          onopen: null as ((ev: Event) => void) | null,
+          onmessage: null as ((ev: MessageEvent<unknown>) => void) | null,
+          onerror: null as ((ev: Event) => void) | null,
+          onclose: null as ((ev: CloseEvent) => void) | null,
+          send: vi.fn(),
+          close: vi.fn(),
+          simulateOpen() {
+            this.readyState = WS_READY_STATE_OPEN;
+            this.onopen?.(new Event('open'));
+          },
+          simulateFrame(frame: WsServerFrame) {
+            this.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+          },
+          simulateClose(code: number, reason = '') {
+            this.readyState = 3;
+            this.onclose?.({ code, reason } as CloseEvent);
+          },
+        };
+        sockets.push(ws);
+        return ws as WebSocketLike;
+      },
+    };
+
+    function Probe() {
+      const { user, activeWorkspaceId, workspaceAccessRevoked, sessionEndedReason } = useSession();
+      const connectionState = useRealtimeConnectionState();
+      return (
+        <div>
+          <span data-testid="probe-user">{user?.username ?? 'signed-out'}</span>
+          <span data-testid="probe-ws">{activeWorkspaceId ?? 'none'}</span>
+          <span data-testid="probe-revoked">{String(workspaceAccessRevoked)}</span>
+          <span data-testid="probe-ended">{sessionEndedReason ?? ''}</span>
+          <span data-testid="probe-conn">{connectionState}</span>
+        </div>
+      );
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={scopedSession}>
+          <RealtimeProvider clientOptions={clientOptions}>
+            <Probe />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await vi.waitFor(() => {
+      expect(sockets).toHaveLength(1);
+    });
+
+    act(() => {
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateFrame({
+        type: 'authenticated',
+        user_id: scopedSession.user.id,
+        connection_id: 'conn-ws-4403',
+        user: scopedSession.user,
+      });
+    });
+
+    expect(screen.getByTestId('probe-user')).toHaveTextContent('pat.viewer');
+    expect(screen.getByTestId('probe-ws')).toHaveTextContent(
+      '00000000-0000-0000-0000-000000000002',
+    );
+    expect(screen.getByTestId('probe-conn')).toHaveTextContent('connected');
+
+    invalidateSpy.mockClear();
+
+    act(() => {
+      sockets[0]!.simulateFrame({
+        type: 'workspace_access_revoked',
+        reason: 'Your access to this workspace was revoked by an administrator.',
+      });
+      sockets[0]!.simulateClose(WS_CLOSE_WORKSPACE_FORBIDDEN, 'workspace access revoked');
+    });
+
+    // User stays signed in; activeWorkspaceId is cleared; workspaces query is invalidated for recovery.
+    expect(screen.getByTestId('probe-user')).toHaveTextContent('pat.viewer');
+    expect(screen.getByTestId('probe-ended')).toHaveTextContent('');
+    expect(screen.getByTestId('probe-ws')).toHaveTextContent('none');
+    expect(screen.getByTestId('probe-revoked')).toHaveTextContent('true');
+    expect(screen.getByTestId('probe-conn')).toHaveTextContent('disconnected');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
 
     unmount();
     setBearerToken(null);
