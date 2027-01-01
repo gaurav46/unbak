@@ -4614,4 +4614,288 @@ describe('GuidedPipelineSetupWizard', () => {
     await waitFor(() => expect(capturedCreateBodies).toHaveLength(1));
     expect(capturedCreateBodies[0]?.backfill_new_columns).toBe(true);
   });
+
+  it('shows loading, error alert, and Retry recovery for Step 1 secret picker via GET /keys', async () => {
+    const user = userEvent.setup();
+    const firstKeysRequest = { resolve: () => {} };
+    let shouldFail = true;
+    let keysAttempts = 0;
+
+    const recoveredSecret = {
+      id: '00000000-0000-4000-8013-000000000901',
+      name: 'wizard-source-recovered-cred',
+      purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        keysAttempts += 1;
+        if (keysAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            firstKeysRequest.resolve = resolve;
+          });
+        }
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'secrets service unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([recoveredSecret]);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+
+    const form = await within(wizard).findByRole('form', { name: /register new source/i });
+    expect(
+      await within(form).findByText('Loading secrets…', { selector: 'span' }),
+    ).toBeInTheDocument();
+
+    firstKeysRequest.resolve();
+
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load secrets');
+
+    const attemptsBeforeRetry = keysAttempts;
+    expect(attemptsBeforeRetry).toBeGreaterThanOrEqual(1);
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(keysAttempts).toBe(attemptsBeforeRetry + 1);
+      expect(within(form).queryByText('Could not load secrets')).not.toBeInTheDocument();
+    });
+    expect(
+      within(form).getByRole('option', { name: /wizard-source-recovered-cred/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('tracks GET /connections/credential-keys for operators without keys:read in Step 1', async () => {
+    const user = userEvent.setup();
+    const firstCredKeysRequest = { resolve: () => {} };
+    let shouldFail = true;
+    let credKeysAttempts = 0;
+    let keysAttempts = 0;
+
+    const recoveredSecret = {
+      id: '00000000-0000-4000-8013-000000000902',
+      name: 'operator-source-recovered-cred',
+      purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        keysAttempts += 1;
+        return HttpResponse.json({ error: 'forbidden' }, { status: 403 });
+      }),
+      http.get(`${API_BASE}/connections/credential-keys`, async () => {
+        credKeysAttempts += 1;
+        if (credKeysAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            firstCredKeysRequest.resolve = resolve;
+          });
+        }
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'credential keys unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([recoveredSecret]);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('riley.operator', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+
+    const form = await within(wizard).findByRole('form', { name: /register new source/i });
+    expect(
+      await within(form).findByText('Loading secrets…', { selector: 'span' }),
+    ).toBeInTheDocument();
+
+    firstCredKeysRequest.resolve();
+
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load secrets');
+
+    const attemptsBeforeRetry = credKeysAttempts;
+    expect(attemptsBeforeRetry).toBeGreaterThanOrEqual(1);
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(credKeysAttempts).toBe(attemptsBeforeRetry + 1);
+      expect(within(form).queryByText('Could not load secrets')).not.toBeInTheDocument();
+    });
+    expect(keysAttempts).toBe(0);
+    expect(
+      within(form).getByRole('option', { name: /operator-source-recovered-cred/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('shows loading, error alert, and Retry recovery for Step 2 secret picker via GET /keys', async () => {
+    const user = userEvent.setup();
+    const firstKeysRequest = { resolve: () => {} };
+    let shouldFail = true;
+    let keysAttempts = 0;
+
+    const recoveredSecret = {
+      id: '00000000-0000-4000-8013-000000000903',
+      name: 'wizard-sink-recovered-cred',
+      purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/keys`, async () => {
+        keysAttempts += 1;
+        if (keysAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            firstKeysRequest.resolve = resolve;
+          });
+        }
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'secrets service unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([recoveredSecret]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+
+    const form = await within(wizard).findByRole('form', { name: /register new sink/i });
+    expect(
+      await within(form).findByText('Loading secrets…', { selector: 'span' }),
+    ).toBeInTheDocument();
+
+    firstKeysRequest.resolve();
+
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load secrets');
+
+    const attemptsBeforeRetry = keysAttempts;
+    expect(attemptsBeforeRetry).toBeGreaterThanOrEqual(1);
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(keysAttempts).toBe(attemptsBeforeRetry + 1);
+      expect(within(form).queryByText('Could not load secrets')).not.toBeInTheDocument();
+    });
+    expect(
+      within(form).getByRole('option', { name: /wizard-sink-recovered-cred/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('tracks GET /connections/credential-keys for operators without keys:read in Step 2', async () => {
+    const user = userEvent.setup();
+    const firstCredKeysRequest = { resolve: () => {} };
+    let shouldFail = true;
+    let credKeysAttempts = 0;
+    let keysAttempts = 0;
+
+    const recoveredSecret = {
+      id: '00000000-0000-4000-8013-000000000904',
+      name: 'operator-sink-recovered-cred',
+      purpose: 'connection_credential',
+      storage_backend: 'internal_envelope',
+      external_ref: null,
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: '00000000-0000-4000-8001-000000000001',
+      created_at: '2026-12-20T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/keys`, () => {
+        keysAttempts += 1;
+        return HttpResponse.json({ error: 'forbidden' }, { status: 403 });
+      }),
+      http.get(`${API_BASE}/connections/credential-keys`, async () => {
+        credKeysAttempts += 1;
+        if (credKeysAttempts === 1) {
+          await new Promise<void>((resolve) => {
+            firstCredKeysRequest.resolve = resolve;
+          });
+        }
+        if (shouldFail) {
+          return HttpResponse.json({ error: 'credential keys unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([recoveredSecret]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('riley.operator', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+
+    const form = await within(wizard).findByRole('form', { name: /register new sink/i });
+    expect(
+      await within(form).findByText('Loading secrets…', { selector: 'span' }),
+    ).toBeInTheDocument();
+
+    firstCredKeysRequest.resolve();
+
+    const alert = await within(form).findByRole('alert');
+    expect(alert).toHaveTextContent('Could not load secrets');
+
+    const attemptsBeforeRetry = credKeysAttempts;
+    expect(attemptsBeforeRetry).toBeGreaterThanOrEqual(1);
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+
+    await waitFor(() => {
+      expect(credKeysAttempts).toBe(attemptsBeforeRetry + 1);
+      expect(within(form).queryByText('Could not load secrets')).not.toBeInTheDocument();
+    });
+    expect(keysAttempts).toBe(0);
+    expect(
+      within(form).getByRole('option', { name: /operator-sink-recovered-cred/i }),
+    ).toBeInTheDocument();
+  });
 });
