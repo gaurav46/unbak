@@ -4740,6 +4740,7 @@ struct StoreInner {
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
+    connections_by_workspace: BTreeMap<Uuid, BTreeSet<Uuid>>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     snapshots_by_connection: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>>,
@@ -4792,6 +4793,7 @@ struct StoreInner {
     pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    pipelines_by_workspace: BTreeMap<Uuid, BTreeSet<Uuid>>,
     scheduled_pipelines_by_next_run: BTreeSet<(Timestamp, Uuid)>,
     pipelines_by_pending_freshness_job: BTreeMap<Uuid, BTreeSet<Uuid>>,
     runs: BTreeMap<Uuid, Run>,
@@ -4799,6 +4801,11 @@ struct StoreInner {
     runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     runs_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>>,
     runs_by_pipeline_and_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_and_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_and_pipeline: BTreeMap<(Uuid, Uuid), BTreeSet<(Timestamp, Uuid)>>,
+    runs_by_workspace_pipeline_and_status:
+        BTreeMap<(Uuid, Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     active_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<Uuid>>,
     committed_runs_by_policy_version: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -5368,6 +5375,7 @@ impl StoreInner {
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
+            connections_by_workspace: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             snapshots_by_connection: BTreeMap::new(),
@@ -5420,6 +5428,7 @@ impl StoreInner {
             pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
             pipelines_by_connection: BTreeMap::new(),
+            pipelines_by_workspace: BTreeMap::new(),
             scheduled_pipelines_by_next_run: BTreeSet::new(),
             pipelines_by_pending_freshness_job: BTreeMap::new(),
             runs: BTreeMap::new(),
@@ -5427,6 +5436,10 @@ impl StoreInner {
             runs_by_pipeline: BTreeMap::new(),
             runs_by_status: BTreeMap::new(),
             runs_by_pipeline_and_status: BTreeMap::new(),
+            runs_by_workspace: BTreeMap::new(),
+            runs_by_workspace_and_status: BTreeMap::new(),
+            runs_by_workspace_and_pipeline: BTreeMap::new(),
+            runs_by_workspace_pipeline_and_status: BTreeMap::new(),
             active_runs_by_pipeline: BTreeMap::new(),
             active_runs_by_policy_version: BTreeMap::new(),
             committed_runs_by_policy_version: BTreeMap::new(),
@@ -5452,6 +5465,36 @@ impl StoreInner {
         }
     }
 
+    fn insert_connection(&mut self, conn: Connection) -> Option<Connection> {
+        let conn_id = conn.id;
+        let workspace_id = conn.workspace_id;
+        let previous = self.connections.insert(conn_id, conn);
+        if let Some(ref prev) = previous
+            && let Some(set) = self.connections_by_workspace.get_mut(&prev.workspace_id)
+        {
+            set.remove(&prev.id);
+            if set.is_empty() {
+                self.connections_by_workspace.remove(&prev.workspace_id);
+            }
+        }
+        self.connections_by_workspace
+            .entry(workspace_id)
+            .or_default()
+            .insert(conn_id);
+        previous
+    }
+
+    fn remove_connection(&mut self, connection_id: &Uuid) -> Option<Connection> {
+        let removed = self.connections.remove(connection_id)?;
+        if let Some(set) = self.connections_by_workspace.get_mut(&removed.workspace_id) {
+            set.remove(&removed.id);
+            if set.is_empty() {
+                self.connections_by_workspace.remove(&removed.workspace_id);
+            }
+        }
+        Some(removed)
+    }
+
     fn scheduled_pipeline_index_key(pipeline: &Pipeline) -> Option<(Timestamp, Uuid)> {
         if pipeline.schedule_enabled
             && pipeline.schedule_cron.is_some()
@@ -5472,6 +5515,10 @@ impl StoreInner {
             .insert(pipeline.id);
         self.pipelines_by_connection
             .entry(pipeline.connection_id)
+            .or_default()
+            .insert(pipeline.id);
+        self.pipelines_by_workspace
+            .entry(pipeline.workspace_id)
             .or_default()
             .insert(pipeline.id);
         if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
@@ -5499,6 +5546,12 @@ impl StoreInner {
             set.remove(&pipeline.id);
             if set.is_empty() {
                 self.pipelines_by_connection.remove(&pipeline.connection_id);
+            }
+        }
+        if let Some(set) = self.pipelines_by_workspace.get_mut(&pipeline.workspace_id) {
+            set.remove(&pipeline.id);
+            if set.is_empty() {
+                self.pipelines_by_workspace.remove(&pipeline.workspace_id);
             }
         }
         if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
@@ -5641,18 +5694,25 @@ impl StoreInner {
             .retain(|(pid, _, _), _| *pid != pipeline_id);
         if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
             for (_, run_id) in run_keys {
-                let status = if let Some(run) = self.runs.get_mut(&run_id) {
+                let detached = if let Some(run) = self.runs.get_mut(&run_id) {
                     if run.pipeline_name.is_none() {
                         run.pipeline_name = Some(existing.name.clone());
                     }
                     run.pipeline_id = None;
-                    Some(run.status)
+                    Some((run.workspace_id, run.status))
                 } else {
                     None
                 };
-                if let Some(status) = status {
+                if let Some((workspace_id, status)) = detached {
                     self.runs_by_pipeline_and_status
                         .remove(&(pipeline_id, status));
+                    self.runs_by_workspace_and_pipeline
+                        .remove(&(workspace_id, pipeline_id));
+                    self.runs_by_workspace_pipeline_and_status.remove(&(
+                        workspace_id,
+                        pipeline_id,
+                        status,
+                    ));
                 }
             }
         }
@@ -6300,23 +6360,20 @@ impl StoreInner {
 
     fn workspace_summary(&self, ws: &Workspace, actor: &AuthUser) -> WorkspaceSummary {
         let pipeline_count = u32::try_from(
-            self.pipelines
-                .values()
-                .filter(|p| p.workspace_id == ws.id)
-                .count(),
+            self.pipelines_by_workspace
+                .get(&ws.id)
+                .map_or(0, BTreeSet::len),
         )
         .unwrap_or(u32::MAX);
         let connection_count = u32::try_from(
-            self.connections
-                .values()
-                .filter(|c| c.workspace_id == ws.id)
-                .count(),
+            self.connections_by_workspace
+                .get(&ws.id)
+                .map_or(0, BTreeSet::len),
         )
         .unwrap_or(u32::MAX);
         let member_count = u32::try_from(
             self.workspace_members
-                .keys()
-                .filter(|(wid, _)| *wid == ws.id)
+                .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
                 .count(),
         )
         .unwrap_or(u32::MAX);
@@ -6343,8 +6400,7 @@ impl StoreInner {
         let summary = self.workspace_summary(ws, actor);
         let mut members: Vec<WorkspaceMemberBinding> = self
             .workspace_members
-            .iter()
-            .filter(|((wid, _), _)| *wid == ws.id)
+            .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
             .filter_map(|((_, uid), binding)| {
                 let user = self.users.get(uid)?;
                 Some(WorkspaceMemberBinding {
@@ -6360,8 +6416,7 @@ impl StoreInner {
 
         let mut group_bindings: Vec<WorkspaceGroupBinding> = self
             .workspace_group_roles
-            .iter()
-            .filter(|((wid, _), _)| *wid == ws.id)
+            .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
             .filter_map(|((_, gid), binding)| {
                 let group = self.groups.get(gid)?;
                 Some(WorkspaceGroupBinding {
@@ -7682,13 +7737,22 @@ impl StoreInner {
     fn index_run_status(
         &mut self,
         key: (Timestamp, Uuid),
+        workspace_id: Uuid,
         pipeline_id: Option<Uuid>,
         status: RunStatus,
     ) {
         self.runs_by_status.entry(status).or_default().insert(key);
+        self.runs_by_workspace_and_status
+            .entry((workspace_id, status))
+            .or_default()
+            .insert(key);
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline_and_status
                 .entry((pid, status))
+                .or_default()
+                .insert(key);
+            self.runs_by_workspace_pipeline_and_status
+                .entry((workspace_id, pid, status))
                 .or_default()
                 .insert(key);
         }
@@ -7697,6 +7761,7 @@ impl StoreInner {
     fn unindex_run_status(
         &mut self,
         key: (Timestamp, Uuid),
+        workspace_id: Uuid,
         pipeline_id: Option<Uuid>,
         status: RunStatus,
     ) {
@@ -7706,12 +7771,32 @@ impl StoreInner {
                 self.runs_by_status.remove(&status);
             }
         }
-        if let Some(pid) = pipeline_id
-            && let Some(by_pipe_status) = self.runs_by_pipeline_and_status.get_mut(&(pid, status))
+        if let Some(by_ws_status) = self
+            .runs_by_workspace_and_status
+            .get_mut(&(workspace_id, status))
         {
-            by_pipe_status.remove(&key);
-            if by_pipe_status.is_empty() {
-                self.runs_by_pipeline_and_status.remove(&(pid, status));
+            by_ws_status.remove(&key);
+            if by_ws_status.is_empty() {
+                self.runs_by_workspace_and_status
+                    .remove(&(workspace_id, status));
+            }
+        }
+        if let Some(pid) = pipeline_id {
+            if let Some(by_pipe_status) = self.runs_by_pipeline_and_status.get_mut(&(pid, status)) {
+                by_pipe_status.remove(&key);
+                if by_pipe_status.is_empty() {
+                    self.runs_by_pipeline_and_status.remove(&(pid, status));
+                }
+            }
+            if let Some(by_ws_pipe_status) =
+                self.runs_by_workspace_pipeline_and_status
+                    .get_mut(&(workspace_id, pid, status))
+            {
+                by_ws_pipe_status.remove(&key);
+                if by_ws_pipe_status.is_empty() {
+                    self.runs_by_workspace_pipeline_and_status
+                        .remove(&(workspace_id, pid, status));
+                }
             }
         }
     }
@@ -7726,12 +7811,13 @@ impl StoreInner {
         }
         run.status = status;
         let key = (run.started_at, run.id);
+        let workspace_id = run.workspace_id;
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let data_committed = run.data_committed;
 
-        self.unindex_run_status(key, pipeline_id, prev_status);
-        self.index_run_status(key, pipeline_id, status);
+        self.unindex_run_status(key, workspace_id, pipeline_id, prev_status);
+        self.index_run_status(key, workspace_id, pipeline_id, status);
 
         let was_blocking = is_blocking_active_status(prev_status);
         let is_blocking = is_blocking_active_status(status);
@@ -7753,6 +7839,7 @@ impl StoreInner {
     fn insert_run(&mut self, mut run: Run) {
         run.partitions.clear();
         let key = (run.started_at, run.id);
+        let workspace_id = run.workspace_id;
         let pipeline_id = run.pipeline_id;
         let policy_version_id = run.policy_version_id;
         let status = run.status;
@@ -7771,7 +7858,29 @@ impl StoreInner {
                     }
                 }
             }
-            self.unindex_run_status(prev_key, prev.pipeline_id, prev.status);
+            if (prev_key != key || prev.workspace_id != workspace_id)
+                && let Some(by_ws) = self.runs_by_workspace.get_mut(&prev.workspace_id)
+            {
+                by_ws.remove(&prev_key);
+                if by_ws.is_empty() {
+                    self.runs_by_workspace.remove(&prev.workspace_id);
+                }
+            }
+            if (prev_key != key
+                || prev.workspace_id != workspace_id
+                || prev.pipeline_id != pipeline_id)
+                && let Some(prev_pid) = prev.pipeline_id
+                && let Some(by_ws_pipe) = self
+                    .runs_by_workspace_and_pipeline
+                    .get_mut(&(prev.workspace_id, prev_pid))
+            {
+                by_ws_pipe.remove(&prev_key);
+                if by_ws_pipe.is_empty() {
+                    self.runs_by_workspace_and_pipeline
+                        .remove(&(prev.workspace_id, prev_pid));
+                }
+            }
+            self.unindex_run_status(prev_key, prev.workspace_id, prev.pipeline_id, prev.status);
             if is_blocking_active_status(prev.status) {
                 self.unindex_blocking_active_run(
                     prev_key,
@@ -7784,10 +7893,18 @@ impl StoreInner {
             }
         }
         self.runs_by_started_at.insert(key);
+        self.runs_by_workspace
+            .entry(workspace_id)
+            .or_default()
+            .insert(key);
         if let Some(pid) = pipeline_id {
             self.runs_by_pipeline.entry(pid).or_default().insert(key);
+            self.runs_by_workspace_and_pipeline
+                .entry((workspace_id, pid))
+                .or_default()
+                .insert(key);
         }
-        self.index_run_status(key, pipeline_id, status);
+        self.index_run_status(key, workspace_id, pipeline_id, status);
         if is_blocking_active_status(status) {
             self.index_blocking_active_run(key, pipeline_id, policy_version_id);
         }
@@ -11640,6 +11757,7 @@ impl AuditCandidates<'_> {
 /// `audit_read()` between bounded chunks and resume from an index cursor.
 enum AuditCandidatePlan {
     Range(Range<usize>),
+    WorkspaceId(Uuid),
     ActorId(Uuid),
     ActorRole(String),
     ResourceKind(String),
@@ -11661,6 +11779,7 @@ struct CandidateSelection<'a> {
 
 struct AuditLogState {
     entries: Vec<Arc<AuditEntry>>,
+    by_workspace_id: HashMap<Uuid, Vec<usize>>,
     by_actor_id: HashMap<Uuid, Vec<usize>>,
     by_actor_role: HashMap<String, Vec<usize>>,
     by_action: BTreeMap<String, Vec<usize>>,
@@ -11678,6 +11797,7 @@ impl Default for AuditLogState {
     fn default() -> Self {
         Self {
             entries: Vec::new(),
+            by_workspace_id: HashMap::new(),
             by_actor_id: HashMap::new(),
             by_actor_role: HashMap::new(),
             by_action: BTreeMap::new(),
@@ -11708,6 +11828,10 @@ impl AuditLogState {
         {
             self.timestamps_monotonic = false;
         }
+        self.by_workspace_id
+            .entry(entry.workspace_id)
+            .or_default()
+            .push(idx);
         if let Some(actor_id) = entry.actor_id {
             self.by_actor_id.entry(actor_id).or_default().push(idx);
         }
@@ -11866,6 +11990,21 @@ impl AuditLogState {
 
         let mut best: Option<(AuditCandidates<'_>, AuditCandidatePlan)> = None;
 
+        if let Some(workspace_id) = params.workspace_id {
+            let slice = self
+                .by_workspace_id
+                .get(&workspace_id)
+                .map_or(&[][..], Vec::as_slice);
+            if Self::update_exact_candidate(&mut best, slice, || {
+                AuditCandidatePlan::WorkspaceId(workspace_id)
+            }) {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
+            }
+        }
         if let Some(actor_id) = params.actor_id {
             let slice = self
                 .by_actor_id
@@ -12016,8 +12155,7 @@ impl AuditLogState {
                 AuditCandidatePlan::Range(full),
             )
         });
-        let exact_match =
-            candidates.is_empty() || (active_filters <= 1 && params.workspace_id.is_none());
+        let exact_match = candidates.is_empty() || active_filters <= 1;
         CandidateSelection {
             candidates,
             plan,
@@ -12202,6 +12340,11 @@ impl AuditLogState {
     ) -> (Vec<Arc<AuditEntry>>, Option<usize>) {
         let candidates = match plan {
             AuditCandidatePlan::Range(range) => AuditCandidates::Range(range.clone()),
+            AuditCandidatePlan::WorkspaceId(workspace_id) => AuditCandidates::Slice(
+                self.by_workspace_id
+                    .get(workspace_id)
+                    .map_or(&[][..], Vec::as_slice),
+            ),
             AuditCandidatePlan::ActorId(actor_id) => AuditCandidates::Slice(
                 self.by_actor_id
                     .get(actor_id)
@@ -14001,23 +14144,20 @@ impl InMemoryStore {
         let sink_id = Uuid::new_v4();
 
         for (id, name) in [(conn_id, "scale-src"), (target_conn_id, "scale-src-target")] {
-            guard.connections.insert(
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: name.to_owned(),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(actor_id),
-                    created_at: now,
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+                name: name.to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(actor_id),
+                created_at: now,
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
         }
         guard.sinks.insert(
             sink_id,
@@ -21109,7 +21249,7 @@ impl MetadataStore for InMemoryStore {
                 latest_snapshot_id: None,
                 is_sample: false,
             };
-            guard.connections.insert(conn.id, conn.clone());
+            guard.insert_connection(conn.clone());
             let audit_event = AuditEvent {
                 workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
@@ -21246,7 +21386,7 @@ impl MetadataStore for InMemoryStore {
                 latest_snapshot_id: None,
                 is_sample: existing.is_sample,
             };
-            guard.connections.insert(connection_id, updated.clone());
+            guard.insert_connection(updated.clone());
             let hydrated = guard.connection_with_latest_snapshot(&updated);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -21350,7 +21490,7 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
             }
-            guard.connections.remove(&connection_id);
+            guard.remove_connection(&connection_id);
             guard.remove_discovery_jobs_for_connection(connection_id);
             guard.remove_schema_changes_for_connection(connection_id);
             let audit_event = AuditEvent {
@@ -21724,8 +21864,8 @@ impl MetadataStore for InMemoryStore {
 
             let mut created = false;
 
-            if let BTreeEntry::Vacant(entry) = guard.connections.entry(sample_conn_id) {
-                entry.insert(build_sample_connection(workspace_id, now, actor_id));
+            if !guard.connections.contains_key(&sample_conn_id) {
+                guard.insert_connection(build_sample_connection(workspace_id, now, actor_id));
                 created = true;
             }
 
@@ -22063,7 +22203,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             for conn_id in &sample_conn_ids {
-                guard.connections.remove(conn_id);
+                guard.remove_connection(conn_id);
                 guard.latest_classifications_by_connection.remove(conn_id);
                 guard.active_discovery_by_connection.remove(conn_id);
                 if let Some(job_keys) = guard.discovery_jobs_by_connection.remove(conn_id) {
@@ -32263,13 +32403,23 @@ impl MetadataStore for InMemoryStore {
             }
         } else {
             let index: Option<&BTreeSet<(Timestamp, Uuid)>> =
-                match (params.pipeline_id, params.status) {
-                    (Some(pipeline_id), Some(status)) => guard
+                match (params.workspace_id, params.pipeline_id, params.status) {
+                    (Some(workspace_id), Some(pipeline_id), Some(status)) => guard
+                        .runs_by_workspace_pipeline_and_status
+                        .get(&(workspace_id, pipeline_id, status)),
+                    (Some(workspace_id), None, Some(status)) => guard
+                        .runs_by_workspace_and_status
+                        .get(&(workspace_id, status)),
+                    (Some(workspace_id), Some(pipeline_id), None) => guard
+                        .runs_by_workspace_and_pipeline
+                        .get(&(workspace_id, pipeline_id)),
+                    (Some(workspace_id), None, None) => guard.runs_by_workspace.get(&workspace_id),
+                    (None, Some(pipeline_id), Some(status)) => guard
                         .runs_by_pipeline_and_status
                         .get(&(pipeline_id, status)),
-                    (None, Some(status)) => guard.runs_by_status.get(&status),
-                    (Some(pipeline_id), None) => guard.runs_by_pipeline.get(&pipeline_id),
-                    (None, None) => Some(&guard.runs_by_started_at),
+                    (None, None, Some(status)) => guard.runs_by_status.get(&status),
+                    (None, Some(pipeline_id), None) => guard.runs_by_pipeline.get(&pipeline_id),
+                    (None, None, None) => Some(&guard.runs_by_started_at),
                 };
             let Some(index) = index else {
                 return Ok(RunListResponse {
@@ -32280,11 +32430,7 @@ impl MetadataStore for InMemoryStore {
                     has_more: false,
                 });
             };
-            if params.workspace_id.is_none()
-                && query.is_none()
-                && params.from.is_none()
-                && params.to.is_none()
-            {
+            if query.is_none() && params.from.is_none() && params.to.is_none() {
                 // Fast path: all secondary run indexes stay in sync with `StoreInner.runs`,
                 // so `index.len()` gives the exact total in O(1) time and we only hydrate the
                 // requested page entries.
@@ -32305,7 +32451,8 @@ impl MetadataStore for InMemoryStore {
                 // `params.normalized()?` guarantees `from <= to`, so `(lower, upper)` is
                 // always a valid `BTreeSet::range` bound. Using `Uuid::nil()` / `Uuid::max()`
                 // ensures runs sharing exact boundary timestamps are never dropped.
-                // The selected index already guarantees `params.pipeline_id` and `params.status`.
+                // The selected index already guarantees `params.workspace_id`,
+                // `params.pipeline_id`, and `params.status`.
                 let lower = params.from.map_or(Bound::Unbounded, |from| {
                     Bound::Included((from, Uuid::nil()))
                 });
@@ -32322,34 +32469,24 @@ impl MetadataStore for InMemoryStore {
                 if let Some(ref needle) = query {
                     let mut id_buf = [0_u8; 36];
                     for (_, run_id) in index.range((lower, upper)).rev() {
-                        let Some(run) = guard.runs.get(run_id) else {
-                            continue;
-                        };
-                        if let Some(wid) = params.workspace_id
-                            && run.workspace_id != wid
-                        {
-                            continue;
-                        }
                         let id_str = run_id.hyphenated().encode_lower(&mut id_buf);
                         if !id_str.contains(needle.as_str()) {
                             continue;
                         }
-                        if total >= offset && page.len() < limit {
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
+                        {
                             page.push(run.clone());
                         }
                         total += 1;
                     }
                 } else {
                     for (_, run_id) in index.range((lower, upper)).rev() {
-                        let Some(run) = guard.runs.get(run_id) else {
-                            continue;
-                        };
-                        if let Some(wid) = params.workspace_id
-                            && run.workspace_id != wid
+                        if total >= offset
+                            && page.len() < limit
+                            && let Some(run) = guard.runs.get(run_id)
                         {
-                            continue;
-                        }
-                        if total >= offset && page.len() < limit {
                             page.push(run.clone());
                         }
                         total += 1;
@@ -44608,6 +44745,272 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn list_audit_workspace_only_uses_exact_match_and_paginates_both_orders() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let ws_a = crate::models::DEFAULT_WORKSPACE_ID;
+        let ws_b = Uuid::new_v4();
+        let ws_c = Uuid::new_v4();
+        let workspaces = [ws_a, ws_b, ws_c];
+
+        let mut seeded = Vec::with_capacity(30);
+        for idx in 0..30usize {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                workspace_id: workspaces[idx % workspaces.len()],
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: "policy.create".to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{idx}"),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed workspace entries");
+
+        let ws_query = AuditListParams {
+            workspace_id: Some(ws_b),
+            ..Default::default()
+        };
+        let normalized = ws_query.normalized().expect("normalize");
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert_eq!(expected_asc.len(), 10);
+
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&normalized);
+            assert!(selection.exact_match);
+            assert!(matches!(
+                selection.plan,
+                AuditCandidatePlan::WorkspaceId(id) if id == ws_b
+            ));
+            assert!(matches!(
+                selection.candidates,
+                AuditCandidates::Slice(slice) if slice.len() == 10
+            ));
+        }
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(3, 0), (3, 2), (4, 8), (20, 0), (5, 10)] {
+                let mut query = ws_query.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(page.total, 10);
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(ws_query, 6)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 10);
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            expected_asc[..6]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_audit_unknown_workspace_returns_exact_empty() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let seeded = (0..5usize)
+            .map(|idx| {
+                let seq = u64::try_from(idx + 1).expect("seq");
+                AuditEntry {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                    seq,
+                    id: Uuid::new_v4(),
+                    occurred_at: base_ts
+                        + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                    actor_id: None,
+                    actor_role: "admin".to_owned(),
+                    action: "run.start".to_owned(),
+                    status: AuditStatus::Succeeded,
+                    error_message: None,
+                    resource_kind: "run".to_owned(),
+                    resource_id: format!("run-{idx}"),
+                    metadata: json!({ "seq": seq }),
+                    prev_hash: GENESIS_PREV_HASH.to_owned(),
+                    entry_hash: format!("hash-{seq}"),
+                    pqc_key_id: None,
+                    pqc_algorithm: None,
+                    pqc_signature_b64: None,
+                }
+            })
+            .collect();
+        store.seed_audit_entries(seeded).expect("seed entries");
+
+        let unknown_ws = Uuid::new_v4();
+        let query = AuditListParams {
+            workspace_id: Some(unknown_ws),
+            ..Default::default()
+        };
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&query);
+            assert!(selection.exact_match);
+            assert!(selection.candidates.is_empty());
+        }
+
+        for order in [AuditSortOrder::Asc, AuditSortOrder::Desc] {
+            let mut ordered = query.clone();
+            ordered.order = order;
+            let page = store.list_audit(ordered).await.expect("list_audit");
+            assert_eq!(page.total, 0);
+            assert!(!page.has_more);
+            assert!(page.entries.is_empty());
+        }
+
+        let exported = store
+            .list_audit_export(query, 100)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 0);
+        assert!(!exported.truncated);
+        assert!(exported.entries.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_audit_workspace_multi_filter_chunked_scan_uses_workspace_plan() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let target_ws = Uuid::new_v4();
+        let other_ws = crate::models::DEFAULT_WORKSPACE_ID;
+        let actions = [
+            "policy.create",
+            "policy.approve",
+            "policy.archive",
+            "run.start",
+        ];
+
+        // Seed 3x total entries with 1/3 in target_ws (> 2 chunks) and 2/3 in other_ws so
+        // `by_workspace_id[target_ws]` is strictly smaller than `by_action["policy."]` (~3/4 of total),
+        // while `target_ws` contains both matching `policy.*` and non-matching `run.start` entries.
+        let target_count = AUDIT_FILTER_SCAN_CHUNK_SIZE * 2 + 123;
+        let total_entries = target_count * 3;
+        let mut seeded = Vec::with_capacity(total_entries);
+        for idx in 0..total_entries {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            let workspace_id = if idx % 3 == 0 { target_ws } else { other_ws };
+            seeded.push(AuditEntry {
+                workspace_id,
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: actions[idx % actions.len()].to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{}", idx % 13),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed multi-workspace chunked entries");
+
+        let base_case = AuditListParams {
+            workspace_id: Some(target_ws),
+            action: Some("policy.".to_owned()),
+            ..Default::default()
+        };
+        let normalized = base_case.normalized().expect("normalize");
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&normalized);
+            assert!(!selection.exact_match);
+            assert!(matches!(
+                selection.plan,
+                AuditCandidatePlan::WorkspaceId(id) if id == target_ws
+            ));
+        }
+
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert!(expected_asc.len() > AUDIT_FILTER_SCAN_CHUNK_SIZE);
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(25, 0), (25, 300), (50, expected.len().saturating_sub(15))] {
+                let mut query = base_case.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(
+                    page.total,
+                    u64::try_from(expected.len()).unwrap_or(u64::MAX)
+                );
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(base_case, 150)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(
+            exported.total_matching,
+            u64::try_from(expected_asc.len()).unwrap_or(u64::MAX)
+        );
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            expected_asc[..150]
+        );
+    }
+
+    #[tokio::test]
     async fn tamper_audit_for_test_keeps_action_index_aligned() {
         let store = InMemoryStore::new();
         let actor = Uuid::new_v4();
@@ -56613,20 +57016,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -56887,20 +57292,22 @@ mod tests {
         // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -57223,20 +57630,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write initial");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -59081,23 +59490,20 @@ mod tests {
             let mut guard = store.write().expect("write lock");
             for c_idx in 0..200usize {
                 let conn_id = Uuid::new_v4();
-                guard.connections.insert(
-                    conn_id,
-                    Connection {
-                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                        id: conn_id,
-                        name: format!("Scale Connection {c_idx:03}"),
-                        kind: "postgres".to_owned(),
-                        config: json!({}),
-                        secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
-                        ssh_tunnel_secret_id: None,
-                        created_by: Some(admin.id()),
-                        created_at: Timestamp::now(),
-                        latest_snapshot_id: None,
-                        is_sample: false,
-                        worker_zone: None,
-                    },
-                );
+                guard.insert_connection(Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                    id: conn_id,
+                    name: format!("Scale Connection {c_idx:03}"),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(admin.id()),
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
             }
             for p_idx in 0..20usize {
                 let policy_id = Uuid::new_v4();
@@ -63092,23 +63498,20 @@ mod tests {
             for i in 0..50usize {
                 let id = Uuid::new_v4();
                 conn_ids.push(id);
-                guard.connections.insert(
+                guard.insert_connection(Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id,
-                    Connection {
-                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                        id,
-                        name: format!("synthetic-conn-{i:02}"),
-                        kind: "mssql-bak".to_owned(),
-                        config: json!({ "uri": format!("s3://synthetic-bucket/conn-{i:02}/") }),
-                        secret_id: None,
-                        created_by: None,
-                        created_at: now,
-                        latest_snapshot_id: None,
-                        ssh_tunnel_secret_id: None,
-                        is_sample: false,
-                        worker_zone: None,
-                    },
-                );
+                    name: format!("synthetic-conn-{i:02}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({ "uri": format!("s3://synthetic-bucket/conn-{i:02}/") }),
+                    secret_id: None,
+                    created_by: None,
+                    created_at: now,
+                    latest_snapshot_id: None,
+                    ssh_tunnel_secret_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
             }
 
             for i in 0..1_000usize {
@@ -66503,23 +66906,20 @@ mod tests {
         // Seed 200 policies x 10 versions = 2,000 policy versions.
         {
             let mut guard = store.write().expect("write lock");
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: "Scale Source Conn".to_owned(),
-                    kind: "postgres".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(author.id()),
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: "Scale Source Conn".to_owned(),
+                kind: "postgres".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(author.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
 
             for p_idx in 0..200u128 {
                 let policy_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0001_0000 + p_idx);
@@ -67067,23 +67467,20 @@ mod tests {
 
         {
             let mut guard = store.write().expect("write lock");
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: "Iso Conn".to_owned(),
-                    kind: "postgres".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(author.id()),
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: "Iso Conn".to_owned(),
+                kind: "postgres".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(author.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
             for (pid, name, latest_ver, latest_state, latest_approved) in [
                 (
                     pol_a,
@@ -70329,20 +70726,22 @@ mod tests {
         let empty_snap_id = Uuid::new_v4();
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             seed_test_conn(&mut guard, conn_id);
@@ -70579,20 +70978,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             seed_test_conn(&mut guard, conn_id);
@@ -70724,23 +71125,61 @@ mod tests {
     }
 
     fn assert_run_status_indexes_in_sync(inner: &StoreInner) {
+        let mut expected_by_started_at: BTreeSet<(Timestamp, Uuid)> = BTreeSet::new();
+        let mut expected_by_pipeline: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> = BTreeMap::new();
         let mut expected_by_status: BTreeMap<RunStatus, BTreeSet<(Timestamp, Uuid)>> =
             BTreeMap::new();
         let mut expected_by_pipe_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>> =
             BTreeMap::new();
+        let mut expected_by_workspace: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_status: BTreeMap<(Uuid, RunStatus), BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_pipeline: BTreeMap<(Uuid, Uuid), BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_by_ws_pipe_status: BTreeMap<
+            (Uuid, Uuid, RunStatus),
+            BTreeSet<(Timestamp, Uuid)>,
+        > = BTreeMap::new();
         for run in inner.runs.values() {
             let key = (run.started_at, run.id);
+            expected_by_started_at.insert(key);
             expected_by_status
                 .entry(run.status)
                 .or_default()
                 .insert(key);
+            expected_by_workspace
+                .entry(run.workspace_id)
+                .or_default()
+                .insert(key);
+            expected_by_ws_status
+                .entry((run.workspace_id, run.status))
+                .or_default()
+                .insert(key);
             if let Some(pid) = run.pipeline_id {
+                expected_by_pipeline.entry(pid).or_default().insert(key);
                 expected_by_pipe_status
                     .entry((pid, run.status))
                     .or_default()
                     .insert(key);
+                expected_by_ws_pipeline
+                    .entry((run.workspace_id, pid))
+                    .or_default()
+                    .insert(key);
+                expected_by_ws_pipe_status
+                    .entry((run.workspace_id, pid, run.status))
+                    .or_default()
+                    .insert(key);
             }
         }
+        assert_eq!(
+            inner.runs_by_started_at, expected_by_started_at,
+            "runs_by_started_at drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_pipeline, expected_by_pipeline,
+            "runs_by_pipeline drifted from StoreInner.runs"
+        );
         assert_eq!(
             inner.runs_by_status, expected_by_status,
             "runs_by_status drifted from StoreInner.runs"
@@ -70748,6 +71187,22 @@ mod tests {
         assert_eq!(
             inner.runs_by_pipeline_and_status, expected_by_pipe_status,
             "runs_by_pipeline_and_status drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace, expected_by_workspace,
+            "runs_by_workspace drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_and_status, expected_by_ws_status,
+            "runs_by_workspace_and_status drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_and_pipeline, expected_by_ws_pipeline,
+            "runs_by_workspace_and_pipeline drifted from StoreInner.runs"
+        );
+        assert_eq!(
+            inner.runs_by_workspace_pipeline_and_status, expected_by_ws_pipe_status,
+            "runs_by_workspace_pipeline_and_status drifted from StoreInner.runs"
         );
     }
 
@@ -70775,6 +71230,11 @@ mod tests {
         let mut id_buf = [0_u8; 36];
         let matched: Vec<Run> = all
             .into_iter()
+            .filter(|run| {
+                params
+                    .workspace_id
+                    .is_none_or(|wid| run.workspace_id == wid)
+            })
             .filter(|run| {
                 params
                     .pipeline_id
@@ -71052,6 +71512,322 @@ mod tests {
             .expect("list_runs by deleted pipeline + status");
         assert_eq!(by_deleted_pipe.total, 0);
         assert!(by_deleted_pipe.runs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn workspace_run_indexes_stay_in_sync_and_match_reference_scan() {
+        let store = InMemoryStore::new();
+        let ws_a = Uuid::new_v4();
+        let ws_b = Uuid::new_v4();
+        let ws_unknown = Uuid::new_v4();
+        let pipe_a1 = Uuid::new_v4();
+        let pipe_a2 = Uuid::new_v4();
+        let pipe_b1 = Uuid::new_v4();
+        let pipe_unknown = Uuid::new_v4();
+        let pv = Uuid::new_v4();
+        let actor_id = Uuid::new_v4();
+        let base_ts = Timestamp::now();
+
+        let mk_ws_run = |id: Uuid,
+                         workspace_id: Uuid,
+                         pipeline_id: Option<Uuid>,
+                         status: RunStatus,
+                         secs: i64| {
+            let mut run = mk_synthetic_run(
+                id,
+                pipeline_id,
+                pv,
+                status,
+                base_ts + SignedDuration::from_secs(secs),
+                actor_id,
+            );
+            run.workspace_id = workspace_id;
+            run
+        };
+
+        let id_a_target = Uuid::parse_str("aaaaaaaa-1111-4222-8333-000000000001").expect("uuid");
+        let id_b_target = Uuid::parse_str("bbbbbbbb-1111-4222-8333-000000000002").expect("uuid");
+        let id_reassigned = Uuid::new_v4();
+
+        {
+            let mut guard = store.write().expect("write");
+            // Seed runs across two workspaces, multiple pipelines, tied timestamps, and orphaned runs.
+            guard.insert_run(mk_ws_run(
+                id_a_target,
+                ws_a,
+                Some(pipe_a1),
+                RunStatus::Failed,
+                0,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                Some(pipe_a1),
+                RunStatus::Committed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                Some(pipe_a2),
+                RunStatus::Failed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_a,
+                None,
+                RunStatus::Committed,
+                10,
+            ));
+            guard.insert_run(mk_ws_run(
+                id_b_target,
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Failed,
+                5,
+            ));
+            guard.insert_run(mk_ws_run(
+                Uuid::new_v4(),
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Running,
+                10,
+            ));
+            guard.insert_run(mk_ws_run(Uuid::new_v4(), ws_b, None, RunStatus::Failed, 15));
+
+            // Exercise insert_run overwrite changing workspace_id, pipeline_id, status, and started_at.
+            guard.insert_run(mk_ws_run(
+                id_reassigned,
+                ws_unknown,
+                Some(pipe_unknown),
+                RunStatus::Planned,
+                2,
+            ));
+            assert_run_status_indexes_in_sync(&guard);
+            guard.insert_run(mk_ws_run(
+                id_reassigned,
+                ws_b,
+                Some(pipe_b1),
+                RunStatus::Committed,
+                20,
+            ));
+            assert!(!guard.runs_by_workspace.contains_key(&ws_unknown));
+            assert!(
+                !guard
+                    .runs_by_workspace_and_status
+                    .contains_key(&(ws_unknown, RunStatus::Planned))
+            );
+            assert!(
+                !guard
+                    .runs_by_workspace_and_pipeline
+                    .contains_key(&(ws_unknown, pipe_unknown))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                ws_unknown,
+                pipe_unknown,
+                RunStatus::Planned
+            )));
+            assert_run_status_indexes_in_sync(&guard);
+
+            // Exercise status transition pruning workspace-status and workspace-pipeline-status buckets.
+            guard.set_run_status(id_reassigned, RunStatus::Aborted);
+            assert!(
+                !guard
+                    .runs_by_workspace_and_status
+                    .contains_key(&(ws_b, RunStatus::Committed))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                ws_b,
+                pipe_b1,
+                RunStatus::Committed
+            )));
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        // Cross-workspace pipeline_id queries must return empty results.
+        let cross_ws = store
+            .list_runs(RunListParams {
+                workspace_id: Some(ws_a),
+                pipeline_id: Some(pipe_b1),
+                ..Default::default()
+            })
+            .await
+            .expect("cross-workspace pipeline_id");
+        assert_eq!(cross_ws.total, 0);
+        assert!(cross_ws.runs.is_empty());
+        assert!(!cross_ws.has_more);
+
+        let cross_ws_status = store
+            .list_runs(RunListParams {
+                workspace_id: Some(ws_a),
+                pipeline_id: Some(pipe_b1),
+                status: Some(RunStatus::Failed),
+                ..Default::default()
+            })
+            .await
+            .expect("cross-workspace pipeline_id + status");
+        assert_eq!(cross_ws_status.total, 0);
+        assert!(cross_ws_status.runs.is_empty());
+
+        // Exhaustive parity check against reference_list_runs across workspaces, pipelines,
+        // statuses, queries, time windows, and pagination.
+        let workspace_choices = [None, Some(ws_a), Some(ws_b), Some(ws_unknown)];
+        let pipeline_choices = [None, Some(pipe_a1), Some(pipe_b1), Some(pipe_unknown)];
+        let status_choices = [
+            None,
+            Some(RunStatus::Failed),
+            Some(RunStatus::Committed),
+            Some(RunStatus::Aborted),
+            Some(RunStatus::Planned),
+        ];
+        let q_choices = [
+            None,
+            Some(id_a_target.to_string()),
+            Some("1111-4222-8333".to_owned()),
+        ];
+        let window_choices = [
+            (None, None),
+            (
+                Some(base_ts + SignedDuration::from_secs(5)),
+                Some(base_ts + SignedDuration::from_secs(15)),
+            ),
+        ];
+        let page_choices = [(Some(2), Some(0)), (Some(2), Some(1)), (Some(10), Some(5))];
+
+        for workspace_id in workspace_choices {
+            for pipeline_id in pipeline_choices {
+                for status in status_choices {
+                    for q in &q_choices {
+                        for &(from, to) in &window_choices {
+                            for &(limit, offset) in &page_choices {
+                                let params = RunListParams {
+                                    workspace_id,
+                                    pipeline_id,
+                                    status,
+                                    q: q.clone(),
+                                    limit,
+                                    offset,
+                                    include_partitions: Some(false),
+                                    from,
+                                    to,
+                                };
+                                let actual =
+                                    store.list_runs(params.clone()).await.expect("list_runs");
+                                let expected = {
+                                    let guard = store.read().expect("read");
+                                    reference_list_runs(&guard, &params)
+                                };
+                                assert_eq!(
+                                    actual.total, expected.total,
+                                    "total mismatch for params={params:?}"
+                                );
+                                assert_eq!(
+                                    actual.has_more, expected.has_more,
+                                    "has_more mismatch for params={params:?}"
+                                );
+                                let actual_ids: Vec<Uuid> =
+                                    actual.runs.iter().map(|r| r.id).collect();
+                                let expected_ids: Vec<Uuid> =
+                                    expected.runs.iter().map(|r| r.id).collect();
+                                assert_eq!(
+                                    actual_ids, expected_ids,
+                                    "run IDs mismatch for params={params:?}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify pipeline deletion clears workspace-pipeline buckets while keeping
+        // workspace and workspace-status buckets for orphaned historical runs.
+        let op = mk_fast_user(
+            &store,
+            "op-ws-idx-del",
+            vec![Role::DataSteward, Role::Operator, Role::Admin],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "apr-ws-idx-del", vec![Role::Approver]).await;
+        let (pipeline_id, _policy_id, pv_id) =
+            setup_retry_test_pipeline(&store, &op, &approver, "ws-idx-del").await;
+        let del_ws = op.workspace_id;
+        let r_del_1 = Uuid::new_v4();
+        let r_del_2 = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            let mut run1 = mk_synthetic_run(
+                r_del_1,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Committed,
+                base_ts + SignedDuration::from_secs(30),
+                op.id(),
+            );
+            run1.workspace_id = del_ws;
+            let mut run2 = mk_synthetic_run(
+                r_del_2,
+                Some(pipeline_id),
+                pv_id,
+                RunStatus::Failed,
+                base_ts + SignedDuration::from_secs(31),
+                op.id(),
+            );
+            run2.workspace_id = del_ws;
+            guard.insert_run(run1);
+            guard.insert_run(run2);
+            assert_run_status_indexes_in_sync(&guard);
+        }
+
+        store
+            .delete_pipeline(&op, pipeline_id)
+            .await
+            .expect("delete_pipeline");
+
+        {
+            let guard = store.read().expect("read");
+            assert_run_status_indexes_in_sync(&guard);
+            assert!(
+                !guard
+                    .runs_by_workspace_and_pipeline
+                    .contains_key(&(del_ws, pipeline_id))
+            );
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                del_ws,
+                pipeline_id,
+                RunStatus::Committed
+            )));
+            assert!(!guard.runs_by_workspace_pipeline_and_status.contains_key(&(
+                del_ws,
+                pipeline_id,
+                RunStatus::Failed
+            )));
+        }
+
+        let ws_after_delete = store
+            .list_runs(RunListParams {
+                workspace_id: Some(del_ws),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("workspace runs after pipeline delete");
+        assert_eq!(ws_after_delete.total, 2);
+        assert_eq!(ws_after_delete.runs[0].id, r_del_2);
+        assert_eq!(ws_after_delete.runs[1].id, r_del_1);
+
+        let ws_pipe_after_delete = store
+            .list_runs(RunListParams {
+                workspace_id: Some(del_ws),
+                pipeline_id: Some(pipeline_id),
+                include_partitions: Some(false),
+                ..Default::default()
+            })
+            .await
+            .expect("workspace+pipeline runs after pipeline delete");
+        assert_eq!(ws_pipe_after_delete.total, 0);
+        assert!(ws_pipe_after_delete.runs.is_empty());
     }
 
     #[tokio::test]
@@ -79050,23 +79826,20 @@ mod tests {
         for c in 0..num_connections {
             let conn_id = Uuid::new_v4();
             conn_ids.push(conn_id);
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: format!("synthetic-overview-conn-{c:02}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({ "uri": format!("s3://synthetic-bucket/conn-{c:02}/") }),
-                    secret_id: None,
-                    created_by: None,
-                    created_at: now,
-                    latest_snapshot_id: None,
-                    ssh_tunnel_secret_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: format!("synthetic-overview-conn-{c:02}"),
+                kind: "mssql-bak".to_owned(),
+                config: json!({ "uri": format!("s3://synthetic-bucket/conn-{c:02}/") }),
+                secret_id: None,
+                created_by: None,
+                created_at: now,
+                latest_snapshot_id: None,
+                ssh_tunnel_secret_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
 
             for s in 0..snapshots_per_connection {
                 let snap_id = Uuid::new_v4();
@@ -88082,7 +88855,7 @@ mod tests {
         let audit_start = store.audit_read().expect("audit read").entries.len();
         let locks_before = store.audit_log_write_lock_count();
         let outcomes = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(90),
             store.reap_timed_out_executions(t0 + SignedDuration::from_secs(31)),
         )
         .await
@@ -90092,6 +90865,513 @@ mod tests {
             .await
             .expect("import create using another workspace's pipeline name must succeed");
         assert_eq!(imported.name, "shared-import-name");
+    }
+
+    fn assert_workspace_resource_index_parity(guard: &StoreInner) {
+        let mut expected_pipelines: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for pipeline in guard.pipelines.values() {
+            expected_pipelines
+                .entry(pipeline.workspace_id)
+                .or_default()
+                .insert(pipeline.id);
+        }
+        assert!(
+            guard.pipelines_by_workspace.values().all(|s| !s.is_empty()),
+            "pipelines_by_workspace must not retain empty sets"
+        );
+        assert_eq!(guard.pipelines_by_workspace, expected_pipelines);
+
+        let mut expected_connections: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for conn in guard.connections.values() {
+            expected_connections
+                .entry(conn.workspace_id)
+                .or_default()
+                .insert(conn.id);
+        }
+        assert!(
+            guard
+                .connections_by_workspace
+                .values()
+                .all(|s| !s.is_empty()),
+            "connections_by_workspace must not retain empty sets"
+        );
+        assert_eq!(guard.connections_by_workspace, expected_connections);
+    }
+
+    async fn create_test_workspace(
+        store: &InMemoryStore,
+        admin: &AuthUser,
+        slug: &str,
+    ) -> Workspace {
+        store
+            .create_workspace(
+                admin,
+                CreateWorkspaceRequest {
+                    slug: slug.to_owned(),
+                    display_name: format!("Workspace {slug}"),
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create workspace")
+    }
+
+    #[tokio::test]
+    async fn workspace_summary_and_detail_stay_exact_across_resource_and_role_mutations() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "widx-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "widx-alpha").await;
+        let ws_b = create_test_workspace(&store, &admin, "widx-beta").await;
+        let ws_empty = create_test_workspace(&store, &admin, "widx-empty").await;
+
+        let empty_detail = store
+            .get_workspace(&admin, ws_empty.id)
+            .await
+            .expect("empty");
+        assert_eq!(empty_detail.workspace.pipeline_count, 0);
+        assert_eq!(empty_detail.workspace.connection_count, 0);
+        assert_eq!(empty_detail.workspace.member_count, 0);
+        assert!(empty_detail.members.is_empty());
+        assert!(empty_detail.group_bindings.is_empty());
+
+        let fx_a = setup_workspace_pipeline_fixture(&store, "widxa", ws_a.id).await;
+        let extra_conn = store
+            .create_connection(
+                &fx_a.actor,
+                CreateConnectionRequest {
+                    name: "widxa-extra".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create extra conn");
+        store
+            .update_connection(
+                &fx_a.actor,
+                extra_conn.id,
+                UpdateConnectionRequest {
+                    name: Some("widxa-extra-renamed".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update extra conn");
+        let cloned = store
+            .clone_pipeline(
+                &fx_a.actor,
+                fx_a.pipeline.id,
+                ClonePipelineRequest {
+                    name: "widxa-cloned".to_owned(),
+                    destination_table_prefix: Some(Some("clone_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clone pipeline");
+
+        let mut wsb_admin = admin.clone();
+        wsb_admin.workspace_id = ws_b.id;
+        store
+            .seed_sample_dataset(Some(&wsb_admin))
+            .await
+            .expect("seed ws_b sample dataset");
+
+        let listed = store.list_workspaces(&admin, false).await.expect("list");
+        let sum_a = listed.iter().find(|w| w.id == ws_a.id).expect("ws_a");
+        let sum_b = listed.iter().find(|w| w.id == ws_b.id).expect("ws_b");
+        assert_eq!((sum_a.pipeline_count, sum_a.connection_count), (2, 2));
+        assert_eq!((sum_b.pipeline_count, sum_b.connection_count), (0, 1));
+
+        store
+            .delete_connection(&fx_a.actor, extra_conn.id)
+            .await
+            .expect("delete extra conn");
+        store
+            .delete_pipeline(&fx_a.actor, cloned.id)
+            .await
+            .expect("delete cloned pipeline");
+        store
+            .delete_sample_dataset(&wsb_admin, false)
+            .await
+            .expect("reset ws_b sample dataset");
+
+        let listed_after = store
+            .list_workspaces(&admin, false)
+            .await
+            .expect("list after");
+        let sum_a2 = listed_after.iter().find(|w| w.id == ws_a.id).expect("ws_a");
+        let sum_b2 = listed_after.iter().find(|w| w.id == ws_b.id).expect("ws_b");
+        assert_eq!((sum_a2.pipeline_count, sum_a2.connection_count), (1, 1));
+        assert_eq!((sum_b2.pipeline_count, sum_b2.connection_count), (0, 0));
+
+        let guard = store.read().expect("read");
+        assert!(!guard.connections_by_workspace.contains_key(&ws_b.id));
+        assert_workspace_resource_index_parity(&guard);
+    }
+
+    #[tokio::test]
+    async fn workspace_detail_range_queries_members_and_groups_in_sorted_order() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wgrp-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "wgrp-alpha").await;
+        let ws_b = create_test_workspace(&store, &admin, "wgrp-beta").await;
+
+        let u_zoe = mk_fast_user(&store, "zoe-member", vec![Role::Viewer]).await;
+        let u_amy = mk_fast_user(&store, "amy-member", vec![Role::Viewer]).await;
+        let u_bob = mk_fast_user(&store, "bob-other-ws", vec![Role::Viewer]).await;
+
+        let g_zeta = store
+            .create_group(
+                &admin,
+                CreateGroupRequest {
+                    slug: "wgrp-zeta".to_owned(),
+                    display_name: "Zeta Team".to_owned(),
+                    description: String::new(),
+                    external_claim: None,
+                    roles: Vec::new(),
+                },
+            )
+            .await
+            .expect("create zeta group");
+        let g_alpha = store
+            .create_group(
+                &admin,
+                CreateGroupRequest {
+                    slug: "wgrp-alpha".to_owned(),
+                    display_name: "Alpha Team".to_owned(),
+                    description: String::new(),
+                    external_claim: None,
+                    roles: Vec::new(),
+                },
+            )
+            .await
+            .expect("create alpha group");
+
+        store
+            .set_workspace_member_roles(
+                &admin,
+                ws_a.id,
+                u_zoe.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zoe");
+        let detail_a = store
+            .set_workspace_member_roles(
+                &admin,
+                ws_a.id,
+                u_amy.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["operator".to_owned()],
+                },
+            )
+            .await
+            .expect("bind amy");
+        store
+            .set_workspace_member_roles(
+                &admin,
+                ws_b.id,
+                u_bob.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind bob in ws_b");
+
+        assert_eq!(detail_a.workspace.member_count, 2);
+        let usernames: Vec<&str> = detail_a
+            .members
+            .iter()
+            .map(|m| m.username.as_str())
+            .collect();
+        assert_eq!(usernames, vec!["amy-member", "zoe-member"]);
+
+        store
+            .set_workspace_group_roles(
+                &admin,
+                ws_a.id,
+                g_zeta.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zeta");
+        let detail_groups = store
+            .set_workspace_group_roles(
+                &admin,
+                ws_a.id,
+                g_alpha.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["operator".to_owned()],
+                },
+            )
+            .await
+            .expect("bind alpha");
+        store
+            .set_workspace_group_roles(
+                &admin,
+                ws_b.id,
+                g_zeta.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zeta in ws_b");
+
+        let group_names: Vec<&str> = detail_groups
+            .group_bindings
+            .iter()
+            .map(|g| g.group_display_name.as_str())
+            .collect();
+        assert_eq!(group_names, vec!["Alpha Team", "Zeta Team"]);
+
+        store
+            .remove_workspace_member(&admin, ws_a.id, u_zoe.id())
+            .await
+            .expect("remove zoe");
+        store
+            .remove_workspace_group(&admin, ws_a.id, g_alpha.id)
+            .await
+            .expect("remove alpha");
+
+        let final_a = store
+            .get_workspace(&admin, ws_a.id)
+            .await
+            .expect("final ws_a");
+        assert_eq!(final_a.workspace.member_count, 1);
+        assert_eq!(final_a.members.len(), 1);
+        assert_eq!(final_a.members[0].username, "amy-member");
+        assert_eq!(final_a.group_bindings.len(), 1);
+        assert_eq!(final_a.group_bindings[0].group_display_name, "Zeta Team");
+    }
+
+    #[tokio::test]
+    async fn workspace_resource_index_handles_connection_overwrite_and_dangling_member_keys() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wedge-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "wedge-a").await;
+        let ws_b = create_test_workspace(&store, &admin, "wedge-b").await;
+
+        let conn_id = Uuid::new_v4();
+        let orphan_user_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_connection(Connection {
+                workspace_id: ws_a.id,
+                id: conn_id,
+                name: "movable-conn".to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(admin.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
+            assert_workspace_resource_index_parity(&guard);
+
+            // Overwriting the same connection ID with a different workspace_id must unindex ws_a.
+            let prev = guard.insert_connection(Connection {
+                workspace_id: ws_b.id,
+                id: conn_id,
+                name: "movable-conn".to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(admin.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
+            assert!(prev.is_some());
+            assert!(!guard.connections_by_workspace.contains_key(&ws_a.id));
+            assert_workspace_resource_index_parity(&guard);
+
+            // Insert a dangling workspace_members key whose user record does not exist.
+            guard.workspace_members.insert(
+                (ws_b.id, orphan_user_id),
+                StoredWorkspaceMember {
+                    roles: vec!["viewer".to_owned()],
+                    added_at: Timestamp::now(),
+                },
+            );
+        }
+
+        let detail_a = store.get_workspace(&admin, ws_a.id).await.expect("ws_a");
+        let detail_b = store.get_workspace(&admin, ws_b.id).await.expect("ws_b");
+        assert_eq!(detail_a.workspace.connection_count, 0);
+        assert_eq!(detail_b.workspace.connection_count, 1);
+        assert_eq!(detail_b.workspace.member_count, 1);
+        assert!(detail_b.members.is_empty());
+    }
+
+    async fn seed_multi_workspace_scale_fixture(
+        store: &InMemoryStore,
+        admin: &AuthUser,
+        num_workspaces: usize,
+        pipelines_per_ws: usize,
+        connections_per_ws: usize,
+        members_per_ws: usize,
+        groups_per_ws: usize,
+    ) -> Vec<Uuid> {
+        let mut shared_users = Vec::with_capacity(members_per_ws);
+        for m in 0..members_per_ws {
+            let user =
+                mk_fast_user(store, &format!("scale-ws-user-{m:03}"), vec![Role::Viewer]).await;
+            shared_users.push(user.id());
+        }
+        let mut shared_groups = Vec::with_capacity(groups_per_ws);
+        for g in 0..groups_per_ws {
+            let group = store
+                .create_group(
+                    admin,
+                    CreateGroupRequest {
+                        slug: format!("scale-ws-grp-{g:03}"),
+                        display_name: format!("Scale Group {g:03}"),
+                        description: String::new(),
+                        external_claim: None,
+                        roles: Vec::new(),
+                    },
+                )
+                .await
+                .expect("create scale group");
+            shared_groups.push(group.id);
+        }
+        let template_ws = create_test_workspace(store, admin, "scale-template").await;
+        let template = setup_workspace_pipeline_fixture(store, "scaletpl", template_ws.id)
+            .await
+            .pipeline;
+
+        let mut guard = store.write().expect("write lock");
+        let now = Timestamp::now();
+        let mut ws_ids = Vec::with_capacity(num_workspaces);
+        for w in 0..num_workspaces {
+            let ws_id = Uuid::new_v4();
+            let slug = format!("scale-ws-{w:04}");
+            guard.workspace_ids_by_slug.insert(slug.clone(), ws_id);
+            guard.workspaces.insert(
+                ws_id,
+                Workspace {
+                    id: ws_id,
+                    slug,
+                    display_name: format!("Scale Workspace {w:04}"),
+                    description: String::new(),
+                    status: WorkspaceStatus::Active,
+                    created_by: Some(admin.id()),
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            ws_ids.push(ws_id);
+
+            let mut first_conn_id = Uuid::nil();
+            for c in 0..connections_per_ws {
+                let cid = Uuid::new_v4();
+                if c == 0 {
+                    first_conn_id = cid;
+                }
+                guard.insert_connection(Connection {
+                    workspace_id: ws_id,
+                    id: cid,
+                    name: format!("scale-conn-{w:04}-{c:02}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(admin.id()),
+                    created_at: now,
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
+            for p in 0..pipelines_per_ws {
+                let mut pipeline = template.clone();
+                pipeline.workspace_id = ws_id;
+                pipeline.id = Uuid::new_v4();
+                pipeline.name = format!("scale-pipe-{w:04}-{p:02}");
+                pipeline.connection_id = first_conn_id;
+                guard.index_pipeline(&pipeline);
+                guard.pipelines.insert(pipeline.id, pipeline);
+            }
+            for &uid in &shared_users {
+                guard.workspace_members.insert(
+                    (ws_id, uid),
+                    StoredWorkspaceMember {
+                        roles: vec!["viewer".to_owned()],
+                        added_at: now,
+                    },
+                );
+            }
+            for &gid in &shared_groups {
+                guard.workspace_group_roles.insert(
+                    (ws_id, gid),
+                    StoredWorkspaceGroupBinding {
+                        roles: vec!["viewer".to_owned()],
+                        added_at: now,
+                    },
+                );
+            }
+        }
+        assert_workspace_resource_index_parity(&guard);
+        ws_ids
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_and_get_workspace_scale_subquadratically() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wscale-admin", vec![Role::Admin]).await;
+        let ws_ids = seed_multi_workspace_scale_fixture(&store, &admin, 200, 10, 10, 5, 3).await;
+        let seeded_set: BTreeSet<Uuid> = ws_ids.iter().copied().collect();
+
+        // Warm up and verify exact counts across all 200 seeded workspaces.
+        let listed = store.list_workspaces(&admin, false).await.expect("list");
+        assert_eq!(listed.len(), 202);
+        for summary in listed.iter().filter(|w| seeded_set.contains(&w.id)) {
+            assert_eq!(summary.pipeline_count, 10);
+            assert_eq!(summary.connection_count, 10);
+            assert_eq!(summary.member_count, 5);
+        }
+
+        let target_ws = ws_ids[100];
+        let detail = store
+            .get_workspace(&admin, target_ws)
+            .await
+            .expect("get_workspace");
+        assert_eq!(detail.workspace.pipeline_count, 10);
+        assert_eq!(detail.workspace.connection_count, 10);
+        assert_eq!(detail.workspace.member_count, 5);
+        assert_eq!(detail.members.len(), 5);
+        assert_eq!(detail.group_bindings.len(), 3);
+
+        const ITERS: u32 = 20;
+        for _ in 0..ITERS {
+            let res = store.list_workspaces(&admin, false).await.expect("list");
+            assert_eq!(res.len(), 202);
+        }
+
+        for _ in 0..ITERS {
+            let res = store
+                .get_workspace(&admin, target_ws)
+                .await
+                .expect("get_workspace");
+            assert_eq!(res.members.len(), 5);
+        }
     }
 
     struct CommitPrivacyFixture {

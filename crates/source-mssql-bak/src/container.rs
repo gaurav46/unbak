@@ -107,8 +107,8 @@ const FLAG_SEGMENT_END_WITH_INDEX: u8 = 0x2c;
 /// metadata scans charge every descriptor to the [`ByteBudget`].
 const MAX_CHUNKS: usize = 16_777_216;
 
-/// Largest number of chunk descriptors reserved at once while indexing under a [`ByteBudget`].
-const MAX_CHUNK_RESERVE: usize = 16_384;
+/// Initial number of chunk descriptors reserved on first growth under a [`ByteBudget`].
+const INITIAL_CHUNK_RESERVE: usize = 4;
 
 /// Upper bound on seek-index entries accepted from a single `0x2c` trailer.
 const MAX_SEEK_INDEX_ENTRIES: usize = 1_000_000;
@@ -258,35 +258,99 @@ struct ChunkIndexBudget<'a> {
 impl ChunkIndexBudget<'_> {
     /// Ensure `chunks` can grow by one entry, reserving budget before allocating.
     ///
+    /// Grows geometrically (doubling capacity up to `MAX_CHUNKS`), capping growth steps to
+    /// available [`ByteBudget`] bytes via halving fallback before single-entry fallback.
     /// Only the first reservation waits for other budget users. Waiting while already holding part
-    /// of the index could deadlock two scans, so later ones fail like other index growth does.
+    /// of the index could deadlock two scans, so later ones fail fast like other index growth does.
     fn reserve_one(&mut self, chunks: &mut Vec<CompressedChunkDesc>) -> BakResult<()> {
         if chunks.len() < chunks.capacity() {
             return Ok(());
         }
-        let additional = chunks.capacity().clamp(4, MAX_CHUNK_RESERVE);
-        let bytes = additional.saturating_mul(std::mem::size_of::<CompressedChunkDesc>());
+        let remaining = MAX_CHUNKS.saturating_sub(chunks.capacity());
+        if remaining == 0 {
+            return Ok(());
+        }
+        let elem_size = std::mem::size_of::<CompressedChunkDesc>();
         let held = self.permit.as_ref().map_or(0, BudgetPermit::bytes);
-        let exceeded = || {
-            BakError::Core(CoreError::BudgetExceeded {
-                requested: held.saturating_add(bytes),
-                capacity: self.budget.capacity(),
-            })
+        let cap_entries = self.budget.capacity() / elem_size;
+        let desired = chunks
+            .capacity()
+            .max(INITIAL_CHUNK_RESERVE)
+            .min(remaining)
+            .min(cap_entries.max(1));
+        let avail_entries = self.budget.available() / elem_size;
+
+        let try_acquire_step = |step: usize| -> BakResult<Option<BudgetPermit>> {
+            let bytes = step.checked_mul(elem_size).ok_or(BakError::Overflow {
+                context: "chunk_index_budget_mul",
+            })?;
+            match self.budget.try_acquire(bytes) {
+                Ok(Some(extra)) => Ok(Some(extra)),
+                Ok(None) | Err(CoreError::BudgetExceeded { .. }) => Ok(None),
+                Err(err) => Err(BakError::Core(err)),
+            }
         };
-        let extra = match self.budget.try_acquire(bytes) {
-            Ok(Some(extra)) => extra,
-            Ok(None) if held == 0 => self
-                .rt_handle
-                .block_on(self.budget.acquire_cancellable(bytes, self.cancel))
-                .map_err(BakError::Core)?,
-            Ok(None) | Err(CoreError::BudgetExceeded { .. }) => return Err(exceeded()),
-            Err(err) => return Err(BakError::Core(err)),
+
+        let mut step = desired;
+        while step > 1 && step > avail_entries {
+            step /= 2;
+        }
+        let mut acquired = None;
+        if avail_entries > 0 || held > 0 {
+            while step > 0 {
+                if let Some(extra) = try_acquire_step(step)? {
+                    acquired = Some((step, extra));
+                    break;
+                }
+                step /= 2;
+            }
+        }
+
+        let (actual_add, extra) = match acquired {
+            Some(pair) => pair,
+            None if held == 0 => {
+                let wait_bytes = desired.checked_mul(elem_size).ok_or(BakError::Overflow {
+                    context: "chunk_index_budget_mul",
+                })?;
+                let extra = self
+                    .rt_handle
+                    .block_on(self.budget.acquire_cancellable(wait_bytes, self.cancel))
+                    .map_err(BakError::Core)?;
+                (desired, extra)
+            }
+            None => {
+                return Err(BakError::Core(CoreError::BudgetExceeded {
+                    requested: held.saturating_add(elem_size),
+                    capacity: self.budget.capacity(),
+                }));
+            }
         };
+
         match self.permit.as_mut() {
             Some(active) => active.merge(extra).map_err(BakError::Core)?,
             None => self.permit = Some(extra),
         }
-        chunks.reserve_exact(additional);
+        chunks.reserve_exact(actual_add);
+        Ok(())
+    }
+
+    /// Release any permit bytes beyond `capacity` after post-parse shrinking.
+    fn trim_to_capacity(&mut self, capacity: usize) -> BakResult<()> {
+        let needed_bytes = capacity
+            .checked_mul(std::mem::size_of::<CompressedChunkDesc>())
+            .ok_or(BakError::Overflow {
+                context: "chunk_index_trim_mul",
+            })?;
+        if needed_bytes == 0 {
+            self.permit = None;
+            return Ok(());
+        }
+        if let Some(active) = self.permit.as_mut() {
+            let excess = active.bytes().saturating_sub(needed_bytes);
+            if excess > 0 {
+                active.release(excess).map_err(BakError::Core)?;
+            }
+        }
         Ok(())
     }
 }
@@ -606,6 +670,13 @@ impl BakContainer {
                     });
                 }
             }
+        }
+
+        if chunks.capacity() > chunks.len() {
+            chunks.shrink_to_fit();
+        }
+        if let Some(budget) = chunk_budget {
+            budget.trim_to_capacity(chunks.capacity())?;
         }
 
         Ok(Self {
@@ -2166,5 +2237,182 @@ mod tests {
             BakError::Core(CoreError::BudgetExceeded { .. })
         ));
         assert_eq!(tight.stats().in_use, 0);
+    }
+
+    #[test]
+    fn chunk_index_budget_grows_geometrically_and_trims_after_parse() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let cancel = CancellationToken::new();
+        let count = 200_000usize;
+        let elem_size = std::mem::size_of::<CompressedChunkDesc>();
+        let budget = ByteBudget::new(count.next_power_of_two() * elem_size).expect("budget");
+        let mut chunk_budget = ChunkIndexBudget {
+            budget: &budget,
+            cancel: &cancel,
+            rt_handle: rt.handle(),
+            permit: None,
+        };
+        let mut chunks = Vec::new();
+        let mut reallocs = 0usize;
+        let mut total_copied = 0usize;
+        let mut prev_cap = 0usize;
+
+        for i in 0..count {
+            chunk_budget.reserve_one(&mut chunks).expect("reserve_one");
+            if chunks.capacity() != prev_cap {
+                reallocs += 1;
+                total_copied += chunks.len();
+                prev_cap = chunks.capacity();
+                assert_eq!(
+                    chunk_budget.permit.as_ref().map_or(0, BudgetPermit::bytes),
+                    prev_cap * elem_size
+                );
+            }
+            chunks.push(CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: i,
+                payload_len: SECTOR_SIZE,
+                uncompressed_offset: 0,
+                uncompressed_len: SECTOR_SIZE,
+            });
+        }
+
+        assert!(
+            reallocs <= 20,
+            "expected O(log N) reallocations for {count} chunks, got {reallocs}"
+        );
+        assert!(
+            total_copied < count * 4,
+            "expected O(N) total copied descriptors, got {total_copied}"
+        );
+
+        chunks.shrink_to_fit();
+        chunk_budget
+            .trim_to_capacity(chunks.capacity())
+            .expect("trim");
+        assert_eq!(chunks.capacity(), count);
+        assert_eq!(
+            chunk_budget.permit.as_ref().map_or(0, BudgetPermit::bytes),
+            count * elem_size
+        );
+        drop(chunk_budget);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn chunk_index_budget_halves_near_cap_and_rejects_when_full() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let cancel = CancellationToken::new();
+        let max_entries = 1_500usize;
+        let elem_size = std::mem::size_of::<CompressedChunkDesc>();
+        let budget = ByteBudget::new(max_entries * elem_size).expect("budget");
+        let mut chunk_budget = ChunkIndexBudget {
+            budget: &budget,
+            cancel: &cancel,
+            rt_handle: rt.handle(),
+            permit: None,
+        };
+        let mut chunks = Vec::new();
+        let mut reallocs = 0usize;
+        let mut prev_cap = 0usize;
+
+        for i in 0..max_entries {
+            chunk_budget.reserve_one(&mut chunks).expect("fits cap");
+            if chunks.capacity() != prev_cap {
+                reallocs += 1;
+                prev_cap = chunks.capacity();
+            }
+            chunks.push(CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Uncompressed,
+                payload_offset: i,
+                payload_len: SECTOR_SIZE,
+                uncompressed_offset: 0,
+                uncompressed_len: SECTOR_SIZE,
+            });
+        }
+
+        assert!(
+            reallocs <= 20,
+            "halving near cap should avoid reserve_exact(1) thrashing, got {reallocs} reallocs"
+        );
+        assert!(budget.stats().peak_in_use <= budget.capacity());
+        assert_eq!(
+            chunk_budget.permit.as_ref().map_or(0, BudgetPermit::bytes),
+            max_entries * elem_size
+        );
+
+        let err = chunk_budget
+            .reserve_one(&mut chunks)
+            .expect_err("must reject when budget is full");
+        assert!(matches!(
+            err,
+            BakError::Core(CoreError::BudgetExceeded { .. })
+        ));
+        drop(chunk_budget);
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn budgeted_parse_handles_120k_chunks_with_trimmed_permit() {
+        #[derive(Debug)]
+        struct SyntheticChunksReader {
+            num_chunks: usize,
+        }
+        impl BakReadAt for SyntheticChunksReader {
+            fn len(&self) -> u64 {
+                u64::try_from(
+                    MSSQLBAK_HEADER_SIZE + self.num_chunks * (CHUNK_HEADER_SIZE + SECTOR_SIZE),
+                )
+                .expect("u64")
+            }
+            fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+                let start = usize::try_from(offset).expect("usize");
+                let chunk_stride = CHUNK_HEADER_SIZE + SECTOR_SIZE;
+                for (idx, slot) in buf.iter_mut().enumerate() {
+                    let pos = start + idx;
+                    *slot = if pos < MSSQLBAK_HEADER_SIZE {
+                        match pos {
+                            0..8 => MSSQLBAK_MAGIC[pos],
+                            8..12 => MSSQLBAK_VERSION_2.to_le_bytes()[pos - 8],
+                            12..16 => 3u32.to_le_bytes()[pos - 12],
+                            _ => 0,
+                        }
+                    } else {
+                        match (pos - MSSQLBAK_HEADER_SIZE) % chunk_stride {
+                            0 => FLAG_UNCOMPRESSED_CHUNK,
+                            1 => 1,
+                            _ => 0,
+                        }
+                    };
+                }
+                Ok(())
+            }
+        }
+
+        let num_chunks = 120_000usize;
+        let elem_size = std::mem::size_of::<CompressedChunkDesc>();
+        let reader = SyntheticChunksReader { num_chunks };
+        let cancel = CancellationToken::new();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let budget = ByteBudget::new(num_chunks.next_power_of_two() * elem_size).expect("budget");
+
+        let (container, permit) =
+            BakContainer::parse_from_reader_budgeted(&reader, &cancel, &budget, rt.handle())
+                .expect("120k chunks fit");
+        let permit = permit.expect("permit");
+        assert_eq!(container.chunks.len(), num_chunks);
+        assert_eq!(container.chunks.capacity(), num_chunks);
+        assert_eq!(permit.bytes(), num_chunks * elem_size);
+        assert!(budget.stats().peak_in_use <= budget.capacity());
+        drop(permit);
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

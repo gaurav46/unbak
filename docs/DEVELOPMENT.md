@@ -132,9 +132,9 @@ cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
 Other local subcommands: `catalog --demo`, `verify --policy-file <file>` /
 `verify --audit-file <file>`, and `lake views`. Run any of them with `--help` for its options.
 
-**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 8 remote
+**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 9 remote
 subcommands — `auth` (`login`, `status`, `logout`, `token create`, `token list`, `token revoke`),
-`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, and `system`. Remote commands
+`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, `system`, and `mcp`. Remote commands
 never print raw passwords, `unbak_pqt_` tokens, or secret material to stdout or stderr.
 
 - **Global remote flags**: `--server <URL>` (override server base URL), `--profile <NAME>` (select
@@ -227,9 +227,10 @@ omitted, treats blank env values as unset, and fails closed on malformed origins
 `operator` + `data_steward` account), `--bootstrap-approver-user` +
 `--bootstrap-approver-password-file` (paired; provisions an initial `approver` account with
 `policies:approve` and `samples:unmask` under strict separation of duties),
-`--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired; provisions a worker account
-with the built-in `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
-`pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`), `--allowed-backup-dir` (explicit
+`--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired; provisions a worker service
+account with the built-in `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
+`pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`, plus
+platform-only `worker:execute` via `mark_service_account`), `--allowed-backup-dir` (explicit
 allowed directory prefix for absolute local `mssql-bak` connection paths),
 `--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
 notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping
@@ -272,21 +273,22 @@ Logging defaults to `unbak_server=info,warn` and can be overridden via `RUST_LOG
 
 ### 5.3 A worker
 
-Workers lease partitions from the server with a bearer token of a user holding the `runs:execute`
-permission (`Operator` or `Admin` role); accounts without `runs:execute` (such as `Viewer`,
-`Data Steward`, or `Approver`) can still use personal API tokens for permitted REST API requests,
-but worker lease routes return HTTP 403.
+Workers lease work from the server with a bearer token of an account holding the platform-only
+`worker:execute` permission (a bootstrapped worker service account via
+`unbak-server --bootstrap-worker-user` or an instance-level platform administrator). Accounts
+without `worker:execute` (including workspace `Operator`, `Admin`, `Viewer`, `Data Steward`, and
+`Approver` roles, custom roles, OAuth2 applications, and workspace-pinned personal API tokens) can
+still use tokens for permitted control-plane REST API requests, but all `/api/worker/*` routes
+return HTTP 403.
 
-You can mint a long-lived named personal API token from **Account Settings** (`/account`) in the
-console UI, which provides a live `unbak-worker` command preview and copyable snippet for eligible
-users (`runs:execute`) with configurable `--server-url` (defaulting to `http://127.0.0.1:8080` in
-Vite dev mode, or `VITE_WORKER_SERVER_URL` when set; non-loopback hosts must use `https://`),
-`--token-file`, optional `--kek-file` (for secret-backed probes when `UNBAK_KEK_FILE` is not set),
-and optional `--allowed-backup-dir` (for local `.bak` discovery and local Iceberg probes), or
-locally log in as the bootstrap admin (short-lived session token; log in again when it expires):
+Prefer running `unbak-worker` in credential mode (`--username` + `--password-file`) with the
+bootstrapped worker service account, or mint an instance-scoped personal API token from **Account
+Settings** (`/account`) for an account holding `worker:execute` (workspace-pinned tokens exclude
+`worker:execute`). For quick local testing, log in as the bootstrapped worker service account
+(short-lived session token; log in again when it expires):
 
 ```bash
-jq -n --arg p "$(cat .dev-secrets/admin-password)" '{username:"admin",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
+jq -n --arg p "$(cat .dev-secrets/worker-password)" '{username:"worker",password:$p}' | curl -fsS -H 'content-type: application/json' -d @- http://127.0.0.1:8080/api/auth/login | jq -r .access_token > .dev-secrets/worker-token && chmod 0600 .dev-secrets/worker-token
 ```
 
 Pass `--server-url` explicitly whenever the control-plane server is not running on the default
@@ -436,7 +438,7 @@ manual 4-service `--force-recreate` recovery is needed. In static-token mode (`-
 standalone or remote workers using personal API tokens), `unbak-worker` retries transient transport
 errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits
 immediately with a non-zero exit code (logging the HTTP status code) on unrecoverable HTTP 401 or
-HTTP 403 (missing `runs:execute` permission). After changing Rust code, rebuild and restart the app
+HTTP 403 (missing `worker:execute` permission). After changing Rust code, rebuild and restart the app
 services (add `worker-secrets` only if you changed `.dev-secrets/`):
 
 ```bash
@@ -570,6 +572,7 @@ cargo bench -p sink-iceberg --bench partition_writer_throughput
 cargo bench -p sink-iceberg --bench sequential_commit_throughput
 cargo bench -p unbak-classify --bench classify_wide_table
 cargo bench -p unbak-core --bench projection_lookup
+cargo bench -p unbak-deid --bench character_substitution_unicode
 cargo bench -p unbak-deid --bench concurrent_key_fetch
 cargo bench -p unbak-deid --bench deid_batch_throughput
 cargo bench -p unbak-deid --bench deid_throughput_50k

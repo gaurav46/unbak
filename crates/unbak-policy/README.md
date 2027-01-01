@@ -7,13 +7,14 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 ## Purpose
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
-  `incremental` / `TableMode::Incremental`, `truncate`, `preserve_destination` /
-  `TableMode::PreserveDestination`), `IncrementalTableConfig`, `IncrementalReplicationMethod`
-  (`watermark`, `wal_cdc`), `WalDeleteMode` (`tombstone`, `hard_delete`),
-  `IncrementalWriteStrategy` (`upsert`, `append_only`), `ColumnPolicy` (including optional
-  `output_name` destination column aliasing and optional `comment` for steward/reviewer masking
-  rationale), `ColumnRule` including
-  `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::Generalize`
+  `full_refresh_append` / `TableMode::FullRefreshAppend`, `incremental` / `TableMode::Incremental`,
+  `truncate`, `preserve_destination` / `TableMode::PreserveDestination`), `IncrementalTableConfig`,
+  `IncrementalReplicationMethod` (`watermark`, `wal_cdc`), `WalDeleteMode` (`tombstone`,
+  `hard_delete`), `IncrementalWriteStrategy` (`upsert`, `append_only`), `ColumnPolicy` (including
+  optional `output_name` destination column aliasing and optional `comment` for steward/reviewer
+  masking rationale), `ColumnRule` including `ColumnRule::CharacterScramble`,
+  `ColumnRule::CharacterSubstitution`, `ColumnRule::IntegerKey`, `ColumnRule::Fake { link_group, .. }`,
+  `ColumnRule::Generalize`
   (with `GeneralizeMode`: `Zip3SafeHarbor`, `YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
   `MinuteOnly`, `SecondOnly`, and `Bucket`), `ColumnRule::JsonMask`, `ColumnRule::XmlMask`,
   `ColumnRule::HtmlMask`, `ColumnRule::CsvMask` (`CsvIndexMaskRule`), `ColumnRule::RegexMask`,
@@ -65,7 +66,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict
-  compiled size limits).
+  compiled size limits and a per-predicate cap of `MAX_RLIKE_CLAUSES` (`16`) `RLIKE` clauses).
 - Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
   with the minimal `unbak_core::Selection` required from the source, validating optional
   `output_name` destination aliases via `is_valid_output_column_name` /

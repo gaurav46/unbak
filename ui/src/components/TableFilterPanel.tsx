@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type Ref } from 'react';
-import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
+import type { IncrementalSourceConnection } from '../lib/incrementalTableMode';
 import { ClearableTextInput } from './FormControls';
 import { LiveStatusRegion, type LiveStatusTone } from './LiveStatusRegion';
 import { ApiClientError, validatePolicyPredicate } from '../api/client';

@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
+import type { Run, RunPrivacyReport } from '../api/types';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
@@ -13,6 +16,7 @@ import {
   getPostJobScriptFieldId,
   validatePostJobScripts,
 } from '../lib/postJobScriptsForm';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 const DEFERRED_CHUNK_IDS = new Set([
@@ -30,7 +34,116 @@ const DEFERRED_CHUNK_IDS = new Set([
   'clear-destination-modal',
   'run-detail',
   'job-log-panel',
+  'run-rejected-records-panel',
+  'run-privacy-report-panel',
 ]);
+
+function mockCommittedRun(): { run: Run; privacyReport: RunPrivacyReport } {
+  const runId = 'run-lazy-committed-001';
+  const run: Run = {
+    id: runId,
+    pipeline_id: 'pipe-1',
+    policy_version_id: 'pv-1',
+    status: 'committed',
+    started_at: '2026-06-01T10:00:00Z',
+    finished_at: '2026-06-01T10:04:00Z',
+    triggered_by: 'riley.operator',
+    bytes_written: 1024000,
+    data_committed: true,
+    destination_targets: [],
+    key_versions: {},
+    partitions_completed: 1,
+    partitions_total: 1,
+    post_job_results: [],
+    read_mode: 'streaming',
+    rows_in: 12000,
+    rows_out: 11988,
+    rows_rejected: 12,
+    rejection_reasons: { 'Decimal overflow': 12 },
+    dead_letter_policy: {
+      mode: 'quarantine_continue',
+      max_rejected_rows_per_partition: 500,
+      uri_prefix: 's3://clinical-dlq-prod/unbak',
+      encryption_key_id: 'dlq-kek',
+      encryption_key_version: 3,
+    },
+    partitions: [
+      {
+        id: 'rp-lazy-1',
+        run_id: runId,
+        table_schema: 'dbo',
+        table_name: 'Encounters',
+        partition_id: 'part-01',
+        status: 'completed',
+        attempts: 1,
+        max_attempts: 3,
+        spec: {},
+        rows_rejected: 12,
+        rejection_reasons: { 'Decimal overflow': 12 },
+        dead_letter_artifacts: [
+          {
+            uri: `s3://clinical-dlq-prod/unbak/${runId}/dbo.Encounters/part-01.parquet`,
+            row_count: 12,
+            byte_size: 2048,
+            key_id: 'dlq-kek',
+            key_version: 3,
+          },
+        ],
+      },
+    ],
+  };
+
+  const privacyReport: RunPrivacyReport = {
+    id: '11111111-1111-4111-8111-111111111111',
+    run_id: runId,
+    policy_id: '22222222-2222-4222-8222-222222222222',
+    policy_version_id: 'pv-1',
+    policy_version: 14,
+    environment: 'prod-analytics',
+    snapshot_hash: 'sha256:snap-lazy-001',
+    total_columns: 1,
+    at_risk_columns: 0,
+    protected_columns: 1,
+    not_sensitive_columns: 0,
+    rank_counts: {
+      rank_1: 1,
+      rank_2: 0,
+      rank_3: 0,
+      rank_4: 0,
+      rank_5: 0,
+      rank_6: 0,
+    },
+    columns: [
+      {
+        table: 'dbo.Encounters',
+        column: 'ssn',
+        classification: 'phi.direct',
+        privacy_status: 'protected',
+        action: 'drop',
+        privacy_rank: 1,
+        rationale: 'Column removed from output',
+      },
+    ],
+    report_hash: '9c41e8b20000000000000000000000000000000000000000000000000000abcd',
+    created_at: '2026-06-01T10:04:01Z',
+  };
+
+  server.use(
+    http.get(`${API_BASE}/runs`, () =>
+      HttpResponse.json({
+        runs: [run],
+        total: 1,
+        limit: 50,
+        offset: 0,
+        has_more: false,
+      }),
+    ),
+    http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(run)),
+    http.get(`${API_BASE}/runs/${runId}/privacy-report`, () => HttpResponse.json(privacyReport)),
+  );
+
+  return { run, privacyReport };
+}
 
 describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
   beforeEach(() => {
@@ -57,6 +170,10 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
       resolve(process.cwd(), 'src/lib/postJobScriptsForm.ts'),
       'utf8',
     );
+    const runDetailSource = readFileSync(
+      resolve(process.cwd(), 'src/screens/pipelines-runs/RunDetail.tsx'),
+      'utf8',
+    );
 
     const staticValueImportRe = /^\s*import\s+(?!type\b)[\s\S]*?\s+from\s+['"]([^'"]+)['"];?/gm;
     const staticValueSpecifiers = Array.from(
@@ -65,6 +182,10 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     );
     const createFormSpecifiers = Array.from(
       createFormSource.matchAll(staticValueImportRe),
+      (m) => m[1],
+    );
+    const runDetailSpecifiers = Array.from(
+      runDetailSource.matchAll(staticValueImportRe),
       (m) => m[1],
     );
 
@@ -87,6 +208,11 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     expect(staticValueSpecifiers).not.toContain('./pipelines-runs/ClearDestinationModal');
     expect(staticValueSpecifiers).not.toContain('./pipelines-runs/RunDetail');
     expect(staticValueSpecifiers).not.toContain('./pipelines-runs/JobLogPanel');
+
+    expect(runDetailSpecifiers).not.toContain('../../components/RunTimelinePanel');
+    expect(runDetailSpecifiers).not.toContain('./JobLogPanel');
+    expect(runDetailSpecifiers).not.toContain('../../components/RunRejectedRecordsPanel');
+    expect(runDetailSpecifiers).not.toContain('./RunPrivacyReportPanel');
 
     expect(createFormSpecifiers).toContain('../../lib/postJobScriptsForm');
 
@@ -638,5 +764,124 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     failJobLogs = false;
     await user.click(within(logsAlert).getByRole('button', { name: 'Try again' }));
     expect(await screen.findByLabelText(/search job logs/i)).toBeInTheDocument();
+  });
+
+  it('lazy-loads RunRejectedRecordsPanel and RunPrivacyReportPanel on tab selection with loading status and zero eager loading', async () => {
+    const user = userEvent.setup();
+    const { run } = mockCommittedRun();
+
+    const invokedIds: string[] = [];
+    let resolveRejected: (() => void) | null = null;
+    let resolvePrivacy: (() => void) | null = null;
+
+    setLazyImportInterceptor((id, importer) => {
+      if (id && DEFERRED_CHUNK_IDS.has(id)) {
+        invokedIds.push(id);
+      }
+      if (id === 'run-rejected-records-panel') {
+        return new Promise((resolveImport, rejectImport) => {
+          resolveRejected = () => {
+            void importer().then(resolveImport, rejectImport);
+          };
+        });
+      }
+      if (id === 'run-privacy-report-panel') {
+        return new Promise((resolveImport, rejectImport) => {
+          resolvePrivacy = () => {
+            void importer().then(resolveImport, rejectImport);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const runArticle = await screen.findByRole('article', { name: `Run ${run.id}` });
+    expect(within(runArticle).getByRole('tab', { name: /partitions \(1\)/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+    expect(invokedIds).toContain('run-detail');
+    expect(invokedIds).not.toContain('run-rejected-records-panel');
+    expect(invokedIds).not.toContain('run-privacy-report-panel');
+
+    await user.click(within(runArticle).getByRole('tab', { name: /rejected records/i }));
+    expect(await within(runArticle).findByText('Loading rejected records…')).toBeInTheDocument();
+    expect(invokedIds).toContain('run-rejected-records-panel');
+    expect(invokedIds).not.toContain('run-privacy-report-panel');
+
+    resolveRejected!();
+    expect(await within(runArticle).findByTestId('run-rejected-records-panel')).toBeInTheDocument();
+
+    await user.click(within(runArticle).getByRole('tab', { name: /^privacy report$/i }));
+    expect(await within(runArticle).findByText('Loading privacy report…')).toBeInTheDocument();
+    expect(invokedIds).toContain('run-privacy-report-panel');
+
+    resolvePrivacy!();
+    expect(await within(runArticle).findByText('Immutable Privacy Report')).toBeInTheDocument();
+  });
+
+  it('recovers from simulated RunRejectedRecordsPanel and RunPrivacyReportPanel chunk load failures via inline ErrorBoundary', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+    const { run } = mockCommittedRun();
+
+    let failRejected = true;
+    let failPrivacy = true;
+    let rejectedAttempts = 0;
+    let privacyAttempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'run-rejected-records-panel') {
+        rejectedAttempts += 1;
+        if (failRejected) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: RunRejectedRecordsPanel.js',
+            ),
+          );
+        }
+      }
+      if (id === 'run-privacy-report-panel') {
+        privacyAttempts += 1;
+        if (failPrivacy) {
+          return Promise.reject(
+            new TypeError('Failed to fetch dynamically imported module: RunPrivacyReportPanel.js'),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${run.id}` });
+
+    // Trigger Rejected Records chunk failure.
+    await user.click(within(runArticle).getByRole('tab', { name: /rejected records/i }));
+    const rejectedAlert = await within(runArticle).findByRole('alert');
+    expect(rejectedAttempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(rejectedAlert).toHaveTextContent('Unable to load Rejected Records.');
+
+    // Switching away keeps other tabs usable and resets the failed loader on unmount.
+    await user.click(within(runArticle).getByRole('tab', { name: /partitions \(1\)/i }));
+    expect(within(runArticle).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Returning to Rejected Records retries and recovers on Try again once connectivity returns.
+    await user.click(within(runArticle).getByRole('tab', { name: /rejected records/i }));
+    const rejectedRetryAlert = await within(runArticle).findByRole('alert');
+    expect(rejectedAttempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+    failRejected = false;
+    await user.click(within(rejectedRetryAlert).getByRole('button', { name: 'Try again' }));
+    expect(await within(runArticle).findByTestId('run-rejected-records-panel')).toBeInTheDocument();
+
+    // Trigger Privacy Report chunk failure and recover on Try again.
+    await user.click(within(runArticle).getByRole('tab', { name: /^privacy report$/i }));
+    const privacyAlert = await within(runArticle).findByRole('alert');
+    expect(privacyAttempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(privacyAlert).toHaveTextContent('Unable to load Privacy Report.');
+
+    failPrivacy = false;
+    await user.click(within(privacyAlert).getByRole('button', { name: 'Try again' }));
+    expect(await within(runArticle).findByText('Immutable Privacy Report')).toBeInTheDocument();
   });
 });

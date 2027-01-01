@@ -5,7 +5,8 @@
 //! 1. Monotonic date-range `list_audit` (`from`/`to`, `Desc`, `limit=100`).
 //! 2. Multi-bucket `action` prefix `list_audit` (`Asc` and `Desc`, `limit=100`).
 //! 3. Date-range and `action` prefix `list_audit_export` (`max_rows=1000`).
-//! 4. Concurrent `audited_write` (`upsert_doc`) latency while filtered `list_audit` queries run.
+//! 4. Workspace-scoped `list_audit` (`Asc` and `Desc`, `limit=100`) and `list_audit_export` (`max_rows=1000`).
+//! 5. Concurrent `audited_write` (`upsert_doc`) latency while filtered `list_audit` queries run.
 //!
 //! Run with:
 //! `cargo bench -p unbak-server --bench audit_query_latency`
@@ -46,7 +47,11 @@ const ACTIONS: [&str; 12] = [
 
 const ROLES: [&str; 4] = ["admin", "operator", "data_steward", "approver"];
 
-fn build_synthetic_entries(count: usize, base_ts: Timestamp) -> Vec<AuditEntry> {
+fn build_synthetic_entries(
+    count: usize,
+    base_ts: Timestamp,
+    workspaces: &[Uuid],
+) -> Vec<AuditEntry> {
     let actors = [
         Uuid::new_v4(),
         Uuid::new_v4(),
@@ -63,8 +68,9 @@ fn build_synthetic_entries(count: usize, base_ts: Timestamp) -> Vec<AuditEntry> 
         let action = ACTIONS[idx % ACTIONS.len()];
         let role = ROLES[idx % ROLES.len()];
         let actor_id = Some(actors[idx % actors.len()]);
+        let workspace_id = workspaces[idx % workspaces.len()];
         entries.push(AuditEntry {
-            workspace_id: unbak_server::models::DEFAULT_WORKSPACE_ID,
+            workspace_id,
             seq,
             id: Uuid::new_v4(),
             occurred_at,
@@ -138,13 +144,22 @@ async fn run_benchmark() {
     let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
     let store = Arc::new(InMemoryStore::new());
 
+    let workspaces = [
+        unbak_server::models::DEFAULT_WORKSPACE_ID,
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+    ];
+    let target_workspace_id = workspaces[1];
+
     let seed_start = Instant::now();
-    let entries = build_synthetic_entries(SEED_ENTRIES, base_ts);
+    let entries = build_synthetic_entries(SEED_ENTRIES, base_ts, &workspaces);
     store
         .seed_audit_entries(entries)
         .expect("seed audit entries");
     println!(
-        "Seeded {SEED_ENTRIES} audit entries in {:.1}ms",
+        "Seeded {SEED_ENTRIES} audit entries across {} workspaces in {:.1}ms",
+        workspaces.len(),
         seed_start.elapsed().as_secs_f64() * 1_000.0
     );
 
@@ -273,7 +288,69 @@ async fn run_benchmark() {
         );
     }
 
-    // 4. Multi-filter `list_audit` + concurrent `audited_write` (`upsert_doc`) contention.
+    // 4. Workspace-scoped `list_audit` (Asc & Desc, limit=100, offset=200) and `list_audit_export` (max_rows=1000).
+    let expected_ws_total = u64::try_from(SEED_ENTRIES / workspaces.len()).expect("ws total");
+    for order in [AuditSortOrder::Asc, AuditSortOrder::Desc] {
+        let iters = 40usize;
+        let mut samples_ns = Vec::with_capacity(iters);
+        let wall_start = Instant::now();
+        let mut last_total = 0u64;
+        for _ in 0..iters {
+            let t = Instant::now();
+            let page = store
+                .list_audit(AuditListParams {
+                    workspace_id: Some(target_workspace_id),
+                    order,
+                    limit: Some(100),
+                    offset: Some(200),
+                    ..Default::default()
+                })
+                .await
+                .expect("workspace-scoped list_audit");
+            assert_eq!(page.entries.len(), 100);
+            assert_eq!(page.total, expected_ws_total);
+            last_total = page.total;
+            samples_ns.push(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        print_latency_stats(
+            &format!("list_audit workspace-scoped ({order:?}, offset=200, limit=100)"),
+            samples_ns,
+            wall_start.elapsed(),
+            &format!("total={last_total}"),
+        );
+    }
+    {
+        let iters = 20usize;
+        let mut samples_ns = Vec::with_capacity(iters);
+        let wall_start = Instant::now();
+        let mut last_total = 0u64;
+        for _ in 0..iters {
+            let t = Instant::now();
+            let export = store
+                .list_audit_export(
+                    AuditListParams {
+                        workspace_id: Some(target_workspace_id),
+                        ..Default::default()
+                    },
+                    1_000,
+                )
+                .await
+                .expect("workspace-scoped export");
+            assert_eq!(export.entries.len(), 1_000);
+            assert!(export.truncated);
+            assert_eq!(export.total_matching, expected_ws_total);
+            last_total = export.total_matching;
+            samples_ns.push(u64::try_from(t.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        }
+        print_latency_stats(
+            "list_audit_export workspace-scoped (cap=1000)",
+            samples_ns,
+            wall_start.elapsed(),
+            &format!("total_matching={last_total}"),
+        );
+    }
+
+    // 5. Multi-filter `list_audit` + concurrent `audited_write` (`upsert_doc`) contention.
     {
         let steward = mk_steward(&store).await;
         let stop = Arc::new(AtomicBool::new(false));

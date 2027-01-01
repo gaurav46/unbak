@@ -1,5 +1,6 @@
 //! [`DeidTransform`] implementing [`unbak_core::Transform`] over Arrow [`RecordBatch`]es.
 
+use std::borrow::Cow;
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -436,6 +437,8 @@ pub struct DeidTransform {
     conditional_template: Vec<Option<CompiledTemplatePlan>>,
     base_algebraic: Vec<Option<CompiledAlgebraicPlan>>,
     conditional_algebraic: Vec<Option<CompiledAlgebraicPlan>>,
+    base_array_map_elem_plans: Vec<Option<CompiledColumnPlan>>,
+    conditional_array_map_elem_plans: Vec<Option<CompiledColumnPlan>>,
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
@@ -481,6 +484,7 @@ impl DeidTransform {
     ///
     /// # Errors
     /// Returns [`DeidError`] if schema generation or key retrieval fails.
+    #[expect(clippy::too_many_lines)]
     pub async fn from_plan(
         plan: CompiledTablePlan,
         key_provider: &dyn KeyProvider,
@@ -508,6 +512,7 @@ impl DeidTransform {
             base_sequential_counters,
             base_template,
             base_algebraic,
+            base_array_map_elem_plans,
         ) = compile_base_column_plans(&plan, &table_name, &keys, &mut categorical_profilers)?;
 
         let (
@@ -522,6 +527,7 @@ impl DeidTransform {
             conditional_sequential_counters,
             conditional_template,
             conditional_algebraic,
+            conditional_array_map_elem_plans,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -564,6 +570,8 @@ impl DeidTransform {
             conditional_template,
             base_algebraic,
             conditional_algebraic,
+            base_array_map_elem_plans,
+            conditional_array_map_elem_plans,
             output_col_indices: owned_output_col_indices,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
@@ -1151,6 +1159,9 @@ impl DeidTransform {
                 self.conditional_algebraic
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_array_map_elem_plans
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -1182,6 +1193,9 @@ impl DeidTransform {
                     .and_then(Option::as_ref),
                 self.base_template.get(col_idx).and_then(Option::as_ref),
                 self.base_algebraic.get(col_idx).and_then(Option::as_ref),
+                self.base_array_map_elem_plans
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -1598,6 +1612,7 @@ impl DeidTransform {
         compiled_sequential_counter: Option<&'a SequentialCounter>,
         compiled_template: Option<&'a CompiledTemplatePlan>,
         compiled_algebraic: Option<&'a CompiledAlgebraicPlan>,
+        compiled_array_map_elem_plan: Option<&'a CompiledColumnPlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -2922,9 +2937,23 @@ impl DeidTransform {
                     });
                 };
 
+                let mut helper_cols_buf = [""; 2];
+                let mut helper_cols_len = 0;
+                if let Some(ek) = entity_key_column {
+                    helper_cols_buf[helper_cols_len] = ek;
+                    helper_cols_len += 1;
+                }
+                if let Some(ck) = consistency_key_column {
+                    helper_cols_buf[helper_cols_len] = ck;
+                    helper_cols_len += 1;
+                }
+                let helper_cols = &helper_cols_buf[..helper_cols_len];
+                let need_elem_to_row = !helper_cols.is_empty();
+
                 let flattened = flatten_list_array(
                     list_array,
                     row_indices,
+                    need_elem_to_row,
                     &col_plan.name,
                     self.byte_budget.as_deref(),
                 )?;
@@ -2948,37 +2977,36 @@ impl DeidTransform {
                     );
                 }
 
-                let mut helper_cols: Vec<&str> = Vec::new();
-                if let Some(ek) = entity_key_column {
-                    helper_cols.push(ek);
-                }
-                if let Some(ck) = consistency_key_column {
-                    helper_cols.push(ck);
-                }
                 let helper_batch = broadcast_helper_batch(
                     ctx.batch,
-                    &helper_cols,
-                    &flattened.elem_to_row,
+                    helper_cols,
+                    flattened.elem_to_row.as_ref(),
+                    flattened.flat_values.len(),
                     self.byte_budget.as_deref(),
                 )?;
 
-                let elem_col_plan = CompiledColumnPlan {
-                    name: col_plan.name.clone(),
-                    output_name: col_plan.output_name.clone(),
-                    source_type: (**src_elem_type).clone(),
-                    output_type: (**out_elem_type).clone(),
-                    nullable: true,
-                    classification: col_plan.classification,
-                    rule: (**element_rule).clone(),
-                    entity_type: col_plan.entity_type.clone(),
-                    entity_key_column: col_plan.entity_key_column.clone(),
-                    consistency_key_column: col_plan.consistency_key_column.clone(),
-                    link_group: col_plan.link_group.clone(),
-                };
+                let elem_col_plan: Cow<'_, CompiledColumnPlan> =
+                    if let Some(precompiled) = compiled_array_map_elem_plan {
+                        Cow::Borrowed(precompiled)
+                    } else {
+                        Cow::Owned(CompiledColumnPlan {
+                            name: col_plan.name.clone(),
+                            output_name: col_plan.output_name.clone(),
+                            source_type: (**src_elem_type).clone(),
+                            output_type: (**out_elem_type).clone(),
+                            nullable: true,
+                            classification: col_plan.classification,
+                            rule: (**element_rule).clone(),
+                            entity_type: col_plan.entity_type.clone(),
+                            entity_key_column: col_plan.entity_key_column.clone(),
+                            consistency_key_column: col_plan.consistency_key_column.clone(),
+                            link_group: col_plan.link_group.clone(),
+                        })
+                    };
 
                 let mut elem_ctx = BatchDeidContext::new(&helper_batch.batch, 0);
                 let raw_transformed = match self.apply_column_rule(
-                    &elem_col_plan,
+                    elem_col_plan.as_ref(),
                     &flattened.flat_values,
                     element_rule,
                     compiled_semi,
@@ -2991,6 +3019,7 @@ impl DeidTransform {
                     compiled_sequential_counter,
                     compiled_template,
                     compiled_algebraic,
+                    None,
                     entity_type,
                     entity_key_column,
                     consistency_key_column,
@@ -3018,7 +3047,7 @@ impl DeidTransform {
                             |slice_vals, slice_helper| {
                                 let mut slice_ctx = BatchDeidContext::new(slice_helper, 0);
                                 self.apply_column_rule(
-                                    &elem_col_plan,
+                                    elem_col_plan.as_ref(),
                                     slice_vals,
                                     element_rule,
                                     compiled_semi,
@@ -3031,6 +3060,7 @@ impl DeidTransform {
                                     compiled_sequential_counter,
                                     compiled_template,
                                     compiled_algebraic,
+                                    None,
                                     entity_type,
                                     entity_key_column,
                                     consistency_key_column,
@@ -3992,6 +4022,34 @@ fn compile_algebraic_for_rule(
     }))
 }
 
+fn compile_array_map_elem_plan(
+    col_plan: &CompiledColumnPlan,
+    rule: &ColumnRule,
+) -> Option<CompiledColumnPlan> {
+    let ColumnRule::ArrayMap { element_rule, .. } = rule else {
+        return None;
+    };
+    let LogicalType::List(src_elem_type) = &col_plan.source_type else {
+        return None;
+    };
+    let LogicalType::List(out_elem_type) = &col_plan.output_type else {
+        return None;
+    };
+    Some(CompiledColumnPlan {
+        name: col_plan.name.clone(),
+        output_name: col_plan.output_name.clone(),
+        source_type: (**src_elem_type).clone(),
+        output_type: (**out_elem_type).clone(),
+        nullable: true,
+        classification: col_plan.classification,
+        rule: (**element_rule).clone(),
+        entity_type: col_plan.entity_type.clone(),
+        entity_key_column: col_plan.entity_key_column.clone(),
+        consistency_key_column: col_plan.consistency_key_column.clone(),
+        link_group: col_plan.link_group.clone(),
+    })
+}
+
 type CompiledBasePlans<'a> = (
     HashMap<&'a str, usize>,
     Vec<Option<CompiledSemiStructuredPlan>>,
@@ -4004,8 +4062,10 @@ type CompiledBasePlans<'a> = (
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
     Vec<Option<CompiledAlgebraicPlan>>,
+    Vec<Option<CompiledColumnPlan>>,
 );
 
+#[expect(clippy::too_many_lines)]
 fn compile_base_column_plans<'a>(
     plan: &'a CompiledTablePlan,
     table_name: &str,
@@ -4029,6 +4089,7 @@ fn compile_base_column_plans<'a>(
     let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
     let mut base_template = Vec::with_capacity(plan.output_columns.len());
     let mut base_algebraic = Vec::with_capacity(plan.output_columns.len());
+    let mut base_array_map_elem_plans = Vec::with_capacity(plan.output_columns.len());
 
     for col_plan in &plan.output_columns {
         let ent = col_plan
@@ -4097,6 +4158,7 @@ fn compile_base_column_plans<'a>(
             effective_rule,
             &output_col_indices,
         )?);
+        base_array_map_elem_plans.push(compile_array_map_elem_plan(col_plan, &col_plan.rule));
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule, ent);
     }
 
@@ -4112,6 +4174,7 @@ fn compile_base_column_plans<'a>(
         base_sequential_counters,
         base_template,
         base_algebraic,
+        base_array_map_elem_plans,
     ))
 }
 
@@ -4127,6 +4190,7 @@ type CompiledConditionalPlans = (
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
     Vec<Option<CompiledAlgebraicPlan>>,
+    Vec<Option<CompiledColumnPlan>>,
 );
 
 #[expect(clippy::too_many_lines)]
@@ -4149,6 +4213,7 @@ fn compile_conditional_rules(
     let mut conditional_sequential_counters = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_template = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_algebraic = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_array_map_elem_plans = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -4235,6 +4300,8 @@ fn compile_conditional_rules(
             effective_rule,
             output_col_indices,
         )?);
+        conditional_array_map_elem_plans
+            .push(base_col.and_then(|c| compile_array_map_elem_plan(c, &cond.rule)));
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule, ent);
     }
 
@@ -4250,6 +4317,7 @@ fn compile_conditional_rules(
         conditional_sequential_counters,
         conditional_template,
         conditional_algebraic,
+        conditional_array_map_elem_plans,
     ))
 }
 
