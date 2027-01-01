@@ -1011,12 +1011,9 @@ pub struct AllocationIndex {
 /// Build the sorted, deduplicated `(allocation_unit_id, PageId)` index of all mixed-extent
 /// single-page slots across `iam_pages`.
 fn build_single_page_slots(iam_pages: &[IamPage]) -> Vec<(u64, PageId)> {
-    let total_slots = iam_pages
-        .iter()
-        .try_fold(0usize, |acc, iam| {
-            acc.checked_add(iam.single_page_slots.len())
-        })
-        .unwrap_or(0);
+    let total_slots = iam_pages.iter().fold(0usize, |acc, iam| {
+        acc.saturating_add(iam.single_page_slots.len())
+    });
     let mut slots = Vec::with_capacity(total_slots);
     for iam in iam_pages {
         for &pid in &iam.single_page_slots {
