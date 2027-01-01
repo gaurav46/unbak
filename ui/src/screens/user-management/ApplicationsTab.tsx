@@ -198,6 +198,7 @@ export function ApplicationsTab({
     saveLabel: 'Copy secret & continue',
     clipboardUnavailableMessage:
       'Clipboard unavailable. Stay on this page to select and copy the client secret manually.',
+    allowExecCommandFallback: true,
     onDiscard: clearRevealed,
     onCopySuccess: () => {
       setCopyError(null);

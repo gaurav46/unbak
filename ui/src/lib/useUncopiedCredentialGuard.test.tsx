@@ -7,12 +7,18 @@ import {
 } from './useUncopiedCredentialGuard';
 
 const originalClipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+const originalExecCommandDescriptor = Object.getOwnPropertyDescriptor(document, 'execCommand');
 
 function restoreClipboard() {
   if (originalClipboardDescriptor) {
     Object.defineProperty(navigator, 'clipboard', originalClipboardDescriptor);
   } else {
     Reflect.deleteProperty(navigator, 'clipboard');
+  }
+  if (originalExecCommandDescriptor) {
+    Object.defineProperty(document, 'execCommand', originalExecCommandDescriptor);
+  } else {
+    Reflect.deleteProperty(document, 'execCommand');
   }
 }
 
@@ -108,11 +114,16 @@ describe('useUncopiedCredentialGuard', () => {
     expect(onCopySuccess).toHaveBeenCalledTimes(1);
   });
 
-  it('throws clipboardUnavailableMessage and skips onCopySuccess when clipboard copy fails', async () => {
+  it('throws clipboardUnavailableMessage and skips execCommand fallback by default when clipboard copy fails', async () => {
     const writeText = vi.fn().mockRejectedValue(new Error('Permission denied'));
+    const execCommand = vi.fn().mockReturnValue(true);
     Object.defineProperty(navigator, 'clipboard', {
       configurable: true,
       value: { writeText },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
     });
 
     let activeGuard: WorkspaceDirtyGuard | null = null;
@@ -132,7 +143,6 @@ describe('useUncopiedCredentialGuard', () => {
           'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
         onDiscard: vi.fn(),
         onCopySuccess,
-        allowExecCommandFallback: false,
       }),
     );
 
@@ -143,7 +153,48 @@ describe('useUncopiedCredentialGuard', () => {
     ).rejects.toThrow(
       'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
     );
+    expect(execCommand).not.toHaveBeenCalled();
     expect(onCopySuccess).not.toHaveBeenCalled();
+  });
+
+  it('uses execCommand fallback when allowExecCommandFallback is opted in', async () => {
+    const writeText = vi.fn().mockRejectedValue(new Error('Permission denied'));
+    const execCommand = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, 'clipboard', {
+      configurable: true,
+      value: { writeText },
+    });
+    Object.defineProperty(document, 'execCommand', {
+      configurable: true,
+      value: execCommand,
+    });
+
+    let activeGuard: WorkspaceDirtyGuard | null = null;
+    const onCopySuccess = vi.fn();
+
+    renderHook(() =>
+      useUncopiedCredentialGuard({
+        onRegisterDirtyGuard: (guard) => {
+          activeGuard = guard;
+        },
+        hasUncopiedCredential: true,
+        secretValue: 'unbak_sec_fallback',
+        title: 'Uncopied OAuth2 client secret',
+        description: 'Secret description',
+        saveLabel: 'Copy secret & continue',
+        clipboardUnavailableMessage: 'Clipboard unavailable.',
+        allowExecCommandFallback: true,
+        onDiscard: vi.fn(),
+        onCopySuccess,
+      }),
+    );
+
+    await act(async () => {
+      await activeGuard!.save();
+    });
+
+    expect(execCommand).toHaveBeenCalledWith('copy');
+    expect(onCopySuccess).toHaveBeenCalledTimes(1);
   });
 
   it('does not invoke onCopySuccess or throw if unmounted while clipboard write is pending', async () => {

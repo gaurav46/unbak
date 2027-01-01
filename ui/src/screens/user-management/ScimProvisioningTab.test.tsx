@@ -811,4 +811,288 @@ describe('SCIM 2.0 Provisioning UI', () => {
       expect(viewersSelect).not.toHaveAttribute('aria-disabled');
     });
   });
+
+  it('blocks duplicate token submissions on rapid Enter presses, locks form controls while pending, and clears the submit lock after API errors', async () => {
+    const user = userEvent.setup();
+    const createGate = createDeferred();
+    let postCount = 0;
+
+    server.use(
+      http.post(`${API_BASE}/scim/tokens`, async ({ request }) => {
+        postCount += 1;
+        const body = (await request.json()) as { name: string };
+        await createGate.promise;
+        return HttpResponse.json(
+          {
+            token: {
+              id: '00000000-0000-4000-8920-000000000099',
+              name: body.name,
+              token_prefix: 'scim_live_9999...',
+              created_at: new Date().toISOString(),
+              last_used_at: null,
+              revoked_at: null,
+              active: true,
+            },
+            bearer_token: 'scim_live_9999_secret_value',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await openScimTab(user);
+
+    const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+    const headerToggle = within(tokensSection).getByRole('button', { name: /generate token/i });
+    await user.click(headerToggle);
+
+    const tokenNameInput = screen.getByLabelText(/token name/i);
+    await user.type(tokenNameInput, 'Okta Rotation');
+
+    // Simulate rapid double-Enter before React re-renders with isPending=true
+    const form = tokenNameInput.closest('form') as HTMLFormElement;
+    fireEvent.submit(form);
+    fireEvent.submit(form);
+
+    await waitFor(() => {
+      expect(tokenNameInput).toHaveAttribute('aria-busy', 'true');
+      expect(tokenNameInput).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(tokenNameInput).toHaveAttribute('readonly');
+    expect(postCount).toBe(1);
+
+    // Input ignores edits, Cancel and Close token form are disabled, and Escape cannot close the form
+    fireEvent.change(tokenNameInput, { target: { value: 'Mutated While Pending' } });
+    expect(tokenNameInput).toHaveValue('Okta Rotation');
+
+    const cancelBtn = within(form).getByRole('button', { name: /^cancel$/i });
+    expect(cancelBtn).toBeDisabled();
+    const closeFormBtn = within(tokensSection).getByRole('button', { name: /close token form/i });
+    expect(closeFormBtn).toBeDisabled();
+
+    await user.keyboard('{Escape}');
+    expect(screen.getByLabelText(/token name/i)).toBeInTheDocument();
+
+    // Additional submit while pending is ignored
+    fireEvent.submit(form);
+    expect(postCount).toBe(1);
+
+    // Resolving the request reveals the token, closes the form, and restores focus to the trigger
+    createGate.resolve();
+    const revealBanner = await screen.findByTestId('scim-revealed-token-banner');
+    expect(revealBanner).toHaveTextContent(/okta rotation/i);
+    expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+    expect(headerToggle).toHaveFocus();
+
+    // Dismiss revealed token, then verify an API error clears the synchronous submit lock for immediate retry
+    await user.click(within(revealBanner).getByRole('button', { name: /^dismiss$/i }));
+    await user.click(within(revealBanner).getByRole('button', { name: /^dismiss anyway$/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
+    });
+
+    let retryAttempt = 0;
+    server.use(
+      http.post(`${API_BASE}/scim/tokens`, async ({ request }) => {
+        retryAttempt += 1;
+        const body = (await request.json()) as { name: string };
+        if (retryAttempt === 1) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'SERVICE_UNAVAILABLE',
+                message: 'Token generator temporarily unavailable.',
+              },
+            },
+            { status: 503 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            token: {
+              id: '00000000-0000-4000-8920-000000000100',
+              name: body.name,
+              token_prefix: 'scim_live_1000...',
+              created_at: new Date().toISOString(),
+              last_used_at: null,
+              revoked_at: null,
+              active: true,
+            },
+            bearer_token: 'scim_live_1000_retry_secret',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    await user.click(headerToggle);
+    await user.type(screen.getByLabelText(/token name/i), 'Retry Rotation');
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+    await waitFor(() => {
+      expect(document.getElementById('scim-create-token-error')).toHaveTextContent(
+        /token generator temporarily unavailable/i,
+      );
+    });
+    expect(retryAttempt).toBe(1);
+
+    await user.click(screen.getByRole('button', { name: /create scim token/i }));
+    const retriedBanner = await screen.findByTestId('scim-revealed-token-banner');
+    expect(retriedBanner).toHaveTextContent(/retry rotation/i);
+    expect(retryAttempt).toBe(2);
+  });
+
+  it('requires inline confirmation before overwriting an uncopied revealed token and clears it on cancel, replace, copy, or revoke', async () => {
+    const user = userEvent.setup();
+    const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
+    const writeTextSpy = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, 'clipboard', {
+      value: { writeText: writeTextSpy },
+      configurable: true,
+    });
+
+    try {
+      await openScimTab(user);
+
+      const tokensSection = screen.getByRole('region', { name: /^scim bearer tokens$/i });
+
+      // 1. Generate initial token (left uncopied)
+      await user.click(within(tokensSection).getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'IdP Staging');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+      const firstBanner = await screen.findByTestId('scim-revealed-token-banner');
+      expect(firstBanner).toHaveTextContent(/idp staging/i);
+
+      // 2. Attempting to create another token shows inline amber overwrite confirmation instead of posting
+      await user.click(within(tokensSection).getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'Okta Rotation Q2');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+      const overwriteConfirm = screen.getByTestId('scim-overwrite-token-confirm');
+      expect(overwriteConfirm).toHaveAttribute('role', 'group');
+      expect(overwriteConfirm).toHaveTextContent(/uncopied token will be replaced/i);
+      expect(overwriteConfirm).toHaveTextContent(/idp staging/i);
+
+      const cancelOverwriteBtn = within(overwriteConfirm).getByRole('button', {
+        name: /^cancel$/i,
+      });
+      expect(cancelOverwriteBtn).toHaveFocus();
+      expect(
+        within(overwriteConfirm).getByRole('button', { name: /copy current token/i }),
+      ).toBeInTheDocument();
+      expect(
+        within(overwriteConfirm).getByRole('button', { name: /replace and create token/i }),
+      ).toBeInTheDocument();
+
+      // Still displaying the first token because no POST was sent
+      expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(/idp staging/i);
+
+      // 3. Pressing Escape while focused on Token name dismisses only the overwrite warning (keeping form open)
+      const tokenNameInput = screen.getByLabelText(/token name/i);
+      tokenNameInput.focus();
+      expect(tokenNameInput).toHaveFocus();
+      await user.keyboard('{Escape}');
+      expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
+      expect(tokenNameInput).toHaveValue('Okta Rotation Q2');
+      expect(tokenNameInput).toHaveFocus();
+
+      // 3b. Clicking Cancel also dismisses the warning without closing the form or losing the input value
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      const cancelOverwriteBtnAgain = within(
+        screen.getByTestId('scim-overwrite-token-confirm'),
+      ).getByRole('button', { name: /^cancel$/i });
+      await user.click(cancelOverwriteBtnAgain);
+      expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
+      expect(screen.getByLabelText(/token name/i)).toHaveValue('Okta Rotation Q2');
+      expect(screen.getByRole('button', { name: /create scim token/i })).toHaveFocus();
+
+      // 4. Clearing Token name before clicking "Replace and create token" sets field error and moves focus to #scim-token-name
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      const secondConfirm = screen.getByTestId('scim-overwrite-token-confirm');
+      await user.clear(screen.getByLabelText(/token name/i));
+      await user.click(
+        within(secondConfirm).getByRole('button', { name: /replace and create token/i }),
+      );
+      expect(screen.getByLabelText(/token name/i)).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText(/token name/i)).toHaveFocus();
+      expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(/idp staging/i);
+
+      // Re-entering a valid name and clicking "Replace and create token" overwrites the uncopied token
+      await user.type(screen.getByLabelText(/token name/i), 'Okta Rotation Q2');
+      await user.click(
+        within(screen.getByTestId('scim-overwrite-token-confirm')).getByRole('button', {
+          name: /replace and create token/i,
+        }),
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(
+          /okta rotation q2/i,
+        );
+      });
+      expect(screen.queryByLabelText(/token name/i)).not.toBeInTheDocument();
+
+      // 5. Copying the current token from the overwrite notice dismisses the warning and allows normal creation
+      await user.click(within(tokensSection).getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'Entra Rotation');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+      const copyConfirm = screen.getByTestId('scim-overwrite-token-confirm');
+      expect(copyConfirm).toHaveTextContent(/okta rotation q2/i);
+
+      await user.click(within(copyConfirm).getByRole('button', { name: /copy current token/i }));
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
+      });
+      expect(writeTextSpy).toHaveBeenCalledTimes(1);
+      expect(screen.queryByTestId('scim-uncopied-token-warning')).not.toBeInTheDocument();
+
+      // Normal submission now proceeds immediately without overwrite warning
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(
+          /entra rotation/i,
+        );
+      });
+
+      // 6. Revoking the uncopied revealed token while the overwrite warning is open dismisses the warning
+      await user.click(within(tokensSection).getByRole('button', { name: /generate token/i }));
+      await user.type(screen.getByLabelText(/token name/i), 'Final Rotation');
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+
+      expect(screen.getByTestId('scim-overwrite-token-confirm')).toHaveTextContent(
+        /entra rotation/i,
+      );
+
+      const entraRow = (await within(tokensSection).findByText('Entra Rotation')).closest(
+        'tr',
+      ) as HTMLTableRowElement;
+      await user.click(
+        within(entraRow).getByRole('button', { name: /^revoke for entra rotation$/i }),
+      );
+      await user.click(
+        within(entraRow).getByRole('button', { name: /^confirm revoke for entra rotation$/i }),
+      );
+
+      await waitFor(() => {
+        expect(screen.queryByTestId('scim-revealed-token-banner')).not.toBeInTheDocument();
+        expect(screen.queryByTestId('scim-overwrite-token-confirm')).not.toBeInTheDocument();
+      });
+
+      // Normal submission now proceeds immediately
+      await user.click(screen.getByRole('button', { name: /create scim token/i }));
+      await waitFor(() => {
+        expect(screen.getByTestId('scim-revealed-token-banner')).toHaveTextContent(
+          /final rotation/i,
+        );
+      });
+    } finally {
+      if (originalClipboard) {
+        Object.defineProperty(navigator, 'clipboard', originalClipboard);
+      } else {
+        Reflect.deleteProperty(navigator, 'clipboard');
+      }
+    }
+  });
 });
