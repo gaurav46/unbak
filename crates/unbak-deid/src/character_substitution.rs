@@ -451,7 +451,9 @@ impl CompiledCharacterSubstitution {
             Arc::clone(existing)
         } else {
             let resolved = self.resolve_unicode_block(cache_key);
-            cache.blocks.insert(cache_key, Arc::clone(&resolved));
+            if cache.blocks.len() < MAX_CACHED_UNICODE_BLOCKS {
+                cache.blocks.insert(cache_key, Arc::clone(&resolved));
+            }
             resolved
         };
         let mapped = perm.map(ch);

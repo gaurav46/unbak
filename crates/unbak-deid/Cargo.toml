@@ -59,5 +59,3 @@ harness = false
 [[bench]]
 name = "character_substitution_unicode"
 harness = false
-
-

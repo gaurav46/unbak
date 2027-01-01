@@ -4208,6 +4208,7 @@ mod tests {
         ));
         drop(permit);
         assert_eq!(budget.stats().in_use, 0);
+    }
 
     fn is_live_page_linear(
         index: &AllocationIndex,
