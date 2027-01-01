@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState, type SubmitEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type SubmitEvent } from 'react';
 import {
   Info,
   KeyRound,
@@ -104,6 +104,7 @@ export function ScimProvisioningTab({
   const [revealedToken, setRevealedToken] = useState<CreateScimTokenResponse | null>(null);
   const [hasCopiedRevealedToken, setHasCopiedRevealedToken] = useState(false);
   const [confirmingDismissToken, setConfirmingDismissToken] = useState(false);
+  const [confirmOverwriteToken, setConfirmOverwriteToken] = useState(false);
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingTokenId, setRevokingTokenId] = useState<string | null>(null);
   const [endpointFeedback, setEndpointFeedback] = useState<SectionFeedback | null>(null);
@@ -116,6 +117,10 @@ export function ScimProvisioningTab({
   const tokensHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const tokenStatusRef = useRef<HTMLDivElement | null>(null);
   const groupsHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const isCreatingTokenRef = useRef(false);
+  const createTokenSubmitBtnRef = useRef<HTMLButtonElement | null>(null);
+  const overwriteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
+  const wasConfirmingOverwriteRef = useRef(false);
 
   const baseUrl = getScimBaseUrl();
   const tokens: ScimTokenSummary[] = tokensQuery.data ?? [];
@@ -135,13 +140,26 @@ export function ScimProvisioningTab({
 
   const isCreateFormOpen = canManageRoles && showCreateForm;
   const hasUncopiedRevealedToken = revealedToken !== null && !hasCopiedRevealedToken;
+  const showOverwriteConfirmation =
+    confirmOverwriteToken && hasUncopiedRevealedToken && revealedToken !== null;
 
   const guardCopy = useCopyFeedback({ allowExecCommandFallback: true });
+
+  const markRevealedTokenCopied = () => {
+    setHasCopiedRevealedToken(true);
+    setConfirmingDismissToken(false);
+    setConfirmOverwriteToken(false);
+    setTokenFeedback({
+      tone: 'success',
+      text: 'SCIM bearer token copied to clipboard.',
+    });
+  };
 
   const clearRevealedToken = () => {
     setRevealedToken(null);
     setHasCopiedRevealedToken(false);
     setConfirmingDismissToken(false);
+    setConfirmOverwriteToken(false);
   };
 
   const copyRevealedTokenForGuard = async () => {
@@ -152,13 +170,25 @@ export function ScimProvisioningTab({
         'Clipboard unavailable. Stay on this tab to select and copy the token manually.',
       );
     }
-    setHasCopiedRevealedToken(true);
-    setConfirmingDismissToken(false);
-    setTokenFeedback({
-      tone: 'success',
-      text: 'SCIM bearer token copied to clipboard.',
-    });
+    markRevealedTokenCopied();
   };
+
+  useEffect(() => {
+    const wasShowing = wasConfirmingOverwriteRef.current;
+    wasConfirmingOverwriteRef.current = showOverwriteConfirmation;
+
+    if (!wasShowing && showOverwriteConfirmation) {
+      overwriteCancelBtnRef.current?.focus();
+      return;
+    }
+
+    if (wasShowing && !showOverwriteConfirmation && isCreateFormOpen) {
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        createTokenSubmitBtnRef.current?.focus();
+      }
+    }
+  }, [showOverwriteConfirmation, isCreateFormOpen]);
 
   const revealedTokenRef = useRef(revealedToken);
   const clearRevealedTokenRef = useRef(clearRevealedToken);
@@ -203,7 +233,11 @@ export function ScimProvisioningTab({
     if (nextOpen && !canManageRoles) {
       return;
     }
+    if (!nextOpen && (createToken.isPending || isCreatingTokenRef.current)) {
+      return;
+    }
     setShowCreateForm(nextOpen);
+    setConfirmOverwriteToken(false);
     setTokenNameError(null);
     setCreateTokenError(null);
     if (!nextOpen) {
@@ -211,27 +245,35 @@ export function ScimProvisioningTab({
     }
   };
 
-  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
+  const validateTokenCreationInput = (): string | null => {
     if (!canManageRoles) {
       setCreateTokenError(CREATE_TOKEN_DISABLED_REASON);
-      return;
+      return null;
     }
     const trimmed = tokenName.trim();
     if (!trimmed) {
       setCreateTokenError(null);
       setTokenNameError('Enter a descriptive name for this SCIM token.');
-      return;
+      return null;
     }
     setTokenNameError(null);
     setCreateTokenError(null);
+    return trimmed;
+  };
+
+  const executeCreateToken = (trimmedName: string) => {
+    if (createToken.isPending || isCreatingTokenRef.current) {
+      return;
+    }
+    isCreatingTokenRef.current = true;
     createToken.mutate(
-      { name: trimmed },
+      { name: trimmedName },
       {
         onSuccess: (created) => {
           setRevealedToken(created);
           setHasCopiedRevealedToken(false);
           setConfirmingDismissToken(false);
+          setConfirmOverwriteToken(false);
           setTokenName('');
           setCreateTokenError(null);
           setShowCreateForm(false);
@@ -245,8 +287,49 @@ export function ScimProvisioningTab({
             setCreateTokenError(errorMessage(err));
           }
         },
+        onSettled: () => {
+          isCreatingTokenRef.current = false;
+        },
       },
     );
+  };
+
+  const handleCreateToken = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (createToken.isPending || isCreatingTokenRef.current) {
+      return;
+    }
+    const trimmed = validateTokenCreationInput();
+    if (!trimmed) {
+      return;
+    }
+    if (hasUncopiedRevealedToken) {
+      setConfirmOverwriteToken(true);
+      return;
+    }
+    executeCreateToken(trimmed);
+  };
+
+  const handleConfirmOverwriteToken = () => {
+    if (createToken.isPending || isCreatingTokenRef.current) {
+      return;
+    }
+    const trimmed = validateTokenCreationInput();
+    if (!trimmed) {
+      return;
+    }
+    executeCreateToken(trimmed);
+  };
+
+  const handleOverwriteConfirmKeyDown = (event: KeyboardEvent<HTMLButtonElement>) => {
+    if (event.key === 'Escape' && !event.defaultPrevented) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (createToken.isPending || isCreatingTokenRef.current) {
+        return;
+      }
+      setConfirmOverwriteToken(false);
+    }
   };
 
   const handleRevokeToken = async (tok: ScimTokenSummary) => {
@@ -454,11 +537,13 @@ export function ScimProvisioningTab({
                     type="button"
                     tone="primary"
                     size="sm"
-                    disabled={!canManageRoles}
+                    disabled={!canManageRoles || createToken.isPending}
                     disabledReason={!canManageRoles ? CREATE_TOKEN_DISABLED_REASON : undefined}
                     icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                     onClick={() => {
-                      if (!canManageRoles) return;
+                      if (!canManageRoles || createToken.isPending || isCreatingTokenRef.current) {
+                        return;
+                      }
                       toggle();
                       setTokenNameError(null);
                       setCreateTokenError(null);
@@ -501,33 +586,109 @@ export function ScimProvisioningTab({
                           maxLength={120}
                           placeholder="e.g. IdP Production"
                           value={tokenName}
+                          readOnly={createToken.isPending}
+                          aria-disabled={createToken.isPending || undefined}
+                          aria-busy={createToken.isPending || undefined}
                           onChange={(e) => {
+                            if (createToken.isPending) return;
                             setTokenName(e.target.value);
                             if (tokenNameError) setTokenNameError(null);
                           }}
-                          className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
+                          className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm${
+                            createToken.isPending ? ' bg-slate-50 text-slate-600' : ''
+                          }`}
                         />
                       )}
                     </FormField>
                     <FormErrorSummary id="scim-create-token-error" error={createTokenError} />
-                    <div className="flex items-center gap-2">
-                      <ActionButton
-                        type="submit"
-                        tone="primary"
-                        size="sm"
-                        pending={createToken.isPending}
-                        pendingLabel="Generating…"
+                    {showOverwriteConfirmation ? (
+                      <div
+                        role="group"
+                        aria-label="Confirm replacing uncopied SCIM token"
+                        data-testid="scim-overwrite-token-confirm"
+                        className="rounded-lg border border-amber-300 bg-amber-50 p-3.5"
                       >
-                        Create SCIM Token
-                      </ActionButton>
-                      <OutlinedButton
-                        type="button"
-                        size="sm"
-                        onClick={() => handleCreateFormOpenChange(false)}
-                      >
-                        Cancel
-                      </OutlinedButton>
-                    </div>
+                        <div className="flex items-start gap-2.5">
+                          <TriangleExclamationPoint
+                            className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                          <div className="min-w-0 flex-1 space-y-2.5">
+                            <p className="text-xs leading-relaxed text-amber-950">
+                              <span className="font-semibold">
+                                Uncopied token will be replaced.
+                              </span>{' '}
+                              You have not copied &ldquo;{revealedToken.token.name}&rdquo; yet.
+                              Creating a new token will hide its secret permanently.
+                            </p>
+                            <div className="flex flex-wrap items-center gap-2">
+                              <CopyButton
+                                value={revealedToken.bearer_token}
+                                itemLabel="SCIM bearer token"
+                                ariaLabel="Copy current token"
+                                label="Copy current token"
+                                copiedLabel="Copied"
+                                failedLabel="Failed"
+                                variant="outlined"
+                                size="sm"
+                                showIcon={false}
+                                disabled={createToken.isPending}
+                                onKeyDown={handleOverwriteConfirmKeyDown}
+                                onCopySuccess={markRevealedTokenCopied}
+                                onCopyError={() =>
+                                  setTokenFeedback({
+                                    tone: 'error',
+                                    text: 'Unable to copy SCIM bearer token automatically. Select the token and copy it manually.',
+                                  })
+                                }
+                              />
+                              <ActionButton
+                                type="button"
+                                tone="danger"
+                                size="sm"
+                                pending={createToken.isPending}
+                                pendingLabel="Generating…"
+                                onKeyDown={handleOverwriteConfirmKeyDown}
+                                onClick={handleConfirmOverwriteToken}
+                              >
+                                Replace and create token
+                              </ActionButton>
+                              <OutlinedButton
+                                ref={overwriteCancelBtnRef}
+                                type="button"
+                                size="sm"
+                                disabled={createToken.isPending}
+                                onKeyDown={handleOverwriteConfirmKeyDown}
+                                onClick={() => setConfirmOverwriteToken(false)}
+                              >
+                                Cancel
+                              </OutlinedButton>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    ) : (
+                      <div className="flex items-center gap-2">
+                        <ActionButton
+                          ref={createTokenSubmitBtnRef}
+                          type="submit"
+                          tone="primary"
+                          size="sm"
+                          pending={createToken.isPending}
+                          pendingLabel="Generating…"
+                        >
+                          Create SCIM Token
+                        </ActionButton>
+                        <OutlinedButton
+                          type="button"
+                          size="sm"
+                          disabled={createToken.isPending}
+                          onClick={() => handleCreateFormOpenChange(false)}
+                        >
+                          Cancel
+                        </OutlinedButton>
+                      </div>
+                    )}
                   </form>
                 </div>
               )}
@@ -582,14 +743,7 @@ export function ScimProvisioningTab({
                         size="sm"
                         showIcon
                         resetMs={2000}
-                        onCopySuccess={() => {
-                          setHasCopiedRevealedToken(true);
-                          setConfirmingDismissToken(false);
-                          setTokenFeedback({
-                            tone: 'success',
-                            text: 'SCIM bearer token copied to clipboard.',
-                          });
-                        }}
+                        onCopySuccess={markRevealedTokenCopied}
                         onCopyError={() =>
                           setTokenFeedback({
                             tone: 'error',
