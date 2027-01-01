@@ -306,7 +306,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'DRAFT01'",
+      "zip_code = 'DRAFT01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
     expect(screen.getByTestId('unsaved-changes-badge')).toHaveTextContent(/unsaved changes/i);
@@ -329,7 +329,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     ).not.toBeInTheDocument();
 
     // Policy Editor and the dirty draft remain mounted behind the modal.
-    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'DRAFT01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(getBearerToken()).toBe(initialToken);
 
@@ -338,7 +338,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(
       screen.queryByRole('dialog', { name: /unable to open confirmation dialog/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'DRAFT01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
 
     // Triggering navigation again retries fresh; once connectivity returns, Try again opens UnsavedChangesDialog.
@@ -354,7 +354,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(
       await screen.findByRole('dialog', { name: /unsaved policy changes/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'DRAFT01'/i)).toBeInTheDocument();
     expect(getBearerToken()).toBe(initialToken);
     expect(getBearerToken() !== null).toBe(true);
   });

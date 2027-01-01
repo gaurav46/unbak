@@ -4719,6 +4719,7 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: Some(Some("idx_pipe_2_".to_owned())),
                     include_destination_metadata_columns: None,
+                    dead_letter_policy: None,
                     backfill_new_columns: None,
                     tag_ids: None,
                     link_to_parent: false,

@@ -44,7 +44,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { errorMessage, validatePolicyPredicate } from '../api/client';
+import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import {
   restoreFocusOrFallback,
@@ -102,7 +102,6 @@ import type {
   TableMode,
   TargetMode,
   TransformPresetRecord,
-  ValidatePredicateResponse,
 } from '../api/types';
 import type { ScreenId } from '../components/AppShell';
 import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
@@ -136,7 +135,11 @@ import {
   type IncrementalSourceConnection,
 } from '../lib/incrementalTableMode';
 import { TableFilterPanel } from '../components/TableFilterPanel';
-import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
+import { RowPredicateField, RowPredicateStatusBanner } from '../components/RowPredicateField';
+import {
+  useRowPredicateValidation,
+  validateRowPredicateWithServer,
+} from '../lib/useRowPredicateValidation';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import {
   LiveStatusRegion,
@@ -253,6 +256,7 @@ import {
   actionSupportsKeyName,
   applyPresetTransformParams,
   applyRuleActionChange,
+  collectCompositeLeafValidationIssues,
   compactRowOverride,
   normalizeRowOverride,
   seedTransformParamsForAction,
@@ -396,6 +400,47 @@ function formatTableModeLabel(mode: TableMode): string {
     case 'preserve_destination':
       return 'Preserve destination';
   }
+}
+
+interface TableModeTransitionResult {
+  rule: PolicyTableRule;
+  clearedWhereFilter: boolean;
+  clearedIncremental: boolean;
+}
+
+function applyTableModeTransition(
+  rule: PolicyTableRule,
+  nextMode: TableMode,
+  catalog?: CatalogTable,
+): TableModeTransitionResult {
+  if (nextMode === 'incremental') {
+    return {
+      rule: {
+        ...rule,
+        mode: nextMode,
+        incremental: rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
+      },
+      clearedWhereFilter: false,
+      clearedIncremental: false,
+    };
+  }
+
+  const nextRule: PolicyTableRule = { ...rule, mode: nextMode };
+  const clearedIncremental = nextRule.incremental !== undefined && nextRule.incremental !== null;
+  delete nextRule.incremental;
+
+  let clearedWhereFilter = false;
+  if (nextMode === 'truncate' || nextMode === 'preserve_destination') {
+    clearedWhereFilter =
+      typeof nextRule.where_filter === 'string' && nextRule.where_filter.trim().length > 0;
+    delete nextRule.where_filter;
+  }
+
+  return {
+    rule: nextRule,
+    clearedWhereFilter,
+    clearedIncremental,
+  };
 }
 
 function parseTableKey(key: string): { schemaName: string; tableName: string } {
@@ -2921,6 +2966,9 @@ function PolicyVersionEditor({
           if (latest.definition.subsetting !== undefined) {
             baseDefinition.subsetting = latest.definition.subsetting;
           }
+          if (latest.definition.virtual_foreign_keys !== undefined) {
+            baseDefinition.virtual_foreign_keys = latest.definition.virtual_foreign_keys;
+          }
         } else {
           baseDefinition = { tables: [] };
         }
@@ -2965,6 +3013,19 @@ function PolicyVersionEditor({
       updateDraftState((current) => ({
         ...current,
         virtual_foreign_keys: nextVirtualFks.length > 0 ? nextVirtualFks : undefined,
+      }));
+      setMessage(null);
+    },
+    [updateDraftState, setMessage],
+  );
+
+  const updateSubsettingAndPolicyVirtualForeignKeys = useCallback(
+    (nextSubsetting: PolicySubsettingConfig, nextPolicyVirtualFks: PolicyVirtualForeignKey[]) => {
+      setPendingUndo(null);
+      updateDraftState((current) => ({
+        ...current,
+        subsetting: nextSubsetting,
+        virtual_foreign_keys: nextPolicyVirtualFks.length > 0 ? nextPolicyVirtualFks : undefined,
       }));
       setMessage(null);
     },
@@ -3334,30 +3395,60 @@ function PolicyVersionEditor({
       return;
     }
     const modeLabel = formatTableModeLabel(bulkTableMode);
+    let clearedFilterCount = 0;
+    let clearedIncrementalCount = 0;
+    for (const tableRule of draft.tables) {
+      if (!includedTargets.has(tableKey(tableRule))) continue;
+      const transition = applyTableModeTransition(
+        tableRule,
+        bulkTableMode,
+        catalogTableByKey.get(tableKey(tableRule)),
+      );
+      if (transition.clearedWhereFilter) clearedFilterCount += 1;
+      if (transition.clearedIncremental) clearedIncrementalCount += 1;
+    }
     const lockedSuffix =
       skippedLockedCount > 0
         ? ` (skipped ${formatNumber(skippedLockedCount)} ${skippedLockedCount === 1 ? 'table' : 'tables'} with parent-locked columns)`
         : '';
-    const undoText =
+    const clearedParts: string[] = [];
+    if (clearedFilterCount > 0) {
+      clearedParts.push(
+        `${formatNumber(clearedFilterCount)} table ${clearedFilterCount === 1 ? 'filter' : 'filters'}`,
+      );
+    }
+    if (clearedIncrementalCount > 0) {
+      clearedParts.push(
+        `${formatNumber(clearedIncrementalCount)} incremental ${clearedIncrementalCount === 1 ? 'setting' : 'settings'}`,
+      );
+    }
+    const clearedSuffix = clearedParts.length > 0 ? ` Cleared ${clearedParts.join(' and ')}.` : '';
+    const baseUndoText =
       excludedTargets.length > 0
         ? `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel} (including ${formatNumber(excludedTargets.length)} previously excluded)${lockedSuffix}.`
         : `Set ${formatNumber(totalAffected)} ${totalAffected === 1 ? 'table' : 'tables'} to ${modeLabel}${lockedSuffix}.`;
+    const undoText = `${baseUndoText}${clearedSuffix}`;
     updateBulkTables((tables) => {
       const next = tables.map((t) =>
-        includedTargets.has(tableKey(t)) ? { ...t, mode: bulkTableMode } : t,
+        includedTargets.has(tableKey(t))
+          ? applyTableModeTransition(t, bulkTableMode, catalogTableByKey.get(tableKey(t))).rule
+          : t,
       );
       if (excludedTargets.length > 0) {
         const existing = new Set(next.map(tableKey));
         for (const key of excludedTargets) {
           if (existing.has(key)) continue;
           const { schemaName, tableName } = parseTableKey(key);
-          next.push({
+          const baseRule: PolicyTableRule = {
             schema_name: schemaName,
             table_name: tableName,
-            mode: bulkTableMode,
+            mode: 'de_identify',
             columns: [],
             rows: [],
-          });
+          };
+          next.push(
+            applyTableModeTransition(baseRule, bulkTableMode, catalogTableByKey.get(key)).rule,
+          );
         }
       }
       return next;
@@ -3371,6 +3462,8 @@ function PolicyVersionEditor({
     effectivePolicyOriginsByColumn,
     autoIncludeExcludedTables,
     bulkTableMode,
+    catalogTableByKey,
+    draft.tables,
     updateBulkTables,
     setMessage,
     announce,
@@ -3690,8 +3783,63 @@ function PolicyVersionEditor({
         ? `Select a tokenization key for ${missingRequiredKeyIssues[0]} before saving.`
         : `Select a tokenization key for ${missingRequiredKeyIssues.length} rules before saving (for example, ${missingRequiredKeyIssues[0]}).`;
 
+  const compositeLeafValidationIssues = useMemo(() => {
+    const issues: string[] = [];
+    for (const t of draft.tables) {
+      if (t.mode === 'preserve_destination') continue;
+      const tKey = `${t.schema_name}.${t.table_name}`;
+      const colClassificationByName = new Map<string, ClassificationLabel | null | undefined>();
+      for (const col of t.columns) {
+        colClassificationByName.set(col.column, col.classification);
+        const leafIssues = collectCompositeLeafValidationIssues(col.action, col.transform_params, {
+          columnContext: {
+            environment: policy.environment,
+            classification: col.classification,
+          },
+        });
+        for (const issue of leafIssues) {
+          issues.push(`${tKey}.${col.column} ${issue.location}: ${issue.message}`);
+        }
+      }
+      for (const row of t.rows ?? []) {
+        for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
+          const spec = normalizeRowOverride(rawOverride);
+          const leafIssues = collectCompositeLeafValidationIssues(
+            spec.action,
+            spec.transform_params,
+            {
+              columnContext: {
+                environment: policy.environment,
+                classification: colClassificationByName.get(colName),
+              },
+            },
+          );
+          for (const issue of leafIssues) {
+            issues.push(`${tKey}.${colName} (row override) ${issue.location}: ${issue.message}`);
+          }
+        }
+      }
+    }
+    return issues;
+  }, [draft.tables, policy.environment]);
+
+  const compositeLeafValidationReason =
+    compositeLeafValidationIssues.length === 0
+      ? undefined
+      : compositeLeafValidationIssues.length === 1
+        ? `Fix invalid nested rule in ${compositeLeafValidationIssues[0]} before saving.`
+        : `Fix ${compositeLeafValidationIssues.length} invalid nested rules before saving (for example, ${compositeLeafValidationIssues[0]}).`;
+
   const [pendingFilterFocus, setPendingFilterFocus] = useState<{
     tableKey: string;
+    token: number;
+  } | null>(null);
+  const [pendingRowRuleFocus, setPendingRowRuleFocus] = useState<{
+    tableKey: string;
+    token: number;
+  } | null>(null);
+  const [pendingSubsetPredicateFocus, setPendingSubsetPredicateFocus] = useState<{
+    targetIndex: number;
     token: number;
   } | null>(null);
 
@@ -3707,61 +3855,47 @@ function PolicyVersionEditor({
           }
           return undefined;
         }
-        for (const tableRule of draft.tables) {
-          const rawWhere = tableRule.where_filter;
-          if (rawWhere === undefined || rawWhere === null) continue;
-          const trimmedWhere = rawWhere.trim();
-          if (!trimmedWhere) continue;
-
-          const tKey = tableKey(tableRule);
-          if (tableRule.mode === 'truncate' || tableRule.mode === 'preserve_destination') {
-            if (!options?.silent) {
-              setMessage({
-                tone: 'error',
-                text: `Table ${tKey} cannot set a table filter when mode is "${tableRule.mode}".`,
-              });
-            }
-            handleSelectTable(tKey);
-            return undefined;
+        if (compositeLeafValidationReason) {
+          if (!options?.silent) {
+            setMessage({ tone: 'error', text: compositeLeafValidationReason });
           }
+          return undefined;
+        }
+        for (const tableRule of draft.tables) {
+          const tKey = tableKey(tableRule);
 
           const catalog = catalogTableByKey.get(tKey);
           const availableColumns = catalog
             ? catalog.columns.map((c) => c.name)
             : tableRule.columns.map((c) => c.column);
-          const localResult = validateRowPredicate(
-            trimmedWhere,
-            availableColumns.length > 0 ? availableColumns : undefined,
-            tKey,
-          );
-          if (!localResult.ok) {
-            if (!options?.silent) {
-              setMessage({
-                tone: 'error',
-                text: `Invalid table filter for ${tKey}: ${localResult.error}`,
-              });
-            }
-            handleSelectTable(tKey);
-            setPendingFilterFocus((prev) => ({
-              tableKey: tKey,
-              token: (prev?.token ?? 0) + 1,
-            }));
-            return undefined;
-          }
 
-          if (predicateContainsRlike(trimmedWhere)) {
-            let serverResult: ValidatePredicateResponse;
-            try {
-              serverResult = await validatePolicyPredicate({
-                predicate: trimmedWhere,
-                columns: availableColumns.length > 0 ? availableColumns : undefined,
-                table_name: tKey,
-              });
-            } catch {
+          const rawWhere = tableRule.where_filter;
+          const trimmedWhere = rawWhere?.trim() ?? '';
+          if (trimmedWhere) {
+            if (tableRule.mode === 'truncate' || tableRule.mode === 'preserve_destination') {
               if (!options?.silent) {
                 setMessage({
                   tone: 'error',
-                  text: `Could not verify RLIKE table filter for ${tKey} because the validation endpoint is unreachable. Try again before saving.`,
+                  text: `Table ${tKey} cannot set a table filter when mode is "${formatTableModeLabel(tableRule.mode)}".`,
+                });
+              }
+              handleSelectTable(tKey);
+              return undefined;
+            }
+
+            const whereResult = await validateRowPredicateWithServer({
+              predicate: trimmedWhere,
+              columns: availableColumns,
+              tableName: tKey,
+            });
+            if (!whereResult.ok) {
+              if (!options?.silent) {
+                setMessage({
+                  tone: 'error',
+                  text:
+                    whereResult.kind === 'invalid'
+                      ? `Invalid table filter for ${tKey}: ${whereResult.message}`
+                      : whereResult.message,
                 });
               }
               handleSelectTable(tKey);
@@ -3771,17 +3905,79 @@ function PolicyVersionEditor({
               }));
               return undefined;
             }
+          }
 
-            if (!serverResult.valid) {
+          const rowRules = tableRule.rows ?? [];
+          for (let rowIdx = 0; rowIdx < rowRules.length; rowIdx += 1) {
+            const rowRule = rowRules[rowIdx];
+            if (!rowRule) continue;
+            const rowPredicates: ReadonlyArray<{
+              kind: 'exclude_when' | 'when';
+              raw: string | null | undefined;
+            }> = [
+              { kind: 'exclude_when', raw: rowRule.exclude_when },
+              { kind: 'when', raw: rowRule.when },
+            ];
+            for (const { kind, raw } of rowPredicates) {
+              const trimmedPred = raw?.trim() ?? '';
+              if (!trimmedPred) continue;
+              const rowResult = await validateRowPredicateWithServer({
+                predicate: trimmedPred,
+                columns: availableColumns,
+                tableName: tKey,
+              });
+              if (!rowResult.ok) {
+                if (!options?.silent) {
+                  setMessage({
+                    tone: 'error',
+                    text:
+                      rowResult.kind === 'invalid'
+                        ? `Invalid row rule #${rowIdx + 1} (${kind}) for ${tKey}: ${rowResult.message}`
+                        : rowResult.message,
+                  });
+                }
+                handleSelectTable(tKey);
+                setPendingRowRuleFocus((prev) => ({
+                  tableKey: tKey,
+                  token: (prev?.token ?? 0) + 1,
+                }));
+                return undefined;
+              }
+            }
+          }
+        }
+
+        if (draft.subsetting) {
+          for (let targetIdx = 0; targetIdx < draft.subsetting.targets.length; targetIdx += 1) {
+            const target = draft.subsetting.targets[targetIdx];
+            if (!target) continue;
+            const trimmedPred = target.root_predicate?.trim() ?? '';
+            if (!trimmedPred) continue;
+            const targetKey = `${target.target_schema}.${target.target_table}`;
+            const catalog = catalogTableByKey.get(targetKey);
+            const matchingTableRule = draft.tables.find(
+              (t) => t.schema_name === target.target_schema && t.table_name === target.target_table,
+            );
+            const availableColumns = catalog
+              ? catalog.columns.map((c) => c.name)
+              : (matchingTableRule?.columns.map((c) => c.column) ?? []);
+            const subsetResult = await validateRowPredicateWithServer({
+              predicate: trimmedPred,
+              columns: availableColumns,
+              tableName: targetKey,
+            });
+            if (!subsetResult.ok) {
               if (!options?.silent) {
                 setMessage({
                   tone: 'error',
-                  text: `Invalid table filter for ${tKey}: ${serverResult.error?.trim() || 'Invalid RLIKE predicate.'}`,
+                  text:
+                    subsetResult.kind === 'invalid'
+                      ? `Invalid subsetting root predicate for ${targetKey}: ${subsetResult.message}`
+                      : subsetResult.message,
                 });
               }
-              handleSelectTable(tKey);
-              setPendingFilterFocus((prev) => ({
-                tableKey: tKey,
+              setPendingSubsetPredicateFocus((prev) => ({
+                targetIndex: targetIdx,
                 token: (prev?.token ?? 0) + 1,
               }));
               return undefined;
@@ -3818,6 +4014,7 @@ function PolicyVersionEditor({
     [
       runSaveVersion,
       missingRequiredKeyReason,
+      compositeLeafValidationReason,
       catalogTableByKey,
       handleSelectTable,
       createVersion,
@@ -4210,9 +4407,11 @@ function PolicyVersionEditor({
         ? inheritanceBlockedReason
         : missingRequiredKeyReason
           ? missingRequiredKeyReason
-          : !dirty
-            ? 'Make edits to the policy before saving a new draft version.'
-            : undefined;
+          : compositeLeafValidationReason
+            ? compositeLeafValidationReason
+            : !dirty
+              ? 'Make edits to the policy before saving a new draft version.'
+              : undefined;
 
   const submitDisabledReason = !canAuthor
     ? 'Submitting policy versions for approval requires the Data Steward or Admin role.'
@@ -4841,7 +5040,12 @@ function PolicyVersionEditor({
               ) : (
                 <>
                   <ActionButton
-                    disabled={!editable || !dirty || missingRequiredKeyIssues.length > 0}
+                    disabled={
+                      !editable ||
+                      !dirty ||
+                      missingRequiredKeyIssues.length > 0 ||
+                      compositeLeafValidationIssues.length > 0
+                    }
                     disabledReason={saveDisabledReason}
                     pending={saveVersionLock.isPending || createVersion.isPending}
                     pendingLabel="Saving…"
@@ -5829,8 +6033,12 @@ function PolicyVersionEditor({
         tables={subsettingTables}
         catalogTables={catalogTables}
         subsetting={displayedDefinition.subsetting}
+        policyVirtualForeignKeys={displayedDefinition.virtual_foreign_keys}
         editable={editable}
         onChange={updateSubsetting}
+        onChangePolicyVirtualForeignKeys={updatePolicyVirtualForeignKeys}
+        onMigrateLegacyVirtualForeignKey={updateSubsettingAndPolicyVirtualForeignKeys}
+        predicateFocusRequest={pendingSubsetPredicateFocus}
       />
 
       {!isViewingHistory &&
@@ -6109,6 +6317,9 @@ function PolicyVersionEditor({
               policyId={policy.id}
               whereFilterFocusToken={
                 pendingFilterFocus?.tableKey === activeKey ? pendingFilterFocus.token : 0
+              }
+              rowRuleFocusToken={
+                pendingRowRuleFocus?.tableKey === activeKey ? pendingRowRuleFocus.token : 0
               }
               snapshotId={snapshot?.id ?? null}
               sourceConnection={sourceConnection}
@@ -6543,6 +6754,7 @@ function PolicyVersionEditor({
 interface TableRuleEditorProps {
   policyId: string;
   whereFilterFocusToken?: number;
+  rowRuleFocusToken?: number;
   snapshotId: string | null;
   sourceConnection?: IncrementalSourceConnection | null;
   onOpenConnection?: () => void;
@@ -7050,6 +7262,7 @@ const TABLE_RULE_TABS: readonly TabItem<TableRuleTabId>[] = [
 function TableRuleEditor({
   policyId,
   whereFilterFocusToken = 0,
+  rowRuleFocusToken = 0,
   snapshotId,
   sourceConnection = null,
   onOpenConnection,
@@ -7114,6 +7327,19 @@ function TableRuleEditor({
     if (!whereFilterFocusToken || activeSubTab !== 'rules') return;
     whereFilterInputRef.current?.focus();
   }, [whereFilterFocusToken, activeSubTab]);
+
+  const [prevRowRuleFocusToken, setPrevRowRuleFocusToken] = useState(rowRuleFocusToken);
+  if (rowRuleFocusToken !== prevRowRuleFocusToken) {
+    setPrevRowRuleFocusToken(rowRuleFocusToken);
+    if (rowRuleFocusToken && activeSubTab !== 'rules') {
+      setActiveSubTab('rules');
+    }
+  }
+
+  useEffect(() => {
+    if (!rowRuleFocusToken || activeSubTab !== 'rules') return;
+    rowRuleExprInputRef.current?.focus();
+  }, [rowRuleFocusToken, activeSubTab]);
   const [filter, setFilter] = useState('');
   const [classificationFilter, setClassificationFilter] = useState<ClassificationFilterValue>('');
   const [allowStateFilter, setAllowStateFilter] = useState<AllowStateFilter>('all');
@@ -7131,7 +7357,9 @@ function TableRuleEditor({
     field: 'expr' | 'column' | 'action';
     message: string;
   } | null>(null);
+  const [isAddingRowRule, setIsAddingRowRule] = useState(false);
   const ruleErrorId = useId();
+  const rowRulePredicateErrorId = useId();
   const rowOverrideGuardrailNoticeId = useId();
   const rowRuleKindSelectRef = useRef<HTMLSelectElement | null>(null);
   const rowRuleExprInputRef = useRef<HTMLInputElement | null>(null);
@@ -7169,6 +7397,18 @@ function TableRuleEditor({
   );
 
   const currentTableRef = tableKey(rule);
+
+  const tableCatalogColumnNames = useMemo(
+    () => (catalog ? catalog.columns.map((c) => c.name) : rule.columns.map((c) => c.column)),
+    [catalog, rule.columns],
+  );
+
+  const rowRuleValidation = useRowPredicateValidation({
+    value: ruleExpr,
+    tableName: currentTableRef,
+    catalogColumnNames: tableCatalogColumnNames,
+    editable,
+  });
 
   const tableFkStats = useMemo(() => {
     const scoped = new Map<string, ColumnFkInheritanceDto>();
@@ -7592,71 +7832,88 @@ function TableRuleEditor({
   );
   const rowOverrideBlockedHint = formatLowerEnvBlockedHint(rowOverrideForbiddenActions);
 
-  const addRowRule = () => {
-    if (!rulesEditable) return;
+  const addRowRule = async () => {
+    if (!rulesEditable || isAddingRowRule) return;
     const expr = ruleExpr.trim();
     if (!expr) {
       setRuleError({ field: 'expr', message: 'Enter a row rule expression.' });
       rowRuleExprInputRef.current?.focus();
       return;
     }
-    if (
-      ruleKind === 'when' &&
-      ruleColumn &&
-      !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, ruleColumn)
-    ) {
-      setRuleError({
-        field: 'column',
-        message: getRowOverrideLockReason(currentTableRef, ruleColumn),
-      });
-      rowRuleColumnSelectRef.current?.focus();
-      return;
+
+    setIsAddingRowRule(true);
+    try {
+      const validationResult = await rowRuleValidation.validateNow();
+      if (validationResult.status === 'invalid' || validationResult.status === 'warning') {
+        setRuleError({ field: 'expr', message: validationResult.message });
+        rowRuleExprInputRef.current?.focus();
+        return;
+      }
+      if (validationResult.status !== 'valid') {
+        return;
+      }
+
+      if (
+        ruleKind === 'when' &&
+        ruleColumn &&
+        !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, ruleColumn)
+      ) {
+        setRuleError({
+          field: 'column',
+          message: getRowOverrideLockReason(currentTableRef, ruleColumn),
+        });
+        rowRuleColumnSelectRef.current?.focus();
+        return;
+      }
+      if (ruleKind === 'when' && !effectiveRuleColumn) {
+        setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
+        rowRuleColumnSelectRef.current?.focus();
+        return;
+      }
+      if (
+        ruleKind === 'when' &&
+        !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, effectiveRuleColumn)
+      ) {
+        setRuleError({
+          field: 'column',
+          message: getRowOverrideLockReason(currentTableRef, effectiveRuleColumn),
+        });
+        rowRuleColumnSelectRef.current?.focus();
+        return;
+      }
+      if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
+        setRuleError({
+          field: 'action',
+          message: `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
+        });
+        rowRuleActionSelectRef.current?.focus();
+        return;
+      }
+      setRuleError(null);
+      const rowColumnContext = {
+        environment,
+        classification: rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification,
+      };
+      const seededParams = seedTransformParamsForAction(ruleAction, null, rowColumnContext);
+      const initialOverride: RowColumnOverride = seededParams
+        ? {
+            action: ruleAction,
+            transform_params: seededParams,
+          }
+        : ruleAction;
+      const next: PolicyRowRule =
+        ruleKind === 'exclude_when'
+          ? { exclude_when: expr, column_overrides: {} }
+          : {
+              when: expr,
+              column_overrides: { [effectiveRuleColumn]: initialOverride },
+            };
+      onChange({ ...rule, rows: [...(rule.rows ?? []), next] });
+      setRuleExpr('');
+      rowRuleValidation.resetServerValidation();
+    } finally {
+      setIsAddingRowRule(false);
     }
-    if (ruleKind === 'when' && !effectiveRuleColumn) {
-      setRuleError({ field: 'column', message: 'Select an allowed column to override.' });
-      rowRuleColumnSelectRef.current?.focus();
-      return;
-    }
-    if (
-      ruleKind === 'when' &&
-      !canAddRowOverrideForColumn(policyInheritanceByColumn, currentTableRef, effectiveRuleColumn)
-    ) {
-      setRuleError({
-        field: 'column',
-        message: getRowOverrideLockReason(currentTableRef, effectiveRuleColumn),
-      });
-      rowRuleColumnSelectRef.current?.focus();
-      return;
-    }
-    if (ruleKind === 'when' && rowOverrideForbiddenSet.has(ruleAction)) {
-      setRuleError({
-        field: 'action',
-        message: `\`${ruleAction}\` is blocked in lower-env for ${rowOverrideClassification ?? 'this'} column.`,
-      });
-      rowRuleActionSelectRef.current?.focus();
-      return;
-    }
-    setRuleError(null);
-    const rowColumnContext = {
-      environment,
-      classification: rule.columns.find((c) => c.column === effectiveRuleColumn)?.classification,
-    };
-    const seededParams = seedTransformParamsForAction(ruleAction, null, rowColumnContext);
-    const initialOverride: RowColumnOverride = seededParams
-      ? {
-          action: ruleAction,
-          transform_params: seededParams,
-        }
-      : ruleAction;
-    const next: PolicyRowRule =
-      ruleKind === 'exclude_when'
-        ? { exclude_when: expr, column_overrides: {} }
-        : {
-            when: expr,
-            column_overrides: { [effectiveRuleColumn]: initialOverride },
-          };
-    onChange({ ...rule, rows: [...(rule.rows ?? []), next] });
-    setRuleExpr('');
   };
 
   const driftByColumn = useMemo(() => {
@@ -7827,21 +8084,7 @@ function TableRuleEditor({
                   onChange={(e) => {
                     if (tableModeLockReason) return;
                     const nextMode = e.target.value as TableMode;
-                    if (nextMode === 'incremental') {
-                      onChange({
-                        ...rule,
-                        mode: nextMode,
-                        incremental:
-                          rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
-                      });
-                    } else {
-                      const rest = { ...rule, mode: nextMode };
-                      delete rest.incremental;
-                      if (nextMode === 'truncate' || nextMode === 'preserve_destination') {
-                        delete rest.where_filter;
-                      }
-                      onChange(rest);
-                    }
+                    onChange(applyTableModeTransition(rule, nextMode, catalog).rule);
                   }}
                   className="rounded-md px-2.5 py-1 text-xs"
                 >
@@ -7929,6 +8172,45 @@ function TableRuleEditor({
                   }}
                 />
               )}
+              {(rule.mode === 'truncate' || rule.mode === 'preserve_destination') &&
+                typeof rule.where_filter === 'string' &&
+                rule.where_filter.trim().length > 0 && (
+                  <div
+                    data-testid="stale-table-filter-notice"
+                    className="flex flex-wrap items-start justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+                  >
+                    <div role="alert" className="flex items-start gap-2 min-w-0">
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                        aria-hidden="true"
+                      />
+                      <div className="space-y-1 min-w-0">
+                        <p className="font-medium leading-relaxed">
+                          {formatTableModeLabel(rule.mode)} mode does not emit source rows, so the
+                          table filter must be cleared before saving.
+                        </p>
+                        <p className="text-amber-900 wrap-break-word">
+                          Stale filter:{' '}
+                          <code className="rounded bg-amber-100 px-1.5 py-0.5 font-mono text-[11px] text-amber-950">
+                            {rule.where_filter.trim()}
+                          </code>
+                        </p>
+                      </div>
+                    </div>
+                    <OutlinedButton
+                      type="button"
+                      size="sm"
+                      disabled={!editable}
+                      onClick={() => {
+                        const rest = { ...rule };
+                        delete rest.where_filter;
+                        onChange(rest);
+                      }}
+                    >
+                      Clear table filter
+                    </OutlinedButton>
+                  </div>
+                )}
               {rule.mode === 'truncate' && (
                 <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
                   Truncate mode skips source row scanning and emits an empty output table matching
@@ -8425,18 +8707,30 @@ function TableRuleEditor({
                       <option value="exclude_when">exclude rows when</option>
                       <option value="when">override a column when</option>
                     </Select>
-                    <TextInput
-                      ref={rowRuleExprInputRef}
-                      aria-label="Row rule expression"
-                      invalid={ruleError?.field === 'expr'}
-                      aria-describedby={ruleError?.field === 'expr' ? ruleErrorId : undefined}
+                    <RowPredicateField
+                      layout="compact"
+                      inputRef={rowRuleExprInputRef}
+                      errorId={rowRulePredicateErrorId}
+                      ariaLabel="Row rule expression"
+                      tableName={currentTableRef}
                       value={ruleExpr}
-                      onChange={(e) => {
-                        setRuleExpr(e.target.value);
+                      catalogColumnNames={tableCatalogColumnNames}
+                      editable={rulesEditable}
+                      showValidateButton={false}
+                      clearLabel="Clear row rule expression"
+                      placeholder="facility_code = 'BH01'"
+                      externalError={ruleError?.field === 'expr' ? ruleError.message : null}
+                      validation={rowRuleValidation}
+                      hideStatusBanner={true}
+                      onChange={(next) => {
+                        setRuleExpr(next);
                         setRuleError(null);
                       }}
-                      placeholder="facility_code = 'BH01'"
-                      className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[180px] rounded-md px-2 py-1 font-mono"
+                      onClear={() => {
+                        setRuleExpr('');
+                        setRuleError(null);
+                      }}
+                      className="flex-1 min-w-0 w-full sm:w-auto sm:min-w-[220px]"
                     />
                     {ruleKind === 'when' && (
                       <>
@@ -8479,17 +8773,38 @@ function TableRuleEditor({
                         />
                       </>
                     )}
-                    <ActionButton tone="primary" size="sm" onClick={addRowRule}>
+                    <ActionButton
+                      tone="primary"
+                      size="sm"
+                      disabled={isAddingRowRule}
+                      onClick={() => void addRowRule()}
+                    >
                       Add Rule
                     </ActionButton>
                   </div>
+                  <RowPredicateStatusBanner
+                    status={rowRuleValidation.status}
+                    needsServerValidation={rowRuleValidation.needsServerValidation}
+                    errorId={rowRulePredicateErrorId}
+                    externalError={ruleError?.field === 'expr' ? ruleError.message : null}
+                    bannerTestIds={{
+                      valid: 'row-rule-predicate-valid-banner',
+                      invalid: 'row-rule-predicate-error-banner',
+                      checking: 'row-rule-predicate-checking-banner',
+                      warning: 'row-rule-predicate-warning-banner',
+                    }}
+                    compact={true}
+                  />
                   {ruleKind === 'when' && (
                     <LowerEnvGuardrailNotice
                       id={rowOverrideGuardrailNoticeId}
                       blockedHint={rowOverrideBlockedHint}
                     />
                   )}
-                  <FieldError id={ruleErrorId} error={ruleError?.message} />
+                  <FieldError
+                    id={ruleErrorId}
+                    error={ruleError && ruleError.field !== 'expr' ? ruleError.message : null}
+                  />
                 </div>
               )}
             </section>

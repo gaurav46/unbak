@@ -1444,4 +1444,197 @@ describe('TablePreviewPanel', () => {
     expect(unmaskBtn).not.toHaveAttribute('aria-controls');
     expect(document.getElementById(formId!)).toBeNull();
   });
+
+  it('displays the active Table WHERE filter strip with excluded row count and marks excluded rows in the grid', async () => {
+    const filteredTableRule: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      where_filter: "  zip_code = '94107'  ",
+    };
+
+    const capturedWhereFilters: Array<string | null | undefined> = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as { table_rule: PolicyTableRule };
+        capturedWhereFilters.push(body.table_rule.where_filter);
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'Patients',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 3,
+          matched_rows: 3,
+          audit_entry_id: null,
+          columns: [],
+          rows: [
+            {
+              row_index: 0,
+              excluded: false,
+              cells: {
+                patient_id: { input: '1', output: '1', dropped: false, overridden: false },
+                first_name: { input: 'A***', output: 'Clara', dropped: false, overridden: false },
+                last_name: { input: 'V***', output: 'Vance', dropped: false, overridden: false },
+                zip_code: { input: '94107', output: '94107', dropped: false, overridden: false },
+              },
+            },
+            {
+              row_index: 1,
+              excluded: true,
+              cells: {
+                patient_id: { input: '2', output: '2', dropped: false, overridden: false },
+                first_name: { input: 'B***', output: 'Arthur', dropped: false, overridden: false },
+                last_name: {
+                  input: 'P***',
+                  output: 'Pendelton',
+                  dropped: false,
+                  overridden: false,
+                },
+                zip_code: { input: '10001', output: '10001', dropped: false, overridden: false },
+              },
+            },
+            {
+              row_index: 2,
+              excluded: true,
+              cells: {
+                patient_id: { input: '3', output: '3', dropped: false, overridden: false },
+                first_name: { input: 'C***', output: 'Hannah', dropped: false, overridden: false },
+                last_name: { input: 'W***', output: 'Whitmore', dropped: false, overridden: false },
+                zip_code: { input: '60601', output: '60601', dropped: false, overridden: false },
+              },
+            },
+          ],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    renderTablePreview({ initialRule: filteredTableRule });
+
+    await screen.findByTestId('table-preview-grid');
+    expect(capturedWhereFilters).toEqual(["zip_code = '94107'"]);
+
+    const filterStrip = screen.getByTestId('table-preview-where-filter-strip');
+    expect(filterStrip).toHaveTextContent('Table WHERE filter:');
+    expect(filterStrip).toHaveTextContent("zip_code = '94107'");
+    expect(screen.getByTestId('table-preview-excluded-count')).toHaveTextContent('2 rows excluded');
+
+    const includedRow = screen.getByTestId('table-preview-row-0');
+    expect(includedRow).not.toHaveClass('line-through');
+    expect(within(includedRow).queryByText('excl')).not.toBeInTheDocument();
+
+    const excludedRow = screen.getByTestId('table-preview-row-1');
+    expect(excludedRow).toHaveClass('line-through');
+    expect(within(excludedRow).getByText('excl')).toBeInTheDocument();
+  });
+
+  it('lists continuous link groups alongside fake groups, highlights sibling continuous columns on click, and reports split-window continuous peers', async () => {
+    const colCount = 70;
+    const columns: PolicyColumnRule[] = Array.from({ length: colCount }, (_, i) => {
+      if (i === 1) {
+        return {
+          column: 'first_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-key',
+          transform_params: { kind: 'first_name', link_group: 'person' },
+        };
+      }
+      if (i === 2) {
+        return {
+          column: 'last_name',
+          action: 'fake',
+          classification: 'phi.direct',
+          key_name: 'patient-key',
+          transform_params: { kind: 'last_name', link_group: 'person' },
+        };
+      }
+      if (i === 3) {
+        return {
+          column: 'salary',
+          action: 'continuous',
+          classification: 'pii',
+          key_name: null,
+          transform_params: { link_group: 'comp_pair' },
+        };
+      }
+      if (i === 66) {
+        return {
+          column: 'bonus',
+          action: 'continuous',
+          classification: 'pii',
+          key_name: null,
+          transform_params: { link_group: 'comp_pair' },
+        };
+      }
+      return {
+        column: `col_${i}`,
+        action: 'keep',
+        classification: 'public',
+        key_name: null,
+        transform_params: null,
+      };
+    });
+
+    const linkedRule: PolicyTableRule = {
+      schema_name: 'hr',
+      table_name: 'employees',
+      entity_type: null,
+      entity_key_column: null,
+      columns,
+      rows: [],
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as { table_rule: PolicyTableRule };
+        const cells: PolicyPreviewResponse['rows'][number]['cells'] = {};
+        for (const col of body.table_rule.columns) {
+          cells[col.column] = {
+            input: `in_${col.column}`,
+            output: `out_${col.column}`,
+            dropped: false,
+            overridden: false,
+          };
+        }
+        return HttpResponse.json({
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'hr',
+          table_name: 'employees',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 1,
+          matched_rows: 1,
+          audit_entry_id: null,
+          columns: [],
+          rows: [{ row_index: 0, excluded: false, cells }],
+        } satisfies PolicyPreviewResponse);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderTablePreview({ initialRule: linkedRule });
+
+    await screen.findByTestId('table-preview-grid');
+
+    // Both fake and continuous link groups appear with distinct action labels and tones.
+    const fakePill = screen.getByTestId('table-preview-link-group-person');
+    expect(fakePill).toHaveAttribute('data-link-action', 'fake');
+    expect(fakePill).toHaveTextContent('person(first_name, last_name)·fake');
+
+    const continuousPill = screen.getByTestId('table-preview-link-group-comp_pair');
+    expect(continuousPill).toHaveAttribute('data-link-action', 'continuous');
+    expect(continuousPill).toHaveTextContent('comp_pair(salary, bonus)·continuous');
+
+    // Split-window notice reports the continuous peer sitting in columns 65-70.
+    expect(screen.getByTestId('table-preview-split-link-group-notice')).toHaveTextContent(
+      /comp_pair \[continuous\] \(bonus in columns 65-70\)/i,
+    );
+
+    // Clicking the continuous group pill highlights visible sibling column header.
+    const salaryTh = screen.getByTestId('table-preview-col-header-salary').closest('th');
+    expect(salaryTh).not.toHaveClass('bg-emerald-50/70');
+    await user.click(continuousPill);
+    expect(continuousPill).toHaveAttribute('aria-pressed', 'true');
+    expect(salaryTh).toHaveClass('bg-emerald-50/70');
+  });
 });

@@ -132,6 +132,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
         targets.push(opTarget(['snapshots', event.resource_id]));
       }
       targets.push(
+        opTarget(['connections', 'overview']),
         opTarget(['governance', 'readiness'], { exact: true }),
         opTarget(['schema-changes']),
         privacySummaryTarget(),

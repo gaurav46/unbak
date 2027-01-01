@@ -978,7 +978,9 @@ describe('ApprovalsScreen', () => {
     expect(within(fullPanel).getByText('dbo.Encounters')).toBeInTheDocument();
     expect(within(fullPanel).getAllByText(/patient via patient_id/i).length).toBeGreaterThan(0);
     expect(within(fullPanel).getAllByText(/key=patient-token-key/i).length).toBeGreaterThan(0);
-    expect(within(fullPanel).getByText(/when diagnosis_code LIKE 'F%'/i)).toBeInTheDocument();
+    expect(
+      within(fullPanel).getByText(/when diagnosis_code IN \('F32', 'F41'\)/i),
+    ).toBeInTheDocument();
 
     // 3. Open ColumnPreviewDrawer from Full policy tab and close with Escape -> focus returns.
     const fullPreviewBtn = within(fullPanel).getByRole('button', {
@@ -1299,11 +1301,113 @@ describe('ApprovalsScreen', () => {
       /\b(seed|lookup|out_of_subset|cycle_breaks)=/,
     );
     expect(subsettingSection).toHaveTextContent("where status = 'active'");
-    expect(subsettingSection).toHaveTextContent(
+    const vfkSection = within(fullPanel).getByTestId('full-policy-virtual-foreign-keys');
+    expect(vfkSection).toHaveTextContent('Virtual foreign keys (1)');
+    expect(vfkSection).toHaveTextContent(
       'vfk_notes_patients: dbo.ClinicalNotes(patient_id) → dbo.Patients(patient_id)',
     );
     expect(fullPanel).toHaveTextContent(
       'paths=[$.patient.ssn:redact(mask_char=*, keep_last=4)] · on_parse_error=null',
+    );
+  });
+
+  it('displays policy-level virtual foreign keys in a dedicated approval review card even when subsetting is disabled', async () => {
+    const user = userEvent.setup();
+    const policyId = 'dddddddd-dddd-dddd-dddd-dddddd111111';
+    const policy: Policy = {
+      id: policyId,
+      name: 'PK Propagation Policy',
+      description: 'Policy with top-level virtual FKs and subsetting disabled',
+      environment: 'lower-env',
+      target_mode: 'lake',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: '00000000-0000-4000-8003-000000000001',
+      latest_version: 1,
+      latest_version_state: 'in_review',
+      latest_approved_version: null,
+      created_by: '00000000-0000-0000-0000-000000000002',
+      created_at: '2026-11-12T09:00:00Z',
+    };
+
+    const v1 = {
+      id: 'dddddddd-dddd-dddd-dddd-dddddd111101',
+      policy_id: policyId,
+      version: 1,
+      state: 'in_review' as const,
+      author_id: '00000000-0000-0000-0000-000000000002',
+      author_username: 'alex.steward',
+      author_display_name: 'Alex Steward',
+      definition: {
+        subsetting: null,
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_encounters_patients',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+          {
+            name: 'vfk_labs_encounters',
+            child_schema: 'dbo',
+            child_table: 'LabResults',
+            child_columns: ['encounter_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Encounters',
+            parent_columns: ['encounter_id'],
+          },
+        ],
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [{ column: 'patient_id', action: 'tokenize' as const }],
+            rows: [],
+          },
+        ],
+      },
+      definition_hash: 'sha256:v1-vfk',
+      created_at: '2026-11-12T09:00:00Z',
+      submitted_at: '2026-11-12T09:05:00Z',
+      finalized_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([policy])),
+      http.get(`${API_BASE}/approvals/queue`, () =>
+        HttpResponse.json([
+          {
+            policy,
+            current: { export_version: '1', policy, version: v1, approvals: [] },
+            previous: null,
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('morgan.approver', 'approvals');
+
+    const card = await screen.findByRole('article', {
+      name: /approval review for PK Propagation Policy version 1/i,
+    });
+    await user.click(within(card).getByRole('tab', { name: /full policy \(1 table\)/i }));
+    const fullPanel = within(card).getByRole('tabpanel', { name: /full policy \(1 table\)/i });
+
+    const subsettingSection = within(fullPanel).getByTestId('full-policy-subsetting');
+    expect(subsettingSection).toHaveTextContent(
+      'Disabled — all non-truncated tables copy 100% of rows',
+    );
+
+    const vfkSection = within(fullPanel).getByTestId('full-policy-virtual-foreign-keys');
+    expect(vfkSection).toHaveTextContent('Virtual foreign keys (2)');
+    expect(vfkSection).toHaveTextContent('Applies to PK propagation & subsetting');
+    expect(vfkSection).toHaveTextContent(
+      'vfk_encounters_patients: dbo.Encounters(patient_id) → dbo.Patients(patient_id)',
+    );
+    expect(vfkSection).toHaveTextContent(
+      'vfk_labs_encounters: dbo.LabResults(encounter_id) → dbo.Encounters(encounter_id)',
     );
   });
 

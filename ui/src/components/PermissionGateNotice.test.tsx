@@ -104,4 +104,51 @@ describe('PermissionGateNotice', () => {
     await user.click(button);
     expect(onNavigate).toHaveBeenCalledTimes(1);
   });
+
+  it('renders platform-admin scope message, workspace permissions label, and optional secondary action', async () => {
+    const user = userEvent.setup();
+    const onPrimary = vi.fn();
+    const onSecondary = vi.fn();
+
+    render(
+      <PermissionGateNotice
+        title="Platform administrator access required"
+        actionDescription="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces"
+        platformAdminScopeMessage="Managing global identity resources requires a platform administrator account. Workspace permissions are not sufficient."
+        requiredPermissions={['users:manage', 'roles:manage']}
+        username="alex.workspace-admin"
+        effectivePermissions={['catalog:read', 'users:manage']}
+        primaryAction={{ label: 'Go to Connections & Snapshots', onClick: onPrimary }}
+        secondaryAction={{ label: 'View System Status', onClick: onSecondary }}
+      />,
+    );
+
+    expect(
+      screen.getByRole('heading', { level: 2, name: 'Platform administrator access required' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByText(
+        /requires a platform administrator account\. Workspace permissions are not sufficient\./i,
+      ),
+    ).toBeInTheDocument();
+    expect(
+      screen.getByRole('heading', {
+        level: 3,
+        name: 'Your Workspace Permissions (alex.workspace-admin)',
+      }),
+    ).toBeInTheDocument();
+
+    const list = screen.getByRole('list', { name: 'Your workspace permissions' });
+    expect(
+      within(list)
+        .getAllByRole('listitem')
+        .map((el) => el.textContent),
+    ).toEqual(['catalog:read', 'users:manage']);
+
+    await user.click(screen.getByRole('button', { name: 'Go to Connections & Snapshots' }));
+    expect(onPrimary).toHaveBeenCalledTimes(1);
+
+    await user.click(screen.getByRole('button', { name: 'View System Status' }));
+    expect(onSecondary).toHaveBeenCalledTimes(1);
+  });
 });

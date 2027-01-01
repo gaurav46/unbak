@@ -200,7 +200,7 @@ export function ConnectionsSnapshotsScreen({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
-  const { user, hasPermission } = useSession();
+  const { user, activeWorkspaceId, hasPermission } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, /keys, and /connections/credential-keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
@@ -323,8 +323,11 @@ export function ConnectionsSnapshotsScreen({
   const [dismissedUserIds, setDismissedUserIds] = useState<ReadonlySet<string>>(() => new Set());
   const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
   const userId = user?.id ?? null;
+  const workspaceId = activeWorkspaceId ?? user?.active_workspace_id ?? null;
+  const dismissalScopeKey = userId ? `${userId}:${workspaceId?.trim() || 'default'}` : null;
   const dismissedOnboarding = userId
-    ? dismissedUserIds.has(userId) || isOnboardingDismissed(userId)
+    ? (dismissalScopeKey !== null && dismissedUserIds.has(dismissalScopeKey)) ||
+      isOnboardingDismissed(userId, workspaceId)
     : dismissedAnonymous;
 
   const hasConnections = connections.length > 0;
@@ -1231,9 +1234,9 @@ export function ConnectionsSnapshotsScreen({
 
   const handleDismissOnboarding = () => {
     armOnboardingFocusRestore();
-    if (userId) {
-      dismissOnboarding(userId);
-      setDismissedUserIds((prev) => new Set(prev).add(userId));
+    if (userId && dismissalScopeKey) {
+      dismissOnboarding(userId, workspaceId);
+      setDismissedUserIds((prev) => new Set(prev).add(dismissalScopeKey));
     } else {
       setDismissedAnonymous(true);
     }

@@ -245,4 +245,48 @@ describe('useTablePreview', () => {
     expect(seenColumnCounts).toEqual([64, 11]);
     expect(seenFirstColumns).toEqual(['col_0', 'col_64']);
   });
+
+  it('propagates trimmed tableRule.where_filter, omits it when blank, and refetches when where_filter changes', async () => {
+    const baseRule = makeTableRule(2);
+    const seenTableRules: PolicyTableRule[] = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as { table_rule: PolicyTableRule };
+        seenTableRules.push(body.table_rule);
+        return HttpResponse.json(makePreviewResponse(body.table_rule.columns));
+      }),
+    );
+
+    const { result, rerender } = renderHook(
+      ({ whereFilter }: { whereFilter?: string | null }) =>
+        useTablePreview({
+          policyId: POLICY_CLINICAL,
+          snapshotId: null,
+          tableRule: { ...baseRule, where_filter: whereFilter },
+          rowFilter: '',
+        }),
+      { initialProps: { whereFilter: "  status = 'active'  " } },
+    );
+
+    await waitFor(() => {
+      expect(result.current.status).toBe('live');
+    });
+    expect(seenTableRules).toHaveLength(1);
+    expect(seenTableRules[0]?.where_filter).toBe("status = 'active'");
+
+    // Updating where_filter triggers a fresh preview request with the new predicate.
+    rerender({ whereFilter: "status = 'pending'" });
+    await waitFor(() => {
+      expect(seenTableRules).toHaveLength(2);
+    });
+    expect(seenTableRules[1]?.where_filter).toBe("status = 'pending'");
+
+    // Clearing to whitespace-only omits where_filter from the request payload.
+    rerender({ whereFilter: '   ' });
+    await waitFor(() => {
+      expect(seenTableRules).toHaveLength(3);
+    });
+    expect(Object.hasOwn(seenTableRules[2] ?? {}, 'where_filter')).toBe(false);
+  });
 });

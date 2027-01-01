@@ -234,28 +234,28 @@ describe('PolicyEditorScreen', () => {
     ).toBeInTheDocument();
 
     const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
-    await user.type(exprInput, "status = 'archived'");
+    await user.type(exprInput, "zip_code = '94107'");
     await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
     expect(
-      within(rowRulesSection).getByText(/exclude when status = 'archived'/i),
+      within(rowRulesSection).getByText(/exclude when zip_code = '94107'/i),
     ).toBeInTheDocument();
 
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
-    await user.type(exprInput, "region = 'restricted'");
+    await user.type(exprInput, "mrn = 'MRN-0001'");
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
     await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
-    expect(within(rowRulesSection).getByText("when region = 'restricted'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("when mrn = 'MRN-0001'")).toBeInTheDocument();
     expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
 
     // Delete the exclude_when rule.
     await user.click(
       within(rowRulesSection).getByRole('button', {
-        name: /delete row rule exclude when status = 'archived'/i,
+        name: /delete row rule exclude when zip_code = '94107'/i,
       }),
     );
     expect(
-      within(rowRulesSection).queryByText(/exclude when status = 'archived'/i),
+      within(rowRulesSection).queryByText(/exclude when zip_code = '94107'/i),
     ).not.toBeInTheDocument();
 
     // Save draft v4 and verify submit error handling when submit fails.
@@ -510,7 +510,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'DRAFT01'",
+      "zip_code = 'DRAFT01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -521,7 +521,7 @@ describe('PolicyEditorScreen', () => {
     unmount();
     renderAppAs('alex.steward', 'policies');
 
-    expect(await screen.findByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(await screen.findByText(/exclude when zip_code = 'DRAFT01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
 
     // Attempting to switch screens opens the Unsaved policy changes dialog; Stay keeps edits.
@@ -531,7 +531,7 @@ describe('PolicyEditorScreen', () => {
     expect(
       screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'DRAFT01'/i)).toBeInTheDocument();
 
     // Attempting to switch policies opens the dialog; Discard changes clears draft and switches.
     const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
@@ -556,10 +556,10 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'LOCAL01'",
+      "zip_code = 'LOCAL01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
-    expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'LOCAL01'/i)).toBeInTheDocument();
 
     // Another user (casey.admin) saves v4 via API, emitting policy_version_created.
     const adminSession = issueMockSession('casey.admin');
@@ -614,7 +614,7 @@ describe('PolicyEditorScreen', () => {
     const conflictAlert = within(banner).getByRole('alert');
     expect(conflictAlert).toHaveTextContent(/newer version v4 is available/i);
     expect(within(conflictAlert).queryByRole('button')).not.toBeInTheDocument();
-    expect(screen.getByText(/exclude when facility_code = 'LOCAL01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'LOCAL01'/i)).toBeInTheDocument();
 
     const compareBtn = within(banner).getByRole('button', { name: /compare changes/i });
     expect(compareBtn).toHaveAttribute('aria-expanded', 'false');
@@ -627,7 +627,7 @@ describe('PolicyEditorScreen', () => {
       'aria-controls',
       diff.id,
     );
-    expect(diff).toHaveTextContent(/exclude when facility_code = 'LOCAL01'/i);
+    expect(diff).toHaveTextContent(/exclude when zip_code = 'LOCAL01'/i);
     expect(within(diff).getByRole('table', { name: 'Policy conflict diff' })).toBeInTheDocument();
 
     // Save my edits as v5 resolves conflict, reuses the persistent status node, and clears unsaved badge.
@@ -648,7 +648,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'CREATEGUARD01'",
+      "zip_code = 'CREATEGUARD01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
@@ -663,7 +663,7 @@ describe('PolicyEditorScreen', () => {
     // Guard modal opens instead of silently abandoning the active draft.
     const dialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
     await user.click(within(dialog).getByRole('button', { name: /^stay$/i }));
-    expect(screen.getByText(/exclude when facility_code = 'CREATEGUARD01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'CREATEGUARD01'/i)).toBeInTheDocument();
 
     // The newly created policy is available in the sidebar list and switching discards on confirmation.
     const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
@@ -816,7 +816,7 @@ describe('PolicyEditorScreen', () => {
     );
 
     const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
-    await user.type(exprInput, "region = 'restricted'");
+    await user.type(exprInput, "zip_code = '94107'");
     expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
 
     // Switching to `when` without selecting an override column shows inline alert.
@@ -1457,10 +1457,10 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'KEEP_DRAFT'",
+      "zip_code = 'KEEP_DRAFT'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
-    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
 
     // Select historical approved v2 in the version selector.
@@ -1494,7 +1494,7 @@ describe('PolicyEditorScreen', () => {
     );
     expect(screen.queryByTestId('historical-version-banner')).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /save as v4 \(draft\)/i })).toBeEnabled();
-    expect(screen.getByText(/exclude when facility_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'KEEP_DRAFT'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
   });
 
@@ -1625,10 +1625,10 @@ describe('PolicyEditorScreen', () => {
     // 1. Add a draft row rule, then discard draft -> undo restores exact draft in UI and sessionStorage.
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'UNDO01'",
+      "zip_code = 'UNDO01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
-    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'UNDO01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
 
     const userId = '00000000-0000-4000-8001-000000000002';
@@ -1638,14 +1638,14 @@ describe('PolicyEditorScreen', () => {
     });
 
     await user.click(screen.getByRole('button', { name: /discard draft/i }));
-    expect(screen.queryByText(/exclude when facility_code = 'UNDO01'/i)).not.toBeInTheDocument();
+    expect(screen.queryByText(/exclude when zip_code = 'UNDO01'/i)).not.toBeInTheDocument();
     expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
 
     const discardUndoBanner = screen.getByTestId('policy-undo-banner');
     expect(discardUndoBanner).toHaveTextContent(/unsaved draft discarded/i);
     await user.click(within(discardUndoBanner).getByRole('button', { name: /^undo$/i }));
 
-    expect(screen.getByText(/exclude when facility_code = 'UNDO01'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'UNDO01'/i)).toBeInTheDocument();
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('UNDO01');
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
@@ -1653,25 +1653,25 @@ describe('PolicyEditorScreen', () => {
     // 2. Delete a row rule -> undo restores the exact row rule.
     await user.click(
       within(rowRulesSection).getByRole('button', {
-        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+        name: /delete row rule exclude when zip_code = 'UNDO01'/i,
       }),
     );
     expect(
-      within(rowRulesSection).queryByText(/exclude when facility_code = 'UNDO01'/i),
+      within(rowRulesSection).queryByText(/exclude when zip_code = 'UNDO01'/i),
     ).not.toBeInTheDocument();
     const rowRuleUndoBanner = screen.getByTestId('policy-undo-banner');
     expect(rowRuleUndoBanner).toHaveTextContent(/removed row rule/i);
 
     await user.click(within(rowRuleUndoBanner).getByRole('button', { name: /^undo$/i }));
     expect(
-      within(rowRulesSection).getByText(/exclude when facility_code = 'UNDO01'/i),
+      within(rowRulesSection).getByText(/exclude when zip_code = 'UNDO01'/i),
     ).toBeInTheDocument();
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
 
     // 3. Dismiss clears the undo banner.
     await user.click(
       within(rowRulesSection).getByRole('button', {
-        name: /delete row rule exclude when facility_code = 'UNDO01'/i,
+        name: /delete row rule exclude when zip_code = 'UNDO01'/i,
       }),
     );
     const dismissBanner = screen.getByTestId('policy-undo-banner');
@@ -1683,7 +1683,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-undo-banner')).toBeInTheDocument();
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'NEXT02'",
+      "zip_code = 'NEXT02'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
@@ -1697,7 +1697,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'TIMEOUT01'",
+      "zip_code = 'TIMEOUT01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -2077,10 +2077,10 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'CONFLICT_UNDO'",
+      "zip_code = 'CONFLICT_UNDO'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
-    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
 
     // Another user saves v4 via API and broadcasts policy_version_created.
     const adminSession = issueMockSession('casey.admin');
@@ -2128,9 +2128,7 @@ describe('PolicyEditorScreen', () => {
 
     // Reloading clears the local draft and conflict banner, and shows the inline Undo banner.
     expect(screen.queryByTestId('policy-conflict-banner')).not.toBeInTheDocument();
-    expect(
-      screen.queryByText(/exclude when facility_code = 'CONFLICT_UNDO'/i),
-    ).not.toBeInTheDocument();
+    expect(screen.queryByText(/exclude when zip_code = 'CONFLICT_UNDO'/i)).not.toBeInTheDocument();
     expect(loadPolicyDraft(userId, null, policyId)).toBeNull();
 
     const undoBanner = screen.getByTestId('policy-undo-banner');
@@ -2141,7 +2139,7 @@ describe('PolicyEditorScreen', () => {
     // Clicking Undo restores the local draft, sessionStorage entry, and conflict banner.
     await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
-    expect(screen.getByText(/exclude when facility_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
+    expect(screen.getByText(/exclude when zip_code = 'CONFLICT_UNDO'/i)).toBeInTheDocument();
     expect(JSON.stringify(loadPolicyDraft(userId, null, policyId))).toContain('CONFLICT_UNDO');
     expect(screen.getByTestId('policy-conflict-banner')).toBeInTheDocument();
     expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
@@ -3277,19 +3275,19 @@ describe('PolicyEditorScreen', () => {
     const exprInput = within(rowRulesSection).getByLabelText('Row rule expression');
     const addBtn = within(rowRulesSection).getByRole('button', { name: /add rule/i });
 
-    await user.type(exprInput, "facility_code = 'A1'");
+    await user.type(exprInput, "zip_code = 'A1'");
     await user.click(addBtn);
-    await user.type(exprInput, "facility_code = 'B2'");
+    await user.type(exprInput, "zip_code = 'B2'");
     await user.click(addBtn);
 
     const deleteFirst = within(rowRulesSection).getByRole('button', {
-      name: "Delete row rule exclude when facility_code = 'A1'",
+      name: "Delete row rule exclude when zip_code = 'A1'",
     });
     deleteFirst.focus();
     await user.keyboard('{Enter}');
 
     const deleteSecond = within(rowRulesSection).getByRole('button', {
-      name: "Delete row rule exclude when facility_code = 'B2'",
+      name: "Delete row rule exclude when zip_code = 'B2'",
     });
     expect(deleteSecond).toHaveFocus();
 
@@ -3406,7 +3404,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "region = 'EU'",
+      "zip_code = 'EU'",
     );
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
@@ -3421,7 +3419,7 @@ describe('PolicyEditorScreen', () => {
     expect(editBtn).toHaveAttribute('aria-pressed', 'true');
 
     const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
-    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("zip_code = 'EU'");
 
     // Update mask_char to `#` and keep_last to 4.
     const maskCharInput = within(dialog).getByLabelText(/mask character/i);
@@ -3442,7 +3440,7 @@ describe('PolicyEditorScreen', () => {
         screen.queryByRole('dialog', { name: /configure conditional override/i }),
       ).not.toBeInTheDocument();
     });
-    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("when zip_code = 'EU'")).toBeInTheDocument();
     expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
     expect(within(rowRulesSection).getByText("Mask '#' · Last 4")).toBeInTheDocument();
     expect(
@@ -3464,46 +3462,46 @@ describe('PolicyEditorScreen', () => {
 
     // Rule 1: exclude rule (index 0).
     await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
-    await user.paste("status = 'deleted'");
+    await user.paste("zip_code = '00000'");
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
     // Rule 2: override rule with `keep` action (index 1).
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
-    await user.paste("region = 'EU'");
+    await user.paste("zip_code = 'EU'");
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override action/i), 'redact');
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
     // No stray dash badge on `redact` override.
-    expect(within(rowRulesSection).getByText("when region = 'EU'")).toBeInTheDocument();
+    expect(within(rowRulesSection).getByText("when zip_code = 'EU'")).toBeInTheDocument();
     expect(within(rowRulesSection).getByText('mrn → redact')).toBeInTheDocument();
     expect(within(rowRulesSection).queryByText('—')).not.toBeInTheDocument();
 
-    // Open conditional override drawer on rule index 1 (`when region = 'EU'`).
+    // Open conditional override drawer on rule index 1 (`when zip_code = 'EU'`).
     await user.click(
       within(rowRulesSection).getByRole('button', {
         name: /edit mrn override in row rule 2/i,
       }),
     );
     const dialog = await screen.findByRole('dialog', { name: /configure conditional override/i });
-    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+    expect(within(dialog).getByLabelText(/when condition/i)).toHaveValue("zip_code = 'EU'");
 
-    // Delete preceding rule (index 0) while drawer is open: drawer stays bound to `when region = 'EU'` (now index 0).
+    // Delete preceding rule (index 0) while drawer is open: drawer stays bound to `when zip_code = 'EU'` (now index 0).
     fireEvent.click(
       within(rowRulesSection).getByRole('button', {
-        name: "Delete row rule exclude when status = 'deleted'",
+        name: "Delete row rule exclude when zip_code = '00000'",
       }),
     );
     const shiftedDialog = await screen.findByRole('dialog', {
       name: /configure conditional override/i,
     });
-    expect(within(shiftedDialog).getByLabelText(/when condition/i)).toHaveValue("region = 'EU'");
+    expect(within(shiftedDialog).getByLabelText(/when condition/i)).toHaveValue("zip_code = 'EU'");
 
     // Delete the active rule itself (now index 0): drawer closes cleanly.
     fireEvent.click(
       within(rowRulesSection).getByRole('button', {
-        name: "Delete row rule when region = 'EU'",
+        name: "Delete row rule when zip_code = 'EU'",
       }),
     );
     await waitFor(() => {
@@ -4698,7 +4696,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(ruleKindSelect, 'when');
     const predicateInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
     await user.click(predicateInput);
-    await user.paste("mrn LIKE 'VIP%'");
+    await user.paste("mrn = 'VIP'");
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.click(within(rowRulesSection).getByRole('button', { name: /add rule/i }));
 
@@ -5205,7 +5203,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
     await user.click(exprInput);
-    await user.paste("region = 'EU'");
+    await user.paste("zip_code = 'EU'");
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     await user.selectOptions(
       within(rowRulesSection).getByLabelText(/override action/i),
@@ -5340,7 +5338,7 @@ describe('PolicyEditorScreen', () => {
     expect(exprInput).toHaveAttribute('aria-invalid', 'true');
     expect(exprInput).toHaveAttribute('aria-describedby', exprErrorId);
 
-    await user.paste("status = 'archived'");
+    await user.paste("zip_code = '94107'");
     expect(within(rowRulesSection).queryByRole('alert')).not.toBeInTheDocument();
     expect(exprInput).not.toHaveAttribute('aria-invalid', 'true');
     expect(exprInput).not.toHaveAttribute('aria-describedby');
@@ -5563,11 +5561,11 @@ describe('PolicyEditorScreen', () => {
     );
     await user.selectOptions(overrideActionSelect, 'keep');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
-    await user.paste('status = 1');
+    await user.paste('patient_id = 1');
     const exprInput = within(rowRulesSection).getByLabelText(/row rule expression/i);
     await user.clear(exprInput);
     await user.click(exprInput);
-    await user.paste('status = 1');
+    await user.paste('patient_id = 1');
     await user.click(within(rowRulesSection).getByRole('button', { name: 'Add Rule' }));
 
     expect(overrideActionSelect).toHaveFocus();
@@ -6514,7 +6512,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'V0_CLONE_RETRY'",
+      "zip_code = 'V0_CLONE_RETRY'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
     expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
@@ -6566,7 +6564,7 @@ describe('PolicyEditorScreen', () => {
       'Cloned policy "V0 Retried Clone" with draft v1 rules.',
     );
     expect(
-      await screen.findByText(/exclude when facility_code = 'V0_CLONE_RETRY'/i),
+      await screen.findByText(/exclude when zip_code = 'V0_CLONE_RETRY'/i),
     ).toBeInTheDocument();
   });
 
@@ -6601,7 +6599,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'V0_OPT_OUT'",
+      "zip_code = 'V0_OPT_OUT'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -6663,7 +6661,7 @@ describe('PolicyEditorScreen', () => {
     const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'V0_RESET_1'",
+      "zip_code = 'V0_RESET_1'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -6685,7 +6683,7 @@ describe('PolicyEditorScreen', () => {
     const refreshedRowRules = await screen.findByRole('region', { name: /row rules/i });
     await user.type(
       within(refreshedRowRules).getByLabelText(/row rule expression/i),
-      "facility_code = 'V0_RESET_2'",
+      "zip_code = 'V0_RESET_2'",
     );
     await user.click(within(refreshedRowRules).getByRole('button', { name: /^add rule$/i }));
     expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
@@ -8079,6 +8077,687 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     await user.click(saveBtn);
     await waitFor(() => {
       expect(versionPostCalls).toBe(1);
+    });
+  });
+
+  it('classifies HTTP 429, 403, 413, 503, and network errors from predicate validation during save', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+    let nextValidateResponse: () => Response = () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: 'too_many_requests',
+            message: 'predicate validation concurrency limit reached; retry shortly',
+          },
+        },
+        { status: 429 },
+      );
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () => nextValidateResponse()),
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000100',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const patientsFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Patients/i,
+    );
+    fireEvent.change(patientsFilterInput, { target: { value: "mrn RLIKE '(?i)^MRN-[0-9]+$'" } });
+
+    // Switch to another table so we also verify table selection + focus restoration on save failure.
+    await user.click(screen.getByRole('button', { name: 'dbo.Encounters' }));
+    await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+
+    // 1. HTTP 429: shows throttling/busy retry copy, NOT unreachable copy, and restores focus.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      const alert = screen.getByTestId('policy-status-alert');
+      expect(alert).toHaveTextContent(
+        /Predicate validation for dbo\.Patients is temporarily busy\. Retry shortly before saving\./i,
+      );
+      expect(alert).not.toHaveTextContent(/unreachable/i);
+    });
+    expect(versionPostCalls).toBe(0);
+    const refocusedInput = await screen.findByLabelText(/SQL WHERE predicate for dbo\.Patients/i);
+    await waitFor(() => {
+      expect(refocusedInput).toHaveFocus();
+    });
+
+    // 2. HTTP 403: surfaces server permission message with table context.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        { error: { code: 'forbidden', message: 'Endpoint requires permission `catalog:read`.' } },
+        { status: 403 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not validate RLIKE table filter for dbo\.Patients: Endpoint requires permission `catalog:read`\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 3. HTTP 413: surfaces server payload error with table context.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: 'payload_too_large',
+            message: 'Predicate request exceeds the 64 KiB body limit.',
+          },
+        },
+        { status: 413 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not validate RLIKE table filter for dbo\.Patients: Predicate request exceeds the 64 KiB body limit\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 4. HTTP 503: preserves unreachable-endpoint fallback message.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        { error: { code: 'SERVER_UNREACHABLE', message: 'Service unavailable' } },
+        { status: 503 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not verify RLIKE table filter for dbo\.Patients because the validation endpoint is unreachable\. Try again before saving\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 5. Network failure: preserves unreachable-endpoint fallback message.
+    nextValidateResponse = () => HttpResponse.error();
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not verify RLIKE table filter for dbo\.Patients because the validation endpoint is unreachable\. Try again before saving\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+  });
+
+  it('clears incompatible filters and incremental settings on bulk mode switch, reports counts, restores on Undo, and saves cleanly', async () => {
+    const user = userEvent.setup();
+    const savedDefinitions: Array<{
+      tables?: Array<{
+        schema_name: string;
+        table_name: string;
+        mode?: string;
+        where_filter?: string | null;
+        incremental?: unknown;
+      }>;
+    }> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          definition?: {
+            tables?: Array<{
+              schema_name: string;
+              table_name: string;
+              mode?: string;
+              where_filter?: string | null;
+              incremental?: unknown;
+            }>;
+          };
+        };
+        savedDefinitions.push(body.definition ?? {});
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000101',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body.definition ?? {},
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Configure dbo.Patients with both a where_filter and incremental mode.
+    const patientsFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Patients/i,
+    );
+    fireEvent.change(patientsFilterInput, { target: { value: 'mrn IS NOT NULL' } });
+    await user.selectOptions(screen.getByLabelText(/table mode for dbo\.Patients/i), 'incremental');
+    expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
+
+    // Configure dbo.Encounters with a where_filter.
+    const tableList = screen.getByRole('region', { name: /table allow-list/i });
+    await user.click(within(tableList).getByRole('button', { name: 'dbo.Encounters' }));
+    const encountersFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Encounters/i,
+    );
+    fireEvent.change(encountersFilterInput, { target: { value: 'encounter_id IS NOT NULL' } });
+
+    // Select both included dbo tables and bulk-apply Preserve destination.
+    await user.click(
+      within(tableList).getByRole('checkbox', { name: /select all tables in schema dbo/i }),
+    );
+    const bulkBar = within(tableList).getByRole('region', { name: /bulk table actions/i });
+    await user.selectOptions(
+      within(bulkBar).getByLabelText(/bulk table mode/i),
+      'preserve_destination',
+    );
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+
+    const expectedPreserveUndo =
+      'Set 2 tables to Preserve destination. Cleared 2 table filters and 1 incremental setting.';
+    const undoBanner = screen.getByTestId('policy-undo-banner');
+    expect(undoBanner).toHaveTextContent(expectedPreserveUndo);
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(expectedPreserveUndo);
+
+    // TableFilterPanel and stale-filter notice stay hidden when cleanup succeeded.
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Encounters/i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId('stale-table-filter-notice')).not.toBeInTheDocument();
+
+    // Clicking Undo restores previous modes, where_filter values, and incremental config.
+    await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
+    expect(await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i)).toHaveValue(
+      'encounter_id IS NOT NULL',
+    );
+
+    await user.click(within(tableList).getByRole('button', { name: 'dbo.Patients' }));
+    expect(screen.getByLabelText(/table mode for dbo\.Patients/i)).toHaveValue('incremental');
+    expect(screen.getByTestId('table-mode-watermark-badge')).toBeInTheDocument();
+    expect(await screen.findByLabelText(/SQL WHERE predicate for dbo\.Patients/i)).toHaveValue(
+      'mrn IS NOT NULL',
+    );
+
+    // Bulk-apply Truncate and save immediately without validation errors.
+    await user.selectOptions(within(bulkBar).getByLabelText(/bulk table mode/i), 'truncate');
+    await user.click(within(bulkBar).getByRole('button', { name: /^apply$/i }));
+    expect(screen.getByTestId('policy-undo-banner')).toHaveTextContent(
+      'Set 2 tables to Truncate. Cleared 2 table filters and 1 incremental setting.',
+    );
+
+    await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
+    await waitFor(() => {
+      expect(savedDefinitions).toHaveLength(1);
+    });
+    const savedTables = savedDefinitions[0]?.tables ?? [];
+    const savedPatients = savedTables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    const savedEncounters = savedTables.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Encounters',
+    );
+    expect(savedPatients?.mode).toBe('truncate');
+    expect(savedPatients?.where_filter).toBeUndefined();
+    expect(savedPatients?.incremental).toBeUndefined();
+    expect(savedEncounters?.mode).toBe('truncate');
+    expect(savedEncounters?.where_filter).toBeUndefined();
+    expect(savedEncounters?.incremental).toBeUndefined();
+  });
+
+  it('reports human-readable mode labels on stale where_filter save blocks and recovers inline via Clear table filter', async () => {
+    const user = userEvent.setup();
+    const steward = MOCK_USERS.find((u) => u.username === 'alex.steward');
+    expect(steward).toBeDefined();
+    const savedDefinitions: Array<{
+      tables?: Array<{
+        schema_name: string;
+        table_name: string;
+        mode?: string;
+        where_filter?: string | null;
+      }>;
+    }> = [];
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        const body = (await request.json()) as {
+          definition?: {
+            tables?: Array<{
+              schema_name: string;
+              table_name: string;
+              mode?: string;
+              where_filter?: string | null;
+            }>;
+          };
+        };
+        savedDefinitions.push(body.definition ?? {});
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000102',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body.definition ?? {},
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    // Seed a draft where a Preserve destination table still carries a stale where_filter.
+    savePolicyDraft(steward!.id, null, {
+      policyId: POLICY_CLINICAL,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: 'ver-clin-3',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            mode: 'preserve_destination',
+            where_filter: 'mrn IS NOT NULL',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+                key_name: 'patient-token-key',
+              },
+            ],
+            rows: [],
+          },
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            mode: 'de_identify',
+            columns: [{ column: 'encounter_id', action: 'keep', classification: 'public' }],
+            rows: [],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:00:00Z',
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const tableList = await screen.findByRole('region', { name: /table allow-list/i });
+    const encountersBtn = await within(tableList).findByRole('button', { name: 'dbo.Encounters' });
+
+    // Select a different table before saving so we also verify auto-selection on save failure.
+    await user.click(encountersBtn);
+    await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    // Save is blocked with the human-readable mode label and selects dbo.Patients.
+    await waitFor(() => {
+      const alert = screen.getByTestId('policy-status-alert');
+      expect(alert).toHaveTextContent(
+        'Table dbo.Patients cannot set a table filter when mode is "Preserve destination".',
+      );
+      expect(alert).not.toHaveTextContent('preserve_destination');
+    });
+    expect(savedDefinitions).toHaveLength(0);
+
+    // Table detail displays the inline stale filter recovery notice while keeping TableFilterPanel hidden.
+    const staleNotice = await screen.findByTestId('stale-table-filter-notice');
+    expect(staleNotice).toHaveTextContent(/Preserve destination mode does not emit source rows/i);
+    expect(staleNotice).toHaveTextContent('mrn IS NOT NULL');
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Patients/i),
+    ).not.toBeInTheDocument();
+
+    // Clicking Clear table filter removes the stale filter without changing table mode.
+    await user.click(within(staleNotice).getByRole('button', { name: /^clear table filter$/i }));
+    expect(screen.queryByTestId('stale-table-filter-notice')).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/SQL WHERE predicate for dbo\.Patients/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByLabelText(/table mode for dbo\.Patients/i)).toHaveValue(
+      'preserve_destination',
+    );
+
+    // Save now succeeds with no where_filter attached.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(savedDefinitions).toHaveLength(1);
+    });
+    const savedPatients = savedDefinitions[0]?.tables?.find(
+      (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+    );
+    expect(savedPatients?.mode).toBe('preserve_destination');
+    expect(savedPatients?.where_filter).toBeUndefined();
+  });
+
+  it('blocks policy save and identifies table, column, and nested rule when a column rule or row override contains an invalid composite leaf rule', async () => {
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    const clinicalId = '00000000-0000-4000-8008-000000000001';
+
+    // 1. Seed a dirty draft with an invalid nested composite leaf rule on a column rule.
+    savePolicyDraft(stewardId, null, {
+      policyId: clinicalId,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: '00000000-0000-4000-8009-000000000003',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'json_mask',
+                classification: 'phi.direct',
+                transform_params: {
+                  path_rules: [
+                    {
+                      path: '$.patient.ssn',
+                      action: 'random_number',
+                      transform_params: { min: 100, max: 50 },
+                    },
+                  ],
+                  on_parse_error: 'null',
+                },
+              },
+            ],
+            rows: [],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:00:00Z',
+    });
+
+    const firstRender = renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const saveBtnCol = await screen.findByRole('button', { name: /save as v4 \(draft\)/i });
+    expect(saveBtnCol).toHaveAttribute('aria-disabled', 'true');
+    const colDescribedBy = saveBtnCol.getAttribute('aria-describedby');
+    expect(colDescribedBy).toBeTruthy();
+    const colReason = document.getElementById(colDescribedBy!)?.textContent ?? '';
+    expect(colReason).toContain('dbo.Patients.mrn');
+    expect(colReason).toContain('path_rules[0] ($.patient.ssn)');
+    firstRender.unmount();
+
+    // 2. Seed a dirty draft with an invalid nested composite leaf rule inside a row override.
+    savePolicyDraft(stewardId, null, {
+      policyId: clinicalId,
+      policyName: 'Lower-Env Clinical De-ID',
+      baseVersionId: '00000000-0000-4000-8009-000000000003',
+      baseVersionNumber: 3,
+      draft: {
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'mrn',
+                action: 'tokenize',
+                classification: 'phi.direct',
+                key_name: 'patient-token-key',
+              },
+            ],
+            rows: [
+              {
+                when: 'status = 1',
+                column_overrides: {
+                  mrn: {
+                    action: 'csv_mask',
+                    transform_params: {
+                      index_rules: [
+                        {
+                          index: 2,
+                          action: 'character_substitution',
+                        },
+                      ],
+                      on_parse_error: 'null',
+                    },
+                  },
+                },
+              },
+            ],
+          },
+        ],
+      },
+      updatedAt: '2026-12-31T00:01:00Z',
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    const saveBtnOverride = await screen.findByRole('button', { name: /save as v4 \(draft\)/i });
+    expect(saveBtnOverride).toHaveAttribute('aria-disabled', 'true');
+    const overrideDescribedBy = saveBtnOverride.getAttribute('aria-describedby');
+    expect(overrideDescribedBy).toBeTruthy();
+    const overrideReason = document.getElementById(overrideDescribedBy!)?.textContent ?? '';
+    expect(overrideReason).toContain('dbo.Patients.mrn (row override)');
+    expect(overrideReason).toContain('index_rules[0] (field 2)');
+  });
+
+  it('validates conditional row rule predicates inline and blocks Add Rule on invalid syntax, unknown columns, invalid RLIKE, and unreachable server', async () => {
+    const user = userEvent.setup();
+    let failServer = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, async ({ request }) => {
+        if (failServer) {
+          return HttpResponse.json({ error: 'service unavailable' }, { status: 503 });
+        }
+        const body = (await request.json()) as { predicate: string };
+        if (body.predicate.includes('(?=')) {
+          return HttpResponse.json({
+            valid: false,
+            error: 'invalid RLIKE regex: look-around is not supported',
+          });
+        }
+        return HttpResponse.json({ valid: true, error: null });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const exprInput = await screen.findByLabelText('Row rule expression');
+    const addRuleBtn = screen.getByRole('button', { name: 'Add Rule' });
+
+    // Unknown column: inline error shown, clicking Add Rule blocks and focuses the expression input.
+    fireEvent.change(exprInput, { target: { value: "ghost_col = 'x'" } });
+    expect(screen.getByTestId('row-rule-predicate-error-banner')).toHaveTextContent(
+      /Unknown column "ghost_col" in dbo\.Patients\./i,
+    );
+    await user.click(addRuleBtn);
+    expect(exprInput).toHaveFocus();
+    expect(screen.queryByText(/exclude when ghost_col/i)).not.toBeInTheDocument();
+
+    // Invalid RLIKE regex: server rejects and Add Rule is blocked.
+    fireEvent.change(exprInput, { target: { value: "mrn RLIKE '(?=foo)bar'" } });
+    await user.click(addRuleBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('row-rule-predicate-error-banner')).toHaveTextContent(
+        /look-around is not supported/i,
+      );
+    });
+    expect(exprInput).toHaveFocus();
+    expect(screen.queryByText(/exclude when mrn RLIKE '\(\?=foo\)bar'/i)).not.toBeInTheDocument();
+
+    // Unreachable server on RLIKE: debounced warning shown, and Add Rule is blocked.
+    failServer = true;
+    fireEvent.change(exprInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+    await waitFor(() => {
+      expect(screen.getByTestId('row-rule-predicate-warning-banner')).toHaveTextContent(
+        /Could not verify RLIKE pattern with the server/i,
+      );
+    });
+    await user.click(addRuleBtn);
+    expect(exprInput).toHaveFocus();
+    expect(
+      screen.queryByText(/exclude when mrn RLIKE '\^MRN-\[0-9\]\+\$'/i),
+    ).not.toBeInTheDocument();
+
+    // Once server recovers, Add Rule succeeds and appends the rule.
+    failServer = false;
+    await user.click(addRuleBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/exclude when mrn RLIKE '\^MRN-\[0-9\]\+\$'/i)).toBeInTheDocument();
+    });
+  });
+
+  it('blocks saving drafts when subsetting root_predicate is invalid, focuses the offending target input, and allows saving once fixed', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000101',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Enable subsetting.
+    const subsetCheckbox = await screen.findByRole('checkbox', {
+      name: /enable percentage subsetting/i,
+    });
+    await user.click(subsetCheckbox);
+
+    const predicateInput = await screen.findByRole('textbox', {
+      name: 'Optional WHERE predicate',
+    });
+    fireEvent.change(predicateInput, { target: { value: "nonexistent_col = 'x'" } });
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Invalid subsetting root predicate for dbo\.Patients: Unknown column "nonexistent_col" in dbo\.Patients\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+    await waitFor(() => {
+      expect(predicateInput).toHaveFocus();
+    });
+
+    // Fix the subsetting root_predicate -> save now succeeds.
+    fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(versionPostCalls).toBe(1);
+    });
+  });
+
+  it('blocks saving drafts when an existing policy row rule has an invalid predicate and switches to that table', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, async ({ request }) => {
+        if (request.headers.get('x-test-passthrough') === '1') {
+          return undefined;
+        }
+        const headers = new Headers(request.headers);
+        headers.set('x-test-passthrough', '1');
+        const res = await fetch(new Request(request.url, { method: request.method, headers }));
+        const json = (await res.json()) as {
+          version: {
+            definition: {
+              tables: Array<{
+                schema_name: string;
+                table_name: string;
+                rows?: Array<Record<string, unknown>>;
+              }>;
+            };
+          };
+        };
+        const patients = json.version?.definition?.tables?.find(
+          (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+        );
+        if (patients) {
+          patients.rows = [{ exclude_when: "mrn LIKE 'TEST%'", column_overrides: {} }];
+        }
+        return HttpResponse.json(json);
+      }),
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000102',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Switch to dbo.Encounters and make a trivial edit so Save is dirty.
+    await user.click(await screen.findByRole('button', { name: 'dbo.Encounters' }));
+    const encFilter = await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+    fireEvent.change(encFilter, { target: { value: 'encounter_id > 0' } });
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Invalid row rule #1 \(exclude_when\) for dbo\.Patients:/i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // Editor switches back to dbo.Patients and focuses the row rule expression input.
+    const rowRuleInput = await screen.findByLabelText('Row rule expression');
+    await waitFor(() => {
+      expect(rowRuleInput).toHaveFocus();
     });
   });
 });

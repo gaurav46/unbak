@@ -1,5 +1,5 @@
-import { useRef, useState } from 'react';
-import { render, screen } from '@testing-library/react';
+import { Suspense, lazy, useRef, useState } from 'react';
+import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
 import { InlineDisclosure } from './InlineDisclosure';
@@ -134,5 +134,68 @@ describe('InlineDisclosure', () => {
 
     await user.click(screen.getByRole('button', { name: /^confirm$/i }));
     expect(screen.getByRole('button', { name: /fallback action/i })).toHaveFocus();
+  });
+
+  it('moves focus to the first interactive control when lazy disclosure content resolves asynchronously', async () => {
+    const user = userEvent.setup();
+    let resolvePanel: (() => void) | null = null;
+    const AsyncPanel = lazy(
+      () =>
+        new Promise<{ default: () => React.JSX.Element }>((resolve) => {
+          resolvePanel = () =>
+            resolve({
+              default: function LoadedPanel() {
+                return (
+                  <div>
+                    <input aria-label="Async first field" type="text" />
+                    <button type="button">Save</button>
+                  </div>
+                );
+              },
+            });
+        }),
+    );
+
+    function AsyncDisclosureHarness() {
+      const [open, setOpen] = useState(false);
+      return (
+        <div>
+          <button type="button">External button</button>
+          <InlineDisclosure open={open} onOpenChange={setOpen}>
+            {({ open: isOpen, triggerProps, panelProps, toggle }) => (
+              <div>
+                <button {...triggerProps} type="button" onClick={toggle}>
+                  Open async panel
+                </button>
+                {isOpen && (
+                  <div {...panelProps}>
+                    <Suspense fallback={<div role="status">Loading panel…</div>}>
+                      <AsyncPanel />
+                    </Suspense>
+                  </div>
+                )}
+              </div>
+            )}
+          </InlineDisclosure>
+        </div>
+      );
+    }
+
+    render(<AsyncDisclosureHarness />);
+    const trigger = screen.getByRole('button', { name: /open async panel/i });
+
+    await user.click(trigger);
+    expect(await screen.findByRole('status')).toHaveTextContent('Loading panel…');
+    expect(trigger).toHaveFocus();
+
+    resolvePanel!();
+    const firstField = await screen.findByLabelText(/async first field/i);
+    await waitFor(() => {
+      expect(firstField).toHaveFocus();
+    });
+
+    await user.keyboard('{Escape}');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).toHaveFocus();
   });
 });

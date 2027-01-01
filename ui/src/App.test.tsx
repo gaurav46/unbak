@@ -106,7 +106,7 @@ describe('sign-in', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'EXPIRE401'",
+      "zip_code = 'EXPIRE401'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -134,9 +134,7 @@ describe('sign-in', () => {
 
     expect(await screen.findByRole('heading', { name: 'Policy Editor', level: 1 })).toBeVisible();
     expect(window.location.pathname).toBe('/policies');
-    expect(
-      await screen.findByText(/exclude when facility_code = 'EXPIRE401'/i),
-    ).toBeInTheDocument();
+    expect(await screen.findByText(/exclude when zip_code = 'EXPIRE401'/i)).toBeInTheDocument();
 
     // Expire again, then sign in as a different user (pat.viewer) -> prior draft cleared, lands on default screen.
     setBearerToken('expired-token-2');
@@ -457,7 +455,7 @@ describe('navigation and Connections screen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'REVOKE01'",
+      "zip_code = 'REVOKE01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -517,7 +515,7 @@ describe('navigation and Connections screen', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'NOTIF01'",
+      "zip_code = 'NOTIF01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 

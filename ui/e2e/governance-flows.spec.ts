@@ -225,9 +225,9 @@ test.describe('unbak governance UI: end-to-end feature flows', () => {
     const mrnDrawer = page.getByRole('dialog', { name: /transform & preset/i });
     await mrnDrawer.getByLabel(/^key name$/i).fill('patient-token-key');
     await mrnDrawer.getByRole('button', { name: /close transform/i }).click();
-    await page.getByLabel('Row rule expression').fill("facility_code = 'BH99'");
+    await page.getByLabel('Row rule expression').fill("zip_code = 'BH99'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
-    await expect(page.getByText("exclude when facility_code = 'BH99'")).toBeVisible();
+    await expect(page.getByText("exclude when zip_code = 'BH99'")).toBeVisible();
 
     await page.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
     await expect(page.getByRole('main').getByTestId('policy-status-region')).toContainText(

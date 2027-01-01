@@ -875,7 +875,7 @@ describe('AppShell sticky header offset', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'SIGNOUT01'",
+      "zip_code = 'SIGNOUT01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -929,7 +929,7 @@ describe('AppShell sticky header offset', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'SAVESIGNOUT'",
+      "zip_code = 'SAVESIGNOUT'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -1210,7 +1210,7 @@ describe('AppShell sticky header offset', () => {
     // Make the policy draft dirty so navigation triggers UnsavedChangesDialog.
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
-    await user.paste("facility_code = 'PALETTESTAY'");
+    await user.paste("zip_code = 'PALETTESTAY'");
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
     // 1. Open palette from sidebar Search trigger, pick another screen, and click Stay.
@@ -1596,5 +1596,44 @@ describe('AppShell sticky header offset', () => {
     expect(mobileMenuDocsLink).toHaveAttribute('href', expectedHref);
     expect(mobileMenuDocsLink).toHaveAttribute('target', '_blank');
     expect(mobileMenuDocsLink).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('marks Users & Access as restricted in the sidebar and omits it from GlobalCommandPalette for workspace admins', async () => {
+    const user = userEvent.setup();
+    const baseSession = issueMockSession('casey.admin');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        id: '00000000-0000-4000-8001-000000000123',
+        username: 'alex.workspace-admin',
+        display_name: 'Alex Workspace Admin',
+        is_platform_admin: false,
+        roles: ['admin'],
+        permissions: [
+          'catalog:read' as const,
+          'connections:manage' as const,
+          'users:manage' as const,
+          'roles:manage' as const,
+          'system:settings_manage' as const,
+          'keys:manage' as const,
+          'audit:read' as const,
+        ],
+      },
+    };
+
+    render(<App initialScreen="connections" initialSession={workspaceAdminSession} />);
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const nav = screen.getByRole('navigation', { name: /primary navigation/i });
+    const usersLink = within(nav).getByRole('link', { name: 'Users & Access (restricted)' });
+    expect(usersLink).toHaveAttribute('data-restricted', 'true');
+    expect(within(usersLink).getByTestId('nav-restricted-lock-users')).toBeInTheDocument();
+
+    // Open GlobalCommandPalette and confirm Users & Access is omitted.
+    await user.click(screen.getByRole('button', { name: /search\.\.\./i }));
+    const paletteInput = await screen.findByRole('combobox');
+    await user.type(paletteInput, 'Users & Access');
+    expect(screen.queryByRole('option', { name: /users & access/i })).not.toBeInTheDocument();
   });
 });
