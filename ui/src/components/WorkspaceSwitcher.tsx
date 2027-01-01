@@ -29,8 +29,13 @@ export function WorkspaceSwitcher({
   onRequestWorkspaceSwitch,
 }: WorkspaceSwitcherProps) {
   const user = useCurrentUser();
-  const { activeWorkspaceId, isSwitchingWorkspace, switchWorkspace, isPlatformAdmin } =
-    useSession();
+  const {
+    activeWorkspaceId,
+    isSwitchingWorkspace,
+    switchWorkspace,
+    isPlatformAdmin,
+    workspaceAccessRevoked,
+  } = useSession();
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
   const {
     open,
@@ -48,21 +53,27 @@ export function WorkspaceSwitcher({
 
   const workspaces = workspacesQuery.data ?? [];
   const explicitActiveId = activeWorkspaceId ?? user.active_workspace_id ?? null;
-  const activeWorkspace = explicitActiveId
-    ? (workspaces.find((ws) => ws.id === explicitActiveId) ?? null)
-    : (workspaces.find((ws) => ws.slug === 'default') ?? null);
+  const activeWorkspace = workspaceAccessRevoked
+    ? null
+    : explicitActiveId
+      ? (workspaces.find((ws) => ws.id === explicitActiveId) ?? null)
+      : (workspaces.find((ws) => ws.slug === 'default') ?? null);
   const effectiveActiveId = explicitActiveId ?? activeWorkspace?.id ?? null;
   const isWorkspacesError = workspacesQuery.isError;
   const isWorkspacesLoading = workspacesQuery.isLoading;
+  const hasNoAccessibleWorkspaces =
+    !isWorkspacesError && !isWorkspacesLoading && !isSwitchingWorkspace && workspaces.length === 0;
   const isWorkspaceUnavailable =
     isWorkspacesError || (!isWorkspacesLoading && !isSwitchingWorkspace && !activeWorkspace);
-  const displayName = isWorkspaceUnavailable
-    ? 'Workspace unavailable'
-    : activeWorkspace
-      ? activeWorkspace.display_name
-      : isSwitchingWorkspace
-        ? 'Switching workspace…'
-        : 'Loading workspaces…';
+  const displayName = hasNoAccessibleWorkspaces
+    ? 'No workspace access'
+    : isWorkspaceUnavailable
+      ? 'Workspace unavailable'
+      : activeWorkspace
+        ? activeWorkspace.display_name
+        : isSwitchingWorkspace
+          ? 'Switching workspace…'
+          : 'Loading workspaces…';
   const primaryRoleLabel = formatRoleLabel(
     activeWorkspace?.primary_role ?? user.roles[0] ?? 'viewer',
   );
@@ -70,11 +81,13 @@ export function WorkspaceSwitcher({
     ? 'Switching…'
     : isWorkspacesError
       ? 'Unable to load workspaces'
-      : isWorkspaceUnavailable
-        ? 'Select an active workspace'
-        : isWorkspacesLoading
-          ? 'Loading…'
-          : primaryRoleLabel;
+      : hasNoAccessibleWorkspaces
+        ? 'Contact an administrator'
+        : isWorkspaceUnavailable
+          ? 'Select an active workspace'
+          : isWorkspacesLoading
+            ? 'Loading…'
+            : primaryRoleLabel;
 
   const handleSelectWorkspace = async (workspace: WorkspaceSummary) => {
     if (isSwitchingWorkspace) return;
@@ -187,53 +200,69 @@ export function WorkspaceSwitcher({
                 </OutlinedButton>
               </div>
             ) : workspaces.length === 0 ? (
-              <p className="px-2.5 py-2 text-xs text-slate-500">
-                {isWorkspacesLoading ? 'Loading workspaces…' : 'No workspaces available'}
-              </p>
+              isWorkspacesLoading ? (
+                <p className="px-2.5 py-2 text-xs text-slate-500">Loading workspaces…</p>
+              ) : (
+                <div className="mx-1.5 mb-1.5 rounded-lg border border-slate-200 bg-slate-50 p-2.5 text-xs text-slate-700">
+                  <p className="font-medium text-slate-900">No workspaces available</p>
+                  <p className="mt-1 leading-snug text-slate-600">
+                    You do not have access to any active workspaces. Contact a platform
+                    administrator to request access.
+                  </p>
+                </div>
+              )
             ) : (
-              workspaces.map((ws) => {
-                const isActive = ws.id === effectiveActiveId;
-                const roleLabel = formatRoleLabel(ws.primary_role);
-                return (
-                  <button
-                    key={ws.id}
-                    type="button"
-                    role="menuitemradio"
-                    aria-checked={isActive}
-                    aria-disabled={isSwitchingWorkspace || undefined}
-                    onClick={() => void handleSelectWorkspace(ws)}
-                    className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700 aria-disabled:opacity-60 ${
-                      isActive
-                        ? 'bg-emerald-50/90 text-emerald-900'
-                        : 'text-slate-900 hover:bg-slate-50'
-                    }`}
-                  >
-                    <div className="min-w-0 flex-1">
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        <span
-                          className={`truncate text-[13px] font-semibold leading-tight ${
-                            isActive ? 'text-emerald-800' : 'text-slate-900'
-                          }`}
-                        >
-                          {ws.display_name}
-                        </span>
-                        <span className="inline-flex shrink-0 items-center rounded border border-slate-200/90 bg-white px-1.5 py-0.5 text-[10px] font-medium leading-none text-slate-600">
-                          {roleLabel}
-                        </span>
+              <>
+                {isWorkspaceUnavailable && (
+                  <p className="mx-1.5 mb-1.5 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-2 text-xs leading-snug text-amber-900">
+                    Your previous workspace is unavailable. Select another workspace below to
+                    continue.
+                  </p>
+                )}
+                {workspaces.map((ws) => {
+                  const isActive = ws.id === effectiveActiveId;
+                  const roleLabel = formatRoleLabel(ws.primary_role);
+                  return (
+                    <button
+                      key={ws.id}
+                      type="button"
+                      role="menuitemradio"
+                      aria-checked={isActive}
+                      aria-disabled={isSwitchingWorkspace || undefined}
+                      onClick={() => void handleSelectWorkspace(ws)}
+                      className={`flex w-full items-start justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition-colors focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-emerald-700 aria-disabled:opacity-60 ${
+                        isActive
+                          ? 'bg-emerald-50/90 text-emerald-900'
+                          : 'text-slate-900 hover:bg-slate-50'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span
+                            className={`truncate text-[13px] font-semibold leading-tight ${
+                              isActive ? 'text-emerald-800' : 'text-slate-900'
+                            }`}
+                          >
+                            {ws.display_name}
+                          </span>
+                          <span className="inline-flex shrink-0 items-center rounded border border-slate-200/90 bg-white px-1.5 py-0.5 text-[10px] font-medium leading-none text-slate-600">
+                            {roleLabel}
+                          </span>
+                        </div>
+                        <p className="mt-1 truncate text-[11px] leading-tight text-slate-500">
+                          {formatResourceCounts(ws)}
+                        </p>
                       </div>
-                      <p className="mt-1 truncate text-[11px] leading-tight text-slate-500">
-                        {formatResourceCounts(ws)}
-                      </p>
-                    </div>
-                    {isActive && (
-                      <Check
-                        className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
-                        aria-hidden="true"
-                      />
-                    )}
-                  </button>
-                );
-              })
+                      {isActive && (
+                        <Check
+                          className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
+                          aria-hidden="true"
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </>
             )}
           </div>
 

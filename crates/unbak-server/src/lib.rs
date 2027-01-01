@@ -58,8 +58,8 @@ pub use events::{
     DEFAULT_WS_AUTH_RECHECK_INTERVAL, EventHub, EventSeverity, NotificationSubscriptionFilter,
     NotificationSubscriptionMask, RealtimeEvent, RealtimeEventDraft, RealtimeEventKind,
     RealtimeEventRouteContext, WS_AUTH_TIMEOUT, WS_CLOSE_GOING_AWAY, WS_CLOSE_INTERNAL_ERROR,
-    WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE,
-    WsClientFrame, WsServerFrame, can_receive_event,
+    WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, WS_CLOSE_WORKSPACE_FORBIDDEN,
+    WS_MAX_FRAME_SIZE, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame, can_receive_event,
 };
 pub use metrics::{
     PROMETHEUS_CONTENT_TYPE, ServerMetrics, UNMATCHED_PATH_LABEL, build_metrics_router,

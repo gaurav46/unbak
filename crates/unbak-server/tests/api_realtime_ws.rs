@@ -27,9 +27,9 @@ use unbak_server::models::{Permission, Role};
 use unbak_server::{
     AppState, AuthUser, EventHub, EventSeverity, InMemoryStore, MetadataStore, NewUser,
     RealtimeEventDraft, RealtimeEventKind, WS_CLOSE_GOING_AWAY, WS_CLOSE_TRY_AGAIN_LATER,
-    WS_CLOSE_UNAUTHORIZED, WS_MAX_MESSAGE_SIZE, WsClientFrame, WsServerFrame,
-    authenticate_bearer_token, authenticate_token_hash, build_router, hash_bearer_token,
-    hash_password, secret_string,
+    WS_CLOSE_UNAUTHORIZED, WS_CLOSE_WORKSPACE_FORBIDDEN, WS_MAX_MESSAGE_SIZE, WsClientFrame,
+    WsServerFrame, authenticate_bearer_token, authenticate_token_hash, build_router,
+    hash_bearer_token, hash_password, secret_string,
 };
 use uuid::Uuid;
 
@@ -2162,6 +2162,165 @@ async fn websocket_blocks_identity_events_for_non_platform_workspace_admin() {
         ),
         "workspace-only admin must not receive instance-wide user_created event"
     );
+
+    srv.events.shutdown_token().cancel();
+    let _ = srv.serve_handle.await;
+}
+
+#[tokio::test]
+async fn websocket_workspace_denial_closes_with_4403_on_initial_auth_and_live_revalidation() {
+    let srv = spawn_test_server().await;
+    let admin_token = login(&srv.app, "ws.admin", "admin-pass-123").await;
+
+    // Create three workspaces: ws-alpha, ws-beta, and ws-gamma.
+    let create_ws = |slug: &'static str, name: &'static str| {
+        let app = srv.app.clone();
+        let tok = admin_token.clone();
+        async move {
+            let (st, body) = http_json(
+                &app,
+                Method::POST,
+                "/api/workspaces",
+                Some(&tok),
+                Some(json!({
+                    "slug": slug,
+                    "display_name": name,
+                    "description": name
+                })),
+            )
+            .await;
+            assert_eq!(st, StatusCode::CREATED, "create {slug}: {body}");
+            body["id"].as_str().expect("ws id").to_owned()
+        }
+    };
+    let ws_alpha = create_ws("ws-alpha", "Workspace Alpha").await;
+    let ws_beta = create_ws("ws-beta", "Workspace Beta").await;
+    let ws_gamma = create_ws("ws-gamma", "Workspace Gamma").await;
+
+    // Create tenant user with access to ws-alpha and ws-beta only (not ws-gamma).
+    let tenant_pw = format!("Pw-{}!", Uuid::new_v4());
+    let tenant_user = srv
+        .store
+        .create_user(NewUser {
+            username: "tenant.ws".to_owned(),
+            display_name: "Tenant WS User".to_owned(),
+            password_hash: hash_password(&secret_string(&tenant_pw)).expect("hash"),
+            roles: vec![],
+        })
+        .await
+        .expect("create tenant.ws");
+
+    for ws_id in [&ws_alpha, &ws_beta] {
+        let (st, body) = http_json(
+            &srv.app,
+            Method::PUT,
+            &format!("/api/workspaces/{ws_id}/members/{}", tenant_user.id),
+            Some(&admin_token),
+            Some(json!({ "roles": ["viewer"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "bind {ws_id}: {body}");
+    }
+    let tenant_token = login(&srv.app, "tenant.ws", &tenant_pw).await;
+
+    // 1. Initial auth targeting inaccessible ws-gamma -> Error { code: "workspace_forbidden" } + 4403.
+    let (mut denied_ws, _) = connect_async(&srv.ws_url).await.expect("connect denied_ws");
+    let denied_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&tenant_token),
+        workspace_id: Some(ws_gamma.clone()),
+    })
+    .expect("serialize denied auth");
+    denied_ws
+        .send(Message::Text(denied_auth.into()))
+        .await
+        .expect("send denied auth");
+    match read_ws_frame(&mut denied_ws).await {
+        WsServerFrame::Error { code, .. } => {
+            assert_eq!(code, "workspace_forbidden");
+        }
+        other => panic!("expected workspace_forbidden error frame, got {other:?}"),
+    }
+    expect_close_code(&mut denied_ws, WS_CLOSE_WORKSPACE_FORBIDDEN).await;
+
+    // Bearer token remains valid after 4403.
+    let (st, list_body) = http_json(
+        &srv.app,
+        Method::GET,
+        "/api/workspaces",
+        Some(&tenant_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "session must survive 4403: {list_body}");
+
+    // 2. Live revalidation when ws-alpha membership is revoked -> WorkspaceAccessRevoked + 4403.
+    let (mut alpha_ws, _) = connect_async(&srv.ws_url).await.expect("connect alpha_ws");
+    let alpha_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&tenant_token),
+        workspace_id: Some(ws_alpha.clone()),
+    })
+    .expect("serialize alpha auth");
+    alpha_ws
+        .send(Message::Text(alpha_auth.into()))
+        .await
+        .expect("send alpha auth");
+    assert!(matches!(
+        read_ws_frame(&mut alpha_ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == tenant_user.id
+    ));
+
+    let (st, _) = http_json(
+        &srv.app,
+        Method::DELETE,
+        &format!("/api/workspaces/{ws_alpha}/members/{}", tenant_user.id),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    match read_ws_frame(&mut alpha_ws).await {
+        WsServerFrame::WorkspaceAccessRevoked { reason } => {
+            assert!(
+                reason.to_lowercase().contains("workspace"),
+                "unexpected reason: {reason}"
+            );
+        }
+        other => panic!("expected WorkspaceAccessRevoked frame, got {other:?}"),
+    }
+    expect_close_code(&mut alpha_ws, WS_CLOSE_WORKSPACE_FORBIDDEN).await;
+
+    // 3. Live revalidation when ws-beta is archived -> WorkspaceAccessRevoked + 4403.
+    let (mut beta_ws, _) = connect_async(&srv.ws_url).await.expect("connect beta_ws");
+    let beta_auth = serde_json::to_string(&WsClientFrame::Auth {
+        token: secret_string(&tenant_token),
+        workspace_id: Some(ws_beta.clone()),
+    })
+    .expect("serialize beta auth");
+    beta_ws
+        .send(Message::Text(beta_auth.into()))
+        .await
+        .expect("send beta auth");
+    assert!(matches!(
+        read_ws_frame(&mut beta_ws).await,
+        WsServerFrame::Authenticated { user_id, .. } if user_id == tenant_user.id
+    ));
+
+    let (st, archive_body) = http_json(
+        &srv.app,
+        Method::PATCH,
+        &format!("/api/workspaces/{ws_beta}"),
+        Some(&admin_token),
+        Some(json!({ "status": "archived" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "archive ws-beta: {archive_body}");
+
+    match read_ws_frame(&mut beta_ws).await {
+        WsServerFrame::WorkspaceAccessRevoked { .. } => {}
+        other => panic!("expected WorkspaceAccessRevoked on archive, got {other:?}"),
+    }
+    expect_close_code(&mut beta_ws, WS_CLOSE_WORKSPACE_FORBIDDEN).await;
 
     srv.events.shutdown_token().cancel();
     let _ = srv.serve_handle.await;

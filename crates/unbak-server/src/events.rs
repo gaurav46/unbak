@@ -50,6 +50,12 @@ pub const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Clients treat `4401` as terminal for the current token and do not reconnect until re-authenticated.
 pub const WS_CLOSE_UNAUTHORIZED: u16 = 4401;
 
+/// Custom WebSocket close code emitted when the caller's session is valid but access to the
+/// requested or active workspace is denied or revoked.
+///
+/// Clients preserve the authenticated session and recover by refreshing accessible workspaces.
+pub const WS_CLOSE_WORKSPACE_FORBIDDEN: u16 = 4403;
+
 /// Standard RFC 6455 WebSocket close code emitted during graceful server shutdown (`1001`).
 pub const WS_CLOSE_GOING_AWAY: u16 = 1001;
 
@@ -755,6 +761,12 @@ pub enum WsServerFrame {
     /// Sent immediately before closing with `4401` when the subscriber's session is revoked.
     SessionRevoked {
         /// Human-readable revocation explanation.
+        reason: String,
+    },
+    /// Sent immediately before closing with `4403` when the subscriber loses access to the active
+    /// workspace while their login session remains valid.
+    WorkspaceAccessRevoked {
+        /// Human-readable workspace denial explanation.
         reason: String,
     },
     /// Sent when a slow client fell behind the broadcast ring buffer and should refetch queries.
@@ -1544,9 +1556,21 @@ where
     close_with_code(sink, WS_CLOSE_UNAUTHORIZED, close_reason).await;
 }
 
+async fn close_workspace_forbidden<S>(
+    sink: &mut S,
+    frame: &WsServerFrame,
+    close_reason: &'static str,
+) where
+    S: futures::Sink<Message, Error = axum::Error> + Unpin,
+{
+    let _ = send_frame(sink, frame).await;
+    close_with_code(sink, WS_CLOSE_WORKSPACE_FORBIDDEN, close_reason).await;
+}
+
 enum InitialAuthError {
     Shutdown,
     Unauthorized(String),
+    WorkspaceForbidden(String),
     Transient(String),
 }
 
@@ -1625,7 +1649,10 @@ where
         .await
     {
         Ok(u) => u,
-        Err(ServerError::Forbidden(msg) | ServerError::Unauthorized(msg)) => {
+        Err(ServerError::Forbidden(msg)) => {
+            return Err(InitialAuthError::WorkspaceForbidden(msg));
+        }
+        Err(ServerError::Unauthorized(msg)) => {
             return Err(InitialAuthError::Unauthorized(msg));
         }
         Err(other) => return Err(InitialAuthError::Transient(other.to_string())),
@@ -1695,15 +1722,28 @@ where
                 .await
             {
                 Ok(u) => u,
-                Err(ServerError::Forbidden(_) | ServerError::Unauthorized(_)) => {
-                    close_unauthorized(
+                Err(ServerError::Forbidden(_)) => {
+                    close_workspace_forbidden(
                         ws_tx,
-                        &WsServerFrame::SessionRevoked {
+                        &WsServerFrame::WorkspaceAccessRevoked {
                             reason:
                                 "Your access to this workspace was revoked by an administrator."
                                     .to_owned(),
                         },
                         "workspace access revoked",
+                    )
+                    .await;
+                    return false;
+                }
+                Err(ServerError::Unauthorized(_)) => {
+                    close_unauthorized(
+                        ws_tx,
+                        &WsServerFrame::SessionRevoked {
+                            reason:
+                                "Your session expired or was revoked by an administrator. Sign in again."
+                                    .to_owned(),
+                        },
+                        "session revoked",
                     )
                     .await;
                     return false;
@@ -1787,6 +1827,18 @@ async fn handle_ws_connection(
                         message,
                     },
                     "unauthorized",
+                )
+                .await;
+                return;
+            }
+            Err(InitialAuthError::WorkspaceForbidden(message)) => {
+                close_workspace_forbidden(
+                    &mut ws_tx,
+                    &WsServerFrame::Error {
+                        code: "workspace_forbidden".to_owned(),
+                        message,
+                    },
+                    "workspace access denied",
                 )
                 .await;
                 return;
@@ -1988,11 +2040,22 @@ async fn handle_ws_connection(
                                             .await
                                         {
                                             Ok(u) => u,
-                                            Err(ServerError::Forbidden(msg) | ServerError::Unauthorized(msg)) => {
+                                            Err(ServerError::Forbidden(msg)) => {
+                                                close_workspace_forbidden(
+                                                    &mut ws_tx,
+                                                    &WsServerFrame::WorkspaceAccessRevoked {
+                                                        reason: msg,
+                                                    },
+                                                    "workspace access denied",
+                                                )
+                                                .await;
+                                                break;
+                                            }
+                                            Err(ServerError::Unauthorized(msg)) => {
                                                 close_unauthorized(
                                                     &mut ws_tx,
                                                     &WsServerFrame::SessionRevoked { reason: msg },
-                                                    "workspace access denied",
+                                                    "session revoked",
                                                 )
                                                 .await;
                                                 break;

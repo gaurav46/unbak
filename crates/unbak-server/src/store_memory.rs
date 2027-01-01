@@ -6862,7 +6862,7 @@ impl StoreInner {
             sso_issuer,
             provisioning_source: user.provisioning_source,
             scim_external_id: user.scim_external_id.clone(),
-            active_workspace_id: Some(DEFAULT_WORKSPACE_ID),
+            active_workspace_id: None,
             is_platform_admin,
             created_at: user.created_at,
         }
@@ -20824,6 +20824,9 @@ impl MetadataStore for InMemoryStore {
                 }) {
                     guard.reindex_user_roles(existing_id, &old_roles);
                 }
+                guard
+                    .workspace_members
+                    .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
                 guard.reconcile_oidc_group_memberships(existing_id, &[]);
                 guard.revoke_all_user_tokens_count_locked(existing_id);
             }
@@ -20865,6 +20868,30 @@ impl MetadataStore for InMemoryStore {
                 );
             }
             guard.reindex_user_roles(existing_id, &old_roles);
+            if let Some(u_roles) = guard.users.get(&existing_id).map(|u| u.roles.clone()) {
+                if u_roles.is_empty() {
+                    guard
+                        .workspace_members
+                        .remove(&(DEFAULT_WORKSPACE_ID, existing_id));
+                } else if let Some(member) = guard
+                    .workspace_members
+                    .get_mut(&(DEFAULT_WORKSPACE_ID, existing_id))
+                {
+                    member.roles = u_roles;
+                } else if !guard
+                    .workspace_members
+                    .keys()
+                    .any(|(_, uid)| *uid == existing_id)
+                {
+                    guard.workspace_members.insert(
+                        (DEFAULT_WORKSPACE_ID, existing_id),
+                        StoredWorkspaceMember {
+                            roles: u_roles,
+                            added_at: Timestamp::now(),
+                        },
+                    );
+                }
+            }
             guard.reconcile_oidc_group_memberships(existing_id, &matched_group_ids);
             let next_perms = guard.user_with_effective_permissions(existing_id)?.1;
             if prev_perms.iter().any(|p| !next_perms.contains(p)) {
@@ -40696,6 +40723,7 @@ impl MetadataStore for InMemoryStore {
             }
             let mut scoped = caller.clone();
             scoped.workspace_id = target_id;
+            scoped.profile.active_workspace_id = Some(target_id);
             return Ok(scoped);
         }
 

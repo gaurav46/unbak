@@ -119,8 +119,14 @@ function initialTransportKind(options?: RealtimeClientOptions): RealtimeTranspor
 
 export function RealtimeProvider({ children, clientOptions }: RealtimeProviderProps) {
   const queryClient = useQueryClient();
-  const { user, tokenVersion, workspaceVersion, applyLiveProfileUpdate, revokeSession } =
-    useSession();
+  const {
+    user,
+    tokenVersion,
+    workspaceVersion,
+    applyLiveProfileUpdate,
+    revokeSession,
+    handleWorkspaceAccessRevoked,
+  } = useSession();
   const userId = user?.id ?? null;
   const feedOwnerKey = userId ? `${userId}:${workspaceVersion}` : null;
 
@@ -419,6 +425,12 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
           coalescer.clear();
           revokeSession(msg.reason);
           break;
+        case 'workspace_access_revoked':
+          syncGenerationRef.current += 1;
+          coalescer.clear();
+          setConnectionState('disconnected');
+          handleWorkspaceAccessRevoked(msg.reason);
+          break;
         case 'resync':
           void runResync(coalescer);
           break;
@@ -439,6 +451,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     applyIncomingProfileUpdate,
     clearAllToastTimers,
     clientOptions,
+    handleWorkspaceAccessRevoked,
     pushToast,
     queryClient,
     revokeSession,

@@ -2,6 +2,7 @@ import type { UserProfile } from '../../api/types';
 import {
   hasUserProfileChanged,
   WS_CLOSE_UNAUTHORIZED,
+  WS_CLOSE_WORKSPACE_FORBIDDEN,
   WS_READY_STATE_OPEN,
   type PortLike,
   type RealtimeConnectionState,
@@ -391,6 +392,14 @@ export class SharedWorkerHub {
         return;
       }
 
+      if (event.code === WS_CLOSE_WORKSPACE_FORBIDDEN) {
+        this.handleChannelWorkspaceForbidden(
+          channel,
+          'Your access to this workspace was revoked or the workspace is unavailable.',
+        );
+        return;
+      }
+
       if (!opened) {
         channel.consecutivePreOpenFailures += 1;
         this.handlePreOpenFailure(channel);
@@ -441,6 +450,11 @@ export class SharedWorkerHub {
         channel.checkingRest = false;
         this.scheduleReconnect(channel);
       });
+  }
+
+  private handleChannelWorkspaceForbidden(channel: SessionChannel, reason: string): void {
+    this.broadcastToChannel(channel, { type: 'workspace_access_revoked', reason });
+    this.teardownChannel(channel);
   }
 
   private handleChannelUnauthorized(channel: SessionChannel, reason: string): void {
@@ -529,6 +543,9 @@ export class SharedWorkerHub {
       case 'session_revoked':
         this.handleChannelUnauthorized(channel, frame.reason);
         break;
+      case 'workspace_access_revoked':
+        this.handleChannelWorkspaceForbidden(channel, frame.reason);
+        break;
       case 'resync':
         this.broadcastToChannel(channel, { type: 'resync', skipped: frame.skipped });
         break;
@@ -537,6 +554,12 @@ export class SharedWorkerHub {
           this.handleChannelUnauthorized(
             channel,
             'Your session expired or was revoked. Sign in again.',
+          );
+        } else if (frame.code === 'workspace_forbidden') {
+          this.handleChannelWorkspaceForbidden(
+            channel,
+            frame.message ||
+              'Your access to this workspace was revoked or the workspace is unavailable.',
           );
         }
         break;

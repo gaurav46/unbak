@@ -3,6 +3,9 @@ import type { RealtimeEvent, UserProfile } from '../../api/types';
 /** Terminal WebSocket close code emitted by `unbak-server` on auth failure or revocation. */
 export const WS_CLOSE_UNAUTHORIZED = 4401;
 
+/** WebSocket close code emitted by `unbak-server` when workspace access is denied or revoked. */
+export const WS_CLOSE_WORKSPACE_FORBIDDEN = 4403;
+
 export type RealtimeConnectionState =
   | 'disconnected'
   | 'connecting'
@@ -24,6 +27,7 @@ export type WsServerFrame =
   | { type: 'event'; event: RealtimeEvent }
   | { type: 'profile_updated'; user: UserProfile }
   | { type: 'session_revoked'; reason: string }
+  | { type: 'workspace_access_revoked'; reason: string }
   | { type: 'resync'; skipped: number }
   | { type: 'pong' }
   | { type: 'error'; code: string; message: string };
@@ -86,6 +90,10 @@ export type WorkerToTabMessage =
     }
   | {
       type: 'session_revoked';
+      reason: string;
+    }
+  | {
+      type: 'workspace_access_revoked';
       reason: string;
     }
   | {

@@ -527,7 +527,7 @@ async fn oidc_full_pkce_login_syncs_roles_issues_pqc_token_and_writes_audit() {
     assert_eq!(login2.user.id, login_resp.user.id);
     assert_eq!(
         login2.user.roles,
-        vec!["viewer".to_owned(), "data_steward".to_owned()]
+        vec!["data_steward".to_owned(), "viewer".to_owned()]
     );
 
     // 6. Verify hash-chained audit log recorded `auth.oidc.login` success events.
@@ -2134,8 +2134,9 @@ async fn oidc_login_reconciles_local_group_external_claims_alongside_legacy_role
         .expect("bytes");
     let oidc_login: LoginResponse = serde_json::from_slice(&ex_bytes).expect("parse oidc login");
 
-    // User has no direct legacy roles, is a member of clinical-ops, and inherits operator perms.
-    assert!(oidc_login.user.roles.is_empty());
+    // User has no direct legacy roles, is a member of clinical-ops, and inherits operator role/perms
+    // in the resolved workspace context.
+    assert_eq!(oidc_login.user.roles, vec!["operator".to_owned()]);
     assert_eq!(oidc_login.user.groups.len(), 1);
     assert_eq!(oidc_login.user.groups[0].slug, "clinical-ops");
     assert!(
