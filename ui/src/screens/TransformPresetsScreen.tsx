@@ -483,7 +483,7 @@ export function TransformPresetsScreen({
   onNavigate,
 }: TransformPresetsScreenProps) {
   const user = useCurrentUser();
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const announce = useLiveAnnounce();
 
   const canRead = hasPermission('catalog:read');
@@ -1109,7 +1109,12 @@ export function TransformPresetsScreen({
   };
 
   if (!canRead) {
-    const fallbackAction = buildDefaultScreenAction('presets', user.permissions, onSelectScreen);
+    const fallbackAction = buildDefaultScreenAction(
+      'presets',
+      user.permissions,
+      onSelectScreen,
+      isPlatformAdmin,
+    );
     return (
       <div className="p-6">
         <PermissionGateNotice

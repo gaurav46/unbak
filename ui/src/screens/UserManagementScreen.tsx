@@ -94,8 +94,11 @@ export function UserManagementScreen({
   const currentUser = useCurrentUser();
   const { hasPermission, isPlatformAdmin } = useSession();
 
-  const canManageUsers = isPlatformAdmin && hasPermission('users:manage');
-  const canManageRoles = isPlatformAdmin && hasPermission('roles:manage');
+  const hasUsersManage = hasPermission('users:manage');
+  const hasRolesManage = hasPermission('roles:manage');
+  const hasWorkspaceIdentityAdminPerms = hasUsersManage || hasRolesManage;
+  const canManageUsers = isPlatformAdmin && hasUsersManage;
+  const canManageRoles = isPlatformAdmin && hasRolesManage;
 
   const permissionsQuery = usePermissions(canManageUsers || canManageRoles);
 
@@ -185,7 +188,27 @@ export function UserManagementScreen({
         <PermissionGateNotice
           title="Platform administrator access required"
           actionDescription="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces"
-          platformAdminScopeMessage="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient for instance-wide administration (enforced server-side)."
+          platformAdminScopeMessage={
+            hasWorkspaceIdentityAdminPerms ? (
+              'Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient for instance-wide administration (enforced server-side).'
+            ) : (
+              <>
+                Managing global users, groups, custom roles, applications, SCIM provisioning, and
+                workspaces requires a platform administrator account with{' '}
+                <code className="font-mono text-xs bg-slate-100 text-slate-800 px-1.5 py-0.5 rounded border border-slate-200">
+                  users:manage
+                </code>{' '}
+                or{' '}
+                <code className="font-mono text-xs bg-slate-100 text-slate-800 px-1.5 py-0.5 rounded border border-slate-200">
+                  roles:manage
+                </code>{' '}
+                (enforced server-side). Your current account holds{' '}
+                <strong>{currentUser.permissions.length}</strong> workspace{' '}
+                {currentUser.permissions.length === 1 ? 'permission' : 'permissions'} and does not
+                have platform administrator access.
+              </>
+            )
+          }
           requiredPermissions={['users:manage', 'roles:manage']}
           username={currentUser.username}
           effectivePermissions={currentUser.permissions}

@@ -258,7 +258,7 @@ export function CatalogExplorerScreen({
   onNavigate,
 }: CatalogExplorerScreenProps) {
   const queryClient = useQueryClient();
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canManageConnections = hasPermission('connections:manage');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
@@ -673,6 +673,7 @@ export function CatalogExplorerScreen({
           'catalog',
           user?.permissions ?? [],
           navigateToScreen,
+          isPlatformAdmin,
         )}
       />
     );

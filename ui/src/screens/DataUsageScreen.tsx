@@ -558,7 +558,7 @@ export function DataUsageScreen({
   onSelectScreen,
   onFiltersChange,
 }: DataUsageScreenProps) {
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const activePipelineId = pipelineId ?? '';
   const [datePreset, setDatePreset] = useState<DateRangePreset>('30d');
@@ -963,7 +963,12 @@ export function DataUsageScreen({
         requiredPermissions={['catalog:read']}
         username={user?.username ?? ''}
         effectivePermissions={user?.permissions ?? []}
-        primaryAction={buildDefaultScreenAction('usage', user?.permissions ?? [], onSelectScreen)}
+        primaryAction={buildDefaultScreenAction(
+          'usage',
+          user?.permissions ?? [],
+          onSelectScreen,
+          isPlatformAdmin,
+        )}
       />
     );
   }

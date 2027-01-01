@@ -1,4 +1,4 @@
-import { Fragment } from 'react';
+import { Fragment, type ReactNode } from 'react';
 import { Lock } from 'lucide-react';
 import { ActionButton, Heading } from './FormControls';
 
@@ -15,7 +15,7 @@ export interface PermissionGateNoticeProps {
    * Optional plain-language explanation shown when platform administrator scope is required
    * beyond workspace-scoped permissions.
    */
-  platformAdminScopeMessage?: string;
+  platformAdminScopeMessage?: ReactNode;
   username: string;
   effectivePermissions: readonly string[];
   primaryAction?: PermissionGateNoticeAction;

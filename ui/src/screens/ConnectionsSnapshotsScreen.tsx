@@ -200,7 +200,7 @@ export function ConnectionsSnapshotsScreen({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: ConnectionsSnapshotsScreenProps) {
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   // Mirrors the server's granular RBAC for /connections, /sinks, /keys, and /connections/credential-keys.
   const canRegister = hasPermission('connections:manage');
   const canReadKeys = hasPermission('keys:read');
@@ -1321,6 +1321,7 @@ export function ConnectionsSnapshotsScreen({
           'connections',
           user?.permissions ?? [],
           navigateToScreen,
+          isPlatformAdmin,
         )}
       />
     );

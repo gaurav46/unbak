@@ -17,7 +17,7 @@ export function AlertsScreen({
   onRequestNavigation,
 }: AlertsScreenProps = {}) {
   const user = useCurrentUser();
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const canManageNotifications = hasPermission('notifications:manage');
 
   if (!canManageNotifications) {
@@ -28,7 +28,12 @@ export function AlertsScreen({
         requiredPermissions={['notifications:manage']}
         username={user.username}
         effectivePermissions={user.permissions}
-        primaryAction={buildDefaultScreenAction('alerts', user.permissions, onSelectScreen)}
+        primaryAction={buildDefaultScreenAction(
+          'alerts',
+          user.permissions,
+          onSelectScreen,
+          isPlatformAdmin,
+        )}
       />
     );
   }

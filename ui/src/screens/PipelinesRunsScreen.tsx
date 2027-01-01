@@ -388,7 +388,7 @@ export function PipelinesRunsScreen({
   onSelectScreen,
   onNavigate,
 }: PipelinesRunsScreenProps = {}) {
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   // UI hints mirroring the server's granular RBAC.
   const canReadCatalog = hasPermission('catalog:read');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
@@ -1325,6 +1325,7 @@ export function PipelinesRunsScreen({
           'pipelines',
           user?.permissions ?? [],
           navigateToScreen,
+          isPlatformAdmin,
         )}
       />
     );

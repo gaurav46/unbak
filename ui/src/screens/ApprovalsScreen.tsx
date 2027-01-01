@@ -136,7 +136,7 @@ export function ApprovalsScreen({
   onNavigate,
 }: ApprovalsScreenProps = {}) {
   const user = useCurrentUser();
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canManageUsers = hasPermission('users:manage');
   const canManagePipelines = hasPermission('pipelines:manage');
@@ -389,7 +389,12 @@ export function ApprovalsScreen({
         requiredPermissions={['catalog:read']}
         username={user.username}
         effectivePermissions={user.permissions}
-        primaryAction={buildDefaultScreenAction('approvals', user.permissions, navigateToScreen)}
+        primaryAction={buildDefaultScreenAction(
+          'approvals',
+          user.permissions,
+          navigateToScreen,
+          isPlatformAdmin,
+        )}
       />
     );
   }

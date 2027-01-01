@@ -32,6 +32,12 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(
       await screen.findByRole('heading', { name: /platform administrator access required/i }),
     ).toBeInTheDocument();
+    expect(screen.getByText(/requires a platform administrator account with/i)).toBeInTheDocument();
+    expect(screen.getByText('users:manage')).toBeInTheDocument();
+    expect(screen.getByText('roles:manage')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/workspace-scoped permissions apply only to the active workspace/i),
+    ).not.toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -3971,6 +3977,11 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
       expect(
         await screen.findByRole('heading', { name: /platform administrator access required/i }),
+      ).toBeVisible();
+      expect(
+        screen.getByText(
+          /workspace-scoped permissions apply only to the active workspace and are not sufficient/i,
+        ),
       ).toBeVisible();
       expect(screen.queryAllByRole('tab')).toHaveLength(0);
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();

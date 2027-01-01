@@ -445,7 +445,7 @@ export function ClassificationQueueScreen({
   selectedTab = null,
   onSelectTab,
 }: ClassificationQueueScreenProps) {
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   const queryClient = useQueryClient();
   // UI hints only; the server enforces these rules.
   const canReadCatalog = hasPermission('catalog:read');
@@ -1640,6 +1640,7 @@ export function ClassificationQueueScreen({
           'classifications',
           user?.permissions ?? [],
           navigateToScreen,
+          isPlatformAdmin,
         )}
       />
     );

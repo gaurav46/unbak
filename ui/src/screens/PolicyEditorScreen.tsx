@@ -576,7 +576,7 @@ export function PolicyEditorScreen({
   onSelectScreen,
   onNavigate,
 }: PolicyEditorScreenProps = {}) {
-  const { user, hasPermission } = useSession();
+  const { user, hasPermission, isPlatformAdmin } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
   const canAuthor = hasPermission('policies:author');
   const governanceReadiness = useGovernanceStageReadiness({ enabled: canReadCatalog });
@@ -700,6 +700,7 @@ export function PolicyEditorScreen({
           'policies',
           user?.permissions ?? [],
           navigateToScreen,
+          isPlatformAdmin,
         )}
       />
     );
