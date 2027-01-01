@@ -132,9 +132,9 @@ cargo run -p unbak-cli -- openapi --output /tmp/openapi.json
 Other local subcommands: `catalog --demo`, `verify --policy-file <file>` /
 `verify --audit-file <file>`, and `lake views`. Run any of them with `--help` for its options.
 
-**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 8 remote
+**Live remote control-plane commands:** `unbak` talks directly to `unbak-server` across 9 remote
 subcommands — `auth` (`login`, `status`, `logout`, `token create`, `token list`, `token revoke`),
-`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, and `system`. Remote commands
+`connections`, `sinks`, `policies`, `pipelines`, `runs`, `keys`, `system`, and `mcp`. Remote commands
 never print raw passwords, `unbak_pqt_` tokens, or secret material to stdout or stderr.
 
 - **Global remote flags**: `--server <URL>` (override server base URL), `--profile <NAME>` (select

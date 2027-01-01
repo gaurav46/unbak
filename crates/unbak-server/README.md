@@ -75,14 +75,19 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`), while connections
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
-  - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 60 event kinds per subscriber's effective permissions
+  - **Deny-by-default workspace isolation & RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
+    (`tokio::sync::broadcast`) enforces fail-closed workspace isolation before RBAC checks
+    (`event.workspace_id == Some(user.workspace_id)` for workspace-scoped events, rejecting
+    mismatched `workspace_id` on all other events) and filters all 63 event kinds via
+    `can_receive_event(user: &AuthUser, event: &RealtimeEvent)`
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `schema_drift_breaking`, `schema_drift_non_breaking`, `policy_updated`, `policy_archived`,
     `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`,
-    `group_created`, `group_updated`, `group_deleted` (gated on `users:manage`, `roles:manage`, or
-    `audit:read`),
+    `workspace_created`, `workspace_updated`, `workspace_membership_updated` (gated on
+    `user.is_platform_admin`),
+    `user_*`, `role_*`, `group_created`, `group_updated`, `group_deleted` (gated on
+    `user.is_platform_admin` alongside `users:manage`, `roles:manage`, or `audit:read`),
     `notification_channel_{created,updated,deleted}`, `notification_delivery_recorded` gated on
     `notifications:manage`, and `worker_fleet_updated` broadcast to all authenticated users, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
@@ -491,9 +496,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     output; when `false`, omits `version.definition` and populates `table_count`), `limit`, and
     `offset`.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
-  hash-chained entry (`AuditEntry`, recording `status` (`succeeded` or `failed`) and optional
-  sanitized `error_message`; added in `migrations/0028_audit_log_status_and_error.up.sql`) with a
-  detached FIPS 204 `ML-DSA-65` signature verifiable via
+  hash-chained entry (`AuditEntry`, recording `workspace_id` added in
+  `migrations/0040_workspaces.up.sql`, `status` (`succeeded` or `failed`), and optional sanitized
+  `error_message` added in `migrations/0028_audit_log_status_and_error.up.sql`, hashed under the
+  `AUDIT_DOMAIN_V3` (`unbak:audit:v3\0`) canonical hash domain committing `workspace_id`, `status`,
+  and `error_message`) with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_segment_with_pqc_decoded`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
     returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
