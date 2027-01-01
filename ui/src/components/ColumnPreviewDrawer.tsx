@@ -15,6 +15,7 @@ import { SlideOverDrawer } from './SlideOverDrawer';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { useColumnPreview } from './useColumnPreview';
 import { useSession } from '../context/SessionContext';
+import { normalizeTableWhereFilter } from '../lib/previewTableRule';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 export interface ColumnPreviewDrawerProps {
@@ -84,6 +85,8 @@ export function ColumnPreviewDrawer({
 
   const badgeClassification =
     columnRule.classification ?? columnResult?.classification ?? 'unclassified';
+  const activeWhereFilter = normalizeTableWhereFilter(tableRule.where_filter);
+  const excludedRowCount = preview ? preview.rows.filter((row) => row.excluded).length : null;
 
   const inputHeader =
     columnResult?.sample_source === 'catalog_unmasked'
@@ -295,6 +298,32 @@ export function ColumnPreviewDrawer({
         )}
       </div>
 
+      {activeWhereFilter && (
+        <div
+          data-testid="column-preview-where-filter"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700"
+        >
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <span className="font-medium text-slate-600">Table WHERE filter:</span>
+            <code className="break-all rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[11px] text-slate-900">
+              {activeWhereFilter}
+            </code>
+          </div>
+          {excludedRowCount !== null && (
+            <span
+              data-testid="column-preview-excluded-count"
+              className={`whitespace-nowrap rounded border px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                excludedRowCount > 0
+                  ? 'border-rose-200 bg-rose-50 text-rose-800'
+                  : 'border-slate-200 bg-white text-slate-600'
+              }`}
+            >
+              {excludedRowCount} {excludedRowCount === 1 ? 'row' : 'rows'} excluded
+            </span>
+          )}
+        </div>
+      )}
+
       {columnResult && (
         <div
           className={`overflow-hidden rounded-lg border border-slate-200 transition-opacity ${
@@ -317,20 +346,48 @@ export function ColumnPreviewDrawer({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {columnResult.samples.map((pair, idx) => (
-                <tr key={idx} className="hover:bg-slate-50/60">
-                  <td className="break-all px-3 py-2.5 text-slate-600">{pair.input}</td>
-                  <td className="break-all px-3 py-2.5 font-medium text-indigo-800">
-                    {pair.output === null ? (
-                      <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
-                        {columnResult.dropped ? 'DROPPED' : 'NULL'}
-                      </span>
-                    ) : (
-                      pair.output
-                    )}
-                  </td>
-                </tr>
-              ))}
+              {columnResult.samples.map((pair, idx) => {
+                const isExcluded = preview?.rows[idx]?.excluded === true;
+                return (
+                  <tr
+                    key={idx}
+                    data-testid={`column-preview-row-${idx}`}
+                    className={
+                      isExcluded
+                        ? 'bg-rose-50/40 text-slate-400 line-through'
+                        : 'hover:bg-slate-50/60'
+                    }
+                  >
+                    <td
+                      className={`break-all px-3 py-2.5 ${
+                        isExcluded ? 'text-slate-400' : 'text-slate-600'
+                      }`}
+                    >
+                      <div className="flex items-start gap-1.5">
+                        {isExcluded && (
+                          <span className="mt-0.5 inline-block shrink-0 rounded bg-rose-100 px-1 py-0.25 text-[9px] font-semibold uppercase text-rose-700 no-underline">
+                            excl
+                          </span>
+                        )}
+                        <span>{pair.input}</span>
+                      </div>
+                    </td>
+                    <td
+                      className={`break-all px-3 py-2.5 font-medium ${
+                        isExcluded ? 'text-slate-400' : 'text-indigo-800'
+                      }`}
+                    >
+                      {pair.output === null ? (
+                        <span className="inline-flex rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-slate-600">
+                          {columnResult.dropped ? 'DROPPED' : 'NULL'}
+                        </span>
+                      ) : (
+                        pair.output
+                      )}
+                    </td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         </div>

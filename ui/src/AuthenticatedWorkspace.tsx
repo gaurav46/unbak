@@ -1141,6 +1141,7 @@ function AuthenticatedWorkspaceContent({
               onSelectUser={handleSelectUser}
               onSelectGroup={handleSelectGroup}
               onSelectRole={handleSelectRole}
+              onSelectScreen={handleSelectScreen}
               onRegisterDirtyGuard={registerDirtyGuard}
               onRequestNavigation={requestNavigation}
               onRequestWorkspaceSwitch={requestWorkspaceSwitch}

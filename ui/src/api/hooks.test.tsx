@@ -998,7 +998,7 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
 });
 
 describe('useCreateConnection scoped invalidation', () => {
-  it('invalidates only ["connections"] with exact: true without refetching existing connection snapshots or discovery jobs', async () => {
+  it('invalidates ["connections"] exact, ["connections", "overview"], and ["workspaces"] without refetching existing connection snapshots or discovery jobs', async () => {
     const existingConnId = '00000000-0000-4000-8002-000000000801';
     server.use(
       http.post(`${API_BASE}/connections`, () =>
@@ -1021,6 +1021,10 @@ describe('useCreateConnection scoped invalidation', () => {
       defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
     });
     queryClient.setQueryData(['connections'], []);
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
     queryClient.setQueryData(['connections', existingConnId, 'snapshots'], []);
     queryClient.setQueryData(['connections', existingConnId, 'discovery-jobs'], []);
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
@@ -1038,7 +1042,19 @@ describe('useCreateConnection scoped invalidation', () => {
     });
 
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
     expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+    ).toBe(true);
     expect(
       queryClient.getQueryState(['connections', existingConnId, 'snapshots'])?.isInvalidated,
     ).toBe(false);
@@ -1047,7 +1063,7 @@ describe('useCreateConnection scoped invalidation', () => {
     ).toBe(false);
   });
 
-  it('useUpdateConnection, useDeleteConnection, useUpdatePipeline, and useDeletePipeline invalidate only ["connections"] exact and clean up deleted connection child caches', async () => {
+  it('useUpdateConnection, useDeleteConnection, useCreatePipeline, useUpdatePipeline, and useDeletePipeline invalidate ["connections"] exact and overview/workspace caches without touching per-connection child caches', async () => {
     const connIds = Array.from(
       { length: 5 },
       (_, idx) => `00000000-0000-4000-8002-00000000081${idx}`,
@@ -1069,6 +1085,24 @@ describe('useCreateConnection scoped invalidation', () => {
       ),
       http.delete(`${API_BASE}/connections/${targetConnId}`, () =>
         HttpResponse.json({ deleted: true }),
+      ),
+      http.post(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json(
+          {
+            id: targetPipelineId,
+            name: 'created-pipeline',
+            connection_id: targetConnId,
+            sink_id: '00000000-0000-4000-8003-000000000001',
+            policy_id: '00000000-0000-4000-8008-000000000001',
+            policy_version: 1,
+            target_table: 'claims_out',
+            schedule_cron: null,
+            enabled: true,
+            created_by: null,
+            created_at: '2026-12-14T00:00:00Z',
+          },
+          { status: 201 },
+        ),
       ),
       http.patch(`${API_BASE}/pipelines/${targetPipelineId}`, () =>
         HttpResponse.json({
@@ -1096,6 +1130,9 @@ describe('useCreateConnection scoped invalidation', () => {
       });
       qc.setQueryData(['connections'], []);
       qc.setQueryData(['connections', 'overview'], []);
+      qc.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+      qc.setQueryData(['workspaces', { includeArchived: false }], []);
+      qc.setQueryData(['workspaces', { includeArchived: true }], []);
       for (const id of connIds) {
         qc.setQueryData(['connections', id, 'snapshots'], []);
         qc.setQueryData(['connections', id, 'discovery-jobs'], []);
@@ -1106,8 +1143,23 @@ describe('useCreateConnection scoped invalidation', () => {
       return qc;
     };
 
+    const assertOverviewInvalidated = (qc: QueryClient) => {
+      expect(qc.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+      ).toBe(true);
+    };
+
+    const assertWorkspacesInvalidated = (qc: QueryClient, expected: boolean) => {
+      expect(qc.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated).toBe(
+        expected,
+      );
+      expect(qc.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated).toBe(
+        expected,
+      );
+    };
+
     const assertChildCachesUntouched = (qc: QueryClient, ids: readonly string[]) => {
-      expect(qc.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
       for (const id of ids) {
         expect(qc.getQueryState(['connections', id, 'snapshots'])?.isInvalidated).toBe(false);
         expect(qc.getQueryState(['connections', id, 'discovery-jobs'])?.isInvalidated).toBe(false);
@@ -1128,7 +1180,11 @@ describe('useCreateConnection scoped invalidation', () => {
       });
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['workspaces'] });
       expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      assertOverviewInvalidated(qc);
+      assertWorkspacesInvalidated(qc, false);
       assertChildCachesUntouched(qc, connIds);
     }
 
@@ -1145,13 +1201,47 @@ describe('useCreateConnection scoped invalidation', () => {
 
       expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['connections', targetConnId] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
       expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      assertOverviewInvalidated(qc);
+      assertWorkspacesInvalidated(qc, true);
       expect(qc.getQueryState(['connections', targetConnId, 'snapshots'])).toBeUndefined();
       expect(qc.getQueryState(['connections', targetConnId, 'discovery-jobs'])).toBeUndefined();
       assertChildCachesUntouched(qc, connIds.slice(1));
     }
 
-    // 3. useUpdatePipeline
+    // 3. useCreatePipeline
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useCreatePipeline(), { wrapper });
+      await result.current.mutateAsync({
+        name: 'created-pipeline',
+        connection_id: targetConnId,
+        sink_id: '00000000-0000-4000-8003-000000000001',
+        policy_id: '00000000-0000-4000-8008-000000000001',
+        policy_version: 1,
+        target_mode: 'lake',
+      });
+
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
+      expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['pipelines'])?.isInvalidated).toBe(true);
+      expect(qc.getQueryState(['sinks'])?.isInvalidated).toBe(true);
+      assertOverviewInvalidated(qc);
+      assertWorkspacesInvalidated(qc, true);
+      assertChildCachesUntouched(qc, connIds);
+    }
+
+    // 4. useUpdatePipeline
     {
       const qc = makeSeededClient();
       const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
@@ -1165,15 +1255,19 @@ describe('useCreateConnection scoped invalidation', () => {
       });
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['workspaces'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
       expect(qc.getQueryState(['connections'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['pipelines'])?.isInvalidated).toBe(true);
       expect(qc.getQueryState(['sinks'])?.isInvalidated).toBe(true);
+      assertOverviewInvalidated(qc);
+      assertWorkspacesInvalidated(qc, false);
       assertChildCachesUntouched(qc, connIds);
     }
 
-    // 4. useDeletePipeline
+    // 5. useDeletePipeline
     {
       const qc = makeSeededClient();
       const cachedRunId = '00000000-0000-4000-800c-000000000801';
@@ -1190,6 +1284,8 @@ describe('useCreateConnection scoped invalidation', () => {
       await result.current.mutateAsync(targetPipelineId);
 
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections'], exact: true });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['pipelines'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['sinks'] });
       expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['runs', 'list'] });
@@ -1207,6 +1303,8 @@ describe('useCreateConnection scoped invalidation', () => {
       );
       expect(qc.getQueryState(['runs', cachedRunId, 'lineage'])?.isInvalidated).toBe(false);
       expect(qc.getQueryState(['runs', cachedRunId, 'logs', {}])?.isInvalidated).toBe(false);
+      assertOverviewInvalidated(qc);
+      assertWorkspacesInvalidated(qc, true);
       assertChildCachesUntouched(qc, connIds);
     }
   });
@@ -4522,16 +4620,34 @@ describe('centralized resource mutation invalidation registry', () => {
       ),
     );
 
-    const { invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+    const { queryClient, invalidateSpy, removeSpy, wrapper } = createTrackedClient();
+    queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
 
     const seedHook = renderHook(() => useSeedSampleDataset(), { wrapper });
     await seedHook.result.current.mutateAsync();
     expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+    ).toBe(true);
 
     invalidateSpy.mockClear();
+    queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
     const deleteHook = renderHook(() => useDeleteSampleDataset(), { wrapper });
     await deleteHook.result.current.mutateAsync({ cascade: true });
     expectRegistryInvalidations(invalidateSpy, 'sample_dataset');
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['workspaces'] });
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+    ).toBe(true);
     expect(removeSpy).toHaveBeenCalledWith({ queryKey: ['snapshots'] });
   });
 });

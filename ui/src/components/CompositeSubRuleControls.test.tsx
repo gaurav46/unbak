@@ -271,6 +271,80 @@ describe('CompositeLeafSubRuleControls', () => {
       'Leaf action integer_key is not supported inside composite transforms.',
     );
   });
+
+  it('marks KeyReferenceField required and shows missing-key inline error for character_substitution', () => {
+    renderControls({
+      action: 'character_substitution',
+      keyName: undefined,
+      transformParams: null,
+    });
+
+    const keySelect = screen.getByLabelText(/Key reference\*\s*\(required\)/i);
+    expect(keySelect).toHaveAttribute('aria-invalid', 'true');
+    expect(
+      screen.getByText(/Select a tokenization key for Character substitution\./i),
+    ).toBeInTheDocument();
+  });
+
+  it('renders inline leaf parameter validation errors for custom_categorical, random_number, random_timestamp, fake, and find_and_replace including in read-only mode', () => {
+    const cases: Array<{
+      action: ColumnAction;
+      transformParams: CompositeLeafSubRuleControlsProps['transformParams'];
+      expectedPattern: RegExp;
+    }> = [
+      {
+        action: 'custom_categorical',
+        transformParams: { values: [] },
+        expectedPattern: /Add at least one category value/i,
+      },
+      {
+        action: 'random_number',
+        transformParams: { min: 100, max: 50 },
+        expectedPattern: /Min \(inclusive\) must be strictly less than Max \(exclusive\)/i,
+      },
+      {
+        action: 'random_timestamp',
+        transformParams: {
+          start_timestamp: '2026-01-01T00:00:00Z',
+          end_timestamp: '2025-01-01T00:00:00Z',
+        },
+        expectedPattern: /Start \(inclusive\) must be strictly earlier than End \(exclusive\)/i,
+      },
+      {
+        action: 'fake',
+        transformParams: { kind: 'email', email_domain: 'bad domain@!' },
+        expectedPattern: /Email domain/i,
+      },
+      {
+        action: 'find_and_replace',
+        transformParams: { find: '', replace: 'X', use_regex: false },
+        expectedPattern: /Find text is required/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { unmount: unmountEditable } = renderControls({
+        action: testCase.action,
+        keyName: undefined,
+        transformParams: testCase.transformParams,
+        editable: true,
+      });
+
+      const alert = screen.getByTestId('composite-leaf-param-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(testCase.expectedPattern);
+      unmountEditable();
+
+      const { unmount: unmountReadOnly } = renderControls({
+        action: testCase.action,
+        keyName: undefined,
+        transformParams: testCase.transformParams,
+        editable: false,
+      });
+      expect(screen.queryByTestId('composite-leaf-param-error')).not.toBeInTheDocument();
+      unmountReadOnly();
+    }
+  });
 });
 
 describe('ParseErrorFallbackField', () => {

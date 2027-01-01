@@ -66,7 +66,9 @@ class UnbakTranslator:
             safe_tag = sanitize_asset_key_segment(tag.name)[:63]
             tags[f"unbak-tag/{safe_tag}"] = safe_tag
 
-        normalized_deps: Sequence[AssetKey | AssetDep | str] = list(deps) if deps is not None else []
+        normalized_deps: Sequence[AssetKey | AssetDep | str] = (
+            list(deps) if deps is not None else []
+        )
         return AssetSpec(
             key=asset_key,
             deps=normalized_deps,

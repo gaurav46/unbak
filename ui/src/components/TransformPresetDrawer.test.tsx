@@ -8441,5 +8441,104 @@ describe('TransformPresetDrawer', () => {
         }),
       );
     });
+
+    it('blocks Apply Override and Create Preset when a nested composite leaf rule has invalid parameters or missing required key', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      const session = issueMockSession('alex.steward');
+      const columnRule: PolicyColumnRule = {
+        column: 'payload_json',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [{ path: '$.patient.ssn', action: 'redact' }],
+          on_parse_error: 'null',
+        },
+      };
+      const tableRule: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        columns: [columnRule],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={columnRule}
+                presets={[]}
+                catalogColumns={[{ name: 'payload_json', dataType: 'Utf8' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'status = 1',
+                  override: {
+                    action: 'json_mask',
+                    transform_params: {
+                      path_rules: [
+                        {
+                          path: '$.patient.ssn',
+                          action: 'character_substitution',
+                        },
+                      ],
+                      on_parse_error: 'null',
+                    },
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      const applyBtn = within(drawer).getByTestId('apply-override-button');
+      expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+
+      // Preset save is also blocked while nested character_substitution lacks a key.
+      await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+      const saveForm = within(drawer).getByTestId('preset-save-form');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+
+      // Entering or selecting a key for the nested path rule clears the error and unblocks Apply Override & Create Preset.
+      const nestedKeyControl = await within(drawer).findByLabelText<
+        HTMLSelectElement | HTMLInputElement
+      >(/Key reference\*\s*\(required\)/i);
+      if (nestedKeyControl.tagName === 'SELECT') {
+        await waitFor(() => {
+          expect(within(nestedKeyControl).getAllByRole('option').length).toBeGreaterThan(1);
+        });
+        const firstKeyOption = within(nestedKeyControl)
+          .getAllByRole('option')
+          .find((opt) => (opt as HTMLOptionElement).value !== '') as HTMLOptionElement;
+        await user.selectOptions(nestedKeyControl, firstKeyOption.value);
+      } else {
+        await user.type(nestedKeyControl, 'patient-token-key');
+      }
+
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(applyBtn).not.toHaveAttribute('aria-disabled', 'true');
+
+      await user.click(applyBtn);
+      expect(onApply).toHaveBeenCalledTimes(1);
+    });
   });
 });

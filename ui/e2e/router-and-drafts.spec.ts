@@ -82,7 +82,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(adminPage.getByLabel(/live sync status: connected/i)).toBeVisible();
 
     // Steward edits a row rule -> Unsaved changes badge and Discard draft button appear.
-    await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'STEWARD01'");
+    await stewardPage.getByLabel('Row rule expression').fill("zip_code = 'STEWARD01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await expect(stewardPage.getByTestId('unsaved-changes-badge')).toBeVisible();
     await expect(stewardPage.getByRole('button', { name: /discard draft/i })).toBeVisible();
@@ -90,7 +90,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     // Reloading the tab recovers the unsaved draft from sessionStorage after signing back in.
     await stewardPage.reload();
     await signIn(stewardPage, 'alex.steward');
-    await expect(stewardPage.getByText(/exclude when facility_code = 'STEWARD01'/i)).toBeVisible();
+    await expect(stewardPage.getByText(/exclude when zip_code = 'STEWARD01'/i)).toBeVisible();
     await expect(stewardPage.getByTestId('unsaved-changes-badge')).toBeVisible();
 
     // Attempting to navigate away triggers the Unsaved policy changes dialog; Stay preserves edits.
@@ -99,10 +99,10 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(guardDialog).toBeVisible();
     await guardDialog.getByRole('button', { name: /^stay$/i }).click();
     await expect(guardDialog).toHaveCount(0);
-    await expect(stewardPage.getByText(/exclude when facility_code = 'STEWARD01'/i)).toBeVisible();
+    await expect(stewardPage.getByText(/exclude when zip_code = 'STEWARD01'/i)).toBeVisible();
 
     // Meanwhile in Tab 2, Admin saves v4 -> Tab 1 keeps local draft and shows amber conflict banner.
-    await adminPage.getByLabel('Row rule expression').fill("facility_code = 'ADMIN04'");
+    await adminPage.getByLabel('Row rule expression').fill("zip_code = 'ADMIN04'");
     await adminPage.getByRole('button', { name: /^add rule$/i }).click();
     await adminPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
     await expect(adminPage.getByRole('main').getByTestId('policy-status-region')).toContainText(
@@ -112,14 +112,14 @@ test.describe('History API routing and guarded policy drafts', () => {
     const conflictBanner = stewardPage.getByTestId('policy-conflict-banner');
     await expect(conflictBanner).toBeVisible();
     await expect(conflictBanner).toContainText(/newer version v4 is available/i);
-    await expect(stewardPage.getByText(/exclude when facility_code = 'STEWARD01'/i)).toBeVisible();
+    await expect(stewardPage.getByText(/exclude when zip_code = 'STEWARD01'/i)).toBeVisible();
 
     // Compare changes displays the inline diff backed by policyDiff.ts.
     await conflictBanner.getByRole('button', { name: /compare changes/i }).click();
     const diffTable = stewardPage.getByTestId('policy-conflict-diff');
     await expect(diffTable).toBeVisible();
-    await expect(diffTable).toContainText(/exclude when facility_code = 'STEWARD01'/i);
-    await expect(diffTable).toContainText(/exclude when facility_code = 'ADMIN04'/i);
+    await expect(diffTable).toContainText(/exclude when zip_code = 'STEWARD01'/i);
+    await expect(diffTable).toContainText(/exclude when zip_code = 'ADMIN04'/i);
 
     // Save my edits as v5 saves the local draft on top of v4 and clears the conflict banner.
     await conflictBanner.getByRole('button', { name: /save my edits as v5/i }).click();
@@ -338,7 +338,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     const initialHistoryLength = await page.evaluate(() => window.history.length);
 
     // Make the policy dirty.
-    await page.getByLabel('Row rule expression').fill("facility_code = 'STAY01'");
+    await page.getByLabel('Row rule expression').fill("zip_code = 'STAY01'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
 
@@ -349,7 +349,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await firstDialog.getByRole('button', { name: /^stay$/i }).click();
     await expect(firstDialog).toHaveCount(0);
     await expect(page).toHaveURL(/\/policies/);
-    await expect(page.getByText(/exclude when facility_code = 'STAY01'/i)).toBeVisible();
+    await expect(page.getByText(/exclude when zip_code = 'STAY01'/i)).toBeVisible();
     expect(await page.evaluate(() => window.history.length)).toBe(initialHistoryLength);
 
     // Pressing Back a second time opens the guard dialog again with no duplicate entries.
@@ -385,7 +385,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
 
     // 1. Discard changes after Back lands on /approvals, and the next single Back reaches /classifications.
-    await page.getByLabel('Row rule expression').fill("facility_code = 'DISCARDBACK'");
+    await page.getByLabel('Row rule expression').fill("zip_code = 'DISCARDBACK'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
 
@@ -405,7 +405,7 @@ test.describe('History API routing and guarded policy drafts', () => {
     await expect(page).toHaveURL(/\/policies/);
     await expect(page.getByLabel('Row rule expression')).toBeVisible();
 
-    await page.getByLabel('Row rule expression').fill("facility_code = 'SAVEBACK'");
+    await page.getByLabel('Row rule expression').fill("zip_code = 'SAVEBACK'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
 

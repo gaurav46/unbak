@@ -417,10 +417,8 @@ export function GuidedPipelineSetupWizard({
 }: GuidedPipelineSetupWizardProps) {
   const { user, activeWorkspaceId, hasPermission } = useSession();
   const userId = user?.id ?? null;
-  // Bind this wizard instance's storage scope to the workspace it mounted in so an in-flight
-  // workspace switch (which updates activeWorkspaceId before AuthenticatedWorkspace remounts
-  // the screen) cannot persist the previous workspace's draft into the destination workspace.
-  const [wizardWorkspaceId] = useState<string | null>(() => activeWorkspaceId);
+  const workspaceId = activeWorkspaceId ?? user?.active_workspace_id ?? null;
+  const mountedWorkspaceIdRef = useRef(workspaceId);
   const queryClient = useQueryClient();
   const announce = useLiveAnnounce();
   const realtimeState = useRealtimeConnectionState();
@@ -437,7 +435,7 @@ export function GuidedPipelineSetupWizard({
   const canManageKeys = hasPermission('keys:manage');
 
   const [wizardState, setWizardState] = useState<PipelineWizardPersistedState>(() =>
-    resolveInitialWizardState(userId, wizardWorkspaceId, routeParams),
+    resolveInitialWizardState(userId, workspaceId, routeParams),
   );
 
   const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
@@ -452,7 +450,9 @@ export function GuidedPipelineSetupWizard({
   // Persist wizard state to sessionStorage and sync URL query params after commit.
   const lastSyncedUrlKeyRef = useRef<string | null>(null);
   useEffect(() => {
-    saveWizardState(userId, wizardWorkspaceId, wizardState);
+    // Avoid writing the previous workspace's draft under the target workspace while a switch is in flight.
+    if (workspaceId !== mountedWorkspaceIdRef.current) return;
+    saveWizardState(userId, workspaceId, wizardState);
     if (!onUpdateRouteParams) return;
     const stepParam = stepNumberToParam(wizardState.activeStep);
     const versionParam =
@@ -479,7 +479,7 @@ export function GuidedPipelineSetupWizard({
       policyId: wizardState.policyId,
       version: versionParam,
     });
-  }, [userId, wizardWorkspaceId, wizardState, onUpdateRouteParams]);
+  }, [userId, workspaceId, wizardState, onUpdateRouteParams]);
 
   // Core workspace queries (gated on catalog:read to avoid 403s for restricted roles)
   const connectionsQuery = useConnections({ enabled: canReadCatalog });
@@ -1476,7 +1476,7 @@ export function GuidedPipelineSetupWizard({
   };
 
   const handleSaveAndResumeLater = () => {
-    saveWizardState(userId, wizardWorkspaceId, wizardState);
+    saveWizardState(userId, workspaceId, wizardState);
     setResumeSavedNotice(true);
     announce('Wizard progress saved. You can return to this URL at any time to resume.');
   };
@@ -1608,7 +1608,7 @@ export function GuidedPipelineSetupWizard({
       },
       {
         onSuccess: (created) => {
-          clearWizardState(userId, wizardWorkspaceId);
+          clearWizardState(userId, workspaceId);
           announce(`Created pipeline ${created.name}.`);
           onCreated(created);
         },

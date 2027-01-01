@@ -224,4 +224,44 @@ describe('PqcKeyManagementPanel', () => {
       }),
     ).toBeInTheDocument();
   });
+
+  it('shows read-only PQC key posture and replaces the rotation form with a platform-admin scope note for workspace admins', async () => {
+    const baseSession = issueMockSession('casey.admin');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        username: 'alex.workspace-admin',
+        is_platform_admin: false,
+        permissions: ['keys:read' as const, 'keys:manage' as const, 'audit:read' as const],
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={workspaceAdminSession}>
+          <main id="main-content" tabIndex={-1}>
+            <PqcKeyManagementPanel />
+          </main>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const activeSection = await screen.findByRole('region', {
+      name: 'Active post-quantum keys',
+    });
+    expect(activeSection).toBeVisible();
+    expect(
+      screen.queryByRole('form', { name: 'Rotate post-quantum keys' }),
+    ).not.toBeInTheDocument();
+    const scopeNote = screen.getByRole('note');
+    expect(scopeNote).toHaveTextContent(/platform administrator access required/i);
+    expect(scopeNote).toHaveTextContent(/read-only visibility/i);
+  });
 });

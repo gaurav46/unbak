@@ -116,7 +116,9 @@ def make_run_payload(
         "bytes_written": bytes_written,
         "triggered_by": USER_ID,
         "started_at": "2026-01-01T02:00:00Z",
-        "finished_at": "2026-01-01T02:01:30Z" if status in {"committed", "failed", "aborted"} else None,
+        "finished_at": "2026-01-01T02:01:30Z"
+        if status in {"committed", "failed", "aborted"}
+        else None,
         "commit_started_at": "2026-01-01T02:01:20Z" if data_committed else None,
         "commit_finished_at": "2026-01-01T02:01:25Z" if data_committed else None,
         "post_job_started_at": None,

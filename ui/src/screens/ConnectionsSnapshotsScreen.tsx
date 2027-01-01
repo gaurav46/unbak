@@ -325,13 +325,11 @@ export function ConnectionsSnapshotsScreen({
   );
   const [dismissedAnonymous, setDismissedAnonymous] = useState(false);
   const userId = user?.id ?? null;
-  const trimmedWorkspaceId = activeWorkspaceId?.trim();
-  const workspaceScope =
-    trimmedWorkspaceId && trimmedWorkspaceId.length > 0 ? trimmedWorkspaceId : 'default';
-  const dismissalScopeKey = userId ? `${userId}:${workspaceScope}` : null;
+  const workspaceId = activeWorkspaceId ?? user?.active_workspace_id ?? null;
+  const dismissalScopeKey = userId ? `${userId}:${workspaceId?.trim() || 'default'}` : null;
   const dismissedOnboarding = userId
     ? (dismissalScopeKey !== null && dismissedScopeKeys.has(dismissalScopeKey)) ||
-      isOnboardingDismissed(userId, activeWorkspaceId)
+      isOnboardingDismissed(userId, workspaceId)
     : dismissedAnonymous;
 
   const hasConnections = connections.length > 0;
@@ -1239,7 +1237,7 @@ export function ConnectionsSnapshotsScreen({
   const handleDismissOnboarding = () => {
     armOnboardingFocusRestore();
     if (userId && dismissalScopeKey) {
-      dismissOnboarding(userId, activeWorkspaceId);
+      dismissOnboarding(userId, workspaceId);
       setDismissedScopeKeys((prev) => new Set(prev).add(dismissalScopeKey));
     } else {
       setDismissedAnonymous(true);

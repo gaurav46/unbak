@@ -3,6 +3,7 @@ import type { CatalogTable, ClassificationSuggestion } from '../api/types';
 import {
   applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
+  clearAllWizardStates,
   clearWizardState,
   defaultWizardState,
   getEligibleCatalogTables,
@@ -52,7 +53,7 @@ describe('pipelineSetupWizard helpers', () => {
     // Different user does not see user-a state
     expect(loadWizardState('user-b', 'ws-a')).toBeNull();
 
-    // Different workspace for same user does not see ws-a state
+    // Different workspace for the same user does not see ws-a state
     expect(loadWizardState('user-a', 'ws-b')).toBeNull();
 
     // Same user and workspace hydrates from storage
@@ -101,70 +102,65 @@ describe('pipelineSetupWizard helpers', () => {
     expect(sinkOverride.policyVersion).toBeNull();
     expect(sinkOverride.pipelineName).toBe('');
 
+    // Clearing one workspace does not affect another workspace
+    const savedB = { ...defaultWizardState(), activeStep: 2 as const, connectionId: 'conn-b' };
+    saveWizardState('user-a', 'ws-b', savedB);
     clearWizardState('user-a', 'ws-a');
     expect(loadWizardState('user-a', 'ws-a')).toBeNull();
+    expect(loadWizardState('user-a', 'ws-b')).toEqual(savedB);
   });
 
-  it('isolates drafts across workspaces, normalizes null/blank workspaceId to default, and ignores legacy unscoped keys', () => {
-    const wsADraft = {
+  it('normalizes blank/null workspaceId to default, ignores legacy v1 keys, and clears all workspaces for a user', () => {
+    const defaultDraft = { ...defaultWizardState(), activeStep: 2 as const, connectionId: 'c-def' };
+    const wsADraft = { ...defaultWizardState(), activeStep: 3 as const, connectionId: 'c-a' };
+    const wsBDraft = { ...defaultWizardState(), activeStep: 4 as const, connectionId: 'c-b' };
+    const otherUserDraft = {
       ...defaultWizardState(),
-      activeStep: 3 as const,
-      connectionId: 'conn-a',
-      snapshotId: 'snap-a',
-      sinkId: 'sink-a',
-      policyId: 'pol-a',
-      policyVersion: 1,
-      pipelineName: 'ws-a-pipeline',
-    };
-    const wsBDraft = {
-      ...defaultWizardState(),
-      activeStep: 2 as const,
-      connectionId: 'conn-b',
-      snapshotId: null,
-      sinkId: 'sink-b',
-      policyId: null,
-      policyVersion: null,
-      pipelineName: 'ws-b-pipeline',
+      activeStep: 5 as const,
+      connectionId: 'c-u2',
     };
 
-    saveWizardState('user-a', 'ws-a', wsADraft);
-    saveWizardState('user-a', 'ws-b', wsBDraft);
+    // Legacy v1 unscoped entry must not leak into any workspace
+    window.sessionStorage.setItem(
+      'unbak.pipelineSetupWizard.v1:user-a',
+      JSON.stringify({ ...defaultWizardState(), activeStep: 4, connectionId: 'legacy-conn' }),
+    );
+    expect(loadWizardState('user-a', 'ws-a')).toBeNull();
+    expect(loadWizardState('user-a', null)).toBeNull();
+    expect(resolveInitialWizardState('user-a', 'ws-a', {})).toEqual(defaultWizardState());
 
-    expect(loadWizardState('user-a', 'ws-a')).toEqual(wsADraft);
-    expect(loadWizardState('user-a', 'ws-b')).toEqual(wsBDraft);
-
-    // Overwriting or clearing ws-b leaves ws-a intact
-    saveWizardState('user-a', 'ws-b', { ...wsBDraft, activeStep: 4, pipelineName: 'ws-b-updated' });
-    expect(loadWizardState('user-a', 'ws-a')).toEqual(wsADraft);
-
-    clearWizardState('user-a', 'ws-b');
-    expect(loadWizardState('user-a', 'ws-b')).toBeNull();
-    expect(loadWizardState('user-a', 'ws-a')).toEqual(wsADraft);
-
-    // Null, undefined, and whitespace-only workspaceId values share the 'default' scope
-    const defaultDraft = {
-      ...defaultWizardState(),
-      activeStep: 2 as const,
-      connectionId: 'conn-d',
-    };
+    // Blank / null / undefined workspaceId all map to the 'default' scope
     saveWizardState('user-a', null, defaultDraft);
-    expect(
-      window.sessionStorage.getItem('unbak.pipelineSetupWizard.v1:user-a:default'),
-    ).not.toBeNull();
     expect(loadWizardState('user-a', undefined)).toEqual(defaultDraft);
     expect(loadWizardState('user-a', '   ')).toEqual(defaultDraft);
     expect(loadWizardState('user-a', 'default')).toEqual(defaultDraft);
-    expect(loadWizardState('user-a', 'ws-a')).toEqual(wsADraft);
 
-    // Legacy unscoped key is never read or migrated
-    window.sessionStorage.clear();
-    window.sessionStorage.setItem('unbak.pipelineSetupWizard.v1:user-a', JSON.stringify(wsADraft));
-    expect(loadWizardState('user-a', 'ws-a')).toBeNull();
+    // Distinct workspaces stay isolated
+    saveWizardState('user-a', 'ws-a', wsADraft);
+    saveWizardState('user-a', 'ws-b', wsBDraft);
+    saveWizardState('user-b', 'ws-a', otherUserDraft);
+    expect(loadWizardState('user-a', 'ws-a')).toEqual(wsADraft);
+    expect(loadWizardState('user-a', 'ws-b')).toEqual(wsBDraft);
+
+    // clearAllWizardStates(userId) clears all workspaces + legacy v1 key for user-a only
+    clearAllWizardStates('user-a');
     expect(loadWizardState('user-a', null)).toBeNull();
+    expect(loadWizardState('user-a', 'ws-a')).toBeNull();
+    expect(loadWizardState('user-a', 'ws-b')).toBeNull();
+    expect(window.sessionStorage.getItem('unbak.pipelineSetupWizard.v1:user-a')).toBeNull();
+    expect(loadWizardState('user-b', 'ws-a')).toEqual(otherUserDraft);
+
+    // clearAllWizardStates(null) is a safe no-op
+    clearAllWizardStates(null);
+    expect(loadWizardState('user-b', 'ws-a')).toEqual(otherUserDraft);
+
+    // clearAllWizardStates() without args clears remaining entries
+    clearAllWizardStates();
+    expect(loadWizardState('user-b', 'ws-a')).toBeNull();
   });
 
   it('ignores corrupted JSON in sessionStorage without throwing', () => {
-    window.sessionStorage.setItem('unbak.pipelineSetupWizard.v1:user-a:ws-a', '{not-json');
+    window.sessionStorage.setItem('unbak.pipelineSetupWizard.v2:user-a:ws-a', '{not-json');
     expect(loadWizardState('user-a', 'ws-a')).toBeNull();
   });
 

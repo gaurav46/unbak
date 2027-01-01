@@ -46,7 +46,8 @@ export interface PipelineWizardRouteParams {
   version?: string | null;
 }
 
-const WIZARD_STORAGE_PREFIX = 'unbak.pipelineSetupWizard.v1:';
+const WIZARD_STORAGE_PREFIX = 'unbak.pipelineSetupWizard.v2:';
+const LEGACY_WIZARD_STORAGE_PREFIX = 'unbak.pipelineSetupWizard.v1:';
 const DEFAULT_WIZARD_WORKSPACE_SCOPE = 'default';
 
 function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
@@ -147,6 +148,37 @@ export function clearWizardState(
   if (!userId || typeof window === 'undefined') return;
   try {
     window.sessionStorage.removeItem(storageKey(userId, workspaceId));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/**
+ * Remove all persisted wizard drafts from `sessionStorage`, optionally scoped to a single `userId`.
+ * Also removes any legacy unscoped `v1` entry for that user so no stale draft remains after sign-out.
+ */
+export function clearAllWizardStates(userId?: string | null): void {
+  if (typeof window === 'undefined') return;
+  if (userId === null || userId === '') return;
+  try {
+    const v2Prefix = userId ? `${WIZARD_STORAGE_PREFIX}${userId}:` : WIZARD_STORAGE_PREFIX;
+    const legacyExactKey = userId ? `${LEGACY_WIZARD_STORAGE_PREFIX}${userId}` : null;
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (!key) continue;
+      if (
+        key.startsWith(v2Prefix) ||
+        (legacyExactKey !== null
+          ? key === legacyExactKey
+          : key.startsWith(LEGACY_WIZARD_STORAGE_PREFIX))
+      ) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      window.sessionStorage.removeItem(key);
+    }
   } catch {
     // Ignore storage errors.
   }

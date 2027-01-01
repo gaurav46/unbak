@@ -1,7 +1,7 @@
 import type { GovernanceStageCompletion } from './governanceStages';
 import { formatRbacRequirement } from './rbacGuidance';
 
-export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v1:';
+export const ONBOARDING_DISMISSED_STORAGE_PREFIX = 'unbak.onboardingDismissed.v2:';
 
 export type NextSetupActionKind =
   | 'add-source'

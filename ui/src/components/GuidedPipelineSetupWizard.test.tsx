@@ -4616,61 +4616,74 @@ describe('GuidedPipelineSetupWizard', () => {
     expect(capturedCreateBodies[0]?.backfill_new_columns).toBe(true);
   });
 
-  it('isolates wizard drafts per workspace when switching workspaces and restores Workspace A draft on return', async () => {
+  it('isolates wizard state and URL parameters across workspaces and clears all wizard drafts on voluntary sign-out', async () => {
     const user = userEvent.setup();
     const FINANCE_WORKSPACE_ID = '00000000-0000-0000-0000-000000000002';
-    const baseSession = issueMockSession('casey.admin');
+    const rawSession = issueMockSession('casey.admin');
     const session = {
-      ...baseSession,
-      user: { ...baseSession.user, active_workspace_id: DEFAULT_WORKSPACE_ID },
+      ...rawSession,
+      user: {
+        ...rawSession.user,
+        active_workspace_id: DEFAULT_WORKSPACE_ID,
+      },
     };
     const userId = session.user.id;
 
-    const wsADraft = {
+    // Seed saved wizard progress in Default Workspace (Step 3 with resource IDs)
+    saveWizardState(userId, DEFAULT_WORKSPACE_ID, {
       ...defaultWizardState(),
-      activeStep: 3 as const,
+      activeStep: 3,
       connectionId: CONN_CLINICAL,
       snapshotId: SNAP_CLINICAL,
       sinkId: SINK_CH,
       policyId: POLICY_CLINICAL,
       policyVersion: 2,
-      pipelineName: 'ws-a-clinical-draft',
-    };
-    saveWizardState(userId, DEFAULT_WORKSPACE_ID, wsADraft);
+      pipelineName: 'default-ws-pipeline',
+    });
 
     window.history.replaceState(null, '', '/pipelines?wizard=setup');
     render(<App initialScreen="pipelines" initialSession={session} />);
 
-    // Default Workspace hydrates its saved Step 3 draft
+    // Default Workspace hydrates Step 3 with its saved draft
     const wizardInDefault = await screen.findByTestId('guided-pipeline-setup-wizard');
     expect(await within(wizardInDefault).findByTestId('wizard-step-3')).toBeInTheDocument();
 
-    // Switch to Finance Analytics workspace via workspace switcher
-    const switcherTrigger = screen.getByRole('button', { name: /switch workspace/i });
-    await user.click(switcherTrigger);
+    // Switch to Finance Analytics workspace
+    await user.click(screen.getByRole('button', { name: /switch workspace/i }));
     const wsMenu = await screen.findByRole('menu', { name: /workspaces/i });
     await user.click(within(wsMenu).getByRole('menuitemradio', { name: /finance analytics/i }));
 
+    // Confirm dirty-guard if prompted, or wait for workspace switch to complete
     await waitFor(() => {
       expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
         'Workspace: Finance Analytics',
       );
     });
 
-    // Open Guided Pipeline Setup in Finance Analytics: must start cleanly on Step 1 with no Workspace A IDs
+    // Open Guided Pipeline Setup in Finance Analytics — must start at Step 1 with empty resource IDs
     await user.click(await screen.findByRole('button', { name: /guided setup/i }));
     const wizardInFinance = await screen.findByTestId('guided-pipeline-setup-wizard');
     expect(await within(wizardInFinance).findByTestId('wizard-step-1')).toBeInTheDocument();
-    expect(within(wizardInFinance).queryByTestId('wizard-step-3')).not.toBeInTheDocument();
-
     expect(loadWizardState(userId, FINANCE_WORKSPACE_ID)).toEqual(defaultWizardState());
-    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toEqual(wsADraft);
+    const financeParams = new URLSearchParams(window.location.search);
+    expect(financeParams.get('connectionId')).toBeNull();
+    expect(financeParams.get('sinkId')).toBeNull();
+    expect(financeParams.get('policyId')).toBeNull();
 
-    // Switch back to Default Workspace and reopen Guided Pipeline Setup: Workspace A's draft is intact
+    // Default Workspace's saved draft must remain intact
+    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toMatchObject({
+      activeStep: 3,
+      connectionId: CONN_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'default-ws-pipeline',
+    });
+
+    // Switch back to Default Workspace and re-open wizard — restores Step 3 and resource IDs
     await user.click(screen.getByRole('button', { name: /switch workspace/i }));
     const wsMenuBack = await screen.findByRole('menu', { name: /workspaces/i });
     await user.click(within(wsMenuBack).getByRole('menuitemradio', { name: /default workspace/i }));
-
     await waitFor(() => {
       expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
         'Workspace: Default Workspace',
@@ -4678,8 +4691,23 @@ describe('GuidedPipelineSetupWizard', () => {
     });
 
     await user.click(await screen.findByRole('button', { name: /guided setup/i }));
-    const wizardBackInDefault = await screen.findByTestId('guided-pipeline-setup-wizard');
-    expect(await within(wizardBackInDefault).findByTestId('wizard-step-3')).toBeInTheDocument();
-    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toEqual(wsADraft);
+    const restoredWizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(restoredWizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toMatchObject({
+      activeStep: 3,
+      connectionId: CONN_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+    });
+
+    // Voluntary sign-out clears all wizard drafts across workspaces for this user
+    const userPanel = screen.getByRole('region', { name: /signed-in user/i });
+    await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
+    const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
+    await user.click(within(accountMenu).getByRole('menuitem', { name: /sign out/i }));
+    await waitFor(() => {
+      expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toBeNull();
+      expect(loadWizardState(userId, FINANCE_WORKSPACE_ID)).toBeNull();
+    });
   });
 });

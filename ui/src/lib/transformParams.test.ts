@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  ColumnAction,
   JsonColumnSchema,
   PolicyColumnRule,
   PolicyDefinition,
@@ -19,6 +20,7 @@ import {
   applyPresetTransformParams,
   applyRuleActionChange,
   ARRAY_MAP_ELEMENT_ACTIONS,
+  collectCompositeLeafValidationIssues,
   compileRustRegexForJs,
   COMPOSITE_LEAF_ACTIONS,
   defaultCustomCategories,
@@ -32,6 +34,7 @@ import {
   formatFakeKind,
   formatRowOverrideSummary,
   formatTransformParamsForDiff,
+  getCompositeLeafValidationError,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   getIntegerKeyValidationError,
@@ -44,11 +47,15 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   MAX_CSV_INDEX_RULES,
+  MAX_CUSTOM_CATEGORIES,
+  MAX_KEY_NAME_BYTES,
+  MAX_REDACT_KEEP_LAST,
   pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateCompositeLeafRule,
   validateCsvDelimiter,
   validateCsvMaskParams,
   validateCsvQuoteChar,
@@ -3329,6 +3336,303 @@ describe('policyJson and policyDiff with transform_params', () => {
       expect(actionRequiresKeyName('date_shift')).toBe(false);
       expect(actionRequiresKeyName('redact')).toBe(false);
       expect(actionRequiresKeyName('keep')).toBe(false);
+    });
+  });
+
+  describe('validateCompositeLeafRule and collectCompositeLeafValidationIssues parity with validate_composite_leaf_rule', () => {
+    it('accepts valid configurations for every supported composite leaf action', () => {
+      const validByAction: Partial<
+        Record<ColumnAction, { key_name?: string; transform_params?: TransformParams | null }>
+      > = {
+        keep: {},
+        drop: {},
+        null: {},
+        redact: { transform_params: { mask_char: '*', keep_last: 4 } },
+        tokenize: { key_name: 'patient-key' },
+        fake: {
+          key_name: 'patient-key',
+          transform_params: { kind: 'email', email_domain: 'qa.example.test' },
+        },
+        date_shift: { key_name: 'patient-key', transform_params: { max_days: 90 } },
+        generalize: { transform_params: { mode: { bucket: 10 } } },
+        cast: { transform_params: { target_type: 'utf8' } },
+        character_scramble: {
+          key_name: 'patient-key',
+          transform_params: { consistent: true, preserve_case: true },
+        },
+        character_substitution: { key_name: 'patient-key' },
+        find_and_replace: {
+          transform_params: { find: 'SSN', replace: 'MASK', use_regex: false },
+        },
+        noise: {
+          key_name: 'patient-key',
+          transform_params: {
+            noise_mode: 'additive',
+            scale: 5,
+            min: 0,
+            max: 100,
+            consistent: true,
+          },
+        },
+        constant: { transform_params: { value: 'REDACTED', preserve_nulls: true } },
+        custom_categorical: {
+          transform_params: {
+            values: [
+              { value: 'Gold', weight: 2 },
+              { value: 'Silver', weight: 1 },
+            ],
+          },
+        },
+        sequential_integer: { transform_params: { start: 1, step: 1 } },
+        random_number: { transform_params: { min: 0, max: 100 } },
+        random_boolean: { transform_params: { percent_true: 50 } },
+        random_timestamp: {
+          transform_params: {
+            start_timestamp: '2024-01-01T00:00:00Z',
+            end_timestamp: '2025-01-01T00:00:00Z',
+          },
+        },
+      };
+
+      for (const action of COMPOSITE_LEAF_ACTIONS) {
+        const config = validByAction[action];
+        expect(config, `missing test fixture for ${action}`).toBeDefined();
+        const result = validateCompositeLeafRule({ action, ...config });
+        expect(result.valid, `expected ${action} to be valid, got ${result.firstError}`).toBe(true);
+        expect(result.firstError).toBeNull();
+      }
+    });
+
+    it('enforces required key_name, unsupported key_name, and MAX_KEY_NAME_BYTES', () => {
+      // Missing required key on character_substitution
+      const missingKey = validateCompositeLeafRule({ action: 'character_substitution' });
+      expect(missingKey.valid).toBe(false);
+      expect(missingKey.keyError).toMatch(/Select a tokenization key/i);
+
+      // Whitespace-only key on character_substitution
+      const blankKey = validateCompositeLeafRule({
+        action: 'character_substitution',
+        key_name: '   ',
+      });
+      expect(blankKey.valid).toBe(false);
+      expect(blankKey.keyError).toMatch(/Select a tokenization key/i);
+
+      // Unsupported key_name on redact or non-consistent noise
+      const unsupportedRedact = validateCompositeLeafRule({ action: 'redact', key_name: 'k1' });
+      expect(unsupportedRedact.valid).toBe(false);
+      expect(unsupportedRedact.keyError).toMatch(/does not accept a key reference/i);
+
+      const unsupportedNoise = validateCompositeLeafRule({
+        action: 'noise',
+        key_name: 'k1',
+        transform_params: { scale: 5, consistent: false },
+      });
+      expect(unsupportedNoise.valid).toBe(false);
+      expect(unsupportedNoise.keyError).toMatch(/does not accept a key reference/i);
+
+      // Oversized key_name (> 128 UTF-8 bytes)
+      const oversizedKey = validateCompositeLeafRule({
+        action: 'tokenize',
+        key_name: 'k'.repeat(MAX_KEY_NAME_BYTES + 1),
+      });
+      expect(oversizedKey.valid).toBe(false);
+      expect(oversizedKey.keyError).toContain(`${MAX_KEY_NAME_BYTES} bytes`);
+    });
+
+    it('rejects invalid parameters for custom_categorical, random_number, random_timestamp, find_and_replace, fake, and other leaf actions', () => {
+      // custom_categorical
+      expect(validateCompositeLeafRule({ action: 'custom_categorical' }).paramError).toMatch(
+        /at least one category value/i,
+      );
+      expect(
+        validateCompositeLeafRule({
+          action: 'custom_categorical',
+          transform_params: { values: [] },
+        }).paramError,
+      ).toMatch(/at least one category value/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'custom_categorical',
+          transform_params: { values: [{ value: '', weight: 1 }] },
+        }).paramError,
+      ).toMatch(/must be non-empty/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'custom_categorical',
+          transform_params: { values: [{ value: 'A', weight: 0 }] },
+        }).paramError,
+      ).toMatch(/weight must be an integer >= 1/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'custom_categorical',
+          transform_params: {
+            values: Array.from({ length: MAX_CUSTOM_CATEGORIES + 1 }, (_, i) => ({
+              value: `v${i}`,
+              weight: 1,
+            })),
+          },
+        }).paramError,
+      ).toContain(`${MAX_CUSTOM_CATEGORIES}`);
+
+      // random_number
+      expect(validateCompositeLeafRule({ action: 'random_number' }).paramError).toMatch(
+        /finite Min/i,
+      );
+      expect(
+        validateCompositeLeafRule({
+          action: 'random_number',
+          transform_params: { min: 10, max: 10 },
+        }).paramError,
+      ).toMatch(/strictly less than Max/i);
+
+      // random_timestamp
+      expect(validateCompositeLeafRule({ action: 'random_timestamp' }).paramError).toMatch(
+        /Start \(inclusive\) and End \(exclusive\)/i,
+      );
+      expect(
+        validateCompositeLeafRule({
+          action: 'random_timestamp',
+          transform_params: {
+            start_timestamp: '2026-01-01T00:00:00Z',
+            end_timestamp: '2025-01-01T00:00:00Z',
+          },
+        }).paramError,
+      ).toMatch(/strictly earlier/i);
+
+      // find_and_replace
+      expect(validateCompositeLeafRule({ action: 'find_and_replace' }).paramError).toMatch(
+        /Find text is required/i,
+      );
+      expect(
+        validateCompositeLeafRule(
+          { action: 'find_and_replace' },
+          { requireFindAndReplaceParams: false },
+        ).valid,
+      ).toBe(true);
+      expect(
+        validateCompositeLeafRule({
+          action: 'find_and_replace',
+          transform_params: { find: '(?=bad)', replace: 'X', use_regex: true },
+        }).paramError,
+      ).toMatch(/lookahead/i);
+
+      // fake
+      expect(
+        validateCompositeLeafRule({
+          action: 'fake',
+          transform_params: { kind: 'first_name', email_domain: 'qa.example.test' },
+        }).paramError,
+      ).toMatch(/requires fake kind "email" or "unique_email"/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'fake',
+          transform_params: { kind: 'unique_email', email_domain: 'bad domain@!' },
+        }).paramError,
+      ).toMatch(/Email domain/i);
+
+      // redact, noise, random_boolean, date_shift, generalize, sequential_integer
+      expect(
+        validateCompositeLeafRule({
+          action: 'redact',
+          transform_params: { keep_last: MAX_REDACT_KEEP_LAST + 1 },
+        }).paramError,
+      ).toContain(`${MAX_REDACT_KEEP_LAST}`);
+      expect(
+        validateCompositeLeafRule(
+          { action: 'redact', transform_params: { keep_last: 5 } },
+          { columnContext: { environment: 'lower-env', classification: 'phi.direct' } },
+        ).paramError,
+      ).toMatch(/<= 4 in lower-env/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'noise',
+          transform_params: { scale: 0 },
+        }).paramError,
+      ).toMatch(/strictly greater than 0/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'random_boolean',
+          transform_params: { percent_true: 150 },
+        }).paramError,
+      ).toMatch(/between 0 and 100/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'date_shift',
+          transform_params: { max_days: 0 },
+        }).paramError,
+      ).toMatch(/at least 1/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'generalize',
+          transform_params: { mode: { bucket: 1 } },
+        }).paramError,
+      ).toMatch(/at least 2/i);
+      expect(
+        validateCompositeLeafRule({
+          action: 'sequential_integer',
+          transform_params: { step: 0 },
+        }).paramError,
+      ).toMatch(/at least 1/i);
+    });
+
+    it('recursively collects structured locations across path_rules, index_rules, default_rule, regex_rules.groups, and array_map', () => {
+      const jsonIssues = collectCompositeLeafValidationIssues('json_mask', {
+        path_rules: [
+          { path: '$.patient.ssn', action: 'character_substitution' },
+          {
+            path: '$.patient.score',
+            action: 'random_number',
+            transform_params: { min: 5, max: 5 },
+          },
+        ],
+      });
+      expect(jsonIssues).toHaveLength(2);
+      expect(jsonIssues[0]?.location).toBe('path_rules[0] ($.patient.ssn)');
+      expect(jsonIssues[1]?.location).toBe('path_rules[1] ($.patient.score)');
+
+      const csvIssues = collectCompositeLeafValidationIssues('csv_mask', {
+        index_rules: [{ index: 3, action: 'custom_categorical', transform_params: { values: [] } }],
+        default_rule: { action: 'character_substitution' },
+      });
+      expect(csvIssues).toHaveLength(2);
+      expect(csvIssues[0]?.location).toBe('index_rules[0] (field 3)');
+      expect(csvIssues[1]?.location).toBe('default_rule');
+
+      const regexIssues = collectCompositeLeafValidationIssues('regex_mask', {
+        regex_rules: [
+          {
+            pattern: '([0-9]+)-([a-z]+)',
+            groups: [
+              { action: 'redact' },
+              {
+                action: 'fake',
+                transform_params: { kind: 'email', email_domain: 'not-a-domain' },
+              },
+            ],
+          },
+        ],
+      });
+      expect(regexIssues).toHaveLength(1);
+      expect(regexIssues[0]?.location).toBe('regex_rules[0].groups[1]');
+
+      const arrayMapError = getCompositeLeafValidationError('array_map', {
+        element_rule: {
+          action: 'xml_mask',
+          transform_params: {
+            path_rules: [
+              {
+                path: '/record/ts',
+                action: 'random_timestamp',
+                transform_params: {
+                  start_timestamp: '2026-01-01T00:00:00Z',
+                  end_timestamp: '2025-01-01T00:00:00Z',
+                },
+              },
+            ],
+          },
+        },
+      });
+      expect(arrayMapError).toContain('element_rule -> path_rules[0] (/record/ts)');
     });
   });
 });

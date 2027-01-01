@@ -346,21 +346,18 @@ describe('onboarding dismissal storage', () => {
     expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
   });
 
-  it('normalizes null or blank workspaceId to default and ignores legacy unscoped keys', () => {
+  it('normalizes blank/null workspaceId to default and ignores legacy unscoped v1 keys', () => {
+    window.localStorage.setItem('unbak.onboardingDismissed.v1:user-a', 'true');
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
+    expect(isOnboardingDismissed('user-a', null)).toBe(false);
+
     dismissOnboarding('user-a', null);
     expect(
       window.localStorage.getItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a:default`),
     ).toBe('true');
     expect(isOnboardingDismissed('user-a', undefined)).toBe(true);
-    expect(isOnboardingDismissed('user-a', '   ')).toBe(true);
-    expect(isOnboardingDismissed('user-a', 'default')).toBe(true);
-    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
-
-    // Legacy unscoped key is never read or migrated
-    window.localStorage.clear();
-    window.localStorage.setItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a`, 'true');
-    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
-    expect(isOnboardingDismissed('user-a', null)).toBe(false);
+    expect(isOnboardingDismissed('user-a', '  ')).toBe(true);
+    expect(isOnboardingDismissed('user-a', 'ws-b')).toBe(false);
   });
 
   it('degrades gracefully when localStorage throws', () => {

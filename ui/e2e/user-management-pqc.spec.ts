@@ -148,7 +148,9 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
     // Verify `taylor.auditor` sees the permission gate on Users & Access (without crypto banner),
     // and can verify the audit log on Security & Audit (audit:read).
     await page.getByRole('link', { name: /users & access/i }).click();
-    await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeVisible();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toHaveCount(
       0,
     );
@@ -165,11 +167,13 @@ test.describe('Admin User, Role & Permission Management with End-to-End NIST PQC
   test('Non-admin Viewer cannot access Users & Access admin mutations', async ({ page }) => {
     await signIn(page, 'pat.viewer');
     await page.getByRole('link', { name: /users & access/i }).click();
-    await expect(page.getByText(/administrator permissions required/i)).toBeVisible();
+    await expect(
+      page.getByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeVisible();
     await expect(page.getByText(/end-to-end nist post-quantum cryptography active/i)).toHaveCount(
       0,
     );
-    await expect(page.getByRole('list', { name: /your effective permissions/i })).toContainText(
+    await expect(page.getByRole('list', { name: /your workspace permissions/i })).toContainText(
       'catalog:read',
     );
     await expect(page.getByRole('tab', { name: /^users$/i })).toHaveCount(0);

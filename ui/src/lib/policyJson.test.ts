@@ -1748,4 +1748,143 @@ describe('parsePolicyImportJson', () => {
     );
     expect(arrayMapRes.ok).toBe(true);
   });
+
+  it('parses and retains top-level virtual_foreign_keys alongside legacy subsetting.virtual_foreign_keys and rejects duplicates across both', () => {
+    const baseTables = [
+      {
+        schema_name: 'dbo',
+        table_name: 'patients',
+        columns: [{ column: 'id', action: 'tokenize' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'encounters',
+        columns: [{ column: 'patient_id', action: 'tokenize' }],
+        rows: [],
+      },
+      {
+        schema_name: 'dbo',
+        table_name: 'claims',
+        columns: [{ column: 'patient_id', action: 'tokenize' }],
+        rows: [],
+      },
+    ];
+
+    const topLevelOnly = parsePolicyImportJson(
+      JSON.stringify({
+        tables: baseTables,
+        virtual_foreign_keys: [
+          {
+            name: '  vfk_encounters_patient  ',
+            child_schema: ' dbo ',
+            child_table: ' encounters ',
+            child_columns: [' patient_id '],
+            parent_schema: ' dbo ',
+            parent_table: ' patients ',
+            parent_columns: [' id '],
+          },
+        ],
+      }),
+    );
+    expect(topLevelOnly.ok).toBe(true);
+    if (topLevelOnly.ok) {
+      expect(topLevelOnly.definition.virtual_foreign_keys).toEqual([
+        {
+          name: 'vfk_encounters_patient',
+          child_schema: 'dbo',
+          child_table: 'encounters',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'patients',
+          parent_columns: ['id'],
+        },
+      ]);
+      expect(topLevelOnly.definition.subsetting).toBeUndefined();
+    }
+
+    const combined = parsePolicyImportJson(
+      JSON.stringify({
+        tables: baseTables,
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_encounters_patient',
+            child_schema: 'dbo',
+            child_table: 'encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'patients',
+            parent_columns: ['id'],
+          },
+        ],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'patients', sample_percent: 10 }],
+          seed_ref: 'seed-1',
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_claims_patient',
+              child_schema: 'dbo',
+              child_table: 'claims',
+              child_columns: ['patient_id'],
+              parent_schema: 'dbo',
+              parent_table: 'patients',
+              parent_columns: ['id'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(combined.ok).toBe(true);
+    if (combined.ok) {
+      expect(combined.definition.virtual_foreign_keys).toHaveLength(1);
+      expect(combined.definition.subsetting?.virtual_foreign_keys).toHaveLength(1);
+    }
+
+    const crossArrayDup = parsePolicyImportJson(
+      JSON.stringify({
+        tables: baseTables,
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_shared_name',
+            child_schema: 'dbo',
+            child_table: 'encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'patients',
+            parent_columns: ['id'],
+          },
+        ],
+        subsetting: {
+          targets: [{ target_schema: 'dbo', target_table: 'patients', sample_percent: 10 }],
+          seed_ref: 'seed-1',
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_shared_name',
+              child_schema: 'dbo',
+              child_table: 'claims',
+              child_columns: ['patient_id'],
+              parent_schema: 'dbo',
+              parent_table: 'patients',
+              parent_columns: ['id'],
+            },
+          ],
+        },
+      }),
+    );
+    expect(crossArrayDup.ok).toBe(false);
+    if (!crossArrayDup.ok) {
+      expect(crossArrayDup.error).toContain('duplicate virtual foreign key name "vfk_shared_name"');
+    }
+
+    const malformedTopLevel = parsePolicyImportJson(
+      JSON.stringify({
+        tables: baseTables,
+        virtual_foreign_keys: 'not-an-array',
+      }),
+    );
+    expect(malformedTopLevel.ok).toBe(false);
+    if (!malformedTopLevel.ok) {
+      expect(malformedTopLevel.error).toContain('virtual_foreign_keys must be an array');
+    }
+  });
 });

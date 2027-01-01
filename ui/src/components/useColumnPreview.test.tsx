@@ -676,4 +676,53 @@ describe('useColumnPreview', () => {
     });
     expect(previewSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('propagates trimmed tableRule.where_filter, omits it when blank, and refetches when where_filter changes', async () => {
+    const capturedBodies: PolicyPreviewRequest[] = [];
+    vi.spyOn(apiHooks, 'previewPolicyColumns').mockImplementation((_policyId, body) => {
+      capturedBodies.push(body);
+      return Promise.resolve(makePreviewResponse());
+    });
+
+    const { rerender } = renderHook((props: UseColumnPreviewOptions) => useColumnPreview(props), {
+      initialProps: {
+        policyId: 'pol-1',
+        snapshotId: 'snap-1',
+        tableRule: { ...SAMPLE_TABLE_RULE, where_filter: "  status = 'active'  " },
+        columnRule: SAMPLE_COLUMN_RULE,
+      },
+    });
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(capturedBodies).toHaveLength(1);
+    expect(capturedBodies[0]?.table_rule.where_filter).toBe("status = 'active'");
+
+    // Changing where_filter triggers a fresh preview request.
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, where_filter: "status = 'pending'" },
+      columnRule: SAMPLE_COLUMN_RULE,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(capturedBodies).toHaveLength(2);
+    expect(capturedBodies[1]?.table_rule.where_filter).toBe("status = 'pending'");
+
+    // Blank/whitespace where_filter is omitted from table_rule.
+    rerender({
+      policyId: 'pol-1',
+      snapshotId: 'snap-1',
+      tableRule: { ...SAMPLE_TABLE_RULE, where_filter: '   ' },
+      columnRule: SAMPLE_COLUMN_RULE,
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+    expect(capturedBodies).toHaveLength(3);
+    expect(Object.hasOwn(capturedBodies[2]?.table_rule ?? {}, 'where_filter')).toBe(false);
+  });
 });
