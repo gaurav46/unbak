@@ -709,6 +709,57 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     }
   });
 
+  it('skips /api/users and /api/roles directory calls for workspace admins with users:manage and roles:manage while keeping actor ID filter usable', async () => {
+    let usersCalled = false;
+    let rolesCalled = false;
+
+    server.use(
+      http.get(`${API_BASE}/users`, () => {
+        usersCalled = true;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Platform admin required' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, () => {
+        rolesCalled = true;
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Platform admin required' } },
+          { status: 403 },
+        );
+      }),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        username: 'alex.workspace-admin',
+        is_platform_admin: false,
+        permissions: [
+          'audit:read' as const,
+          'users:manage' as const,
+          'roles:manage' as const,
+          'keys:manage' as const,
+        ],
+      },
+    };
+
+    render(<App initialScreen="security" initialSession={workspaceAdminSession} />);
+    const auditSection = await screen.findByRole('region', {
+      name: /post-quantum signed audit log/i,
+    });
+    await within(auditSection).findByText(/intact & pqc-signed/i);
+
+    expect(usersCalled).toBe(false);
+    expect(rolesCalled).toBe(false);
+    expect(within(auditSection).queryByText(/unable to load.*directory/i)).not.toBeInTheDocument();
+
+    const actorInput = within(auditSection).getByLabelText(/^actor$/i);
+    expect(actorInput.tagName).toBe('INPUT');
+  });
+
   it('uses a validated UUID text input for Actor without calling /api/users when lacking users:manage', async () => {
     const user = userEvent.setup();
     let usersCalled = false;
