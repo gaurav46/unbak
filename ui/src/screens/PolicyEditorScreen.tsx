@@ -249,10 +249,10 @@ import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute, PolicyPanel } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import {
-  actionRequiresKeyName,
   actionSupportsKeyName,
   applyPresetTransformParams,
   applyRuleActionChange,
+  collectPolicyMissingRequiredKeyIssues,
   compactRowOverride,
   normalizeRowOverride,
   seedTransformParamsForAction,
@@ -3654,27 +3654,10 @@ function PolicyVersionEditor({
     cancelPendingDraftSave,
   ]);
 
-  const missingRequiredKeyIssues = useMemo(() => {
-    const issues: string[] = [];
-    for (const t of draft.tables) {
-      if (t.mode === 'preserve_destination') continue;
-      const tKey = `${t.schema_name}.${t.table_name}`;
-      for (const col of t.columns) {
-        if (actionRequiresKeyName(col.action) && !col.key_name?.trim()) {
-          issues.push(`${tKey}.${col.column}`);
-        }
-      }
-      for (const row of t.rows ?? []) {
-        for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
-          const spec = normalizeRowOverride(rawOverride);
-          if (actionRequiresKeyName(spec.action) && !spec.key_name?.trim()) {
-            issues.push(`${tKey}.${colName} (row override)`);
-          }
-        }
-      }
-    }
-    return issues;
-  }, [draft.tables]);
+  const missingRequiredKeyIssues = useMemo(
+    () => collectPolicyMissingRequiredKeyIssues(draft.tables),
+    [draft.tables],
+  );
 
   const missingRequiredKeyReason =
     missingRequiredKeyIssues.length === 0

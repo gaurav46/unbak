@@ -12,6 +12,10 @@ import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson, POLICY_COLUMN_ACTIONS } from './policyJson';
 import {
   actionRequiresKeyName,
+  collectMissingRequiredKeyIssues,
+  collectPolicyMissingRequiredKeyIssues,
+  getLeafMissingRequiredKeyError,
+  getMissingRequiredKeyError,
   actionSupportsConsistentWith,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
@@ -3329,6 +3333,139 @@ describe('policyJson and policyDiff with transform_params', () => {
       expect(actionRequiresKeyName('date_shift')).toBe(false);
       expect(actionRequiresKeyName('redact')).toBe(false);
       expect(actionRequiresKeyName('keep')).toBe(false);
+    });
+
+    it('recursively detects missing and whitespace-only keys across array_map and composite rules', () => {
+      // Top-level leaf
+      expect(getLeafMissingRequiredKeyError('character_substitution', '')).toBe(
+        'Select a tokenization key for Character Substitution.',
+      );
+      expect(getLeafMissingRequiredKeyError('integer_key', '   ')).toBe(
+        'Select a tokenization key for Integer Key.',
+      );
+      expect(getLeafMissingRequiredKeyError('tokenize', '')).toBeNull();
+      expect(getLeafMissingRequiredKeyError('character_substitution', 'k1')).toBeNull();
+
+      // array_map -> element_rule (character_substitution & integer_key)
+      for (const blankKey of [undefined, null, '', '   ']) {
+        expect(
+          getMissingRequiredKeyError({
+            action: 'array_map',
+            transform_params: {
+              element_rule: { action: 'character_substitution', key_name: blankKey },
+            },
+          }),
+        ).toBe('Select a tokenization key for Character Substitution (element_rule).');
+
+        expect(
+          getMissingRequiredKeyError({
+            action: 'array_map',
+            transform_params: {
+              element_rule: { action: 'integer_key', key_name: blankKey },
+            },
+          }),
+        ).toBe('Select a tokenization key for Integer Key (element_rule).');
+      }
+
+      // Optional-key actions inside array_map remain valid without a key
+      expect(
+        getMissingRequiredKeyError({
+          action: 'array_map',
+          transform_params: {
+            element_rule: { action: 'tokenize', key_name: null },
+          },
+        }),
+      ).toBeNull();
+
+      // Composite rules: json_mask path_rules, regex_mask groups, csv_mask index_rules + default_rule
+      expect(
+        getMissingRequiredKeyError({
+          action: 'json_mask',
+          transform_params: {
+            path_rules: [{ path: '$.ssn', action: 'character_substitution', key_name: '  ' }],
+          },
+        }),
+      ).toBe('Select a tokenization key for Character Substitution (path_rules[0]).');
+
+      expect(
+        getMissingRequiredKeyError({
+          action: 'regex_mask',
+          transform_params: {
+            regex_rules: [
+              {
+                pattern: '(a)(b)',
+                groups: [{ action: 'redact' }, { action: 'character_substitution', key_name: '' }],
+              },
+            ],
+          },
+        }),
+      ).toBe('Select a tokenization key for Character Substitution (regex_rules[0].groups[1]).');
+
+      expect(
+        collectMissingRequiredKeyIssues({
+          action: 'csv_mask',
+          transform_params: {
+            index_rules: [{ index: 0, action: 'character_substitution', key_name: null }],
+            default_rule: { action: 'character_substitution', key_name: ' ' },
+          },
+        }).map((i) => i.path),
+      ).toEqual(['index_rules[0]', 'default_rule']);
+
+      // array_map wrapping json_mask with blank character_substitution leaf
+      expect(
+        getMissingRequiredKeyError({
+          action: 'array_map',
+          transform_params: {
+            element_rule: {
+              action: 'json_mask',
+              transform_params: {
+                path_rules: [{ path: '$.code', action: 'character_substitution' }],
+              },
+            },
+          },
+        }),
+      ).toBe('Select a tokenization key for Character Substitution (element_rule.path_rules[0]).');
+
+      // Policy-level aggregation across columns and row overrides (skipping preserve_destination)
+      const issues = collectPolicyMissingRequiredKeyIssues([
+        {
+          schema_name: 'dbo',
+          table_name: 'preserved',
+          mode: 'preserve_destination',
+          columns: [{ column: 'mrn', action: 'character_substitution' }],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'patients',
+          mode: 'de_identify',
+          columns: [
+            {
+              column: 'tags',
+              action: 'array_map',
+              transform_params: {
+                element_rule: { action: 'integer_key', key_name: '  ' },
+              },
+            },
+          ],
+          rows: [
+            {
+              when: 'status = 1',
+              column_overrides: {
+                payload: {
+                  action: 'json_mask',
+                  transform_params: {
+                    path_rules: [{ path: '$.mrn', action: 'character_substitution' }],
+                  },
+                },
+              },
+            },
+          ],
+        },
+      ]);
+      expect(issues).toEqual([
+        'dbo.patients.tags (element_rule: Integer Key)',
+        'dbo.patients.payload (row override, path_rules[0]: Character Substitution)',
+      ]);
     });
   });
 });

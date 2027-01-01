@@ -8441,5 +8441,122 @@ describe('TransformPresetDrawer', () => {
         }),
       );
     });
+
+    it('blocks Apply Override and Create Preset when array_map element_rule has a blank required key and unblocks once selected', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn<
+        (
+          predicate: string,
+          spec: {
+            action: string;
+            transform_params?: {
+              element_rule?: { action: string; key_name?: string | null } | null;
+            } | null;
+          },
+        ) => void
+      >();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('casey.admin');
+      const arrayCol: PolicyColumnRule = {
+        column: 'tags',
+        action: 'array_map',
+        classification: 'phi.direct',
+        key_name: null,
+        transform_params: {
+          preserve_null_elements: true,
+          on_element_error: 'null',
+          element_rule: {
+            action: 'integer_key',
+          },
+        },
+      };
+      const table: PolicyTableRule = {
+        schema_name: 'dbo',
+        table_name: 'Patients',
+        mode: 'de_identify',
+        columns: [arrayCol],
+        rows: [],
+      };
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="prod-analytics"
+                tableRule={table}
+                columnRule={arrayCol}
+                presets={[]}
+                catalogColumns={[{ name: 'tags', dataType: 'List<Int64>' }]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: 'status = 1',
+                  override: {
+                    action: 'array_map',
+                    transform_params: {
+                      preserve_null_elements: true,
+                      on_element_error: 'null',
+                      element_rule: {
+                        action: 'integer_key',
+                      },
+                    },
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const drawer = screen.getByRole('dialog', { name: /conditional override/i });
+      const elemKeySelect = await within(drawer).findByTestId('array-map-element-key-name');
+      expect(elemKeySelect).toHaveAttribute('aria-invalid', 'true');
+      expect(
+        within(drawer).getByText(/Select a tokenization key for Integer Key\./i),
+      ).toBeInTheDocument();
+
+      const applyBtn = within(drawer).getByTestId('apply-override-button');
+      expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+
+      await user.click(within(drawer).getByRole('button', { name: /save as preset/i }));
+      const saveForm = within(drawer).getByTestId('preset-save-form');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+
+      await waitFor(() => {
+        expect(within(elemKeySelect).getAllByRole('option').length).toBeGreaterThan(1);
+      });
+      const firstKeyOption = within(elemKeySelect)
+        .getAllByRole('option')
+        .find((opt) => (opt as HTMLOptionElement).value !== '') as HTMLOptionElement;
+      await user.selectOptions(elemKeySelect, firstKeyOption.value);
+
+      expect(elemKeySelect).not.toHaveAttribute('aria-invalid');
+      expect(within(saveForm).getByRole('button', { name: /create preset/i })).not.toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(applyBtn).not.toHaveAttribute('aria-disabled', 'true');
+
+      await user.click(applyBtn);
+      expect(onApply).toHaveBeenCalledTimes(1);
+      const firstCall = onApply.mock.calls[0];
+      expect(firstCall?.[0]).toBe('status = 1');
+      expect(firstCall?.[1].action).toBe('array_map');
+      expect(firstCall?.[1].transform_params?.element_rule).toMatchObject({
+        action: 'integer_key',
+        key_name: firstKeyOption.value,
+      });
+    });
   });
 });

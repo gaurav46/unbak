@@ -16,6 +16,7 @@ import type {
   PathRuleParam,
   PolicyColumnRule,
   PolicyEnvironment,
+  PolicyTableRule,
   RegexCaptureGroupParam,
   RegexRuleParam,
   RowColumnOverride,
@@ -1490,6 +1491,186 @@ export function actionSupportsKeyName(
 
 export function actionRequiresKeyName(action: ColumnAction): boolean {
   return action === 'character_substitution' || action === 'integer_key';
+}
+
+export interface RequiredKeyRuleInput {
+  action: ColumnAction;
+  key_name?: string | null;
+  transform_params?: TransformParams | null;
+}
+
+export interface MissingRequiredKeyIssue {
+  /** Nested path within the rule (empty string for top-level rules). */
+  path: string;
+  /** Action that requires a non-empty tokenization key. */
+  action: ColumnAction;
+  /** User-facing validation error naming the action and nested location when applicable. */
+  message: string;
+}
+
+function formatRequiredKeyActionName(action: ColumnAction): string {
+  if (action === 'integer_key') return 'Integer Key';
+  if (action === 'character_substitution') return 'Character Substitution';
+  return formatColumnActionLabel(action);
+}
+
+/**
+ * Return an inline validation error when a single leaf/element rule requires a tokenization key
+ * and its `key_name` is missing or whitespace-only.
+ */
+export function getLeafMissingRequiredKeyError(
+  action: ColumnAction,
+  keyName: string | null | undefined,
+): string | null {
+  if (!actionRequiresKeyName(action) || keyName?.trim()) {
+    return null;
+  }
+  return `Select a tokenization key for ${formatRequiredKeyActionName(action)}.`;
+}
+
+function joinRequiredKeyPath(prefix: string, segment: string): string {
+  return prefix ? `${prefix}.${segment}` : segment;
+}
+
+/**
+ * Recursively collect missing required tokenization key issues for a rule, including
+ * `array_map.element_rule` and composite sub-rules (`json_mask`, `xml_mask`, `html_mask`,
+ * `csv_mask`, `regex_mask`).
+ */
+export function collectMissingRequiredKeyIssues(
+  rule: RequiredKeyRuleInput,
+  pathPrefix = '',
+): MissingRequiredKeyIssue[] {
+  const issues: MissingRequiredKeyIssue[] = [];
+
+  if (actionRequiresKeyName(rule.action) && !rule.key_name?.trim()) {
+    const actionLabel = formatRequiredKeyActionName(rule.action);
+    issues.push({
+      path: pathPrefix,
+      action: rule.action,
+      message: pathPrefix
+        ? `Select a tokenization key for ${actionLabel} (${pathPrefix}).`
+        : `Select a tokenization key for ${actionLabel}.`,
+    });
+  }
+
+  const params = rule.transform_params;
+  if (!params) {
+    return issues;
+  }
+
+  if (rule.action === 'array_map' && params.element_rule) {
+    issues.push(
+      ...collectMissingRequiredKeyIssues(
+        params.element_rule,
+        joinRequiredKeyPath(pathPrefix, 'element_rule'),
+      ),
+    );
+  }
+
+  if (
+    (rule.action === 'json_mask' || rule.action === 'xml_mask' || rule.action === 'html_mask') &&
+    params.path_rules
+  ) {
+    for (let idx = 0; idx < params.path_rules.length; idx += 1) {
+      const sub = params.path_rules[idx];
+      if (!sub) continue;
+      issues.push(
+        ...collectMissingRequiredKeyIssues(
+          sub,
+          joinRequiredKeyPath(pathPrefix, `path_rules[${idx}]`),
+        ),
+      );
+    }
+  }
+
+  if (rule.action === 'regex_mask' && params.regex_rules) {
+    for (let ruleIdx = 0; ruleIdx < params.regex_rules.length; ruleIdx += 1) {
+      const regexRule = params.regex_rules[ruleIdx];
+      if (!regexRule?.groups) continue;
+      for (let groupIdx = 0; groupIdx < regexRule.groups.length; groupIdx += 1) {
+        const group = regexRule.groups[groupIdx];
+        if (!group) continue;
+        issues.push(
+          ...collectMissingRequiredKeyIssues(
+            group,
+            joinRequiredKeyPath(pathPrefix, `regex_rules[${ruleIdx}].groups[${groupIdx}]`),
+          ),
+        );
+      }
+    }
+  }
+
+  if (rule.action === 'csv_mask') {
+    if (params.index_rules) {
+      for (let idx = 0; idx < params.index_rules.length; idx += 1) {
+        const sub = params.index_rules[idx];
+        if (!sub) continue;
+        issues.push(
+          ...collectMissingRequiredKeyIssues(
+            sub,
+            joinRequiredKeyPath(pathPrefix, `index_rules[${idx}]`),
+          ),
+        );
+      }
+    }
+    if (params.default_rule) {
+      issues.push(
+        ...collectMissingRequiredKeyIssues(
+          params.default_rule,
+          joinRequiredKeyPath(pathPrefix, 'default_rule'),
+        ),
+      );
+    }
+  }
+
+  return issues;
+}
+
+/**
+ * Return the first recursive missing-required-key error message for a rule, or `null` when valid.
+ */
+export function getMissingRequiredKeyError(rule: RequiredKeyRuleInput): string | null {
+  return collectMissingRequiredKeyIssues(rule)[0]?.message ?? null;
+}
+
+/**
+ * Collect formatted target labels for every missing required tokenization key across all tables,
+ * columns, row overrides, `array_map` element rules, and composite sub-rules in a policy draft.
+ */
+export function collectPolicyMissingRequiredKeyIssues(
+  tables: readonly PolicyTableRule[],
+): string[] {
+  const issues: string[] = [];
+  for (const t of tables) {
+    if (t.mode === 'preserve_destination') continue;
+    const tKey = `${t.schema_name}.${t.table_name}`;
+    for (const col of t.columns) {
+      for (const issue of collectMissingRequiredKeyIssues(col)) {
+        const actionLabel = formatRequiredKeyActionName(issue.action);
+        issues.push(
+          issue.path
+            ? `${tKey}.${col.column} (${issue.path}: ${actionLabel})`
+            : `${tKey}.${col.column} (${actionLabel})`,
+        );
+      }
+    }
+    for (const row of t.rows ?? []) {
+      for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
+        const spec: RequiredKeyRuleInput =
+          typeof rawOverride === 'string' ? { action: rawOverride } : rawOverride;
+        for (const issue of collectMissingRequiredKeyIssues(spec)) {
+          const actionLabel = formatRequiredKeyActionName(issue.action);
+          issues.push(
+            issue.path
+              ? `${tKey}.${colName} (row override, ${issue.path}: ${actionLabel})`
+              : `${tKey}.${colName} (row override: ${actionLabel})`,
+          );
+        }
+      }
+    }
+  }
+  return issues;
 }
 
 export function formatFakeKind(kind: FakeKind): string {

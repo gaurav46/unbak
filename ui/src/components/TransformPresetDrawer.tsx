@@ -96,6 +96,8 @@ import {
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   getIntegerKeyValidationError,
+  getLeafMissingRequiredKeyError,
+  getMissingRequiredKeyError,
   inspectRegexPattern,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -1221,10 +1223,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       : null);
   const hasInvalidIntegerKey = integerKeyValidationError !== null;
   const isKeyNameRequired = actionRequiresKeyName(effectiveRule.action);
-  const missingRequiredKeyError =
-    isKeyNameRequired && !effectiveRule.key_name?.trim()
-      ? `Select a tokenization key for ${effectiveRule.action === 'integer_key' ? 'Integer Key' : 'Character Substitution'}.`
-      : null;
+  const topLevelMissingRequiredKeyError = getLeafMissingRequiredKeyError(
+    effectiveRule.action,
+    effectiveRule.key_name,
+  );
+  const missingRequiredKeyError = getMissingRequiredKeyError({
+    action: effectiveRule.action,
+    key_name: effectiveRule.key_name,
+    transform_params: params,
+  });
   const hasMissingRequiredKey = missingRequiredKeyError !== null;
   const activeOverrideError =
     hasActiveLinkGroupError ||
@@ -1446,7 +1453,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasMissingRequiredKey) {
       setPredicateError(null);
       setOverrideError(missingRequiredKeyError);
-      focusFieldById(keyInputId);
+      if (topLevelMissingRequiredKeyError) {
+        focusFieldById(keyInputId);
+      }
       return;
     }
     if (
@@ -1543,7 +1552,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasMissingRequiredKey) {
       setPresetNameError(null);
       setPresetError(missingRequiredKeyError);
-      focusFieldById(keyInputId);
+      if (topLevelMissingRequiredKeyError) {
+        focusFieldById(keyInputId);
+      }
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2805,7 +2816,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           keysQueryStatus={keysQueryStatus}
           editable={editable}
           required={isKeyNameRequired}
-          error={editable ? missingRequiredKeyError : null}
+          error={editable ? topLevelMissingRequiredKeyError : null}
           onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
       )}

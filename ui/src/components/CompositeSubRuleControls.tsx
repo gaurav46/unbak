@@ -9,9 +9,11 @@ import type {
   TransformParams,
 } from '../api/types';
 import {
+  actionRequiresKeyName,
   actionSupportsKeyName,
   COMPOSITE_LEAF_ACTIONS,
   formatParseErrorFallback,
+  getLeafMissingRequiredKeyError,
   isCompositeLeafActionSupported,
   PARSE_ERROR_FALLBACKS,
   seedTransformParamsForAction,
@@ -165,10 +167,12 @@ export function CompositeLeafSubRuleControls({
     </label>
   );
 
+  const keyRequired = actionRequiresKeyName(action);
+  const missingKeyError = getLeafMissingRequiredKeyError(action, keyName);
   const keyReferenceField = actionSupportsKeyName(action, subParams) ? (
     <KeyReferenceField
       label="Key reference"
-      emptyOptionLabel="Default preview key"
+      emptyOptionLabel={keyRequired ? 'Select key…' : 'Default preview key'}
       placeholder="patient-key"
       value={keyName}
       tokenizationKeys={tokenizationKeys}
@@ -176,6 +180,8 @@ export function CompositeLeafSubRuleControls({
       keysQueryStatus={keysQueryStatus}
       editable={editable}
       compact
+      required={keyRequired}
+      error={editable ? missingKeyError : null}
       showUnregisteredBadge
       onChange={(nextKey) =>
         onChange({

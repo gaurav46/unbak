@@ -18,9 +18,11 @@ import {
 } from '../lib/lowerEnvGuardrails';
 import {
   ARRAY_MAP_ELEMENT_ACTIONS,
+  actionRequiresKeyName,
   actionSupportsKeyName,
   defaultArrayMapParams,
   formatColumnActionLabel,
+  getLeafMissingRequiredKeyError,
   seedTransformParamsForAction,
 } from '../lib/transformParams';
 import {
@@ -91,6 +93,8 @@ export function ArrayMapEditorSection({
   const isElemCsv = elemAction === 'csv_mask';
   const isElemLeaf = !isElemSemiStructured && !isElemRegex && !isElemCsv;
   const elemSupportsKey = actionSupportsKeyName(elemAction, elemParams);
+  const elemRequiresKey = actionRequiresKeyName(elemAction);
+  const elemMissingKeyError = getLeafMissingRequiredKeyError(elemAction, elemKeyName);
 
   useEffect(() => {
     if (!isElemLeaf || elemAction !== 'integer_key') {
@@ -361,7 +365,7 @@ export function ArrayMapEditorSection({
             id={elementKeyNameId}
             testId="array-map-element-key-name"
             label="Key reference"
-            emptyOptionLabel="Workspace default key"
+            emptyOptionLabel={elemRequiresKey ? 'Select key…' : 'Workspace default key'}
             placeholder="patient-token-key"
             value={elemKeyName}
             tokenizationKeys={availableKeys}
@@ -369,6 +373,8 @@ export function ArrayMapEditorSection({
             keysQueryStatus={keysQueryStatus}
             editable={editable}
             compact
+            required={elemRequiresKey}
+            error={editable ? elemMissingKeyError : null}
             showUnregisteredBadge
             onChange={(nextKey) => handleElementKeyChange(nextKey ?? '')}
           />

@@ -24,6 +24,7 @@ import type {
 } from '../api/types';
 import type { PathRuleDiffEntry } from '../lib/policyDiff';
 import {
+  actionRequiresKeyName,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
   allowedRegexGroupActions,
@@ -34,6 +35,7 @@ import {
   defaultRegexCaptureGroup,
   defaultRegexRules,
   formatNoMatchFallback,
+  getLeafMissingRequiredKeyError,
   inspectRegexPattern,
   COMPOSITE_LEAF_ACTIONS,
   isCompositeLeafActionSupported,
@@ -1345,7 +1347,11 @@ export function CsvMaskRulesEditor({
             ) && (
               <KeyReferenceField
                 label="Default rule key reference"
-                emptyOptionLabel="Default preview key"
+                emptyOptionLabel={
+                  actionRequiresKeyName(currentCsvDefaultRule.action)
+                    ? 'Select key…'
+                    : 'Default preview key'
+                }
                 placeholder="patient-key"
                 value={currentCsvDefaultRule.key_name}
                 tokenizationKeys={tokenizationKeys}
@@ -1353,6 +1359,15 @@ export function CsvMaskRulesEditor({
                 keysQueryStatus={keysQueryStatus}
                 editable={editable}
                 compact
+                required={actionRequiresKeyName(currentCsvDefaultRule.action)}
+                error={
+                  editable
+                    ? getLeafMissingRequiredKeyError(
+                        currentCsvDefaultRule.action,
+                        currentCsvDefaultRule.key_name,
+                      )
+                    : null
+                }
                 showUnregisteredBadge
                 onChange={(nextKey) =>
                   handleUpdateCsvDefaultRule({
