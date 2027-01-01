@@ -18,7 +18,7 @@
 //! - Substring consistency (identical characters/substrings always substitute identically).
 //! - Referential integrity across foreign keys when propagated with the same key and casing mode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, RwLock};
 
@@ -39,7 +39,7 @@ const MIXED_ALPHABET: [u8; 52] = *b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqr
 const DIGIT_ALPHABET: [u8; 10] = *b"0123456789";
 
 /// Hard upper bound on cached non-ASCII Unicode block permutations per compiled rule.
-const MAX_CACHED_UNICODE_BLOCKS: usize = 64;
+const MAX_CACHED_UNICODE_BLOCKS: usize = 256;
 
 /// Standard Unicode blocks (`start..=end`, each `<= 256` code points) for common scripts.
 /// Code points outside these ranges fall back to their aligned 256-codepoint block.
@@ -117,18 +117,25 @@ impl UnicodeCharClass {
 
 fn unicode_block_bounds(ch: char) -> (u32, u32) {
     let cp = u32::from(ch);
+    let idx = UNICODE_BLOCKS.partition_point(|&(_, block_end)| block_end < cp);
+    if let Some(&(block_start, block_end)) = UNICODE_BLOCKS.get(idx)
+        && cp >= block_start
+    {
+        return (block_start, block_end);
+    }
+
     let mut start = cp & !0xFF;
     let mut end = start | 0xFF;
-    for &(block_start, block_end) in UNICODE_BLOCKS {
-        if cp >= block_start && cp <= block_end {
-            return (block_start, block_end);
+    if let Some(prev_idx) = idx.checked_sub(1) {
+        let (_, prev_end) = UNICODE_BLOCKS[prev_idx];
+        if prev_end >= start {
+            start = prev_end + 1;
         }
-        if block_end < cp && block_end >= start {
-            start = block_end + 1;
-        }
-        if block_start > cp && block_start <= end {
-            end = block_start - 1;
-        }
+    }
+    if let Some(&(next_start, _)) = UNICODE_BLOCKS.get(idx)
+        && next_start <= end
+    {
+        end = next_start - 1;
     }
     (start, end)
 }
@@ -200,13 +207,14 @@ fn fisher_yates_shuffle<T>(items: &mut [T], base: &FramedHmacPrefix, tag: &[u8])
 }
 
 struct UnicodeBlockPerm {
-    alphabet: Vec<char>,
-    permuted: Vec<char>,
+    start: u32,
+    table: Box<[Option<char>]>,
 }
 
 impl UnicodeBlockPerm {
     fn build(base: &FramedHmacPrefix, start: u32, end: u32, class: UnicodeCharClass) -> Self {
-        let mut alphabet = Vec::new();
+        let span = usize::try_from(end.saturating_sub(start).saturating_add(1)).unwrap_or(0);
+        let mut alphabet = Vec::with_capacity(span);
         for cp in start..=end {
             if let Some(ch) = char::from_u32(cp)
                 && class.matches(ch)
@@ -221,13 +229,85 @@ impl UnicodeBlockPerm {
         tag[12..16].copy_from_slice(&end.to_be_bytes());
         tag[16] = class as u8;
         fisher_yates_shuffle(&mut permuted, base, &tag);
-        Self { alphabet, permuted }
+
+        let mut table = vec![None; span].into_boxed_slice();
+        for (src, dst) in alphabet.into_iter().zip(permuted) {
+            if let Some(offset) = u32::from(src).checked_sub(start)
+                && let Ok(idx) = usize::try_from(offset)
+                && let Some(slot) = table.get_mut(idx)
+            {
+                *slot = Some(dst);
+            }
+        }
+        Self { start, table }
     }
 
+    #[inline]
     fn map(&self, ch: char) -> char {
-        self.alphabet
-            .binary_search(&ch)
-            .map_or(ch, |idx| self.permuted[idx])
+        u32::from(ch)
+            .checked_sub(self.start)
+            .and_then(|offset| usize::try_from(offset).ok())
+            .and_then(|idx| self.table.get(idx).copied().flatten())
+            .unwrap_or(ch)
+    }
+}
+
+type UnicodeBlockKey = (u32, u32, UnicodeCharClass);
+
+struct UnicodeBlockCache {
+    entries: HashMap<UnicodeBlockKey, Arc<UnicodeBlockPerm>>,
+    order: VecDeque<UnicodeBlockKey>,
+    capacity: usize,
+}
+
+impl UnicodeBlockCache {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+            capacity,
+        }
+    }
+
+    fn get(&self, key: &UnicodeBlockKey) -> Option<Arc<UnicodeBlockPerm>> {
+        self.entries.get(key).map(Arc::clone)
+    }
+
+    fn insert_or_get(
+        &mut self,
+        key: UnicodeBlockKey,
+        perm: Arc<UnicodeBlockPerm>,
+    ) -> Arc<UnicodeBlockPerm> {
+        if let Some(existing) = self.entries.get(&key) {
+            return Arc::clone(existing);
+        }
+        if self.capacity == 0 {
+            return perm;
+        }
+        while self.entries.len() >= self.capacity {
+            if let Some(evicted) = self.order.pop_front() {
+                self.entries.remove(&evicted);
+            } else {
+                break;
+            }
+        }
+        self.order.push_back(key);
+        self.entries.insert(key, Arc::clone(&perm));
+        perm
+    }
+}
+
+struct BatchUnicodeBlockCache {
+    last: Option<(UnicodeBlockKey, Arc<UnicodeBlockPerm>)>,
+    blocks: HashMap<UnicodeBlockKey, Arc<UnicodeBlockPerm>>,
+}
+
+impl BatchUnicodeBlockCache {
+    fn new() -> Self {
+        Self {
+            last: None,
+            blocks: HashMap::new(),
+        }
     }
 }
 
@@ -247,7 +327,7 @@ pub(crate) struct CompiledCharacterSubstitution {
     preserve_case: bool,
     ascii_digits: [u8; 10],
     ascii_letters: AsciiLetterPerm,
-    unicode_blocks: RwLock<HashMap<(u32, u32, UnicodeCharClass), Arc<UnicodeBlockPerm>>>,
+    unicode_blocks: RwLock<UnicodeBlockCache>,
 }
 
 impl fmt::Debug for CompiledCharacterSubstitution {
@@ -288,62 +368,124 @@ impl CompiledCharacterSubstitution {
             preserve_case,
             ascii_digits,
             ascii_letters,
-            unicode_blocks: RwLock::new(HashMap::new()),
+            unicode_blocks: RwLock::new(UnicodeBlockCache::new(MAX_CACHED_UNICODE_BLOCKS)),
         }
     }
 
-    fn substitute_non_ascii(&self, ch: char) -> char {
-        let Some(class) = UnicodeCharClass::classify(ch, self.preserve_case) else {
-            return ch;
-        };
-        let (start, end) = unicode_block_bounds(ch);
-        let cache_key = (start, end, class);
-
+    fn resolve_unicode_block(&self, cache_key: UnicodeBlockKey) -> Arc<UnicodeBlockPerm> {
         if let Ok(guard) = self.unicode_blocks.read()
             && let Some(perm) = guard.get(&cache_key)
         {
-            return perm.map(ch);
+            return perm;
         }
 
+        let (start, end, class) = cache_key;
         let built = Arc::new(UnicodeBlockPerm::build(
             &self.base_prefix,
             start,
             end,
             class,
         ));
-        let mapped = built.map(ch);
 
-        if let Ok(mut guard) = self.unicode_blocks.write()
-            && guard.len() < MAX_CACHED_UNICODE_BLOCKS
-        {
-            guard.entry(cache_key).or_insert(built);
+        if let Ok(mut guard) = self.unicode_blocks.write() {
+            return guard.insert_or_get(cache_key, built);
         }
 
+        built
+    }
+
+    #[cfg(test)]
+    fn substitute_non_ascii(&self, ch: char) -> char {
+        let Some(class) = UnicodeCharClass::classify(ch, self.preserve_case) else {
+            return ch;
+        };
+        let (start, end) = unicode_block_bounds(ch);
+        self.resolve_unicode_block((start, end, class)).map(ch)
+    }
+
+    #[inline]
+    fn substitute_non_ascii_with_last(
+        &self,
+        ch: char,
+        last_block: &mut Option<(UnicodeBlockKey, Arc<UnicodeBlockPerm>)>,
+    ) -> char {
+        let Some(class) = UnicodeCharClass::classify(ch, self.preserve_case) else {
+            return ch;
+        };
+        let cp = u32::from(ch);
+        if let Some(((start, end, last_class), perm)) = last_block.as_ref()
+            && *last_class == class
+            && cp >= *start
+            && cp <= *end
+        {
+            return perm.map(ch);
+        }
+        let (start, end) = unicode_block_bounds(ch);
+        let cache_key = (start, end, class);
+        let perm = self.resolve_unicode_block(cache_key);
+        let mapped = perm.map(ch);
+        *last_block = Some((cache_key, perm));
         mapped
     }
 
     #[inline]
+    fn substitute_non_ascii_with_batch_cache(
+        &self,
+        ch: char,
+        cache: &mut BatchUnicodeBlockCache,
+    ) -> char {
+        let Some(class) = UnicodeCharClass::classify(ch, self.preserve_case) else {
+            return ch;
+        };
+        let cp = u32::from(ch);
+        if let Some(((start, end, last_class), perm)) = cache.last.as_ref()
+            && *last_class == class
+            && cp >= *start
+            && cp <= *end
+        {
+            return perm.map(ch);
+        }
+        let (start, end) = unicode_block_bounds(ch);
+        let cache_key = (start, end, class);
+        let perm = if let Some(existing) = cache.blocks.get(&cache_key) {
+            Arc::clone(existing)
+        } else {
+            let resolved = self.resolve_unicode_block(cache_key);
+            cache.blocks.insert(cache_key, Arc::clone(&resolved));
+            resolved
+        };
+        let mapped = perm.map(ch);
+        cache.last = Some((cache_key, perm));
+        mapped
+    }
+
+    #[inline]
+    fn substitute_ascii(&self, b: u8) -> char {
+        if b.is_ascii_digit() {
+            return char::from(self.ascii_digits[usize::from(b - b'0')]);
+        }
+        if b.is_ascii_uppercase() {
+            let idx = usize::from(b - b'A');
+            return match &self.ascii_letters {
+                AsciiLetterPerm::PreserveCase { upper, .. } => char::from(upper[idx]),
+                AsciiLetterPerm::MixedCase(mixed) => char::from(mixed[idx]),
+            };
+        }
+        if b.is_ascii_lowercase() {
+            let idx = usize::from(b - b'a');
+            return match &self.ascii_letters {
+                AsciiLetterPerm::PreserveCase { lower, .. } => char::from(lower[idx]),
+                AsciiLetterPerm::MixedCase(mixed) => char::from(mixed[26 + idx]),
+            };
+        }
+        char::from(b)
+    }
+
+    #[cfg(test)]
+    #[inline]
     fn substitute_char(&self, ch: char) -> char {
         if ch.is_ascii() {
-            let b = ch as u8;
-            if b.is_ascii_digit() {
-                return char::from(self.ascii_digits[usize::from(b - b'0')]);
-            }
-            if b.is_ascii_uppercase() {
-                let idx = usize::from(b - b'A');
-                return match &self.ascii_letters {
-                    AsciiLetterPerm::PreserveCase { upper, .. } => char::from(upper[idx]),
-                    AsciiLetterPerm::MixedCase(mixed) => char::from(mixed[idx]),
-                };
-            }
-            if b.is_ascii_lowercase() {
-                let idx = usize::from(b - b'a');
-                return match &self.ascii_letters {
-                    AsciiLetterPerm::PreserveCase { lower, .. } => char::from(lower[idx]),
-                    AsciiLetterPerm::MixedCase(mixed) => char::from(mixed[26 + idx]),
-                };
-            }
-            return ch;
+            return self.substitute_ascii(ch as u8);
         }
         self.substitute_non_ascii(ch)
     }
@@ -352,8 +494,32 @@ impl CompiledCharacterSubstitution {
     pub(crate) fn substitute_str_into(&self, value: &str, out: &mut String) {
         out.clear();
         out.reserve(value.len());
+        let mut last_block: Option<(UnicodeBlockKey, Arc<UnicodeBlockPerm>)> = None;
         for ch in value.chars() {
-            out.push(self.substitute_char(ch));
+            let mapped = if ch.is_ascii() {
+                self.substitute_ascii(ch as u8)
+            } else {
+                self.substitute_non_ascii_with_last(ch, &mut last_block)
+            };
+            out.push(mapped);
+        }
+    }
+
+    fn substitute_str_into_with_batch_cache(
+        &self,
+        value: &str,
+        out: &mut String,
+        cache: &mut BatchUnicodeBlockCache,
+    ) {
+        out.clear();
+        out.reserve(value.len());
+        for ch in value.chars() {
+            let mapped = if ch.is_ascii() {
+                self.substitute_ascii(ch as u8)
+            } else {
+                self.substitute_non_ascii_with_batch_cache(ch, cache)
+            };
+            out.push(mapped);
         }
     }
 }
@@ -415,11 +581,16 @@ fn substitute_generic_utf8<O: OffsetSizeTrait>(
 ) -> GenericStringArray<O> {
     let mut builder = GenericStringBuilder::<O>::with_capacity(src.len(), src.value_data().len());
     let mut scratch = Zeroizing::new(String::with_capacity(64));
+    let mut batch_cache = BatchUnicodeBlockCache::new();
     for i in 0..src.len() {
         if src.is_null(i) {
             builder.append_null();
         } else {
-            compiled.substitute_str_into(src.value(i), &mut scratch);
+            compiled.substitute_str_into_with_batch_cache(
+                src.value(i),
+                &mut scratch,
+                &mut batch_cache,
+            );
             builder.append_value(scratch.as_str());
         }
     }
@@ -630,5 +801,235 @@ mod tests {
             let ob = character_substitution_str(&b.to_string(), true, &EntityType::Patient, &key);
             assert_ne!(oa, ob, "cross-block characters must never collide");
         }
+    }
+
+    fn reference_linear_unicode_block_bounds(ch: char) -> (u32, u32) {
+        let cp = u32::from(ch);
+        let mut start = cp & !0xFF;
+        let mut end = start | 0xFF;
+        for &(block_start, block_end) in UNICODE_BLOCKS {
+            if cp >= block_start && cp <= block_end {
+                return (block_start, block_end);
+            }
+            if block_end < cp && block_end >= start {
+                start = block_end + 1;
+            }
+            if block_start > cp && block_start <= end {
+                end = block_start - 1;
+            }
+        }
+        (start, end)
+    }
+
+    #[test]
+    fn unicode_block_bounds_matches_linear_scan_across_all_chars() {
+        // Verify UNICODE_BLOCKS is strictly sorted and disjoint.
+        for window in UNICODE_BLOCKS.windows(2) {
+            assert!(window[0].0 <= window[0].1);
+            assert!(window[0].1 < window[1].0);
+        }
+
+        for cp in 0x0000_u32..=0x10_FFFF_u32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let fast = unicode_block_bounds(ch);
+            let expected = reference_linear_unicode_block_bounds(ch);
+            assert_eq!(fast, expected, "mismatch at U+{cp:04X}");
+            assert!(fast.0 <= cp && cp <= fast.1, "bounds exclude U+{cp:04X}");
+            assert!(fast.1 - fast.0 < 256, "block larger than 256 at U+{cp:04X}");
+            // Partition invariant: every char in [start, end] resolves to the exact same bounds.
+            if let Some(start_ch) = char::from_u32(fast.0) {
+                assert_eq!(unicode_block_bounds(start_ch), fast);
+            }
+            if let Some(end_ch) = char::from_u32(fast.1) {
+                assert_eq!(unicode_block_bounds(end_ch), fast);
+            }
+        }
+    }
+
+    #[test]
+    fn cjk_and_hangul_spanning_over_64_blocks_are_deterministic_and_cached() {
+        let key = test_key(73);
+        let compiled = CompiledCharacterSubstitution::compile(&EntityType::Patient, &key, true);
+
+        // 82 CJK Unified Ideographs blocks (U+4E00..=U+9FFF) + 44 Hangul Syllables blocks (U+AC00..=U+D7AF).
+        let mut samples = Vec::new();
+        for block in 0x4E_u32..=0x9F_u32 {
+            let ch = char::from_u32((block << 8) | 0x12).expect("valid CJK scalar");
+            assert!(ch.is_alphabetic());
+            samples.push(ch);
+        }
+        for block in 0xAC_u32..=0xD7_u32 {
+            let ch = char::from_u32((block << 8) | 0x34).expect("valid Hangul scalar");
+            assert!(ch.is_alphabetic());
+            samples.push(ch);
+        }
+        assert_eq!(samples.len(), 126);
+
+        let full_str: String = samples.iter().copied().collect();
+        let arr = StringArray::from(vec![
+            Some(full_str.as_str()),
+            None,
+            Some("漢字-한글-ABC-123"),
+        ]);
+        let large_arr = LargeStringArray::from(vec![
+            Some(full_str.as_str()),
+            None,
+            Some("漢字-한글-ABC-123"),
+        ]);
+
+        let out_arr = character_substitution_array_with_compiled("txt", &arr, &compiled)
+            .expect("utf8 array should succeed");
+        let out_utf8 = out_arr.as_any().downcast_ref::<StringArray>().unwrap();
+
+        let out_large = character_substitution_array_with_compiled("txt", &large_arr, &compiled)
+            .expect("large utf8 array should succeed");
+        let out_large_utf8 = out_large
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .unwrap();
+
+        let mut str_out = String::new();
+        compiled.substitute_str_into(&full_str, &mut str_out);
+        let char_out: String = samples
+            .iter()
+            .map(|&c| compiled.substitute_char(c))
+            .collect();
+
+        assert_eq!(out_utf8.value(0), str_out);
+        assert_eq!(out_large_utf8.value(0), str_out);
+        assert_eq!(char_out, str_out);
+        assert_eq!(out_utf8.value(2), out_large_utf8.value(2));
+
+        // All 126 blocks (plus any from row 2) fit within MAX_CACHED_UNICODE_BLOCKS (256).
+        let guard = compiled.unicode_blocks.read().expect("cache lock");
+        assert!(guard.entries.len() >= 126);
+        assert!(guard.entries.len() <= MAX_CACHED_UNICODE_BLOCKS);
+        assert_eq!(guard.entries.len(), guard.order.len());
+        drop(guard);
+
+        // Verify bijection over an entire Hangul block (U+AC00..=U+ACFF).
+        let mut hangul_seen = HashSet::new();
+        for cp in 0xAC00_u32..=0xACFF_u32 {
+            let ch = char::from_u32(cp).unwrap();
+            let mapped = compiled.substitute_char(ch);
+            assert!((0xAC00..=0xACFF).contains(&u32::from(mapped)));
+            assert!(hangul_seen.insert(mapped));
+        }
+        assert_eq!(hangul_seen.len(), 256);
+    }
+
+    #[test]
+    fn unicode_block_cache_evicts_fifo_without_thrashing() {
+        let key = test_key(55);
+        let compiled = CompiledCharacterSubstitution::compile(&EntityType::Patient, &key, true);
+
+        // Collect > MAX_CACHED_UNICODE_BLOCKS distinct (start, end, class) representative chars.
+        let mut reps: Vec<(char, UnicodeBlockKey)> = Vec::new();
+        let mut seen_keys = HashSet::new();
+        for cp in 0x0080_u32..=0x2_FFFF_u32 {
+            let Some(ch) = char::from_u32(cp) else {
+                continue;
+            };
+            let Some(class) = UnicodeCharClass::classify(ch, true) else {
+                continue;
+            };
+            let (start, end) = unicode_block_bounds(ch);
+            let k = (start, end, class);
+            if seen_keys.insert(k) {
+                reps.push((ch, k));
+                if reps.len() == MAX_CACHED_UNICODE_BLOCKS + 32 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(reps.len(), MAX_CACHED_UNICODE_BLOCKS + 32);
+
+        let expected: Vec<char> = reps
+            .iter()
+            .map(|&(ch, _)| compiled.substitute_char(ch))
+            .collect();
+
+        {
+            let guard = compiled.unicode_blocks.read().expect("cache lock");
+            assert_eq!(guard.entries.len(), MAX_CACHED_UNICODE_BLOCKS);
+            assert_eq!(guard.order.len(), MAX_CACHED_UNICODE_BLOCKS);
+            // Oldest 32 entries were evicted; newest entries are cached (no permanent thrashing).
+            for &(_, old_key) in &reps[..32] {
+                assert!(!guard.entries.contains_key(&old_key));
+            }
+            for &(_, new_key) in &reps[32..] {
+                assert!(guard.entries.contains_key(&new_key));
+            }
+        }
+
+        // Re-substituting evicted entries produces bit-for-bit identical output.
+        for (&(ch, _), &exp) in reps[..32].iter().zip(&expected[..32]) {
+            assert_eq!(compiled.substitute_char(ch), exp);
+        }
+    }
+
+    #[test]
+    fn concurrent_threads_and_poisoned_lock_preserve_determinism() {
+        let key = test_key(88);
+        let compiled = Arc::new(CompiledCharacterSubstitution::compile(
+            &EntityType::Patient,
+            &key,
+            true,
+        ));
+
+        let rows: Vec<String> = (0x4E_u32..=0x9F_u32)
+            .map(|b| {
+                let cjk = char::from_u32((b << 8) | 0x05).unwrap();
+                let hangul = char::from_u32(((0xAC + (b % 44)) << 8) | 0x10).unwrap();
+                format!("{cjk}{cjk}-{hangul}-ΑΒΓ-АБВ-123")
+            })
+            .collect();
+        let baseline = character_substitution_array_with_compiled(
+            "col",
+            &StringArray::from(rows.clone()),
+            &compiled,
+        )
+        .expect("baseline batch");
+        let baseline_str = baseline.as_any().downcast_ref::<StringArray>().unwrap();
+
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let c = Arc::clone(&compiled);
+            let r = rows.clone();
+            handles.push(std::thread::spawn(move || {
+                let arr = StringArray::from(r);
+                let out = character_substitution_array_with_compiled("col", &arr, &c)
+                    .expect("thread batch");
+                let out_str = out.as_any().downcast_ref::<StringArray>().unwrap();
+                (0..out_str.len())
+                    .map(|i| out_str.value(i).to_owned())
+                    .collect::<Vec<_>>()
+            }));
+        }
+        for h in handles {
+            let res = h.join().expect("thread join");
+            for (i, val) in res.iter().enumerate() {
+                assert_eq!(val, baseline_str.value(i));
+            }
+        }
+
+        // Poison the RwLock on a separate instance and verify fallback does not panic and stays deterministic.
+        let poisoned = Arc::new(CompiledCharacterSubstitution::compile(
+            &EntityType::Patient,
+            &key,
+            true,
+        ));
+        let p_clone = Arc::clone(&poisoned);
+        let _ = std::thread::spawn(move || {
+            let _guard = p_clone.unicode_blocks.write().expect("lock");
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(poisoned.unicode_blocks.read().is_err());
+        let mut out = String::new();
+        poisoned.substitute_str_into(&rows[0], &mut out);
+        assert_eq!(out, baseline_str.value(0));
     }
 }
