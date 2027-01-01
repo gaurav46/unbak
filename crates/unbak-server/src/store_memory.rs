@@ -2648,6 +2648,52 @@ fn validate_scim_username(username: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_scim_group_display_name(display_name: &str) -> Result<String> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_scim_external_id(external_id: Option<String>) -> Option<String> {
+    external_id
+        .map(|e| e.trim().to_owned())
+        .filter(|e| !e.is_empty())
+}
+
+fn build_scim_group_audit_event(
+    caller: &ScimTokenAuth,
+    action: &str,
+    group_id: Uuid,
+    group_name: &str,
+    target: &str,
+    outcome: String,
+    counts: &[(&str, usize)],
+) -> AuditEvent {
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("token_id".to_owned(), json!(caller.token_id.to_string()));
+    metadata.insert("token_name".to_owned(), json!(caller.token_name));
+    metadata.insert("token_prefix".to_owned(), json!(caller.token_prefix));
+    metadata.insert("group_name".to_owned(), json!(group_name));
+    metadata.insert("target".to_owned(), json!(target));
+    for &(key, count) in counts {
+        metadata.insert(key.to_owned(), json!(count));
+    }
+    metadata.insert("outcome".to_owned(), serde_json::Value::String(outcome));
+    AuditEvent {
+        actor_id: None,
+        actor_role: "scim".to_owned(),
+        action: action.to_owned(),
+        resource_kind: "scim_group".to_owned(),
+        resource_id: group_id.to_string(),
+        metadata: serde_json::Value::Object(metadata),
+        ..Default::default()
+    }
+}
+
 fn scim_activity_from_audit_entry(entry: &AuditEntry) -> ScimActivityEntry {
     let meta = &entry.metadata;
     let target = meta
@@ -6032,6 +6078,107 @@ impl StoreInner {
         group.member_ids = member_ids;
         group.updated_at = updated_at;
         Ok(())
+    }
+
+    fn check_scim_group_uniqueness(
+        &self,
+        display_name: &str,
+        external_id: Option<&str>,
+        exclude_group_id: Option<Uuid>,
+    ) -> Result<()> {
+        if self.scim_groups.values().any(|g| {
+            exclude_group_id != Some(g.id) && g.display_name.eq_ignore_ascii_case(display_name)
+        }) {
+            return Err(ServerError::Conflict(format!(
+                "SCIM group '{display_name}' already exists"
+            )));
+        }
+        if let Some(ext) = external_id
+            && self
+                .scim_groups
+                .values()
+                .any(|g| exclude_group_id != Some(g.id) && g.external_id.as_deref() == Some(ext))
+        {
+            return Err(ServerError::Conflict(format!(
+                "SCIM group with externalId '{ext}' already exists"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_scim_group_members(
+        &self,
+        member_ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<BTreeSet<Uuid>> {
+        let mut validated = BTreeSet::new();
+        for uid in member_ids {
+            let user = self.users.get(&uid).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: uid.to_string(),
+            })?;
+            if user.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM group membership cannot include local service accounts".to_owned(),
+                ));
+            }
+            validated.insert(uid);
+        }
+        Ok(validated)
+    }
+
+    fn apply_scim_group_update_with_role_sync(
+        &mut self,
+        group_id: Uuid,
+        display_name: String,
+        external_id: Option<String>,
+        member_ids: BTreeSet<Uuid>,
+        operation: &str,
+    ) -> Result<(ScimGroupRecord, Vec<Uuid>)> {
+        let (prev_display_name, prev_external_id, prev_members, prev_updated_at) = {
+            let group = self.scim_groups.get(&group_id).ok_or_else(|| {
+                ServerError::Internal("SCIM group vanished during update".to_owned())
+            })?;
+            (
+                group.display_name.clone(),
+                group.external_id.clone(),
+                group.member_ids.clone(),
+                group.updated_at,
+            )
+        };
+
+        let affected: Vec<Uuid> = prev_members
+            .symmetric_difference(&member_ids)
+            .copied()
+            .collect();
+        self.update_scim_group_fields(
+            group_id,
+            display_name,
+            external_id,
+            member_ids,
+            Timestamp::now(),
+        )?;
+
+        let changed = match self.sync_scim_roles_for_users(&affected) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = self.update_scim_group_fields(
+                    group_id,
+                    prev_display_name,
+                    prev_external_id,
+                    prev_members,
+                    prev_updated_at,
+                );
+                return Err(err);
+            }
+        };
+
+        let record = {
+            let g = self.scim_groups.get(&group_id).ok_or_else(|| {
+                ServerError::Internal(format!("SCIM group vanished after {operation}"))
+            })?;
+            self.scim_group_record(g)
+        };
+        Ok((record, changed))
     }
 
     fn insert_user(&mut self, user: StoredUser) {
@@ -38175,51 +38322,12 @@ impl MetadataStore for InMemoryStore {
         caller: &ScimTokenAuth,
         input: ScimGroupWriteInput,
     ) -> Result<ScimGroupMutationResult> {
-        let display_name = input.display_name.trim().to_owned();
-        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
-            return Err(ServerError::Validation(format!(
-                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-            )));
-        }
-        let external_id = input
-            .external_id
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty());
+        let display_name = validate_scim_group_display_name(&input.display_name)?;
+        let external_id = normalize_scim_external_id(input.external_id);
 
         self.audited_write(|guard| {
-            if guard
-                .scim_groups
-                .values()
-                .any(|g| g.display_name.eq_ignore_ascii_case(&display_name))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{display_name}' already exists"
-                )));
-            }
-            if let Some(ref ext) = external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
-
-            let mut member_ids = BTreeSet::new();
-            for uid in &input.member_ids {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-                member_ids.insert(*uid);
-            }
+            guard.check_scim_group_uniqueness(&display_name, external_id.as_deref(), None)?;
+            let member_ids = guard.validate_scim_group_members(input.member_ids)?;
 
             let now = Timestamp::now();
             let group_id = Uuid::new_v4();
@@ -38249,23 +38357,15 @@ impl MetadataStore for InMemoryStore {
                 guard.scim_group_record(g)
             };
 
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.created".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": display_name,
-                    "target": display_name,
-                    "member_count": member_ids.len(),
-                    "outcome": format!("Group created with {} member(s)", member_ids.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.created",
+                group_id,
+                &display_name,
+                &display_name,
+                format!("Group created with {} member(s)", member_ids.len()),
+                &[("member_count", member_ids.len())],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38284,16 +38384,8 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         input: ScimGroupWriteInput,
     ) -> Result<ScimGroupMutationResult> {
-        let display_name = input.display_name.trim().to_owned();
-        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
-            return Err(ServerError::Validation(format!(
-                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-            )));
-        }
-        let external_id = input
-            .external_id
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty());
+        let display_name = validate_scim_group_display_name(&input.display_name)?;
+        let external_id = normalize_scim_external_id(input.external_id);
 
         self.audited_write(|guard| {
             if !guard.scim_groups.contains_key(&group_id) {
@@ -38302,110 +38394,31 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 });
             }
-            if guard
-                .scim_groups
-                .values()
-                .any(|g| g.id != group_id && g.display_name.eq_ignore_ascii_case(&display_name))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{display_name}' already exists"
-                )));
-            }
-            if let Some(ref ext) = external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
+            guard.check_scim_group_uniqueness(
+                &display_name,
+                external_id.as_deref(),
+                Some(group_id),
+            )?;
+            let next_members = guard.validate_scim_group_members(input.member_ids)?;
+            let member_count = next_members.len();
 
-            let mut next_members = BTreeSet::new();
-            for uid in &input.member_ids {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-                next_members.insert(*uid);
-            }
-
-            let prev_members = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.member_ids.clone())
-                .unwrap_or_default();
-            let prev_display_name = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.display_name.clone())
-                .unwrap_or_default();
-            let prev_external_id = guard
-                .scim_groups
-                .get(&group_id)
-                .and_then(|g| g.external_id.clone());
-            let prev_updated_at = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.updated_at)
-                .unwrap_or_else(Timestamp::now);
-
-            guard.update_scim_group_fields(
+            let (record, changed) = guard.apply_scim_group_update_with_role_sync(
                 group_id,
                 display_name.clone(),
                 external_id,
-                next_members.clone(),
-                Timestamp::now(),
+                next_members,
+                "replace",
             )?;
 
-            let affected: Vec<Uuid> = prev_members
-                .symmetric_difference(&next_members)
-                .copied()
-                .collect();
-            let changed = match guard.sync_scim_roles_for_users(&affected) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = guard.update_scim_group_fields(
-                        group_id,
-                        prev_display_name,
-                        prev_external_id,
-                        prev_members,
-                        prev_updated_at,
-                    );
-                    return Err(err);
-                }
-            };
-
-            let record = {
-                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished after replace".to_owned())
-                })?;
-                guard.scim_group_record(g)
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.updated".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": display_name,
-                    "target": display_name,
-                    "member_count": next_members.len(),
-                    "outcome": format!("Group synchronized ({} member(s))", next_members.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.updated",
+                group_id,
+                &display_name,
+                &display_name,
+                format!("Group synchronized ({member_count} member(s))"),
+                &[("member_count", member_count)],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38424,14 +38437,11 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         patch: ScimGroupPatchInput,
     ) -> Result<ScimGroupMutationResult> {
-        if let Some(ref dn) = patch.display_name {
-            let trimmed = dn.trim();
-            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
-                return Err(ServerError::Validation(format!(
-                    "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-                )));
-            }
-        }
+        let next_display_name_override = patch
+            .display_name
+            .as_deref()
+            .map(validate_scim_group_display_name)
+            .transpose()?;
 
         self.audited_write(|guard| {
             let existing =
@@ -38443,87 +38453,39 @@ impl MetadataStore for InMemoryStore {
                         id: group_id.to_string(),
                     })?;
             let prev_members = existing.member_ids.clone();
-            let prev_display_name = existing.display_name.clone();
-            let prev_external_id = existing.external_id.clone();
-            let prev_updated_at = existing.updated_at;
             let mapped_role = existing.mapped_role.clone();
-
-            let next_display_name = patch
-                .display_name
-                .as_deref()
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_else(|| prev_display_name.clone());
-            if guard.scim_groups.values().any(|g| {
-                g.id != group_id && g.display_name.eq_ignore_ascii_case(&next_display_name)
-            }) {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{next_display_name}' already exists"
-                )));
-            }
-
+            let next_display_name =
+                next_display_name_override.unwrap_or_else(|| existing.display_name.clone());
             let next_external_id = match patch.external_id {
-                Some(opt) => opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-                None => prev_external_id.clone(),
+                Some(opt) => normalize_scim_external_id(opt),
+                None => existing.external_id.clone(),
             };
-            if let Some(ref ext) = next_external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
 
-            let mut next_members = match patch.replace_members {
+            guard.check_scim_group_uniqueness(
+                &next_display_name,
+                next_external_id.as_deref(),
+                Some(group_id),
+            )?;
+
+            let mut candidate_members = match patch.replace_members {
                 Some(ids) => ids.into_iter().collect::<BTreeSet<Uuid>>(),
                 None => prev_members.clone(),
             };
             for uid in &patch.add_members {
-                next_members.insert(*uid);
+                candidate_members.insert(*uid);
             }
             for uid in &patch.remove_members {
-                next_members.remove(uid);
+                candidate_members.remove(uid);
             }
+            let next_members = guard.validate_scim_group_members(candidate_members)?;
 
-            for uid in &next_members {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-            }
-
-            guard.update_scim_group_fields(
+            let (record, changed) = guard.apply_scim_group_update_with_role_sync(
                 group_id,
                 next_display_name.clone(),
                 next_external_id,
                 next_members.clone(),
-                Timestamp::now(),
+                "patch",
             )?;
-
-            let affected: Vec<Uuid> = prev_members
-                .symmetric_difference(&next_members)
-                .copied()
-                .collect();
-            let changed = match guard.sync_scim_roles_for_users(&affected) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = guard.update_scim_group_fields(
-                        group_id,
-                        prev_display_name,
-                        prev_external_id,
-                        prev_members,
-                        prev_updated_at,
-                    );
-                    return Err(err);
-                }
-            };
 
             let added: Vec<Uuid> = next_members.difference(&prev_members).copied().collect();
             let removed: Vec<Uuid> = prev_members.difference(&next_members).copied().collect();
@@ -38567,31 +38529,18 @@ impl MetadataStore for InMemoryStore {
                 )
             };
 
-            let record = {
-                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished after patch".to_owned())
-                })?;
-                guard.scim_group_record(g)
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: action.to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": next_display_name,
-                    "target": target,
-                    "added_count": added.len(),
-                    "removed_count": removed.len(),
-                    "outcome": outcome,
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                action,
+                group_id,
+                &next_display_name,
+                &target,
+                outcome,
+                &[
+                    ("added_count", added.len()),
+                    ("removed_count", removed.len()),
+                ],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38610,12 +38559,13 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
     ) -> Result<ScimGroupMutationResult> {
         self.audited_write(|guard| {
-            let removed_group = guard.remove_scim_group(group_id).ok_or_else(|| {
-                ServerError::NotFound {
-                    resource: "scim_group",
-                    id: group_id.to_string(),
-                }
-            })?;
+            let removed_group =
+                guard
+                    .remove_scim_group(group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
             let record = guard.scim_group_record(&removed_group);
             let former_members: Vec<Uuid> = removed_group.member_ids.iter().copied().collect();
             let changed = match guard.sync_scim_roles_for_users(&former_members) {
@@ -38626,22 +38576,18 @@ impl MetadataStore for InMemoryStore {
                 }
             };
 
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.deleted".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": record.display_name,
-                    "target": record.display_name,
-                    "outcome": format!("Group deleted ({} member(s) resynced)", former_members.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.deleted",
+                group_id,
+                &record.display_name,
+                &record.display_name,
+                format!(
+                    "Group deleted ({} member(s) resynced)",
+                    former_members.len()
+                ),
+                &[],
+            );
 
             Ok((
                 ScimGroupMutationResult {
