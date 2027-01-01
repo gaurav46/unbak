@@ -12,7 +12,7 @@
 | `ci.yml` · **ui-checks**, **ui-unit**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm run build`), **ui-unit** (4-shard `fail-fast: false` matrix running `npm ci` and `npm test -- --shard=${{ matrix.shard }}/4 --maxWorkers=2` across the `node` and `jsdom` Vitest projects), and **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention) in parallel, aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
 | `ci.yml` · **docs** & **docs-gate** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline), aggregated by the `if: always() && !cancelled()` pass-through `Docs · deck up to date, links` (`docs-gate`) check | Yes |
 | `ci.yml` · **helm** | same | `deploy/helm/verify_render.py`: render/CLI contract checks, `NetworkPolicy` rendering, fail-closed guards, and `helm lint` for both opt-out and default-enabled configurations | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly steps in `.github/workflows/*.yml` and `.github/actions/*` match `rust-toolchain.toml` while nightly steps and `cargo +nightly-YYYY-MM-DD` invocations across `.github/workflows/*.yml` and `.github/actions/*` share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps, exact `<tool>@X.Y.Z` pins on `taiki-e/install-action` steps, and all `migrations/*.up.sql` files mounted in Compose), `.github/scripts/check_toolchain_sync.py` enforces both `jobs.rust` guardrails in `.github/workflows/ci.yml` (verifying that `Prepend rustup shims to PATH` and `Verify active rustc version` exist and stay ordered before and after `dtolnay/rust-toolchain`, respectively), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks and non-ignored `#[test]`/`#[tokio::test]` functions do not embed benchmark names or wall-clock p95/speedup/relative-timing assertions (benchmarks belong in `crates/<crate>/benches/` as `[[bench]]` targets with `harness = false`), and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly steps in `.github/workflows/*.yml` and `.github/actions/*` match `rust-toolchain.toml` while nightly steps and `cargo +nightly-YYYY-MM-DD` invocations across `.github/workflows/*.yml` and `.github/actions/*` share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps, exact `<tool>@X.Y.Z` pins on `taiki-e/install-action` steps, and all `migrations/*.up.sql` files mounted in Compose), `.github/scripts/check_toolchain_sync.py` enforces both `jobs.rust` guardrails in `.github/workflows/ci.yml` (verifying that `Prepend rustup shims to PATH` and `Verify active rustc version` exist and stay ordered before and after `dtolnay/rust-toolchain`, respectively), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks and non-ignored `#[test]`/`#[tokio::test]` functions do not embed benchmark names or wall-clock p95/speedup/relative-timing assertions (benchmarks belong in `crates/<crate>/benches/` as `[[bench]]` targets with `harness = false`), `.github/required-checks.yml` matches workflow job names via `.github/scripts/check_branch_protection.py`, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
 | `ci.yml` · **python-sdk** | same | Runs on `ubuntu-latest` (`15`-minute timeout) when `needs.detect.outputs.python_sdk == 'true'` (`python/` or `docs/api/openapi.json` changes on PRs, or all non-PR events) with Python `3.14` (`actions/setup-python` with `cache: pip` keyed on `python/requirements-ci.txt`): creates `.venv-python-sdk`, installs hash-pinned dependencies via `.venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt`, registers `python/unbak-sdk/src`, `python/apache-airflow-providers-unbak/src`, and `python/dagster-unbak/src` in `$SITE_PACKAGES/unbak_local.pth`, then runs `pytest -v` (SDK, orchestrator, and OpenAPI contract tests) and `ruff check .` under `python/` | Yes |
@@ -23,7 +23,7 @@
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
 | `release.yml` | `v*` tag, manual dry-run | Validates manifest versions in `prepare`, builds release binaries (`cargo-zigbuild` with glibc `2.36` ceiling for Linux `x86_64`/`aarch64`, `cargo-zigbuild` for Windows, native `cargo build` for macOS), cross-target Rust CycloneDX SBOMs (`cargo-cyclonedx --target all`), and the validated `unbak-<version>.tgz` Helm chart archive (`package-helm`) in parallel, packages the pre-built Linux `amd64`/`arm64` binaries into read-only multi-arch OCI container archives + per-architecture (`linux/amd64`, `linux/arm64`) SPDX SBOMs (`syft`) via `Dockerfile.release` without QEMU (`build-containers`), gates GHCR container (`publish-containers`) and OCI Helm chart (`publish-helm-oci`) promotion behind all builds, and publishes flat release archives + `unbak-<version>.tgz` + all seven SBOMs with unified `SHA256SUMS`, keyless `cosign` signatures, and SLSA provenance | Yes |
-| `nightly.yml` | daily, manual | Discovers components and fuzz targets via `.github/scripts/detect_fuzz_targets.py`, then runs new advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), workspace release benchmarks (`benchmarks` job running `cargo bench --workspace --benches --all-features --locked` with a `nightly-benchmarks` Rust cache), and a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target via `.github/actions/run-fuzz-target/action.yml` (`--target x86_64-unknown-linux-gnu`) using the same pinned dated nightly toolchain (`nightly-2026-12-24`) as `ci.yml`, uploading crash inputs as `fuzz-crashes-<target>` (30-day retention) | Yes |
+| `nightly.yml` | daily, manual | Discovers components and fuzz targets via `.github/scripts/detect_fuzz_targets.py`, then runs new advisories (root and `fuzz/`), the full Docker integration and factory matrix (caching `~/.cache/unbak-testdata/p0` keyed on `testdata/factory/**` with a separate `--release` Rust cache), workspace release benchmarks (`benchmarks` job running `cargo bench --workspace --benches --all-features --locked` with a `nightly-benchmarks` Rust cache), a parallel `fail-fast: false` 10-minute fuzz campaign per discovered target via `.github/actions/run-fuzz-target/action.yml` (`--target x86_64-unknown-linux-gnu`) using the same pinned dated nightly toolchain (`nightly-2026-12-24`) as `ci.yml` (uploading crash inputs as `fuzz-crashes-<target>` with 30-day retention), and a read-only `branch-protection-drift` check (`python3 .github/scripts/check_branch_protection.py --check-live`) comparing live `main` branch protection and rulesets against `.github/required-checks.yml` using `RUNNER_CHECK_TOKEN` (skipping cleanly with a notice when unset) | Yes |
 | `cache-prune.yml` | every 6 h, manual, after `CI` push on `main` | Runs `.github/scripts/prune_main_caches.py` with job-scoped `actions: write` and `pull-requests: read` permissions to delete all caches for verified closed/merged pull requests (`refs/pull/<N>/merge`) and superseded `refs/heads/main` caches (retaining newest 2 `v0-rust-rust-workspace-*`, newest 2 `v0-rust-integration-full-*`, newest 2 `v0-rust-nightly-benchmarks-*`, newest 2 `v0-rust-fuzz-*`, newest 2 `codeql-overlay-base-database-*`, newest 2 `setup-go-*` per `setup-go-<os>-<arch>-` prefix, newest 2 `setup-python-*`, newest 2 `node-cache-Linux-x64-npm-*`, latest `index-ci-containers-builder` revision, and `buildkit-blob-1-*` blobs accessed during or after the latest successful `main` container build) while protecting other Nightly, Playwright, and `unbak-testdata-p0` caches and unmanaged keys; emits `::warning::` on PR state lookup failures (keeping those caches) and HTTP 404 delete responses, and `::error::` with exit code 1 on non-404 HTTP, `URLError`, and `TimeoutError` delete failures | Yes |
 | `codeql.yml` | PR, push, weekly | CodeQL for workflows (`actions`), Rust (`rust` and `fuzz`), TypeScript (`ui`), Python (`python`), and Go (`go`), scoped to changed paths on PRs via `.github/scripts/detect_changed_scopes.py` and full-suite on `push`, `schedule`, and `workflow_dispatch` | When `ENABLE_CODE_SCANNING=true` |
 | `scorecard.yml` | push, weekly | OpenSSF Scorecard supply-chain checks, published to the Security tab with `fail_on_publish_error: true` and `if: always()` upload steps (`actions/upload-artifact` and `github/codeql-action/upload-sarif`) | When `ENABLE_CODE_SCANNING=true` |
@@ -245,6 +245,7 @@ python3 .github/scripts/check_container_pins.py
 python3 .github/scripts/check_toolchain_sync.py
 python3 .github/scripts/check_release_version.py
 python3 .github/scripts/check_ignored_tests.py
+python3 .github/scripts/check_branch_protection.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
@@ -357,18 +358,49 @@ below for the local `docker build` commands for `unbak-server` and `unbak-worker
 
 ## One-time repository settings
 
-Do these in **Settings** on GitHub; they can't be committed.
+Do these in **Settings** on GitHub (or apply required status checks via the operator command below);
+live repository settings cannot be mutated by automated workflows.
 
-1. **Branch ruleset for `main`**: require a pull request, 1 approval (2 for CODEOWNERS paths),
-   "Require review from Code Owners", dismiss stale approvals, require conversation resolution,
-   squash merge only, linear history, block force pushes and deletion.
-   **Required status checks:** `CI · required` (the single unified `ci.yml` check covering `detect`,
-   all five scope gates, all seven path-filtered jobs, and `python-sdk`), `PR title · Conventional Commits`,
-   `No internal names`, and CodeQL checks when `ENABLE_CODE_SCANNING=true` (plus `DCO sign-off` when
-   `ENFORCE_DCO=true`). The five existing scope gates (`Rust · fmt, clippy, test, doc`,
-   `cargo-deny · licences, advisories, bans, sources`, `Fuzz smoke (60 s per target)`,
-   `UI · lint, typecheck, test, build, e2e`, and `Docs · deck up to date, links`) remain intact
-   during rollout until the ruleset switches over to `CI · required`.
+1. **Branch protection / ruleset for `main`**: require a pull request, 1 approval (2 for CODEOWNERS
+   paths), "Require review from Code Owners", dismiss stale approvals, require conversation
+   resolution, squash merge only, linear history, block force pushes and deletion.
+   **Required status checks** (declared authoritatively in `.github/required-checks.yml`, all from
+   GitHub Actions `app_id: 15368`):
+   - `CI · required` (`.github/workflows/ci.yml`, job `ci-required` — the single unified CI check
+     covering `detect`, all five scope gates, all seven path-filtered jobs, and `python-sdk`)
+   - `PR title · Conventional Commits` (`.github/workflows/pr-title.yml`, job `pr-title`)
+   - `No internal names` (`.github/workflows/ci.yml`, job `internal-terms`)
+   - Optionally CodeQL checks when `ENABLE_CODE_SCANNING=true` and `DCO sign-off` when
+     `ENFORCE_DCO=true`.
+
+   Do **not** keep legacy redundant contexts (`Detect components`, `Docs · deck up to date, links`)
+   in `main` branch protection — `CI · required` already aggregates both jobs. The five existing
+   scope gates (`Rust · fmt, clippy, test, doc`, `cargo-deny · licences, advisories, bans, sources`,
+   `Fuzz smoke (60 s per target)`, `UI · lint, typecheck, test, build, e2e`, and
+   `Docs · deck up to date, links`) remain intact inside `ci.yml` as inputs to `CI · required`.
+
+   **Validation, drift detection, and human-only apply workflow**:
+   - **Static validation** (runs locally and in `ci.yml` `workflows`):
+     ```bash
+     python3 .github/scripts/check_branch_protection.py
+     ```
+   - **Read-only live drift check** (runs daily in `nightly.yml` with `RUNNER_CHECK_TOKEN`, exiting
+     cleanly with a notice when unset on forks or unconfigured clones):
+     ```bash
+     RUNNER_CHECK_TOKEN="<read-only-admin-pat>" GITHUB_REPOSITORY="gaurav46/unbak" \
+       python3 .github/scripts/check_branch_protection.py --check-live --require-token
+     ```
+   - **Operator apply mode** (human-only, never run in GitHub Actions; requires a PAT with
+     **Administration: Write**):
+     ```bash
+     # Preview the exact PATCH payload without modifying GitHub settings
+     GITHUB_REPOSITORY="gaurav46/unbak" \
+       python3 .github/scripts/check_branch_protection.py --apply --dry-run
+
+     # Apply required status checks to main and immediately re-verify live state
+     GH_ADMIN_TOKEN="<admin-write-pat>" GITHUB_REPOSITORY="gaurav46/unbak" \
+       python3 .github/scripts/check_branch_protection.py --apply
+     ```
 2. **Security**: turn on private vulnerability reporting (used by SECURITY.md), Dependabot alerts
    and security updates, and secret scanning with **push protection**. These are free on public
    repositories.
@@ -377,9 +409,11 @@ Do these in **Settings** on GitHub; they can't be committed.
    the list itself stays private.
    **Secret** `RUNNER_CHECK_TOKEN`: a fine-grained personal access token scoped to this repository
    with **Administration: Read** permission only (the built-in `GITHUB_TOKEN` cannot read
-   `/actions/runners`). When unset, CI automatically falls back to `ubuntu-latest`. If a second
-   macOS ARM64 runner is ever registered, add a custom `GPXMacbookProMax` label to target it
-   specifically (`select_runner.py` forwards all labels returned for the matched runner).
+   `/actions/runners`, branch protection, or rulesets). Used both by `select_runner.py` (falling
+   back to `ubuntu-latest` when unset) and by Nightly's read-only `branch-protection-drift` check
+   (exiting cleanly with a notice when unset). If a second macOS ARM64 runner is ever registered,
+   add a custom `GPXMacbookProMax` label to target it specifically (`select_runner.py` forwards all
+   labels returned for the matched runner).
 4. **Variables**: `ENABLE_CODE_SCANNING=true` once the repo is public (or has GitHub Code
    Security), and `ENFORCE_DCO=true` when external contributions open.
 5. **Actions**: allow only GitHub-authored and verified-creator actions plus the ones used here, and

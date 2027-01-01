@@ -139,6 +139,14 @@ rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (c
 `fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`), and
 requiring exact `X.Y.Z` pins on `mlugg/setup-zig` and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps.
 
+`.github/required-checks.yml` is the declarative manifest for `main` required status checks
+(`CI · required`, `PR title · Conventional Commits`, and `No internal names`, all `app_id: 15368`,
+without redundant `Detect components` or `Docs · deck up to date, links`). `check_branch_protection.py`
+validates the manifest statically against `.github/workflows/ci.yml` and `.github/workflows/pr-title.yml`
+in `ci.yml` (`workflows` job), runs read-only live drift checks in `nightly.yml` using `RUNNER_CHECK_TOKEN`
+(exiting cleanly with a notice when unset), and provides an explicit human-only `--apply` mode for
+maintainers (disabled inside GitHub Actions; see [docs/ci.md#one-time-repository-settings](docs/ci.md#one-time-repository-settings)).
+
 ```bash
 python3 .github/scripts/detect_changed_scopes.py --event-name pull_request --base-sha main --head-sha HEAD
 python3 .github/scripts/check_workflow_timeouts.py
@@ -147,6 +155,7 @@ python3 .github/scripts/check_container_pins.py
 python3 .github/scripts/check_toolchain_sync.py
 python3 .github/scripts/check_release_version.py
 python3 .github/scripts/check_ignored_tests.py
+python3 .github/scripts/check_branch_protection.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
