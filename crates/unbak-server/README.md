@@ -405,16 +405,17 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `entity_type`), and subsetting `virtual_foreign_keys` integrity (unique edge names, selected
   child/parent tables, and equal-length non-empty column lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
-  `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_options`,
-  `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array` for
-  `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for `csv_mask`, `character_scramble_array`,
-  `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
-  `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
-  `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
-  `random_boolean_array`, `random_timestamp_array`, `event_timestamps_sequence_arrays`,
-  `geo_pair_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
-  while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
-  pipeline execution time) on `tokio::task::spawn_blocking` with
+  `unbak-deid` transforms (`tokenize_array`, `integer_key_array`, `date_shift_array`,
+  `fake_array_with_options`, `redact_array`, `generalize_array`, `null_array`, `cast_array`,
+  `mask_semi_structured_array` for `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for
+  `csv_mask`, `character_scramble_array`, `character_substitution_array`, `regex_mask_array`,
+  `find_and_replace_array`, `noise_array`, `constant_array`, `categorical_array`,
+  `categorical_array_partitioned`, `continuous_arrays_partitioned`, `custom_categorical_array`,
+  `sequential_integer_array`, `random_number_array`, `random_boolean_array`,
+  `random_timestamp_array`, `event_timestamps_sequence_arrays`, `geo_pair_arrays`,
+  `evaluate_template_row`, `evaluate_algebraic_preview_row`, and element-wise `array_map` for
+  `ColumnRule::ArrayMap`, while emitting a warning and omitting output for `cross_table_sum`, which
+  aggregates child rows at pipeline execution time) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached

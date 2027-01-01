@@ -14,6 +14,9 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   lists). Both `LogicalType::TimestampMicrosecond` and `LogicalType::TimestampNanosecond` map to
   `IcebergPrimitiveType::Timestamp`; the `IcebergPrimitiveType::Timestamptz` enum variant is
   defined for Iceberg v2 completeness but is not emitted by `to_iceberg_primitive`.
+  `IcebergTypeMapper::build_iceberg_schema` marks non-PK columns optional (`required: false`) for
+  `WriteMode::Lake`, `WriteMode::Incremental`, and `WriteMode::FullRefreshAppend` (preserving
+  source field nullability for `WriteMode::Raw`).
 - **SQL Catalog (`catalog.rs`):** `LakeCatalog` async trait (`load_table`, `create_table`,
   `commit_metadata_cas`, `list_tables`) and canonical Postgres SQL queries targeting
   `iceberg.iceberg_tables` with compare-and-swap (CAS) metadata updates, plus
@@ -86,11 +89,14 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   functions of `(run_id, partition_id, file_seq)` and are streamed atomically via temp file +
   `sync_all()` + rename, so same-run partition retries overwrite the exact same path with
   byte-identical output while distinct runs never overwrite previously committed immutable snapshot
-  files. In `WriteMode::Incremental`, each run chains a new append snapshot onto the table's
-  current snapshot; delivery is at-least-once if a failure occurs after `IcebergSink::commit`
-  succeeds and before the control-plane watermark advances, meaning a replayed delta run will
-  append another Parquet snapshot containing duplicate rows until downstream compaction or
-  query-time deduplication.
+  files. In both `WriteMode::Incremental` and `WriteMode::FullRefreshAppend`, each run chains a
+  new append snapshot onto the table's current snapshot via `with_appended_snapshot` without
+  overwriting prior snapshot history. For `WriteMode::Incremental`, delivery is at-least-once if a
+  failure occurs after `IcebergSink::commit` succeeds and before the control-plane watermark
+  advances, meaning a replayed delta run will append another Parquet snapshot containing duplicate
+  rows until downstream compaction or query-time deduplication. By contrast,
+  `WriteMode::FullRefreshAppend` appends full-refresh snapshots on each run without watermark
+  replay semantics.
 - **Atomic coordinator commits (ADR 0004):** table metadata advances only via a single
   compare-and-swap on `iceberg.iceberg_tables`; concurrent conflicting commits fail cleanly
   without corrupting committed table state.
