@@ -8591,6 +8591,7 @@ fn build_schemas() -> Value {
         "ClonePipelineRequest",
         json!({
             "type": "object",
+            "additionalProperties": false,
             "required": ["name"],
             "properties": Value::Object(clone_pipeline_props)
         }),
@@ -10536,6 +10537,11 @@ mod tests {
         let schemas = spec["components"]["schemas"]
             .as_object()
             .expect("components.schemas");
+        assert_eq!(
+            schemas["ClonePipelineRequest"]["additionalProperties"],
+            json!(false),
+            "ClonePipelineRequest OpenAPI schema must set additionalProperties: false to match #[serde(deny_unknown_fields)]"
+        );
 
         let mut payload = build_full_schema_payload("ClonePipelineRequest", schemas);
         assert!(
