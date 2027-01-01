@@ -127,7 +127,8 @@ Pull requests in `.github/workflows/ci.yml` and `.github/workflows/codeql.yml` u
 `ubuntu-latest` through `rust` and `deny` on fuzz-only pull requests while skipping root workspace
 checks, aggregating every active CI job behind the unified `if: always() && !cancelled()`
 `ci-required` (`CI · required`) check — the single required CI check for `main`, alongside
-`PR title · Conventional Commits`, `No internal names`, and CodeQL when enabled — while keeping
+`PR title · Conventional Commits`, `No internal names`, and `codeql-required` (`CodeQL · required`)
+when `ENABLE_CODE_SCANNING=true` — while keeping
 the five existing scope pass-through aggregators `rust-gate`, `deny-gate`, `docs-gate`,
 `fuzz-smoke`, and `ui` intact during rollout and leaving `dco` and `internal-terms` independent),
 while `push` to `main`, `merge_group`, `schedule`, and `workflow_dispatch` enable all present
