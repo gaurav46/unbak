@@ -4740,6 +4740,7 @@ struct StoreInner {
     secrets: BTreeMap<Uuid, StoredSecret>,
     secrets_by_name: HashMap<String, Uuid>,
     connections: BTreeMap<Uuid, Connection>,
+    connections_by_workspace: BTreeMap<Uuid, BTreeSet<Uuid>>,
     sinks: BTreeMap<Uuid, SinkRecord>,
     snapshots: BTreeMap<Uuid, SourceSnapshot>,
     snapshots_by_connection: BTreeMap<Uuid, BTreeSet<SnapshotOrderKey>>,
@@ -4791,6 +4792,7 @@ struct StoreInner {
     pipeline_tag_assignments: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_policy: BTreeMap<Uuid, BTreeSet<Uuid>>,
     pipelines_by_connection: BTreeMap<Uuid, BTreeSet<Uuid>>,
+    pipelines_by_workspace: BTreeMap<Uuid, BTreeSet<Uuid>>,
     scheduled_pipelines_by_next_run: BTreeSet<(Timestamp, Uuid)>,
     pipelines_by_pending_freshness_job: BTreeMap<Uuid, BTreeSet<Uuid>>,
     runs: BTreeMap<Uuid, Run>,
@@ -5367,6 +5369,7 @@ impl StoreInner {
             secrets: BTreeMap::new(),
             secrets_by_name: HashMap::new(),
             connections: BTreeMap::new(),
+            connections_by_workspace: BTreeMap::new(),
             sinks: BTreeMap::new(),
             snapshots: BTreeMap::new(),
             snapshots_by_connection: BTreeMap::new(),
@@ -5418,6 +5421,7 @@ impl StoreInner {
             pipeline_tag_assignments: BTreeMap::new(),
             pipelines_by_policy: BTreeMap::new(),
             pipelines_by_connection: BTreeMap::new(),
+            pipelines_by_workspace: BTreeMap::new(),
             scheduled_pipelines_by_next_run: BTreeSet::new(),
             pipelines_by_pending_freshness_job: BTreeMap::new(),
             runs: BTreeMap::new(),
@@ -5450,6 +5454,36 @@ impl StoreInner {
         }
     }
 
+    fn insert_connection(&mut self, conn: Connection) -> Option<Connection> {
+        let conn_id = conn.id;
+        let workspace_id = conn.workspace_id;
+        let previous = self.connections.insert(conn_id, conn);
+        if let Some(ref prev) = previous
+            && let Some(set) = self.connections_by_workspace.get_mut(&prev.workspace_id)
+        {
+            set.remove(&prev.id);
+            if set.is_empty() {
+                self.connections_by_workspace.remove(&prev.workspace_id);
+            }
+        }
+        self.connections_by_workspace
+            .entry(workspace_id)
+            .or_default()
+            .insert(conn_id);
+        previous
+    }
+
+    fn remove_connection(&mut self, connection_id: &Uuid) -> Option<Connection> {
+        let removed = self.connections.remove(connection_id)?;
+        if let Some(set) = self.connections_by_workspace.get_mut(&removed.workspace_id) {
+            set.remove(&removed.id);
+            if set.is_empty() {
+                self.connections_by_workspace.remove(&removed.workspace_id);
+            }
+        }
+        Some(removed)
+    }
+
     fn scheduled_pipeline_index_key(pipeline: &Pipeline) -> Option<(Timestamp, Uuid)> {
         if pipeline.schedule_enabled
             && pipeline.schedule_cron.is_some()
@@ -5470,6 +5504,10 @@ impl StoreInner {
             .insert(pipeline.id);
         self.pipelines_by_connection
             .entry(pipeline.connection_id)
+            .or_default()
+            .insert(pipeline.id);
+        self.pipelines_by_workspace
+            .entry(pipeline.workspace_id)
             .or_default()
             .insert(pipeline.id);
         if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
@@ -5497,6 +5535,12 @@ impl StoreInner {
             set.remove(&pipeline.id);
             if set.is_empty() {
                 self.pipelines_by_connection.remove(&pipeline.connection_id);
+            }
+        }
+        if let Some(set) = self.pipelines_by_workspace.get_mut(&pipeline.workspace_id) {
+            set.remove(&pipeline.id);
+            if set.is_empty() {
+                self.pipelines_by_workspace.remove(&pipeline.workspace_id);
             }
         }
         if let Some(key) = Self::scheduled_pipeline_index_key(pipeline) {
@@ -6298,23 +6342,20 @@ impl StoreInner {
 
     fn workspace_summary(&self, ws: &Workspace, actor: &AuthUser) -> WorkspaceSummary {
         let pipeline_count = u32::try_from(
-            self.pipelines
-                .values()
-                .filter(|p| p.workspace_id == ws.id)
-                .count(),
+            self.pipelines_by_workspace
+                .get(&ws.id)
+                .map_or(0, BTreeSet::len),
         )
         .unwrap_or(u32::MAX);
         let connection_count = u32::try_from(
-            self.connections
-                .values()
-                .filter(|c| c.workspace_id == ws.id)
-                .count(),
+            self.connections_by_workspace
+                .get(&ws.id)
+                .map_or(0, BTreeSet::len),
         )
         .unwrap_or(u32::MAX);
         let member_count = u32::try_from(
             self.workspace_members
-                .keys()
-                .filter(|(wid, _)| *wid == ws.id)
+                .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
                 .count(),
         )
         .unwrap_or(u32::MAX);
@@ -6341,8 +6382,7 @@ impl StoreInner {
         let summary = self.workspace_summary(ws, actor);
         let mut members: Vec<WorkspaceMemberBinding> = self
             .workspace_members
-            .iter()
-            .filter(|((wid, _), _)| *wid == ws.id)
+            .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
             .filter_map(|((_, uid), binding)| {
                 let user = self.users.get(uid)?;
                 Some(WorkspaceMemberBinding {
@@ -6358,8 +6398,7 @@ impl StoreInner {
 
         let mut group_bindings: Vec<WorkspaceGroupBinding> = self
             .workspace_group_roles
-            .iter()
-            .filter(|((wid, _), _)| *wid == ws.id)
+            .range((ws.id, Uuid::nil())..=(ws.id, Uuid::max()))
             .filter_map(|((_, gid), binding)| {
                 let group = self.groups.get(gid)?;
                 Some(WorkspaceGroupBinding {
@@ -13981,23 +14020,20 @@ impl InMemoryStore {
         let sink_id = Uuid::new_v4();
 
         for (id, name) in [(conn_id, "scale-src"), (target_conn_id, "scale-src-target")] {
-            guard.connections.insert(
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                 id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: name.to_owned(),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(actor_id),
-                    created_at: now,
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+                name: name.to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(actor_id),
+                created_at: now,
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
         }
         guard.sinks.insert(
             sink_id,
@@ -20858,7 +20894,7 @@ impl MetadataStore for InMemoryStore {
                 latest_snapshot_id: None,
                 is_sample: false,
             };
-            guard.connections.insert(conn.id, conn.clone());
+            guard.insert_connection(conn.clone());
             let audit_event = AuditEvent {
                 workspace_id: actor.workspace_id,
                 actor_id: Some(actor.id()),
@@ -20995,7 +21031,7 @@ impl MetadataStore for InMemoryStore {
                 latest_snapshot_id: None,
                 is_sample: existing.is_sample,
             };
-            guard.connections.insert(connection_id, updated.clone());
+            guard.insert_connection(updated.clone());
             let hydrated = guard.connection_with_latest_snapshot(&updated);
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
@@ -21099,7 +21135,7 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
             }
-            guard.connections.remove(&connection_id);
+            guard.remove_connection(&connection_id);
             guard.remove_discovery_jobs_for_connection(connection_id);
             guard.remove_schema_changes_for_connection(connection_id);
             let audit_event = AuditEvent {
@@ -21473,8 +21509,8 @@ impl MetadataStore for InMemoryStore {
 
             let mut created = false;
 
-            if let BTreeEntry::Vacant(entry) = guard.connections.entry(sample_conn_id) {
-                entry.insert(build_sample_connection(workspace_id, now, actor_id));
+            if !guard.connections.contains_key(&sample_conn_id) {
+                guard.insert_connection(build_sample_connection(workspace_id, now, actor_id));
                 created = true;
             }
 
@@ -21810,7 +21846,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             for conn_id in &sample_conn_ids {
-                guard.connections.remove(conn_id);
+                guard.remove_connection(conn_id);
                 guard.latest_classifications_by_connection.remove(conn_id);
                 guard.active_discovery_by_connection.remove(conn_id);
                 if let Some(job_keys) = guard.discovery_jobs_by_connection.remove(conn_id) {
@@ -56340,20 +56376,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -56614,20 +56652,22 @@ mod tests {
         // Insert out of canonical order covering all 6 SchemaChangeOrderKey tie-breakers.
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -56950,20 +56990,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write initial");
             fn seed_test_snap(guard: &mut StoreInner, snap_id: Uuid, connection_id: Uuid) {
@@ -58808,23 +58850,20 @@ mod tests {
             let mut guard = store.write().expect("write lock");
             for c_idx in 0..200usize {
                 let conn_id = Uuid::new_v4();
-                guard.connections.insert(
-                    conn_id,
-                    Connection {
-                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                        id: conn_id,
-                        name: format!("Scale Connection {c_idx:03}"),
-                        kind: "postgres".to_owned(),
-                        config: json!({}),
-                        secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
-                        ssh_tunnel_secret_id: None,
-                        created_by: Some(admin.id()),
-                        created_at: Timestamp::now(),
-                        latest_snapshot_id: None,
-                        is_sample: false,
-                        worker_zone: None,
-                    },
-                );
+                guard.insert_connection(Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                    id: conn_id,
+                    name: format!("Scale Connection {c_idx:03}"),
+                    kind: "postgres".to_owned(),
+                    config: json!({}),
+                    secret_id: Some(cred_secret_ids[c_idx % cred_secret_ids.len()]),
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(admin.id()),
+                    created_at: Timestamp::now(),
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
             }
             for p_idx in 0..20usize {
                 let policy_id = Uuid::new_v4();
@@ -62819,23 +62858,20 @@ mod tests {
             for i in 0..50usize {
                 let id = Uuid::new_v4();
                 conn_ids.push(id);
-                guard.connections.insert(
+                guard.insert_connection(Connection {
+                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
                     id,
-                    Connection {
-                        workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                        id,
-                        name: format!("synthetic-conn-{i:02}"),
-                        kind: "mssql-bak".to_owned(),
-                        config: json!({ "uri": format!("s3://synthetic-bucket/conn-{i:02}/") }),
-                        secret_id: None,
-                        created_by: None,
-                        created_at: now,
-                        latest_snapshot_id: None,
-                        ssh_tunnel_secret_id: None,
-                        is_sample: false,
-                        worker_zone: None,
-                    },
-                );
+                    name: format!("synthetic-conn-{i:02}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({ "uri": format!("s3://synthetic-bucket/conn-{i:02}/") }),
+                    secret_id: None,
+                    created_by: None,
+                    created_at: now,
+                    latest_snapshot_id: None,
+                    ssh_tunnel_secret_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
             }
 
             for i in 0..1_000usize {
@@ -66230,23 +66266,20 @@ mod tests {
         // Seed 200 policies x 10 versions = 2,000 policy versions.
         {
             let mut guard = store.write().expect("write lock");
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: "Scale Source Conn".to_owned(),
-                    kind: "postgres".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(author.id()),
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: "Scale Source Conn".to_owned(),
+                kind: "postgres".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(author.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
 
             for p_idx in 0..200u128 {
                 let policy_id = Uuid::from_u128(0x0000_0000_0000_0000_0000_0000_0001_0000 + p_idx);
@@ -66794,23 +66827,20 @@ mod tests {
 
         {
             let mut guard = store.write().expect("write lock");
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: "Iso Conn".to_owned(),
-                    kind: "postgres".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: Some(author.id()),
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: "Iso Conn".to_owned(),
+                kind: "postgres".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(author.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
             for (pid, name, latest_ver, latest_state, latest_approved) in [
                 (
                     pol_a,
@@ -70056,20 +70086,22 @@ mod tests {
         let empty_snap_id = Uuid::new_v4();
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             seed_test_conn(&mut guard, conn_id);
@@ -70305,20 +70337,22 @@ mod tests {
 
         {
             fn seed_test_conn(guard: &mut StoreInner, id: Uuid) {
-                guard.connections.entry(id).or_insert_with(|| Connection {
-                    workspace_id: DEFAULT_WORKSPACE_ID,
-                    id,
-                    name: format!("test-conn-{id}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({}),
-                    secret_id: None,
-                    ssh_tunnel_secret_id: None,
-                    created_by: None,
-                    created_at: Timestamp::now(),
-                    latest_snapshot_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                });
+                if !guard.connections.contains_key(&id) {
+                    guard.insert_connection(Connection {
+                        workspace_id: DEFAULT_WORKSPACE_ID,
+                        id,
+                        name: format!("test-conn-{id}"),
+                        kind: "mssql-bak".to_owned(),
+                        config: json!({}),
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                        created_by: None,
+                        created_at: Timestamp::now(),
+                        latest_snapshot_id: None,
+                        is_sample: false,
+                        worker_zone: None,
+                    });
+                }
             }
             let mut guard = store.write().expect("write");
             seed_test_conn(&mut guard, conn_id);
@@ -78775,23 +78809,20 @@ mod tests {
         for c in 0..num_connections {
             let conn_id = Uuid::new_v4();
             conn_ids.push(conn_id);
-            guard.connections.insert(
-                conn_id,
-                Connection {
-                    workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
-                    id: conn_id,
-                    name: format!("synthetic-overview-conn-{c:02}"),
-                    kind: "mssql-bak".to_owned(),
-                    config: json!({ "uri": format!("s3://synthetic-bucket/conn-{c:02}/") }),
-                    secret_id: None,
-                    created_by: None,
-                    created_at: now,
-                    latest_snapshot_id: None,
-                    ssh_tunnel_secret_id: None,
-                    is_sample: false,
-                    worker_zone: None,
-                },
-            );
+            guard.insert_connection(Connection {
+                workspace_id: crate::models::DEFAULT_WORKSPACE_ID,
+                id: conn_id,
+                name: format!("synthetic-overview-conn-{c:02}"),
+                kind: "mssql-bak".to_owned(),
+                config: json!({ "uri": format!("s3://synthetic-bucket/conn-{c:02}/") }),
+                secret_id: None,
+                created_by: None,
+                created_at: now,
+                latest_snapshot_id: None,
+                ssh_tunnel_secret_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
 
             for s in 0..snapshots_per_connection {
                 let snap_id = Uuid::new_v4();
@@ -89817,6 +89848,531 @@ mod tests {
             .await
             .expect("import create using another workspace's pipeline name must succeed");
         assert_eq!(imported.name, "shared-import-name");
+    }
+
+    fn assert_workspace_resource_index_parity(guard: &StoreInner) {
+        let mut expected_pipelines: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for pipeline in guard.pipelines.values() {
+            expected_pipelines
+                .entry(pipeline.workspace_id)
+                .or_default()
+                .insert(pipeline.id);
+        }
+        assert!(
+            guard.pipelines_by_workspace.values().all(|s| !s.is_empty()),
+            "pipelines_by_workspace must not retain empty sets"
+        );
+        assert_eq!(guard.pipelines_by_workspace, expected_pipelines);
+
+        let mut expected_connections: BTreeMap<Uuid, BTreeSet<Uuid>> = BTreeMap::new();
+        for conn in guard.connections.values() {
+            expected_connections
+                .entry(conn.workspace_id)
+                .or_default()
+                .insert(conn.id);
+        }
+        assert!(
+            guard
+                .connections_by_workspace
+                .values()
+                .all(|s| !s.is_empty()),
+            "connections_by_workspace must not retain empty sets"
+        );
+        assert_eq!(guard.connections_by_workspace, expected_connections);
+    }
+
+    async fn create_test_workspace(
+        store: &InMemoryStore,
+        admin: &AuthUser,
+        slug: &str,
+    ) -> Workspace {
+        store
+            .create_workspace(
+                admin,
+                CreateWorkspaceRequest {
+                    slug: slug.to_owned(),
+                    display_name: format!("Workspace {slug}"),
+                    description: String::new(),
+                },
+            )
+            .await
+            .expect("create workspace")
+    }
+
+    #[tokio::test]
+    async fn workspace_summary_and_detail_stay_exact_across_resource_and_role_mutations() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "widx-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "widx-alpha").await;
+        let ws_b = create_test_workspace(&store, &admin, "widx-beta").await;
+        let ws_empty = create_test_workspace(&store, &admin, "widx-empty").await;
+
+        let empty_detail = store
+            .get_workspace(&admin, ws_empty.id)
+            .await
+            .expect("empty");
+        assert_eq!(empty_detail.workspace.pipeline_count, 0);
+        assert_eq!(empty_detail.workspace.connection_count, 0);
+        assert_eq!(empty_detail.workspace.member_count, 0);
+        assert!(empty_detail.members.is_empty());
+        assert!(empty_detail.group_bindings.is_empty());
+
+        let fx_a = setup_workspace_pipeline_fixture(&store, "widxa", ws_a.id).await;
+        let extra_conn = store
+            .create_connection(
+                &fx_a.actor,
+                CreateConnectionRequest {
+                    name: "widxa-extra".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create extra conn");
+        store
+            .update_connection(
+                &fx_a.actor,
+                extra_conn.id,
+                UpdateConnectionRequest {
+                    name: Some("widxa-extra-renamed".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("update extra conn");
+        let cloned = store
+            .clone_pipeline(
+                &fx_a.actor,
+                fx_a.pipeline.id,
+                ClonePipelineRequest {
+                    name: "widxa-cloned".to_owned(),
+                    destination_table_prefix: Some(Some("clone_".to_owned())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("clone pipeline");
+
+        let mut wsb_admin = admin.clone();
+        wsb_admin.workspace_id = ws_b.id;
+        store
+            .seed_sample_dataset(Some(&wsb_admin))
+            .await
+            .expect("seed ws_b sample dataset");
+
+        let listed = store.list_workspaces(&admin, false).await.expect("list");
+        let sum_a = listed.iter().find(|w| w.id == ws_a.id).expect("ws_a");
+        let sum_b = listed.iter().find(|w| w.id == ws_b.id).expect("ws_b");
+        assert_eq!((sum_a.pipeline_count, sum_a.connection_count), (2, 2));
+        assert_eq!((sum_b.pipeline_count, sum_b.connection_count), (0, 1));
+
+        store
+            .delete_connection(&fx_a.actor, extra_conn.id)
+            .await
+            .expect("delete extra conn");
+        store
+            .delete_pipeline(&fx_a.actor, cloned.id)
+            .await
+            .expect("delete cloned pipeline");
+        store
+            .delete_sample_dataset(&wsb_admin, false)
+            .await
+            .expect("reset ws_b sample dataset");
+
+        let listed_after = store
+            .list_workspaces(&admin, false)
+            .await
+            .expect("list after");
+        let sum_a2 = listed_after.iter().find(|w| w.id == ws_a.id).expect("ws_a");
+        let sum_b2 = listed_after.iter().find(|w| w.id == ws_b.id).expect("ws_b");
+        assert_eq!((sum_a2.pipeline_count, sum_a2.connection_count), (1, 1));
+        assert_eq!((sum_b2.pipeline_count, sum_b2.connection_count), (0, 0));
+
+        let guard = store.read().expect("read");
+        assert!(!guard.connections_by_workspace.contains_key(&ws_b.id));
+        assert_workspace_resource_index_parity(&guard);
+    }
+
+    #[tokio::test]
+    async fn workspace_detail_range_queries_members_and_groups_in_sorted_order() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wgrp-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "wgrp-alpha").await;
+        let ws_b = create_test_workspace(&store, &admin, "wgrp-beta").await;
+
+        let u_zoe = mk_fast_user(&store, "zoe-member", vec![Role::Viewer]).await;
+        let u_amy = mk_fast_user(&store, "amy-member", vec![Role::Viewer]).await;
+        let u_bob = mk_fast_user(&store, "bob-other-ws", vec![Role::Viewer]).await;
+
+        let g_zeta = store
+            .create_group(
+                &admin,
+                CreateGroupRequest {
+                    slug: "wgrp-zeta".to_owned(),
+                    display_name: "Zeta Team".to_owned(),
+                    description: String::new(),
+                    external_claim: None,
+                    roles: Vec::new(),
+                },
+            )
+            .await
+            .expect("create zeta group");
+        let g_alpha = store
+            .create_group(
+                &admin,
+                CreateGroupRequest {
+                    slug: "wgrp-alpha".to_owned(),
+                    display_name: "Alpha Team".to_owned(),
+                    description: String::new(),
+                    external_claim: None,
+                    roles: Vec::new(),
+                },
+            )
+            .await
+            .expect("create alpha group");
+
+        store
+            .set_workspace_member_roles(
+                &admin,
+                ws_a.id,
+                u_zoe.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zoe");
+        let detail_a = store
+            .set_workspace_member_roles(
+                &admin,
+                ws_a.id,
+                u_amy.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["operator".to_owned()],
+                },
+            )
+            .await
+            .expect("bind amy");
+        store
+            .set_workspace_member_roles(
+                &admin,
+                ws_b.id,
+                u_bob.id(),
+                SetWorkspaceMemberRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind bob in ws_b");
+
+        assert_eq!(detail_a.workspace.member_count, 2);
+        let usernames: Vec<&str> = detail_a
+            .members
+            .iter()
+            .map(|m| m.username.as_str())
+            .collect();
+        assert_eq!(usernames, vec!["amy-member", "zoe-member"]);
+
+        store
+            .set_workspace_group_roles(
+                &admin,
+                ws_a.id,
+                g_zeta.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zeta");
+        let detail_groups = store
+            .set_workspace_group_roles(
+                &admin,
+                ws_a.id,
+                g_alpha.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["operator".to_owned()],
+                },
+            )
+            .await
+            .expect("bind alpha");
+        store
+            .set_workspace_group_roles(
+                &admin,
+                ws_b.id,
+                g_zeta.id,
+                SetWorkspaceGroupRolesRequest {
+                    roles: vec!["viewer".to_owned()],
+                },
+            )
+            .await
+            .expect("bind zeta in ws_b");
+
+        let group_names: Vec<&str> = detail_groups
+            .group_bindings
+            .iter()
+            .map(|g| g.group_display_name.as_str())
+            .collect();
+        assert_eq!(group_names, vec!["Alpha Team", "Zeta Team"]);
+
+        store
+            .remove_workspace_member(&admin, ws_a.id, u_zoe.id())
+            .await
+            .expect("remove zoe");
+        store
+            .remove_workspace_group(&admin, ws_a.id, g_alpha.id)
+            .await
+            .expect("remove alpha");
+
+        let final_a = store
+            .get_workspace(&admin, ws_a.id)
+            .await
+            .expect("final ws_a");
+        assert_eq!(final_a.workspace.member_count, 1);
+        assert_eq!(final_a.members.len(), 1);
+        assert_eq!(final_a.members[0].username, "amy-member");
+        assert_eq!(final_a.group_bindings.len(), 1);
+        assert_eq!(final_a.group_bindings[0].group_display_name, "Zeta Team");
+    }
+
+    #[tokio::test]
+    async fn workspace_resource_index_handles_connection_overwrite_and_dangling_member_keys() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wedge-admin", vec![Role::Admin]).await;
+        let ws_a = create_test_workspace(&store, &admin, "wedge-a").await;
+        let ws_b = create_test_workspace(&store, &admin, "wedge-b").await;
+
+        let conn_id = Uuid::new_v4();
+        let orphan_user_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+            guard.insert_connection(Connection {
+                workspace_id: ws_a.id,
+                id: conn_id,
+                name: "movable-conn".to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(admin.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
+            assert_workspace_resource_index_parity(&guard);
+
+            // Overwriting the same connection ID with a different workspace_id must unindex ws_a.
+            let prev = guard.insert_connection(Connection {
+                workspace_id: ws_b.id,
+                id: conn_id,
+                name: "movable-conn".to_owned(),
+                kind: "mssql-bak".to_owned(),
+                config: json!({}),
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+                created_by: Some(admin.id()),
+                created_at: Timestamp::now(),
+                latest_snapshot_id: None,
+                is_sample: false,
+                worker_zone: None,
+            });
+            assert!(prev.is_some());
+            assert!(!guard.connections_by_workspace.contains_key(&ws_a.id));
+            assert_workspace_resource_index_parity(&guard);
+
+            // Insert a dangling workspace_members key whose user record does not exist.
+            guard.workspace_members.insert(
+                (ws_b.id, orphan_user_id),
+                StoredWorkspaceMember {
+                    roles: vec!["viewer".to_owned()],
+                    added_at: Timestamp::now(),
+                },
+            );
+        }
+
+        let detail_a = store.get_workspace(&admin, ws_a.id).await.expect("ws_a");
+        let detail_b = store.get_workspace(&admin, ws_b.id).await.expect("ws_b");
+        assert_eq!(detail_a.workspace.connection_count, 0);
+        assert_eq!(detail_b.workspace.connection_count, 1);
+        assert_eq!(detail_b.workspace.member_count, 1);
+        assert!(detail_b.members.is_empty());
+    }
+
+    async fn seed_multi_workspace_scale_fixture(
+        store: &InMemoryStore,
+        admin: &AuthUser,
+        num_workspaces: usize,
+        pipelines_per_ws: usize,
+        connections_per_ws: usize,
+        members_per_ws: usize,
+        groups_per_ws: usize,
+    ) -> Vec<Uuid> {
+        let mut shared_users = Vec::with_capacity(members_per_ws);
+        for m in 0..members_per_ws {
+            let user =
+                mk_fast_user(store, &format!("scale-ws-user-{m:03}"), vec![Role::Viewer]).await;
+            shared_users.push(user.id());
+        }
+        let mut shared_groups = Vec::with_capacity(groups_per_ws);
+        for g in 0..groups_per_ws {
+            let group = store
+                .create_group(
+                    admin,
+                    CreateGroupRequest {
+                        slug: format!("scale-ws-grp-{g:03}"),
+                        display_name: format!("Scale Group {g:03}"),
+                        description: String::new(),
+                        external_claim: None,
+                        roles: Vec::new(),
+                    },
+                )
+                .await
+                .expect("create scale group");
+            shared_groups.push(group.id);
+        }
+        let template_ws = create_test_workspace(store, admin, "scale-template").await;
+        let template = setup_workspace_pipeline_fixture(store, "scaletpl", template_ws.id)
+            .await
+            .pipeline;
+
+        let mut guard = store.write().expect("write lock");
+        let now = Timestamp::now();
+        let mut ws_ids = Vec::with_capacity(num_workspaces);
+        for w in 0..num_workspaces {
+            let ws_id = Uuid::new_v4();
+            let slug = format!("scale-ws-{w:04}");
+            guard.workspace_ids_by_slug.insert(slug.clone(), ws_id);
+            guard.workspaces.insert(
+                ws_id,
+                Workspace {
+                    id: ws_id,
+                    slug,
+                    display_name: format!("Scale Workspace {w:04}"),
+                    description: String::new(),
+                    status: WorkspaceStatus::Active,
+                    created_by: Some(admin.id()),
+                    created_at: now,
+                    updated_at: now,
+                    archived_at: None,
+                    archived_by: None,
+                },
+            );
+            ws_ids.push(ws_id);
+
+            let mut first_conn_id = Uuid::nil();
+            for c in 0..connections_per_ws {
+                let cid = Uuid::new_v4();
+                if c == 0 {
+                    first_conn_id = cid;
+                }
+                guard.insert_connection(Connection {
+                    workspace_id: ws_id,
+                    id: cid,
+                    name: format!("scale-conn-{w:04}-{c:02}"),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    created_by: Some(admin.id()),
+                    created_at: now,
+                    latest_snapshot_id: None,
+                    is_sample: false,
+                    worker_zone: None,
+                });
+            }
+            for p in 0..pipelines_per_ws {
+                let mut pipeline = template.clone();
+                pipeline.workspace_id = ws_id;
+                pipeline.id = Uuid::new_v4();
+                pipeline.name = format!("scale-pipe-{w:04}-{p:02}");
+                pipeline.connection_id = first_conn_id;
+                guard.index_pipeline(&pipeline);
+                guard.pipelines.insert(pipeline.id, pipeline);
+            }
+            for &uid in &shared_users {
+                guard.workspace_members.insert(
+                    (ws_id, uid),
+                    StoredWorkspaceMember {
+                        roles: vec!["viewer".to_owned()],
+                        added_at: now,
+                    },
+                );
+            }
+            for &gid in &shared_groups {
+                guard.workspace_group_roles.insert(
+                    (ws_id, gid),
+                    StoredWorkspaceGroupBinding {
+                        roles: vec!["viewer".to_owned()],
+                        added_at: now,
+                    },
+                );
+            }
+        }
+        assert_workspace_resource_index_parity(&guard);
+        ws_ids
+    }
+
+    #[tokio::test]
+    async fn list_workspaces_and_get_workspace_scale_subquadratically() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "wscale-admin", vec![Role::Admin]).await;
+        let ws_ids = seed_multi_workspace_scale_fixture(&store, &admin, 200, 10, 10, 5, 3).await;
+        let seeded_set: BTreeSet<Uuid> = ws_ids.iter().copied().collect();
+
+        // Warm up and verify exact counts across all 200 seeded workspaces.
+        let listed = store.list_workspaces(&admin, false).await.expect("list");
+        assert_eq!(listed.len(), 202);
+        for summary in listed.iter().filter(|w| seeded_set.contains(&w.id)) {
+            assert_eq!(summary.pipeline_count, 10);
+            assert_eq!(summary.connection_count, 10);
+            assert_eq!(summary.member_count, 5);
+        }
+
+        let target_ws = ws_ids[100];
+        let detail = store
+            .get_workspace(&admin, target_ws)
+            .await
+            .expect("get_workspace");
+        assert_eq!(detail.workspace.pipeline_count, 10);
+        assert_eq!(detail.workspace.connection_count, 10);
+        assert_eq!(detail.workspace.member_count, 5);
+        assert_eq!(detail.members.len(), 5);
+        assert_eq!(detail.group_bindings.len(), 3);
+
+        const ITERS: u32 = 20;
+        let list_start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let res = store.list_workspaces(&admin, false).await.expect("list");
+            assert_eq!(res.len(), 202);
+        }
+        let list_elapsed = list_start.elapsed();
+
+        let get_start = std::time::Instant::now();
+        for _ in 0..ITERS {
+            let res = store
+                .get_workspace(&admin, target_ws)
+                .await
+                .expect("get_workspace");
+            assert_eq!(res.members.len(), 5);
+        }
+        let get_elapsed = get_start.elapsed();
+
+        eprintln!(
+            "multi-workspace scale (W=200, P=2000, C=2000, M=1000, G=600): list_workspaces={:?}/call, get_workspace={:?}/call",
+            list_elapsed / ITERS,
+            get_elapsed / ITERS
+        );
+        assert!(
+            list_elapsed < std::time::Duration::from_secs(5),
+            "20x list_workspaces over 200 workspaces took {list_elapsed:?}"
+        );
+        assert!(
+            get_elapsed < std::time::Duration::from_secs(2),
+            "20x get_workspace over 200 workspaces took {get_elapsed:?}"
+        );
     }
 }
 
