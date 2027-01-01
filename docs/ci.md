@@ -370,7 +370,8 @@ live repository settings cannot be mutated by automated workflows.
      covering `detect`, all five scope gates, all seven path-filtered jobs, and `python-sdk`)
    - `PR title · Conventional Commits` (`.github/workflows/pr-title.yml`, job `pr-title`)
    - `No internal names` (`.github/workflows/ci.yml`, job `internal-terms`)
-   - Optionally CodeQL checks when `ENABLE_CODE_SCANNING=true` and `DCO sign-off` when
+   - Optionally `CodeQL · required` (the single unified `codeql.yml` check covering `detect` and
+     all five language jobs) when `ENABLE_CODE_SCANNING=true`, and `DCO sign-off` when
      `ENFORCE_DCO=true`.
 
    Do **not** keep legacy redundant contexts (`Detect components`, `Docs · deck up to date, links`)
@@ -391,13 +392,16 @@ live repository settings cannot be mutated by automated workflows.
        python3 .github/scripts/check_branch_protection.py --check-live --require-token
      ```
    - **Operator apply mode** (human-only, never run in GitHub Actions; requires a PAT with
-     **Administration: Write**):
+     **Administration: Write**; updates **classic branch protection** only via
+     `PATCH /repos/{repo}/branches/main/protection/required_status_checks` — it does **not**
+     create or modify GitHub Rulesets, which must be updated separately in **Settings → Rules**
+     or via the Rulesets API if used):
      ```bash
      # Preview the exact PATCH payload without modifying GitHub settings
      GITHUB_REPOSITORY="gaurav46/unbak" \
        python3 .github/scripts/check_branch_protection.py --apply --dry-run
 
-     # Apply required status checks to main and immediately re-verify live state
+     # Apply required status checks to main (classic branch protection only) and re-verify live state
      GH_ADMIN_TOKEN="<admin-write-pat>" GITHUB_REPOSITORY="gaurav46/unbak" \
        python3 .github/scripts/check_branch_protection.py --apply
      ```

@@ -500,13 +500,17 @@ def compare_live_protection(
             )
             continue
 
-        # Succeed if at least one enforcement source satisfies the required app_id
-        # (or reports context-only without app_id metadata).
-        app_id_satisfied = any(
-            (not m.app_id_known) or (m.app_id == check.app_id) for m in matches
-        )
-        if not app_id_satisfied:
-            observed = ", ".join(f"{m.source}(app_id={m.app_id!r})" for m in matches)
+        # Fail closed: every enforcement source for this context must explicitly
+        # verify the expected app_id (no fail-open acceptance of legacy context-only
+        # entries or mismatched rulesets).
+        mismatched = [
+            m for m in matches if (not m.app_id_known) or (m.app_id != check.app_id)
+        ]
+        if mismatched:
+            observed = ", ".join(
+                f"{m.source}(app_id={'unknown' if not m.app_id_known else repr(m.app_id)})"
+                for m in matches
+            )
             errors.append(
                 f"required status check {check.context!r} has wrong app_id: "
                 f"expected {check.app_id}, observed {observed}"
@@ -559,10 +563,16 @@ def fetch_live_protection(
         if not isinstance(page_data, list):
             raise ValueError("expected JSON list from rulesets API")
         for item in page_data:
-            if isinstance(item, dict):
-                rulesets_summary.append(item)
+            if not isinstance(item, dict):
+                raise ValueError("expected JSON object entries from rulesets API")
+            rulesets_summary.append(item)
         if len(page_data) < PER_PAGE:
             break
+    else:
+        raise ValueError(
+            f"rulesets API pagination exceeded MAX_PAGES={MAX_PAGES} "
+            f"(received full page of {PER_PAGE} items on page {MAX_PAGES})"
+        )
 
     full_rulesets: list[dict[str, Any]] = []
     for item in rulesets_summary:
@@ -576,8 +586,9 @@ def fetch_live_protection(
             continue
         detail_url = f"{base}/repos/{repo}/rulesets/{ruleset_id}"
         detail = requester("GET", detail_url, token, timeout, None)
-        if isinstance(detail, dict):
-            full_rulesets.append(detail)
+        if not isinstance(detail, dict):
+            raise ValueError(f"expected JSON object from rulesets/{ruleset_id} API")
+        full_rulesets.append(detail)
 
     return branch_data, full_rulesets
 

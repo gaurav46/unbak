@@ -225,6 +225,200 @@ class LiveDriftCheckTest(unittest.TestCase):
         self.assertIn("wrong app_id", errors[0])
         self.assertIn("CI · required", errors[0])
 
+    def test_fails_closed_when_legacy_contexts_lack_app_id_metadata(self) -> None:
+        payload = {
+            "name": "main",
+            "protected": True,
+            "protection": {
+                "enabled": True,
+                "required_status_checks": {
+                    "contexts": [
+                        "CI · required",
+                        "PR title · Conventional Commits",
+                        "No internal names",
+                    ],
+                },
+            },
+        }
+        errors, _ = cbp.compare_live_protection(self.manifest, payload, [])
+        self.assertEqual(len(errors), 3)
+        for ctx in ("CI · required", "PR title · Conventional Commits", "No internal names"):
+            self.assertTrue(
+                any(ctx in e and "wrong app_id" in e and "app_id=unknown" in e for e in errors),
+                msg=f"expected fail-closed app_id=unknown error for {ctx}, got {errors}",
+            )
+
+    def test_fails_closed_when_another_ruleset_has_mismatched_app_id(self) -> None:
+        mismatched_ruleset = {
+            "id": 99,
+            "name": "extra-ruleset",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["refs/heads/main"], "exclude": []}},
+            "rules": [
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [
+                            {"context": "CI · required", "integration_id": 99999},
+                        ]
+                    },
+                }
+            ],
+        }
+        errors, _ = cbp.compare_live_protection(
+            self.manifest,
+            _compliant_branch_payload(),
+            [mismatched_ruleset],
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("CI · required", errors[0])
+        self.assertIn("wrong app_id", errors[0])
+        self.assertIn("ruleset:extra-ruleset(app_id=99999)", errors[0])
+
+    def test_fails_closed_when_legacy_contexts_paired_with_compliant_ruleset(self) -> None:
+        legacy_payload = {
+            "name": "main",
+            "protected": True,
+            "protection": {
+                "enabled": True,
+                "required_status_checks": {
+                    "contexts": ["CI · required"],
+                },
+            },
+        }
+        compliant_ruleset = {
+            "id": 42,
+            "name": "main-protection",
+            "target": "branch",
+            "enforcement": "active",
+            "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+            "rules": [
+                {
+                    "type": "required_status_checks",
+                    "parameters": {
+                        "required_status_checks": [
+                            {"context": "CI · required", "integration_id": 15368},
+                            {"context": "PR title · Conventional Commits", "integration_id": 15368},
+                            {"context": "No internal names", "integration_id": 15368},
+                        ]
+                    },
+                }
+            ],
+        }
+        errors, _ = cbp.compare_live_protection(self.manifest, legacy_payload, [compliant_ruleset])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("CI · required", errors[0])
+        self.assertIn("branch_protection(app_id=unknown)", errors[0])
+
+    def test_fetch_raises_value_error_on_non_dict_ruleset_detail(self) -> None:
+        def fake_requester(
+            method: str,
+            url: str,
+            token: str,
+            timeout: int,
+            payload: dict[str, Any] | None,
+        ) -> Any:
+            if url.endswith("/branches/main"):
+                return {"name": "main", "protected": False}
+            if "/rulesets?" in url:
+                return [{"id": 7, "name": "main-rules", "target": "branch", "enforcement": "active"}]
+            if url.endswith("/rulesets/7"):
+                return ["unexpected-list"]
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with self.assertRaisesRegex(ValueError, "expected JSON object from rulesets/7 API"):
+            cbp.fetch_live_protection(
+                api_url="https://api.github.com",
+                repo="gaurav46/unbak",
+                branch="main",
+                token="read-only-test-token",
+                requester=fake_requester,
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cbp.main(
+                ["--check-live"],
+                env={
+                    "GITHUB_REPOSITORY": "gaurav46/unbak",
+                    "RUNNER_CHECK_TOKEN": "read-only-test-token",
+                },
+                requester=fake_requester,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn("expected JSON object from rulesets/7 API", stderr.getvalue())
+
+    def test_fetch_raises_value_error_when_rulesets_exceed_max_pages(self) -> None:
+        def full_pages_requester(
+            method: str,
+            url: str,
+            token: str,
+            timeout: int,
+            payload: dict[str, Any] | None,
+        ) -> Any:
+            if url.endswith("/branches/main"):
+                return _compliant_branch_payload()
+            if "/rulesets?" in url:
+                return [
+                    {"id": i, "name": f"r-{i}", "target": "tag", "enforcement": "disabled"}
+                    for i in range(cbp.PER_PAGE)
+                ]
+            raise AssertionError(f"unexpected URL: {url}")
+
+        with self.assertRaisesRegex(ValueError, f"MAX_PAGES={cbp.MAX_PAGES}"):
+            cbp.fetch_live_protection(
+                api_url="https://api.github.com",
+                repo="gaurav46/unbak",
+                branch="main",
+                token="read-only-test-token",
+                requester=full_pages_requester,
+            )
+
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            rc = cbp.main(
+                ["--check-live"],
+                env={
+                    "GITHUB_REPOSITORY": "gaurav46/unbak",
+                    "RUNNER_CHECK_TOKEN": "read-only-test-token",
+                },
+                requester=full_pages_requester,
+            )
+        self.assertEqual(rc, 1)
+        self.assertIn(f"MAX_PAGES={cbp.MAX_PAGES}", stderr.getvalue())
+
+    def test_fetch_allows_partial_final_page_at_max_pages(self) -> None:
+        def partial_last_page_requester(
+            method: str,
+            url: str,
+            token: str,
+            timeout: int,
+            payload: dict[str, Any] | None,
+        ) -> Any:
+            if url.endswith("/branches/main"):
+                return _compliant_branch_payload()
+            if f"page={cbp.MAX_PAGES}" in url:
+                return [{"id": 999, "name": "last", "target": "tag", "enforcement": "disabled"}]
+            if "/rulesets?" in url:
+                return [
+                    {"id": i, "name": f"r-{i}", "target": "tag", "enforcement": "disabled"}
+                    for i in range(cbp.PER_PAGE)
+                ]
+            raise AssertionError(f"unexpected URL: {url}")
+
+        branch_data, rulesets = cbp.fetch_live_protection(
+            api_url="https://api.github.com",
+            repo="gaurav46/unbak",
+            branch="main",
+            token="read-only-test-token",
+            requester=partial_last_page_requester,
+        )
+        self.assertEqual(branch_data["name"], "main")
+        self.assertEqual(rulesets, [])
+
     def test_fails_when_branch_unprotected(self) -> None:
         errors, _ = cbp.compare_live_protection(
             self.manifest,
