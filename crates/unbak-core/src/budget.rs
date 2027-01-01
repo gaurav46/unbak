@@ -22,7 +22,7 @@ pub struct BudgetStats {
     pub capacity: usize,
     /// Bytes currently held by active [`BudgetPermit`]s.
     pub in_use: usize,
-    /// High-water mark of `in_use` bytes since creation.
+    /// High-water mark of `in_use` bytes since creation or the last [`ByteBudget::reset_peak`].
     pub peak_in_use: usize,
     /// Number of acquisitions that had to wait for permits to become available.
     pub waits: u64,
@@ -129,6 +129,14 @@ impl ByteBudget {
             waits: self.inner.waits.load(Ordering::Relaxed),
             rejections: self.inner.rejections.load(Ordering::Relaxed),
         }
+    }
+
+    /// Reset `peak_in_use` to the current `in_use` level.
+    pub fn reset_peak(&self) {
+        let current = self.inner.in_use.load(Ordering::Acquire);
+        self.inner.peak_in_use.store(current, Ordering::Release);
+        let latest = self.inner.in_use.load(Ordering::Acquire);
+        self.inner.peak_in_use.fetch_max(latest, Ordering::AcqRel);
     }
 
     /// Close the budget, waking and failing all current and future waiters with
@@ -421,7 +429,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn split_release_and_merge_maintain_exact_accounting() {
+    async fn split_release_merge_and_reset_peak_maintain_exact_accounting() {
         let budget = ByteBudget::new(1000).expect("budget");
         let mut p1 = budget.acquire(600).await.expect("p1");
         let p2 = budget.acquire(300).await.expect("p2");
@@ -444,6 +452,9 @@ mod tests {
         drop(p2);
         assert_eq!(budget.stats().in_use, 450);
         assert_eq!(budget.stats().peak_in_use, 900);
+
+        budget.reset_peak();
+        assert_eq!(budget.stats().peak_in_use, 450);
 
         drop(p1);
         assert_eq!(budget.stats().in_use, 0);

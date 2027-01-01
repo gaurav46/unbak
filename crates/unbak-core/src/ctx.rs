@@ -74,6 +74,13 @@ impl Ctx {
         }
     }
 
+    /// Attach a [`KeyProvider`] to this context.
+    #[must_use]
+    pub fn with_key_provider(mut self, keys: Arc<dyn KeyProvider>) -> Self {
+        self.keys = Some(keys);
+        self
+    }
+
     /// Attach a per-partition [`CheckpointTracker`] to this context.
     #[must_use]
     pub fn with_checkpoint_tracker(mut self, tracker: Arc<CheckpointTracker>) -> Self {
