@@ -86,7 +86,10 @@ run `.github/scripts/detect_changed_scopes.py` (Python 3 stdlib only, reusing
   aggregates `detect`, the five existing scope pass-through gates (`rust-gate`, `deny-gate`,
   `docs-gate`, `fuzz-smoke`, `ui`, kept intact during rollout), and all path-filtered jobs
   (`integration-smoke`, `helm`, `workflows`, `compose`, `deploy-scripts`, `python-sdk`,
-  `terraform-and-openapi`, `containers`). Fuzz-only pull requests (`fuzz=true`, `rust=false`) run
+  `terraform-and-openapi`, `containers`), and in `.github/workflows/codeql.yml` through the
+  matching `if: always() && !cancelled() && vars.ENABLE_CODE_SCANNING == 'true'` pass-through
+  aggregator `codeql-required` (`CodeQL · required`), which aggregates `detect` and all five
+  language jobs (`actions`, `rust`, `typescript`, `python`, `go`). Fuzz-only pull requests (`fuzz=true`, `rust=false`) run
   fuzz `fmt`, `clippy`, and `cargo-deny` through `rust` and `deny` on `ubuntu-latest` while
   skipping root workspace checks (and `rust-gate` / `deny-gate` require those jobs to succeed
   whenever either `rust` or `fuzz` is `true`). `python-sdk` runs when
