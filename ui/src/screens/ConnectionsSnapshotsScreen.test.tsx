@@ -644,6 +644,39 @@ describe('ConnectionsSnapshotsScreen', () => {
   it('reuses a persistent role="status" container as a discovery job transitions from leased to completed', async () => {
     const connId = '00000000-0000-4000-8002-000000000202';
     const startedAt = new Date().toISOString();
+    let scanCompleted = false;
+
+    const leasedJob = {
+      id: '00000000-0000-4000-8013-000000000202',
+      connection_id: connId,
+      status: 'leased',
+      requested_by: '00000000-0000-4000-8001-000000000001',
+      lease_owner: 'worker-scan-7',
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: startedAt,
+      started_at: startedAt,
+      finished_at: null,
+    };
+
+    const completedJob = (connectionId: string) => ({
+      id: '00000000-0000-4000-8013-000000000202',
+      connection_id: connectionId,
+      status: 'completed',
+      requested_by: '00000000-0000-4000-8001-000000000001',
+      lease_owner: 'worker-scan-7',
+      lease_expires_at: null,
+      snapshot_id: 'snap-202',
+      tables_discovered: 6,
+      suggestions_registered: 9,
+      error_detail: null,
+      created_at: startedAt,
+      started_at: startedAt,
+      finished_at: new Date().toISOString(),
+    });
 
     server.use(
       http.get(`${API_BASE}/connections/overview`, () =>
@@ -659,44 +692,12 @@ describe('ConnectionsSnapshotsScreen', () => {
               created_at: startedAt,
             },
             snapshots: [],
-            discovery_jobs: [
-              {
-                id: '00000000-0000-4000-8013-000000000202',
-                connection_id: connId,
-                status: 'leased',
-                requested_by: '00000000-0000-4000-8001-000000000001',
-                lease_owner: 'worker-scan-7',
-                lease_expires_at: null,
-                snapshot_id: null,
-                tables_discovered: 0,
-                suggestions_registered: 0,
-                error_detail: null,
-                created_at: startedAt,
-                started_at: startedAt,
-                finished_at: null,
-              },
-            ],
+            discovery_jobs: [scanCompleted ? completedJob(connId) : leasedJob],
           },
         ]),
       ),
       http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) =>
-        HttpResponse.json([
-          {
-            id: '00000000-0000-4000-8013-000000000202',
-            connection_id: String(params.id),
-            status: 'completed',
-            requested_by: '00000000-0000-4000-8001-000000000001',
-            lease_owner: 'worker-scan-7',
-            lease_expires_at: null,
-            snapshot_id: 'snap-202',
-            tables_discovered: 6,
-            suggestions_registered: 9,
-            error_detail: null,
-            created_at: startedAt,
-            started_at: startedAt,
-            finished_at: new Date().toISOString(),
-          },
-        ]),
+        HttpResponse.json([completedJob(String(params.id))]),
       ),
     );
 
@@ -712,6 +713,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(statusContainer?.textContent).not.toMatch(/just now|\d+[smhd] ago/i);
 
     // Server emits snapshot_discovered over WebSocket when the worker completes the job.
+    scanCompleted = true;
     act(() => {
       emitSimulatedRemotePacket({
         event: {
@@ -2867,7 +2869,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('persists Next step dismissal per user in localStorage across reloads', async () => {
+  it('persists Next step dismissal per (user, workspace) in localStorage across reloads without hiding other workspaces', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
@@ -2877,16 +2879,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     const operatorSession = issueMockSession('riley.operator');
+    const defaultWorkspaceId = operatorSession.user.active_workspace_id ?? 'default';
     const firstMount = render(<App initialScreen="connections" initialSession={operatorSession} />);
     const onboarding = await screen.findByRole('region', { name: /next step/i });
     await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     expect(
-      window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
+      window.localStorage.getItem(
+        `unbak.onboardingDismissed.v2:${operatorSession.user.id}:${defaultWorkspaceId}`,
+      ),
     ).toBe('true');
     firstMount.unmount();
 
-    // Remounting as the same user keeps Next step dismissed.
+    // Remounting as the same user in the same workspace keeps Next step dismissed.
     const secondMount = render(
       <App initialScreen="connections" initialSession={operatorSession} />,
     );
@@ -2896,6 +2901,20 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     secondMount.unmount();
+
+    // Same user in a different workspace still sees Next step.
+    const otherWorkspaceSession = {
+      ...operatorSession,
+      user: {
+        ...operatorSession.user,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+    const thirdMount = render(
+      <App initialScreen="connections" initialSession={otherWorkspaceSession} />,
+    );
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+    thirdMount.unmount();
 
     // Another user in the same browser still sees Next step.
     renderAppAs('casey.admin', 'connections');
@@ -3388,7 +3407,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(getSnapshotsCount).toBe(0);
     expect(getDiscoveryJobsCount).toBe(0);
 
-    // 1. Editing a connection triggers exactly 1 GET /connections and 0 child refetches.
+    // 1. Editing a connection triggers 1 GET /connections + 1 GET /connections/overview and 0 child refetches.
     resetCounts();
     await user.click(
       within(sourcesSection).getByRole('button', { name: /^edit scoped-source-1$/i }),
@@ -3403,12 +3422,13 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     await waitFor(() => {
       expect(getConnectionsCount).toBe(1);
+      expect(getOverviewCount).toBe(1);
     });
-    expect(getOverviewCount).toBe(0);
     expect(getSnapshotsCount).toBe(0);
     expect(getDiscoveryJobsCount).toBe(0);
 
-    // 2. Each of the six realtime events triggers 1 GET /connections and 0 child refetches.
+    // 2. Each of the six realtime events triggers 1 GET /connections (plus 1 overview refresh for
+    //    connection/pipeline events) and 0 per-connection child refetches.
     const realtimeKinds: RealtimeEventKind[] = [
       'connection_updated',
       'connection_deleted',
@@ -3419,6 +3439,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ];
     for (let i = 0; i < realtimeKinds.length; i += 1) {
       const kind = realtimeKinds[i]!;
+      const expectedOverviewCount = kind === 'schema_drift_detected' ? 0 : 1;
       resetCounts();
       act(() => {
         emitSimulatedRemotePacket({
@@ -3443,8 +3464,8 @@ describe('ConnectionsSnapshotsScreen', () => {
 
       await waitFor(() => {
         expect(getConnectionsCount).toBe(1);
+        expect(getOverviewCount).toBe(expectedOverviewCount);
       });
-      expect(getOverviewCount).toBe(0);
       expect(getSnapshotsCount).toBe(0);
       expect(getDiscoveryJobsCount).toBe(0);
     }
@@ -3471,9 +3492,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     await waitFor(() => {
       expect(within(sourcesSection).queryByText('scoped-source-5')).not.toBeInTheDocument();
+      expect(getOverviewCount).toBe(1);
     });
     expect(getConnectionsCount).toBe(1);
-    expect(getOverviewCount).toBe(0);
     expect(getSnapshotsCount).toBe(0);
     expect(getDiscoveryJobsCount).toBe(0);
     expect(queryClient.getQueryState(['connections', deletedConnId, 'snapshots'])).toBeUndefined();

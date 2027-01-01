@@ -6,8 +6,6 @@ import {
   useRef,
   useState,
   type KeyboardEvent,
-  type RefObject,
-  type SubmitEvent,
 } from 'react';
 import {
   ChevronUp,
@@ -17,7 +15,6 @@ import {
   Mail,
   Pin,
   Search,
-  TriangleExclamationPoint,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -42,10 +39,6 @@ import type {
   AuthSource,
   Permission,
   PermissionInfo,
-  PermissionOverride,
-  PqcEncryptedEnvelope,
-  PqcPublicKeysResponse,
-  RoleRecord,
   UserInvitation,
   UserProfile,
 } from '../../api/types';
@@ -55,66 +48,55 @@ import { EmptyState } from '../../components/EmptyState';
 import { SsoBadge, SsoIssuerNote } from '../../components/SsoIdentity';
 import {
   ActionButton,
-  Checkbox,
-  CheckboxGroup,
-  FormField,
   OutlinedButton,
   Select,
   SoftDisabledButton,
   TextInput,
-  focusFieldById,
-  focusFirstCheckbox,
 } from '../../components/FormControls';
 import { InlineDisclosure } from '../../components/InlineDisclosure';
-import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
+import { LazyInlineSection } from '../../components/LazyInlineSection';
+import { LiveStatusRegion } from '../../components/LiveStatusRegion';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
-import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
 import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
-import { sealChallengedPassword } from '../../lib/pqcChallenge';
+import { lazyWithRetry } from '../../lib/lazyWithRetry';
 import { useMenuButton } from '../../lib/useMenuButton';
-import { isWebCryptoAvailable } from '../../lib/pqcCommon';
-import {
-  sameStringSet,
-  type RegisterDirtyGuard,
-  type RequestNavigation,
-  type WorkspaceDirtyGuard,
+import type {
+  RegisterDirtyGuard,
+  RequestNavigation,
+  WorkspaceDirtyGuard,
 } from '../../lib/dirtyGuard';
 import { formatRowActionLabel, formatTimestamp } from '../../lib/format';
-import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
+import type { FreshInviteLink } from './PendingInvitationsCard';
 import { SignupSettingsCard } from './SignupSettingsCard';
-import { validateEmailAddress, validateUsername } from './rbacValidation';
-import {
-  ConcurrentUpdateBanner,
-  HighRiskConfirmationBanner,
-  InlineErrorAlert,
-  KpiCard,
-  PendingOverridePrompt,
-  PermissionOverridesEditor,
-  groupPermissions,
-  isDelegatedApproverRole,
-  missingGrantablePermissions,
-  type FeedbackMessage,
-} from './shared';
-import { SEPARATION_OF_DUTIES_NOTE, useUserAccessRbacState } from './useUserAccessRbacState';
+import { KpiCard, type FeedbackMessage } from './shared';
 
-interface UserBaseline {
-  display_name: string;
-  email: string;
-  roles: string[];
-  permission_overrides: PermissionOverride[];
-}
+const CreateUserForm = lazyWithRetry(
+  () => import('./CreateUserForm').then((m) => ({ default: m.CreateUserForm })),
+  { id: 'user-management-create-user-form' },
+);
 
-function snapshotUser(user: UserProfile): UserBaseline {
-  return {
-    display_name: user.display_name,
-    email: user.email ?? '',
-    roles: [...user.roles],
-    permission_overrides: user.permission_overrides.map((ov) => ({ ...ov })),
-  };
-}
+const EditUserAccessPanel = lazyWithRetry(
+  () => import('./EditUserAccessPanel').then((m) => ({ default: m.EditUserAccessPanel })),
+  { id: 'user-management-edit-user-access-panel' },
+);
+
+const ResetPasswordPanel = lazyWithRetry(
+  () => import('./ResetPasswordPanel').then((m) => ({ default: m.ResetPasswordPanel })),
+  { id: 'user-management-reset-password-panel' },
+);
+
+const InviteUserForm = lazyWithRetry(
+  () => import('./InviteUserForm').then((m) => ({ default: m.InviteUserForm })),
+  { id: 'user-management-invite-user-form' },
+);
+
+const PendingInvitationsCard = lazyWithRetry(
+  () => import('./PendingInvitationsCard').then((m) => ({ default: m.PendingInvitationsCard })),
+  { id: 'user-management-pending-invitations-card' },
+);
 
 function matchesUserFilters(
   user: UserProfile,
@@ -140,18 +122,6 @@ function matchesUserFilters(
       (g) => g.display_name.toLowerCase().includes(q) || g.slug.toLowerCase().includes(q),
     )
   );
-}
-
-function sameOverrides(
-  a: readonly PermissionOverride[],
-  b: readonly PermissionOverride[],
-): boolean {
-  if (a.length !== b.length) return false;
-  const mapB = new Map(b.map((ov) => [ov.permission, ov]));
-  return a.every((ov) => {
-    const other = mapB.get(ov.permission);
-    return other !== undefined && other.effect === ov.effect && other.reason === ov.reason;
-  });
 }
 
 type PendingUserActionKind = 'revoke_sessions' | 'deactivate' | 'delete';
@@ -339,6 +309,12 @@ export function UsersTab({
   const pendingInvitationsCount = useMemo(
     () => invitations.filter((inv) => inv.status === 'pending').length,
     [invitations],
+  );
+  const hasVisibleInvitations = useMemo(
+    () =>
+      latestFreshLink !== null ||
+      invitations.some((inv) => inv.status === 'pending' || inv.status === 'expired'),
+    [invitations, latestFreshLink],
   );
 
   const roleFilterExistsInCatalog =
@@ -1044,72 +1020,84 @@ export function UsersTab({
 
                   {inviteOpen && !requireSsoAuth && (
                     <div {...invitePanelProps}>
-                      <InviteUserForm
-                        roles={roles}
-                        rolesError={rolesQuery.error}
-                        rolesLoading={rolesQuery.isLoading}
-                        rolesFetching={rolesQuery.isFetching}
-                        onRetryRoles={() => void rolesQuery.refetch()}
-                        permissions={permissions}
-                        callerPermissions={callerPermissions}
-                        smtpConfigured={smtpConfigured}
-                        requireSsoAuth={requireSsoAuth}
-                        pending={createInvitation.isPending}
-                        onSubmit={async (payload) => {
-                          const res = await createInvitation.mutateAsync(payload);
-                          setShowInviteForm(false);
-                          setFreshLinksById((prev) => ({
-                            ...prev,
-                            [res.invitation.id]: res.invite_path,
-                          }));
-                          setLatestFreshLink({
-                            invitationId: res.invitation.id,
-                            email: res.invitation.email,
-                            displayName: res.invitation.display_name,
-                            deliveryStatus: res.invitation.delivery_status,
-                            deliveryError: res.invitation.delivery_error ?? null,
-                            invitePath: res.invite_path,
-                          });
-                          shouldFocusFeedbackRef.current = true;
-                          setFeedback({
-                            kind: 'ok',
-                            text:
-                              res.invitation.delivery_status === 'email_sent'
-                                ? `Sent invitation email to ${res.invitation.email}.`
-                                : `Created one-time activation link for ${res.invitation.email}.`,
-                          });
-                        }}
-                        onCancel={() => setShowInviteForm(false)}
-                      />
+                      <LazyInlineSection
+                        loader={InviteUserForm}
+                        title="Unable to load Invite user form."
+                        loadingLabel="Loading invite form…"
+                      >
+                        <InviteUserForm
+                          roles={roles}
+                          rolesError={rolesQuery.error}
+                          rolesLoading={rolesQuery.isLoading}
+                          rolesFetching={rolesQuery.isFetching}
+                          onRetryRoles={() => void rolesQuery.refetch()}
+                          permissions={permissions}
+                          callerPermissions={callerPermissions}
+                          smtpConfigured={smtpConfigured}
+                          requireSsoAuth={requireSsoAuth}
+                          pending={createInvitation.isPending}
+                          onSubmit={async (payload) => {
+                            const res = await createInvitation.mutateAsync(payload);
+                            setShowInviteForm(false);
+                            setFreshLinksById((prev) => ({
+                              ...prev,
+                              [res.invitation.id]: res.invite_path,
+                            }));
+                            setLatestFreshLink({
+                              invitationId: res.invitation.id,
+                              email: res.invitation.email,
+                              displayName: res.invitation.display_name,
+                              deliveryStatus: res.invitation.delivery_status,
+                              deliveryError: res.invitation.delivery_error ?? null,
+                              invitePath: res.invite_path,
+                            });
+                            shouldFocusFeedbackRef.current = true;
+                            setFeedback({
+                              kind: 'ok',
+                              text:
+                                res.invitation.delivery_status === 'email_sent'
+                                  ? `Sent invitation email to ${res.invitation.email}.`
+                                  : `Created one-time activation link for ${res.invitation.email}.`,
+                            });
+                          }}
+                          onCancel={() => setShowInviteForm(false)}
+                        />
+                      </LazyInlineSection>
                     </div>
                   )}
 
                   {open && (
                     <div {...panelProps}>
-                      <CreateUserForm
-                        roles={roles}
-                        rolesError={rolesQuery.error}
-                        rolesLoading={rolesQuery.isLoading}
-                        rolesFetching={rolesQuery.isFetching}
-                        onRetryRoles={() => void rolesQuery.refetch()}
-                        permissions={permissions}
-                        callerPermissions={callerPermissions}
-                        pqcKeys={pqcKeys}
-                        pqcKeysError={pqcKeysQuery.error}
-                        pqcKeysLoading={pqcKeysQuery.isLoading}
-                        pqcKeysFetching={pqcKeysQuery.isFetching}
-                        onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
-                        pending={createUser.isPending}
-                        onSubmit={async (payload) => {
-                          const created = await createUser.mutateAsync(payload);
-                          setShowCreateForm(false);
-                          setFeedback({
-                            kind: 'ok',
-                            text: `Created user ${created.username}.`,
-                          });
-                        }}
-                        onCancel={() => setShowCreateForm(false)}
-                      />
+                      <LazyInlineSection
+                        loader={CreateUserForm}
+                        title="Unable to load Create user form."
+                        loadingLabel="Loading create user form…"
+                      >
+                        <CreateUserForm
+                          roles={roles}
+                          rolesError={rolesQuery.error}
+                          rolesLoading={rolesQuery.isLoading}
+                          rolesFetching={rolesQuery.isFetching}
+                          onRetryRoles={() => void rolesQuery.refetch()}
+                          permissions={permissions}
+                          callerPermissions={callerPermissions}
+                          pqcKeys={pqcKeys}
+                          pqcKeysError={pqcKeysQuery.error}
+                          pqcKeysLoading={pqcKeysQuery.isLoading}
+                          pqcKeysFetching={pqcKeysQuery.isFetching}
+                          onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                          pending={createUser.isPending}
+                          onSubmit={async (payload) => {
+                            const created = await createUser.mutateAsync(payload);
+                            setShowCreateForm(false);
+                            setFeedback({
+                              kind: 'ok',
+                              text: `Created user ${created.username}.`,
+                            });
+                          }}
+                          onCancel={() => setShowCreateForm(false)}
+                        />
+                      </LazyInlineSection>
                     </div>
                   )}
                 </>
@@ -1118,19 +1106,27 @@ export function UsersTab({
           )}
         </InlineDisclosure>
 
-        <PendingInvitationsCard
-          invitations={invitations}
-          smtpConfigured={smtpConfigured}
-          requireSsoAuth={requireSsoAuth}
-          freshLinksById={freshLinksById}
-          latestFreshLink={latestFreshLink}
-          onDismissFreshLink={() => setLatestFreshLink(null)}
-          resendingIds={resendingInviteIds}
-          revokingIds={revokingInviteIds}
-          onResend={handleResendInvitation}
-          onRevoke={handleRevokeInvitation}
-          fallbackFocusRef={feedbackRef}
-        />
+        {hasVisibleInvitations && (
+          <LazyInlineSection
+            loader={PendingInvitationsCard}
+            title="Unable to load Invitations."
+            loadingLabel="Loading invitations…"
+          >
+            <PendingInvitationsCard
+              invitations={invitations}
+              smtpConfigured={smtpConfigured}
+              requireSsoAuth={requireSsoAuth}
+              freshLinksById={freshLinksById}
+              latestFreshLink={latestFreshLink}
+              onDismissFreshLink={() => setLatestFreshLink(null)}
+              resendingIds={resendingInviteIds}
+              revokingIds={revokingInviteIds}
+              onResend={handleResendInvitation}
+              onRevoke={handleRevokeInvitation}
+              fallbackFocusRef={feedbackRef}
+            />
+          </LazyInlineSection>
+        )}
 
         <SignupSettingsCard
           roles={roles}
@@ -1440,84 +1436,100 @@ export function UsersTab({
 
                       {editDisclosure.open && (
                         <div {...editDisclosure.panelProps}>
-                          <EditUserAccessPanel
-                            user={u}
-                            isSelf={isSelf}
-                            roles={roles}
-                            rolesError={rolesQuery.error}
-                            rolesLoading={rolesQuery.isLoading}
-                            rolesFetching={rolesQuery.isFetching}
-                            onRetryRoles={() => void rolesQuery.refetch()}
-                            deletedByOtherAdmin={isDeletedCard}
-                            onDismissDeletedUser={dismissDeletedUser}
-                            permissions={permissions}
-                            callerPermissions={callerPermissions}
-                            pending={updateUser.isPending}
-                            onDirtyChange={setIsEditingDirty}
-                            onSave={async (body) => {
-                              const updated = await updateUser.mutateAsync({
-                                userId: u.id,
-                                body,
-                              });
-                              setEditingUserId(null);
-                              setIsEditingDirty(false);
-                              setFeedback({
-                                kind: 'ok',
-                                text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
-                              });
-                            }}
-                            onCancel={() => {
-                              if (isDeletedCard) {
-                                dismissDeletedUser();
-                                return;
-                              }
-                              guardAction(() => {
+                          <LazyInlineSection
+                            loader={EditUserAccessPanel}
+                            title="Unable to load Edit access panel."
+                            loadingLabel="Loading access editor…"
+                            headingLevel="h4"
+                          >
+                            <EditUserAccessPanel
+                              user={u}
+                              isSelf={isSelf}
+                              roles={roles}
+                              rolesError={rolesQuery.error}
+                              rolesLoading={rolesQuery.isLoading}
+                              rolesFetching={rolesQuery.isFetching}
+                              onRetryRoles={() => void rolesQuery.refetch()}
+                              deletedByOtherAdmin={isDeletedCard}
+                              onDismissDeletedUser={dismissDeletedUser}
+                              permissions={permissions}
+                              callerPermissions={callerPermissions}
+                              pending={updateUser.isPending}
+                              onDirtyChange={setIsEditingDirty}
+                              onSave={async (body) => {
+                                const updated = await updateUser.mutateAsync({
+                                  userId: u.id,
+                                  body,
+                                });
                                 setEditingUserId(null);
                                 setIsEditingDirty(false);
-                              });
-                            }}
-                            onRegisterDirtyGuard={registerUserEditDirtyGuard}
-                          />
+                                setFeedback({
+                                  kind: 'ok',
+                                  text: `Updated access for ${updated.username} (${updated.permissions.length} effective permissions).`,
+                                });
+                              }}
+                              onCancel={() => {
+                                if (isDeletedCard) {
+                                  dismissDeletedUser();
+                                  return;
+                                }
+                                guardAction(() => {
+                                  setEditingUserId(null);
+                                  setIsEditingDirty(false);
+                                });
+                              }}
+                              onRegisterDirtyGuard={registerUserEditDirtyGuard}
+                            />
+                          </LazyInlineSection>
                         </div>
                       )}
 
                       {isResetting && (
-                        <ResetPasswordPanel
-                          user={u}
-                          pqcKeys={pqcKeys}
-                          pqcKeysError={pqcKeysQuery.error}
-                          pqcKeysLoading={pqcKeysQuery.isLoading}
-                          pqcKeysFetching={pqcKeysQuery.isFetching}
-                          onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
-                          pending={resetPassword.isPending}
-                          onSubmit={async (newPassword) => {
-                            if (!pqcKeys) {
-                              throw new Error(
-                                pqcKeysQuery.error
-                                  ? 'Encryption key failed to load. Retry loading the encryption key first.'
-                                  : 'PQC keys are still loading.',
+                        <LazyInlineSection
+                          loader={ResetPasswordPanel}
+                          title="Unable to load Reset password panel."
+                          loadingLabel="Loading password reset form…"
+                          headingLevel="h4"
+                        >
+                          <ResetPasswordPanel
+                            user={u}
+                            pqcKeys={pqcKeys}
+                            pqcKeysError={pqcKeysQuery.error}
+                            pqcKeysLoading={pqcKeysQuery.isLoading}
+                            pqcKeysFetching={pqcKeysQuery.isFetching}
+                            onRetryPqcKeys={() => void pqcKeysQuery.refetch()}
+                            pending={resetPassword.isPending}
+                            onSubmit={async (newPassword) => {
+                              if (!pqcKeys) {
+                                throw new Error(
+                                  pqcKeysQuery.error
+                                    ? 'Encryption key failed to load. Retry loading the encryption key first.'
+                                    : 'PQC keys are still loading.',
+                                );
+                              }
+                              const { sealChallengedPassword } =
+                                await import('../../lib/pqcChallenge');
+                              const env = await sealChallengedPassword(
+                                {
+                                  aadPrefix: `users.reset-password:${u.id}`,
+                                  plaintext: newPassword,
+                                },
+                                { cachedKeys: pqcKeys },
                               );
-                            }
-                            const env = await sealChallengedPassword(
-                              {
-                                aadPrefix: `users.reset-password:${u.id}`,
-                                plaintext: newPassword,
-                              },
-                              { cachedKeys: pqcKeys },
-                            );
-                            const res = await resetPassword.mutateAsync({
-                              userId: u.id,
-                              body: { pqc_encrypted_password: env },
-                            });
-                            setResetUserId(null);
-                            shouldFocusFeedbackRef.current = true;
-                            setFeedback({
-                              kind: 'ok',
-                              text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
-                            });
-                          }}
-                          onCancel={() => closeResetPanel(u.id)}
-                        />
+                              const res = await resetPassword.mutateAsync({
+                                userId: u.id,
+                                body: { pqc_encrypted_password: env },
+                              });
+                              setResetUserId(null);
+                              shouldFocusFeedbackRef.current = true;
+                              setFeedback({
+                                kind: 'ok',
+                                text: `Reset password for ${u.username} and revoked ${res.revoked_count} active session(s).`,
+                              });
+                            }}
+                            onCancel={() => closeResetPanel(u.id)}
+                          />
+                        </LazyInlineSection>
                       )}
                     </div>
                   </article>
@@ -1787,1262 +1799,5 @@ function UserActionConfirmationBar({
         </OutlinedButton>
       </div>
     </div>
-  );
-}
-
-interface CreateUserFormProps {
-  roles: readonly RoleRecord[];
-  rolesError: unknown;
-  rolesLoading: boolean;
-  rolesFetching: boolean;
-  onRetryRoles: () => void;
-  permissions: readonly PermissionInfo[];
-  callerPermissions: readonly Permission[];
-  pqcKeys: PqcPublicKeysResponse | undefined;
-  pqcKeysError: unknown;
-  pqcKeysLoading: boolean;
-  pqcKeysFetching: boolean;
-  onRetryPqcKeys: () => void;
-  pending: boolean;
-  onSubmit: (body: {
-    username: string;
-    display_name: string;
-    email?: string;
-    pqc_encrypted_password: PqcEncryptedEnvelope;
-    roles: string[];
-    permission_overrides: PermissionOverride[];
-  }) => Promise<void>;
-  onCancel: () => void;
-}
-
-function CreateUserForm({
-  roles,
-  rolesError,
-  rolesLoading,
-  rolesFetching,
-  onRetryRoles,
-  permissions,
-  callerPermissions,
-  pqcKeys,
-  pqcKeysError,
-  pqcKeysLoading,
-  pqcKeysFetching,
-  onRetryPqcKeys,
-  pending,
-  onSubmit,
-  onCancel,
-}: CreateUserFormProps) {
-  const [username, setUsername] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [email, setEmail] = useState('');
-  const [password, setPassword] = useState('');
-  const [fieldErrors, setFieldErrors] = useState<{
-    username?: string;
-    displayName?: string;
-    email?: string;
-    password?: string;
-    roles?: string;
-    highRisk?: string;
-  }>({});
-  const [error, setError] = useState<string | null>(null);
-  const [sealing, setSealing] = useState(false);
-  const submittingRef = useRef(false);
-  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
-  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const rolesUnavailable = Boolean(rolesError || rolesLoading);
-  const isPending = pending || sealing;
-
-  const clearRoleError = useCallback(() => {
-    setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
-  }, []);
-  const clearHighRiskError = useCallback(() => {
-    setFieldErrors((prev) => (prev.highRisk ? { ...prev, highRisk: undefined } : prev));
-  }, []);
-
-  const rbac = useUserAccessRbacState({
-    initialRoles: ['viewer'],
-    defaultOverrideEffect: 'grant',
-    roles,
-    callerPermissions,
-    rolesUnavailable,
-    onClearRoleError: clearRoleError,
-    onClearHighRiskError: clearHighRiskError,
-  });
-
-  const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
-    if (pending || submittingRef.current) return;
-    setError(null);
-    if (!webCryptoAvailable || rolesUnavailable) return;
-    const nextGrantedHighRisk = rbac.evaluateHighRiskForOverrides(effectiveOverrides);
-    const nextFieldErrors: {
-      username?: string;
-      displayName?: string;
-      email?: string;
-      password?: string;
-      roles?: string;
-      highRisk?: string;
-    } = {};
-    const usernameError = validateUsername(username);
-    if (usernameError) {
-      nextFieldErrors.username = usernameError;
-    }
-    if (!displayName.trim()) {
-      nextFieldErrors.displayName = 'Display name is required.';
-    }
-    const emailError = validateEmailAddress(email, { required: false });
-    if (emailError) {
-      nextFieldErrors.email = emailError;
-    }
-    if (password.length < 8) {
-      nextFieldErrors.password = 'Initial password must be at least 8 characters.';
-    }
-    if (rbac.selectedRoles.length === 0) {
-      nextFieldErrors.roles = 'Select at least one role.';
-    }
-    if (nextGrantedHighRisk.length > 0 && !rbac.highRiskConfirmed) {
-      nextFieldErrors.highRisk =
-        'Confirm granting high-risk permissions before creating this user.';
-    }
-    if (Object.keys(nextFieldErrors).length > 0) {
-      setFieldErrors(nextFieldErrors);
-      if (nextFieldErrors.username) {
-        focusFieldById('new-user-username');
-      } else if (nextFieldErrors.displayName) {
-        focusFieldById('new-user-display-name');
-      } else if (nextFieldErrors.email) {
-        focusFieldById('new-user-email');
-      } else if (nextFieldErrors.password) {
-        focusFieldById('new-user-password');
-      } else if (nextFieldErrors.roles) {
-        focusFirstCheckbox(rolesFieldsetRef.current);
-      } else if (nextFieldErrors.highRisk) {
-        focusFieldById('create-user-high-risk-confirm');
-      }
-      return;
-    }
-    setFieldErrors({});
-    if (!pqcKeys) {
-      setError(
-        pqcKeysError
-          ? 'Encryption key failed to load. Retry loading the encryption key before creating this user.'
-          : 'Waiting for encryption key from server.',
-      );
-      return;
-    }
-    submittingRef.current = true;
-    setSealing(true);
-    try {
-      const trimmedUser = username.trim();
-      const envelope = await sealChallengedPassword(
-        {
-          aadPrefix: `users.create:${trimmedUser}`,
-          plaintext: password,
-        },
-        { cachedKeys: pqcKeys },
-      );
-      await onSubmit({
-        username: trimmedUser,
-        display_name: displayName.trim(),
-        email: email.trim() ? email.trim().toLowerCase() : undefined,
-        pqc_encrypted_password: envelope,
-        roles: rbac.selectedRoles,
-        permission_overrides: effectiveOverrides,
-      });
-    } catch (err) {
-      setError(errorMessage(err, 'Failed to create user.'));
-    } finally {
-      submittingRef.current = false;
-      setSealing(false);
-    }
-  };
-
-  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (pending || submittingRef.current) return;
-    setError(null);
-    rbac.guardSubmitWithPendingOverride(submitCreateUser);
-  };
-
-  return (
-    <form
-      noValidate
-      onSubmit={handleSubmit}
-      aria-label="Create user"
-      className="rounded-xl border border-indigo-200 bg-white p-5 space-y-4"
-    >
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-base font-semibold text-slate-900">Create local user account</h3>
-        {webCryptoAvailable && (
-          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-xs font-medium text-emerald-800">
-            <KeyRound className="h-3.5 w-3.5" aria-hidden="true" />
-            Encrypted transport
-          </span>
-        )}
-      </div>
-
-      <LoadingStatus
-        active={Boolean(webCryptoAvailable && !pqcKeysError && pqcKeysLoading && !pqcKeys)}
-        as="p"
-        className="text-xs text-slate-600"
-      >
-        Loading server encryption key…
-      </LoadingStatus>
-      {!webCryptoAvailable ? (
-        <SecureContextBanner ariaLabel="Post-quantum transport status" />
-      ) : pqcKeysError ? (
-        <QueryErrorBanner
-          error={pqcKeysError}
-          title="Unable to load encryption key."
-          fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the initial password."
-          onRetry={onRetryPqcKeys}
-          isRetrying={pqcKeysFetching}
-        />
-      ) : null}
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-        <FormField id="new-user-username" label="Username" error={fieldErrors.username}>
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              type="text"
-              required
-              placeholder="taylor.auditor"
-              value={username}
-              onChange={(e) => {
-                setUsername(e.target.value);
-                if (fieldErrors.username) {
-                  setFieldErrors((prev) => ({ ...prev, username: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-            />
-          )}
-        </FormField>
-        <FormField id="new-user-display-name" label="Display name" error={fieldErrors.displayName}>
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              type="text"
-              required
-              placeholder="Taylor Auditor"
-              value={displayName}
-              onChange={(e) => {
-                setDisplayName(e.target.value);
-                if (fieldErrors.displayName) {
-                  setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-            />
-          )}
-        </FormField>
-        <FormField id="new-user-email" label="Email (optional)" error={fieldErrors.email}>
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              type="email"
-              placeholder="taylor.auditor@acme.io"
-              value={email}
-              onChange={(e) => {
-                setEmail(e.target.value);
-                if (fieldErrors.email) {
-                  setFieldErrors((prev) => ({ ...prev, email: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-            />
-          )}
-        </FormField>
-        <FormField
-          id="new-user-password"
-          label="Initial password (min 8 chars)"
-          error={fieldErrors.password}
-        >
-          {(controlProps) => (
-            <TextInput
-              {...controlProps}
-              type="password"
-              required
-              minLength={8}
-              autoComplete="new-password"
-              value={password}
-              onChange={(e) => {
-                setPassword(e.target.value);
-                if (fieldErrors.password) {
-                  setFieldErrors((prev) => ({ ...prev, password: undefined }));
-                }
-              }}
-              className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
-            />
-          )}
-        </FormField>
-      </div>
-
-      <CheckboxGroup
-        ref={rolesFieldsetRef}
-        legend="Assign roles"
-        legendClassName="px-1.5 text-xs font-medium text-slate-700"
-        error={fieldErrors.roles}
-        errorId="create-user-roles-error"
-        className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
-          fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
-        }`}
-      >
-        <LoadingStatus
-          active={!rolesError && rolesLoading}
-          as="p"
-          className="pt-1 text-xs text-slate-600"
-        >
-          Loading roles…
-        </LoadingStatus>
-        {rolesError ? (
-          <QueryErrorBanner
-            error={rolesError}
-            title="Roles could not be loaded."
-            fallback="Retry loading roles to assign roles to this user."
-            onRetry={onRetryRoles}
-            isRetrying={rolesFetching}
-            compact
-            className="mt-1"
-            testId="create-user-roles-error-banner"
-          />
-        ) : rolesLoading ? null : (
-          (() => {
-            const roleEntries = roles.map((r) => {
-              const checked = rbac.selectedRoles.includes(r.name);
-              const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
-              const disabled = !checked && missing.length > 0;
-              const delegated = isDelegatedApproverRole(r, callerPermissions, false);
-              return { r, checked, missing, disabled, delegated };
-            });
-            const blockedRoles = roleEntries.filter((entry) => entry.disabled);
-            const nonDelegableNoteId = 'create-user-non-delegable-roles-note';
-
-            return (
-              <>
-                <div className="flex flex-wrap gap-2 pt-1">
-                  {roleEntries.map(({ r, checked, disabled, delegated }) => (
-                    <div key={r.id} className="inline-flex items-center gap-1.5">
-                      <label
-                        className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                          disabled
-                            ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                            : checked
-                              ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
-                              : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                        }`}
-                      >
-                        <Checkbox
-                          checked={checked}
-                          disabled={disabled}
-                          aria-describedby={disabled ? nonDelegableNoteId : undefined}
-                          onChange={() => rbac.toggleRole(r.name)}
-                        />
-                        <span>{r.display_name}</span>
-                        {!r.built_in && (
-                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                            Custom
-                          </span>
-                        )}
-                      </label>
-                      {delegated && (
-                        <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                          Delegated
-                        </span>
-                      )}
-                    </div>
-                  ))}
-                </div>
-                {blockedRoles.length > 0 && (
-                  <p id={nonDelegableNoteId} className="mt-1.5 text-[11px] text-slate-600">
-                    Cannot assign role(s) because your account lacks non-delegable permission(s):{' '}
-                    {blockedRoles
-                      .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
-                      .join('; ')}
-                    .
-                  </p>
-                )}
-              </>
-            );
-          })()
-        )}
-      </CheckboxGroup>
-
-      <PermissionOverridesEditor
-        overrides={rbac.overrides}
-        permissions={permissions}
-        callerPermissions={callerPermissions}
-        isSelf={false}
-        defaultEffect="grant"
-        draft={rbac.overrideDraft}
-        onChange={rbac.setOverrides}
-        onDraftApplied={rbac.dismissPendingOverridePrompt}
-        heading="Optional per-user permission overrides (deny always overrides grant)"
-        permissionAriaLabel="Override permission"
-        effectAriaLabel="Override effect"
-        reasonAriaLabel="Override reason"
-        reasonPlaceholder="Audit justification…"
-        actionLabel="Add override"
-        removeAriaLabel={(permission) => `Remove override ${permission}`}
-      />
-
-      {rbac.showPendingOverridePrompt && rbac.overrideDraft.hasPendingDraft && (
-        <PendingOverridePrompt
-          draft={rbac.overrideDraft}
-          canApply={rbac.canApplyDraft}
-          pending={isPending}
-          onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
-          onClearDraft={rbac.clearPendingOverride}
-          restoreFocusTo={submitButtonRef}
-        />
-      )}
-
-      <HighRiskConfirmationBanner
-        permissions={rbac.grantedHighRisk}
-        headingPrefix="High-risk permissions selected"
-        confirmationLabel="I confirm granting these high-risk permissions (recorded in the signed audit log)."
-        note={rbac.includesDelegatedApprover ? SEPARATION_OF_DUTIES_NOTE : undefined}
-        confirmed={rbac.highRiskConfirmed}
-        onConfirmedChange={rbac.setHighRiskConfirmed}
-        checkboxId="create-user-high-risk-confirm"
-        error={fieldErrors.highRisk}
-      />
-
-      <InlineErrorAlert error={error} />
-
-      <div className="flex flex-wrap items-center gap-2">
-        <ActionButton
-          ref={submitButtonRef}
-          type="submit"
-          tone="primary"
-          pending={isPending}
-          pendingLabel="Creating user…"
-          disabled={!webCryptoAvailable || rolesUnavailable}
-          icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
-          size="lg"
-        >
-          Create user
-        </ActionButton>
-        <OutlinedButton onClick={onCancel} size="lg">
-          Cancel
-        </OutlinedButton>
-      </div>
-    </form>
-  );
-}
-
-interface EditUserAccessPanelProps {
-  user: UserProfile;
-  isSelf: boolean;
-  roles: readonly RoleRecord[];
-  rolesError?: unknown;
-  rolesLoading?: boolean;
-  rolesFetching?: boolean;
-  onRetryRoles: () => void;
-  deletedByOtherAdmin?: boolean;
-  onDismissDeletedUser?: () => void;
-  permissions: readonly PermissionInfo[];
-  callerPermissions: readonly Permission[];
-  pending: boolean;
-  onDirtyChange?: (dirty: boolean) => void;
-  onSave: (body: {
-    display_name: string;
-    email?: string;
-    roles: string[];
-    permission_overrides: PermissionOverride[];
-  }) => Promise<void>;
-  onCancel: () => void;
-  onRegisterDirtyGuard?: RegisterDirtyGuard;
-}
-
-function EditUserAccessPanel({
-  user,
-  isSelf,
-  roles,
-  rolesError,
-  rolesLoading = false,
-  rolesFetching = false,
-  onRetryRoles,
-  deletedByOtherAdmin = false,
-  onDismissDeletedUser,
-  permissions,
-  callerPermissions,
-  pending,
-  onDirtyChange,
-  onSave,
-  onCancel,
-  onRegisterDirtyGuard,
-}: EditUserAccessPanelProps) {
-  const [baseline, setBaseline] = useState<UserBaseline>(() => snapshotUser(user));
-  const [displayName, setDisplayName] = useState(user.display_name);
-  const [email, setEmail] = useState(user.email ?? '');
-  const [fieldErrors, setFieldErrors] = useState<{
-    displayName?: string;
-    email?: string;
-    roles?: string;
-    highRisk?: string;
-  }>({});
-  const [error, setError] = useState<string | null>(null);
-  const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
-  const displayNameInputRef = useRef<HTMLInputElement | null>(null);
-  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
-  const announce = useLiveAnnounce();
-  const announcedDeletedRef = useRef(false);
-  const rolesUnavailable = Boolean(rolesError || rolesLoading);
-
-  const clearRoleError = useCallback(() => {
-    setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
-  }, []);
-  const clearHighRiskError = useCallback(() => {
-    setFieldErrors((prev) => (prev.highRisk ? { ...prev, highRisk: undefined } : prev));
-  }, []);
-
-  const rbac = useUserAccessRbacState({
-    initialRoles: user.roles,
-    initialOverrides: user.permission_overrides,
-    defaultOverrideEffect: 'deny',
-    roles,
-    callerPermissions,
-    isSelf,
-    rolesUnavailable,
-    existingPermissions: user.permissions,
-    onClearRoleError: clearRoleError,
-    onClearHighRiskError: clearHighRiskError,
-  });
-
-  const isDirty =
-    displayName !== baseline.display_name ||
-    email !== baseline.email ||
-    !sameStringSet(rbac.selectedRoles, baseline.roles) ||
-    !sameOverrides(rbac.overrides, baseline.permission_overrides) ||
-    rbac.overrideDraft.hasPendingDraft;
-
-  const serverDiffersFromBaseline =
-    !deletedByOtherAdmin &&
-    (user.display_name !== baseline.display_name ||
-      (user.email ?? '') !== baseline.email ||
-      !sameStringSet(user.roles, baseline.roles) ||
-      !sameOverrides(user.permission_overrides, baseline.permission_overrides));
-
-  if (!isDirty && serverDiffersFromBaseline) {
-    setBaseline(snapshotUser(user));
-    setDisplayName(user.display_name);
-    setEmail(user.email ?? '');
-    rbac.resetAccessState(user.roles, user.permission_overrides);
-    setFieldErrors({});
-  }
-
-  const hasConflict = isDirty && serverDiffersFromBaseline;
-
-  const grouped = useMemo(() => groupPermissions(permissions), [permissions]);
-
-  useEffect(() => {
-    onDirtyChange?.(isDirty);
-  }, [isDirty, onDirtyChange]);
-
-  useEffect(() => {
-    return () => onDirtyChange?.(false);
-  }, [onDirtyChange]);
-
-  useEffect(() => {
-    if (deletedByOtherAdmin && !announcedDeletedRef.current) {
-      announcedDeletedRef.current = true;
-      announce(
-        `User deleted by another admin. ${user.display_name} was deleted while you were editing.`,
-      );
-    } else if (!deletedByOtherAdmin) {
-      announcedDeletedRef.current = false;
-    }
-  }, [deletedByOtherAdmin, announce, user.display_name]);
-
-  const { resetAccessState } = rbac;
-  const reloadLatest = useCallback(() => {
-    setBaseline(snapshotUser(user));
-    setDisplayName(user.display_name);
-    setEmail(user.email ?? '');
-    resetAccessState(user.roles, user.permission_overrides);
-    setFieldErrors({});
-    setError(null);
-  }, [user, resetAccessState]);
-
-  const keepMyEdits = useCallback(() => {
-    setBaseline(snapshotUser(user));
-  }, [user]);
-
-  const emailValidationError = validateEmailAddress(email, { required: false });
-  const saveDisabledReason = deletedByOtherAdmin
-    ? 'This user was deleted by another administrator and can no longer be saved.'
-    : rolesError
-      ? 'Roles failed to load. Retry loading roles before saving.'
-      : rolesLoading
-        ? 'Wait for roles to finish loading before saving.'
-        : displayName.trim().length === 0
-          ? 'Display name is required before saving.'
-          : emailValidationError
-            ? emailValidationError
-            : rbac.selectedRoles.length === 0
-              ? 'User must retain at least one role.'
-              : rbac.overrideDraft.hasPendingDraft
-                ? 'Apply or clear the uncommitted permission override before saving.'
-                : rbac.grantedHighRisk.length > 0 && !rbac.highRiskConfirmed
-                  ? 'Confirm granting new high-risk permissions before saving.'
-                  : undefined;
-  const canSave = saveDisabledReason === undefined;
-
-  const { evaluateHighRiskForOverrides } = rbac;
-  const validateEditFields = useCallback(
-    (effectiveOverrides: PermissionOverride[]): string | null => {
-      const nextNewlyGrantedHighRisk = evaluateHighRiskForOverrides(effectiveOverrides);
-      const nextFieldErrors: {
-        displayName?: string;
-        email?: string;
-        roles?: string;
-        highRisk?: string;
-      } = {};
-      if (!displayName.trim()) {
-        nextFieldErrors.displayName = 'Display name is required.';
-      }
-      const nextEmailError = validateEmailAddress(email, { required: false });
-      if (nextEmailError) {
-        nextFieldErrors.email = nextEmailError;
-      }
-      if (rbac.selectedRoles.length === 0) {
-        nextFieldErrors.roles = 'User must retain at least one role.';
-      }
-      if (nextNewlyGrantedHighRisk.length > 0 && !rbac.highRiskConfirmed) {
-        nextFieldErrors.highRisk = 'Confirm granting new high-risk permissions before saving.';
-      }
-      if (Object.keys(nextFieldErrors).length > 0) {
-        setFieldErrors(nextFieldErrors);
-        if (nextFieldErrors.displayName) {
-          focusFieldById(`edit-display-${user.id}`);
-          return nextFieldErrors.displayName;
-        }
-        if (nextFieldErrors.email) {
-          focusFieldById(`edit-email-${user.id}`);
-          return nextFieldErrors.email;
-        }
-        if (nextFieldErrors.roles) {
-          focusFirstCheckbox(rolesFieldsetRef.current);
-          return nextFieldErrors.roles;
-        }
-        focusFieldById(`edit-high-risk-confirm-${user.id}`);
-        return nextFieldErrors.highRisk!;
-      }
-      setFieldErrors({});
-      return null;
-    },
-    [
-      displayName,
-      email,
-      rbac.selectedRoles,
-      evaluateHighRiskForOverrides,
-      user.id,
-      rbac.highRiskConfirmed,
-    ],
-  );
-
-  const persistUserAccess = useCallback(
-    async (effectiveOverrides: PermissionOverride[]) => {
-      if (deletedByOtherAdmin) {
-        const msg = 'This user was deleted by another administrator and can no longer be saved.';
-        setError(msg);
-        throw new Error(msg);
-      }
-      if (rolesError) {
-        const msg = 'Roles failed to load. Retry loading roles before saving.';
-        setError(msg);
-        throw new Error(msg);
-      }
-      if (rolesLoading) {
-        const msg = 'Wait for roles to finish loading before saving.';
-        setError(msg);
-        throw new Error(msg);
-      }
-      setError(null);
-      const validationError = validateEditFields(effectiveOverrides);
-      if (validationError) {
-        throw new Error(validationError);
-      }
-      await onSave({
-        display_name: displayName.trim(),
-        email: email.trim(),
-        roles: rbac.selectedRoles,
-        permission_overrides: effectiveOverrides,
-      });
-    },
-    [
-      deletedByOtherAdmin,
-      rolesError,
-      rolesLoading,
-      validateEditFields,
-      displayName,
-      email,
-      rbac.selectedRoles,
-      onSave,
-    ],
-  );
-
-  const discardChanges = useCallback(() => {
-    reloadLatest();
-  }, [reloadLatest]);
-
-  const saveRef = useRef(() => persistUserAccess(rbac.overrides));
-  const discardRef = useRef(discardChanges);
-
-  useEffect(() => {
-    saveRef.current = () => persistUserAccess(rbac.overrides);
-    discardRef.current = discardChanges;
-  }, [persistUserAccess, rbac.overrides, discardChanges]);
-
-  useEffect(() => {
-    if (!onRegisterDirtyGuard) return;
-    if (!isDirty || deletedByOtherAdmin) {
-      onRegisterDirtyGuard(null);
-      return;
-    }
-    onRegisterDirtyGuard({
-      title: 'Unsaved user access changes',
-      description: (
-        <>
-          You have unsaved access edits for <strong>{user.display_name}</strong> (@{user.username}).
-          Save them, discard them, or stay on this user?
-        </>
-      ),
-      saveLabel: 'Save & continue',
-      canSave,
-      saveDisabledReason,
-      discard: () => discardRef.current(),
-      save: () => saveRef.current(),
-    });
-    return () => onRegisterDirtyGuard(null);
-  }, [
-    isDirty,
-    deletedByOtherAdmin,
-    onRegisterDirtyGuard,
-    user.display_name,
-    user.username,
-    canSave,
-    saveDisabledReason,
-  ]);
-
-  const submitEdit = async (effectiveOverrides: PermissionOverride[]) => {
-    if (validateEditFields(effectiveOverrides)) {
-      return;
-    }
-    try {
-      await persistUserAccess(effectiveOverrides);
-    } catch (err) {
-      setError(errorMessage(err, 'Could not save user changes.'));
-    }
-  };
-
-  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    setError(null);
-    if (deletedByOtherAdmin || rolesUnavailable) {
-      return;
-    }
-    rbac.guardSubmitWithPendingOverride(submitEdit);
-  };
-
-  return (
-    <form
-      noValidate
-      onSubmit={handleSubmit}
-      aria-label={`Edit access for ${user.username}`}
-      className="border-t border-slate-200 pt-4 space-y-4"
-    >
-      {deletedByOtherAdmin && (
-        <div
-          role="region"
-          aria-label="Deleted user notice"
-          data-testid="user-deleted-banner"
-          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
-        >
-          <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <TriangleExclamationPoint
-              className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
-              aria-hidden="true"
-            />
-            <p className="leading-relaxed">
-              <strong className="font-semibold">User deleted by another admin</strong> — Another
-              administrator deleted &ldquo;{user.display_name}&rdquo; while you were editing. Your
-              unsaved edits are preserved below for reference, but can no longer be saved to this
-              user.
-            </p>
-          </div>
-          {onDismissDeletedUser && (
-            <OutlinedButton
-              onClick={onDismissDeletedUser}
-              size="sm"
-              className="border-amber-400! bg-white! text-amber-950! hover:bg-amber-100!"
-            >
-              Return to users
-            </OutlinedButton>
-          )}
-        </div>
-      )}
-
-      {user.provisioning_source === 'scim' && !deletedByOtherAdmin && (
-        <div
-          role="note"
-          aria-label="SCIM managed user warning"
-          data-testid="scim-overwrite-warning"
-          className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex items-start gap-2.5 text-xs text-amber-950"
-        >
-          <TriangleExclamationPoint
-            className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
-            aria-hidden="true"
-          />
-          <p className="leading-relaxed">
-            <strong className="font-semibold">Managed via SCIM 2.0</strong> — Profile details,
-            active status, and group-mapped roles for this user are synchronized from your identity
-            provider and may be overwritten on the next SCIM sync. Explicit per-user permission
-            overrides are preserved across SCIM updates.
-          </p>
-        </div>
-      )}
-
-      {hasConflict && (
-        <ConcurrentUpdateBanner
-          testId="user-conflict-banner"
-          message={`Another administrator updated ${user.display_name}'s access while you were editing.`}
-          onReloadLatest={reloadLatest}
-          onKeepEdits={keepMyEdits}
-          disabled={pending}
-          restoreFocusTo={displayNameInputRef}
-        />
-      )}
-
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="space-y-3">
-          <FormField
-            id={`edit-display-${user.id}`}
-            label="Display name"
-            hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
-            error={fieldErrors.displayName}
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                ref={displayNameInputRef}
-                type="text"
-                required
-                readOnly={deletedByOtherAdmin}
-                value={displayName}
-                onChange={(e) => {
-                  if (deletedByOtherAdmin) return;
-                  setDisplayName(e.target.value);
-                  if (fieldErrors.displayName) {
-                    setFieldErrors((prev) => ({ ...prev, displayName: undefined }));
-                  }
-                }}
-                className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
-                  deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''
-                }`}
-              />
-            )}
-          </FormField>
-          <FormField
-            id={`edit-email-${user.id}`}
-            label="Email (optional)"
-            hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
-            error={fieldErrors.email}
-          >
-            {(controlProps) => (
-              <TextInput
-                {...controlProps}
-                type="email"
-                placeholder="name@company.com"
-                readOnly={deletedByOtherAdmin}
-                value={email}
-                onChange={(e) => {
-                  if (deletedByOtherAdmin) return;
-                  setEmail(e.target.value);
-                  if (fieldErrors.email) {
-                    setFieldErrors((prev) => ({ ...prev, email: undefined }));
-                  }
-                }}
-                className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
-                  deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''
-                }`}
-              />
-            )}
-          </FormField>
-        </div>
-        <CheckboxGroup
-          ref={rolesFieldsetRef}
-          legend="Assigned roles"
-          legendClassName="px-1.5 text-xs font-medium text-slate-700"
-          error={fieldErrors.roles}
-          errorId={`edit-roles-error-${user.id}`}
-          className={`rounded-xl border bg-white px-3.5 pb-3 pt-2 ${
-            fieldErrors.roles ? 'border-rose-600 ring-2 ring-rose-600/20' : 'border-slate-200'
-          }`}
-        >
-          <LoadingStatus
-            active={!rolesError && rolesLoading}
-            as="p"
-            className="pt-1 text-xs text-slate-600"
-          >
-            Loading roles…
-          </LoadingStatus>
-          {rolesError ? (
-            <QueryErrorBanner
-              error={rolesError}
-              title="Roles could not be loaded."
-              fallback="Retry loading roles to edit role assignments."
-              onRetry={onRetryRoles}
-              isRetrying={rolesFetching}
-              compact
-              className="mt-1"
-              testId="edit-user-roles-error-banner"
-            />
-          ) : rolesLoading ? null : (
-            (() => {
-              const roleEntries = roles.map((r) => {
-                const checked = rbac.selectedRoles.includes(r.name);
-                const missing = missingGrantablePermissions(
-                  callerPermissions,
-                  r.permissions,
-                  isSelf,
-                );
-                const disabled = deletedByOtherAdmin || (!checked && missing.length > 0);
-                const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
-                return { r, checked, missing, disabled, delegated };
-              });
-              const blockedRoles = roleEntries.filter((entry) => entry.disabled);
-              const roleNoteId = `edit-user-non-delegable-roles-note-${user.id}`;
-
-              return (
-                <>
-                  <div className="flex flex-wrap gap-1.5 pt-1">
-                    {roleEntries.map(({ r, checked, disabled, delegated }) => (
-                      <div key={r.id} className="inline-flex items-center gap-1">
-                        <label
-                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                            disabled
-                              ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                              : checked
-                                ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
-                                : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                          }`}
-                        >
-                          <Checkbox
-                            checked={checked}
-                            disabled={disabled}
-                            aria-describedby={disabled ? roleNoteId : undefined}
-                            onChange={() => rbac.toggleRole(r.name)}
-                          />
-                          <span>{r.display_name}</span>
-                        </label>
-                        {delegated && (
-                          <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                            Delegated
-                          </span>
-                        )}
-                      </div>
-                    ))}
-                  </div>
-                  {blockedRoles.length > 0 && (
-                    <p id={roleNoteId} className="mt-1.5 text-[11px] text-slate-600">
-                      {deletedByOtherAdmin
-                        ? 'This user was deleted by another administrator.'
-                        : isSelf
-                          ? `Separation of duties prevents self-assigning role(s) with unheld permission(s): ${blockedRoles
-                              .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
-                              .join('; ')}.`
-                          : `Cannot assign role(s) because your account lacks non-delegable permission(s): ${blockedRoles
-                              .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
-                              .join('; ')}.`}
-                    </p>
-                  )}
-                </>
-              );
-            })()
-          )}
-          {user.auth_source === 'oidc' && (
-            <p className="mt-2 text-[11px] text-slate-600">
-              SSO-managed account: identity provider groups synchronize assigned roles on sign-in.
-            </p>
-          )}
-          {isSelf && (
-            <p className="mt-2 text-[11px] text-slate-600">
-              Separation of duties: you cannot assign Approver or grant unheld permissions to your
-              own account.
-            </p>
-          )}
-        </CheckboxGroup>
-      </div>
-
-      <PermissionOverridesEditor
-        overrides={rbac.overrides}
-        permissions={permissions}
-        callerPermissions={callerPermissions}
-        isSelf={isSelf}
-        disabled={deletedByOtherAdmin}
-        defaultEffect="deny"
-        draft={rbac.overrideDraft}
-        onChange={rbac.setOverrides}
-        onDraftApplied={rbac.dismissPendingOverridePrompt}
-        heading="Per-user permission overrides (deny overrides role & grant)"
-        permissionAriaLabel="Edit override permission"
-        effectAriaLabel="Edit override effect"
-        reasonAriaLabel="Edit override reason"
-        reasonPlaceholder="Reason…"
-        actionLabel="Apply override"
-        removeAriaLabel={(permission) => `Remove ${permission} override`}
-      />
-
-      {!deletedByOtherAdmin &&
-        rbac.showPendingOverridePrompt &&
-        rbac.overrideDraft.hasPendingDraft && (
-          <PendingOverridePrompt
-            draft={rbac.overrideDraft}
-            canApply={rbac.canApplyDraft}
-            pending={pending}
-            onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitEdit)}
-            onClearDraft={rbac.clearPendingOverride}
-            restoreFocusTo={submitButtonRef}
-          />
-        )}
-
-      {/* Live Effective Permissions Inspector */}
-      <div
-        data-testid="effective-permissions-preview"
-        className="rounded-xl border border-slate-200 bg-white p-3 space-y-2"
-      >
-        <div className="text-xs font-semibold text-slate-700">
-          {rolesUnavailable
-            ? 'Effective permissions preview'
-            : `Effective permissions preview (${[...rbac.effectiveMap.values()].filter((s) => s !== 'deny').length} granted)`}
-        </div>
-        {rolesUnavailable ? (
-          <p data-testid="effective-permissions-unavailable" className="text-xs text-slate-600">
-            {rolesError
-              ? 'Effective permissions preview is unavailable until roles load.'
-              : 'Loading roles to compute effective permissions preview…'}
-          </p>
-        ) : (
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2">
-            {grouped.map(([category, items]) => (
-              <div key={category} className="rounded-lg border border-slate-100 bg-slate-50/70 p-2">
-                <div className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 mb-1">
-                  {category}
-                </div>
-                <ul className="space-y-1">
-                  {items.map((item) => {
-                    const source = rbac.effectiveMap.get(item.permission);
-                    return (
-                      <li
-                        key={item.permission}
-                        className="flex items-center justify-between gap-2 text-xs"
-                      >
-                        <span
-                          className={`font-mono truncate ${
-                            source && source !== 'deny'
-                              ? 'text-slate-900 font-medium'
-                              : 'text-slate-500'
-                          }`}
-                        >
-                          {item.permission}
-                        </span>
-                        {source === 'role' && (
-                          <span className="shrink-0 rounded bg-slate-200 px-1.5 py-0.5 text-[10px] text-slate-700">
-                            Role
-                          </span>
-                        )}
-                        {source === 'grant' && (
-                          <span className="shrink-0 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
-                            +Grant
-                          </span>
-                        )}
-                        {source === 'deny' && (
-                          <span className="shrink-0 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-800">
-                            −Deny
-                          </span>
-                        )}
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
-
-      <HighRiskConfirmationBanner
-        permissions={rbac.grantedHighRisk}
-        headingPrefix="New high-risk permissions"
-        confirmationLabel={`I confirm granting elevated high-risk permissions to ${user.username}.`}
-        note={rbac.includesDelegatedApprover ? SEPARATION_OF_DUTIES_NOTE : undefined}
-        confirmed={rbac.highRiskConfirmed}
-        disabled={deletedByOtherAdmin}
-        onConfirmedChange={rbac.setHighRiskConfirmed}
-        checkboxId={`edit-high-risk-confirm-${user.id}`}
-        error={fieldErrors.highRisk}
-      />
-
-      <InlineErrorAlert error={error} />
-
-      <div className="flex flex-wrap items-center gap-2">
-        <ActionButton
-          ref={submitButtonRef}
-          type="submit"
-          tone="primary"
-          disabled={deletedByOtherAdmin || rolesUnavailable}
-          pending={pending}
-          pendingLabel="Saving…"
-        >
-          Save user access
-        </ActionButton>
-        <OutlinedButton onClick={onCancel}>Cancel</OutlinedButton>
-      </div>
-    </form>
-  );
-}
-
-interface ResetPasswordPanelProps {
-  user: UserProfile;
-  pqcKeys: PqcPublicKeysResponse | undefined;
-  pqcKeysError: unknown;
-  pqcKeysLoading: boolean;
-  pqcKeysFetching: boolean;
-  onRetryPqcKeys: () => void;
-  pending: boolean;
-  onSubmit: (newPassword: string) => Promise<void>;
-  onCancel: () => void;
-}
-
-function ResetPasswordPanel({
-  user,
-  pqcKeys,
-  pqcKeysError,
-  pqcKeysLoading,
-  pqcKeysFetching,
-  onRetryPqcKeys,
-  pending,
-  onSubmit,
-  onCancel,
-}: ResetPasswordPanelProps) {
-  const [newPassword, setNewPassword] = useState('');
-  const [passwordError, setPasswordError] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
-  const submittingRef = useRef(false);
-  const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
-  const webCryptoAvailable = isWebCryptoAvailable();
-  const isPending = pending || submitting;
-
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, [user.id]);
-
-  const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (pending || submittingRef.current) return;
-    setError(null);
-    if (!webCryptoAvailable) return;
-    if (newPassword.length < 8) {
-      setPasswordError('Password must be at least 8 characters.');
-      inputRef.current?.focus();
-      return;
-    }
-    setPasswordError(null);
-    submittingRef.current = true;
-    setSubmitting(true);
-    try {
-      await onSubmit(newPassword);
-    } catch (err) {
-      setError(errorMessage(err, 'Password reset failed.'));
-    } finally {
-      submittingRef.current = false;
-      setSubmitting(false);
-    }
-  };
-
-  const handleKeyDown = (event: KeyboardEvent<HTMLFormElement>) => {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-      onCancel();
-    }
-  };
-
-  return (
-    // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-    <form
-      noValidate
-      onSubmit={(e) => void handleSubmit(e)}
-      onKeyDown={handleKeyDown}
-      aria-label={`Reset password for ${user.username}`}
-      className="border-t border-slate-200 pt-3 flex flex-wrap items-end gap-3"
-    >
-      <LoadingStatus
-        active={Boolean(webCryptoAvailable && !pqcKeysError && pqcKeysLoading && !pqcKeys)}
-        as="p"
-        className="w-full text-xs text-slate-600"
-      >
-        Loading server encryption key…
-      </LoadingStatus>
-      {!webCryptoAvailable ? (
-        <div className="w-full">
-          <SecureContextBanner ariaLabel="Post-quantum transport status" />
-        </div>
-      ) : pqcKeysError ? (
-        <div className="w-full">
-          <QueryErrorBanner
-            error={pqcKeysError}
-            title="Unable to load encryption key."
-            fallback="Could not fetch the server ML-KEM-768 public key required to encrypt the password reset."
-            onRetry={onRetryPqcKeys}
-            isRetrying={pqcKeysFetching}
-          />
-        </div>
-      ) : null}
-      <FormField
-        id={`reset-pw-${user.id}`}
-        label={`New password for ${user.username} (encrypted · revokes sessions)`}
-        error={passwordError}
-        className="flex-1 min-w-[200px]"
-      >
-        {(controlProps) => (
-          <TextInput
-            ref={inputRef}
-            {...controlProps}
-            type="password"
-            required
-            minLength={8}
-            autoComplete="new-password"
-            value={newPassword}
-            onChange={(e) => {
-              setNewPassword(e.target.value);
-              if (passwordError) setPasswordError(null);
-            }}
-            className="mt-1 w-full rounded-lg px-3 py-1.5 text-sm"
-          />
-        )}
-      </FormField>
-      <div className="flex items-center gap-2">
-        <ActionButton
-          type="submit"
-          tone="primary"
-          pending={isPending}
-          pendingLabel="Setting password…"
-          disabled={!webCryptoAvailable || !pqcKeys}
-        >
-          Set password
-        </ActionButton>
-        <OutlinedButton onClick={onCancel}>Cancel</OutlinedButton>
-      </div>
-      {error && (
-        <div className="w-full">
-          <InlineErrorAlert error={error} />
-        </div>
-      )}
-    </form>
   );
 }

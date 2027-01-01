@@ -1,6 +1,11 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it } from 'vitest';
+import { App } from '../App';
+import { API_BASE } from '../api/client';
+import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('SystemStatusScreen - Environment Settings tab', () => {
@@ -130,9 +135,59 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     });
   });
 
-  it('shows read-only permission notice and hides edit controls for non-admin users', async () => {
+  it('hides Environment Settings tab and falls back to Status & Workers on ?tab=settings for workspace admins without requesting /api/system/settings', async () => {
+    let settingsRequested = false;
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () => {
+        settingsRequested = true;
+        return HttpResponse.json({ settings: [] });
+      }),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        is_platform_admin: false,
+        permissions: [
+          'catalog:read' as const,
+          'system:settings_manage' as const,
+          'users:manage' as const,
+          'roles:manage' as const,
+        ],
+      },
+    };
+
+    try {
+      window.history.replaceState(null, '', '/system?tab=settings');
+      render(<App initialSession={workspaceAdminSession} />);
+
+      const statusTab = await screen.findByTestId('system-tab-status');
+      expect(statusTab).toHaveAttribute('aria-selected', 'true');
+      expect(screen.queryByTestId('system-tab-settings')).not.toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.location.search).toBe('?tab=status');
+      });
+      expect(settingsRequested).toBe(false);
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('shows read-only permission notice and hides edit controls for platform admins lacking system:settings_manage', async () => {
     const user = userEvent.setup();
-    renderAppAs('riley.operator', 'system');
+    const baseSession = issueMockSession('casey.admin');
+    const readOnlyPlatformAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        is_platform_admin: true,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'system:settings_manage'),
+      },
+    };
+
+    render(<App initialScreen="system" initialSession={readOnlyPlatformAdminSession} />);
 
     await user.click(await screen.findByTestId('system-tab-settings'));
     expect(await screen.findByText(/read-only environment settings/i)).toBeVisible();

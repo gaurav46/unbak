@@ -3491,7 +3491,12 @@ function computeMockSubsetEstimate(
   let waveCount: number;
 
   if (subsetting) {
-    const preview = buildSubsetGraphPreview(definition.tables, catalogTables, subsetting);
+    const preview = buildSubsetGraphPreview(
+      definition.tables,
+      catalogTables,
+      subsetting,
+      definition.virtual_foreign_keys,
+    );
     if (!preview.valid) {
       throw validation(preview.error ?? 'invalid subsetting configuration');
     }
@@ -10134,7 +10139,16 @@ export const handlers: HttpHandler[] = [
     }
     const matchedRows = filteredSourceRows.length;
 
-    // Pre-compile table_rule.rows predicates for row-aligned evaluation.
+    // Pre-compile table_rule.where_filter and table_rule.rows predicates for row-aligned evaluation.
+    const compiledWhereFilter =
+      tableRule.where_filter && tableRule.where_filter.trim().length > 0
+        ? compileMockRowPredicate(tableRule.where_filter.trim())
+        : null;
+    const whereFilterEvaluate =
+      compiledWhereFilter && !('error' in compiledWhereFilter)
+        ? compiledWhereFilter.evaluate
+        : null;
+
     const compiledRowRules = rowRules.map((rr) => {
       const excludeFn =
         rr.exclude_when && rr.exclude_when.trim()
@@ -10226,7 +10240,9 @@ export const handlers: HttpHandler[] = [
     })();
 
     const previewRows: PreviewRow[] = filteredSourceRows.map(({ rowIndex, values }) => {
-      const excluded = compiledRowRules.some((rr) => rr.exclude?.(values) === true);
+      const excluded =
+        (whereFilterEvaluate !== null && !whereFilterEvaluate(values)) ||
+        compiledRowRules.some((rr) => rr.exclude?.(values) === true);
       const cells: Record<string, PreviewRowCell> = {};
 
       for (const baseColRule of evalColumns) {
@@ -12998,6 +13014,7 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
         include_destination_metadata_columns: Boolean(pipe.include_destination_metadata_columns),
+        dead_letter_policy: pipe.dead_letter_policy ?? null,
         tag_ids: (pipe.tags ?? []).map((t) => t.id),
       },
       references: {
@@ -13240,6 +13257,10 @@ export const handlers: HttpHandler[] = [
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
         include_destination_metadata_columns: Boolean(cfg.include_destination_metadata_columns),
+        dead_letter_policy:
+          cfg.dead_letter_policy === undefined
+            ? (existing?.dead_letter_policy ?? { mode: 'fail_partition' })
+            : (cfg.dead_letter_policy ?? { mode: 'fail_partition' }),
         tags: resolvedTags,
         created_by: existing?.created_by ?? caller.id,
         created_at: existing?.created_at ?? nowIso,
@@ -13511,8 +13532,10 @@ export const handlers: HttpHandler[] = [
         partition_timeout_secs: source.partition_timeout_secs ?? null,
         stall_timeout_secs: source.stall_timeout_secs ?? null,
         memory_limit_bytes: source.memory_limit_bytes ?? null,
-        dead_letter_policy: body.dead_letter_policy ??
-          source.dead_letter_policy ?? { mode: 'fail_partition' },
+        dead_letter_policy:
+          body.dead_letter_policy === undefined
+            ? (source.dead_letter_policy ?? { mode: 'fail_partition' })
+            : (body.dead_letter_policy ?? { mode: 'fail_partition' }),
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,

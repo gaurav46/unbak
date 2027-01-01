@@ -7675,6 +7675,14 @@ pub struct PipelineExportConfig {
     /// Whether to append `_unbak_run_id` and `_unbak_extracted_at` metadata columns to destination tables.
     #[serde(default)]
     pub include_destination_metadata_columns: bool,
+    /// Optional dead-letter capture policy (`None` when omitted in legacy v1 bundles;
+    /// `Some(None)` when explicitly `null`; `Some(Some(policy))` when configured).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dead_letter_policy: Option<Option<DeadLetterPolicy>>,
     /// Whether advancing `policy_version` automatically resets watermarks for incremental tables
     /// that gained or renamed output columns (defaults to `false`).
     #[serde(default)]
@@ -8013,6 +8021,7 @@ pub struct WorkspacePipelineHealthSummaryResponse {
 
 /// Request body for `POST /api/pipelines/{id}/clone`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ClonePipelineRequest {
     /// Unique pipeline name for the clone.
     pub name: String,
@@ -8083,6 +8092,13 @@ pub struct ClonePipelineRequest {
     /// Optional override controlling whether `_unbak_run_id` and `_unbak_extracted_at` are appended (omitted inherits source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_destination_metadata_columns: Option<bool>,
+    /// Optional dead-letter capture policy override (`null` clears to default `fail_partition`; omitted inherits source).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub dead_letter_policy: Option<Option<DeadLetterPolicy>>,
     /// Optional override controlling automatic new-column backfill on policy promotion (omitted inherits source).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backfill_new_columns: Option<bool>,

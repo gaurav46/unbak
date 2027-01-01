@@ -124,7 +124,7 @@ test.describe('ModalDialog keyboard focus trap and restoration', () => {
       .click();
 
     // Make the policy draft dirty by adding a row rule.
-    await page.getByLabel('Row rule expression').fill("facility_code = 'MODAL01'");
+    await page.getByLabel('Row rule expression').fill("zip_code = 'MODAL01'");
     await page.getByRole('button', { name: /^add rule$/i }).click();
     await expect(page.getByTestId('unsaved-changes-badge')).toBeVisible();
 

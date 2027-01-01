@@ -408,6 +408,7 @@ async fn run_benchmark() {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         include_destination_metadata_columns: None,
+                        dead_letter_policy: None,
                         backfill_new_columns: None,
                         tag_ids: None,
                         link_to_parent: false,

@@ -4,13 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { API_BASE } from '../api/client';
+import { API_BASE, setBearerToken } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
   setLazyImportInterceptor,
 } from '../lib/lazyWithRetry';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import type {
   CatalogTable,
@@ -4465,5 +4466,266 @@ describe('SubsettingPanel', () => {
     expect(vfkToggle).toHaveAttribute('aria-expanded', 'false');
     expect(vfkToggle).not.toHaveAttribute('aria-controls');
     expect(document.getElementById(panelId!)).toBeNull();
+  });
+
+  it('unifies policy-level and legacy virtual foreign keys, tags legacy rows, writes new entries to top-level, deletes legacy cleanly, and migrates edited legacy entries atomically', async () => {
+    const user = userEvent.setup();
+    const migrateSpy = vi.fn();
+
+    function UnifiedVfkHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'Patients',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'unified-vfk-seed',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_legacy_encounters',
+            child_schema: 'dbo',
+            child_table: 'Encounters',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+          {
+            name: 'vfk_legacy_audit_delete_me',
+            child_schema: 'dbo',
+            child_table: 'AuditLogs',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'Patients',
+            parent_columns: ['patient_id'],
+          },
+        ],
+      });
+      const [policyVfks, setPolicyVfks] = useState([
+        {
+          name: 'vfk_policy_audit',
+          child_schema: 'dbo',
+          child_table: 'AuditLogs',
+          child_columns: ['encounter_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Encounters',
+          parent_columns: ['encounter_id'],
+        },
+      ]);
+
+      return (
+        <div>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={subsetting}
+            policyVirtualForeignKeys={policyVfks}
+            editable={true}
+            onChange={setSubsetting}
+            onChangePolicyVirtualForeignKeys={setPolicyVfks}
+            onMigrateLegacyVirtualForeignKey={(nextSub, nextPolicy) => {
+              migrateSpy(nextSub, nextPolicy);
+              setSubsetting(nextSub);
+              setPolicyVfks(nextPolicy);
+            }}
+          />
+          <output data-testid="policy-vfk-names">{policyVfks.map((v) => v.name).join(',')}</output>
+          <output data-testid="legacy-vfk-names">
+            {(subsetting?.virtual_foreign_keys ?? []).map((v) => v.name).join(',')}
+          </output>
+        </div>
+      );
+    }
+
+    render(<UnifiedVfkHarness />);
+
+    // Both policy-level and legacy rows appear in one unified list.
+    expect(screen.getByRole('button', { name: /virtual foreign keys \(3\)/i })).toBeInTheDocument();
+    const policyRow = screen.getByTestId('virtual-fk-row-vfk_policy_audit');
+    const legacyRow = screen.getByTestId('virtual-fk-row-vfk_legacy_encounters');
+    expect(within(policyRow).getByText('Virtual')).toBeInTheDocument();
+    expect(within(policyRow).queryByText('Legacy')).not.toBeInTheDocument();
+    expect(within(legacyRow).getByText('Virtual')).toBeInTheDocument();
+    expect(within(legacyRow).getByText('Legacy')).toBeInTheDocument();
+
+    // Deleting a legacy VFK removes it cleanly from subsetting.virtual_foreign_keys.
+    await user.click(
+      screen.getByRole('button', { name: 'Remove virtual FK vfk_legacy_audit_delete_me' }),
+    );
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('vfk_legacy_encounters');
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent('vfk_policy_audit');
+
+    // Adding a new VFK writes to top-level policyVirtualForeignKeys (not legacy subsetting).
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Child table' }),
+      'dbo.AuditLogs',
+    );
+    await user.selectOptions(
+      within(editor).getByRole('combobox', { name: 'Parent table' }),
+      'dbo.Patients',
+    );
+    const nameInput = within(editor).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(nameInput);
+    await user.type(nameInput, 'vfk_audit_patients');
+    await user.type(within(editor).getByRole('combobox', { name: 'Child column' }), 'patient_id');
+    await user.type(within(editor).getByRole('combobox', { name: 'Parent column' }), 'patient_id');
+    await user.click(within(editor).getByRole('button', { name: 'Save' }));
+
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_audit_patients',
+    );
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('vfk_legacy_encounters');
+
+    // Editing the legacy VFK migrates it atomically to top-level virtual_foreign_keys.
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_legacy_encounters' }));
+    const editForm = screen.getByTestId('virtual-fk-editor');
+    const editName = within(editForm).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(editName);
+    await user.type(editName, 'vfk_migrated_encounters');
+    await user.click(within(editForm).getByRole('button', { name: 'Save' }));
+
+    expect(migrateSpy).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId('legacy-vfk-names')).toHaveTextContent('');
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_audit_patients,vfk_migrated_encounters',
+    );
+    const migratedRow = screen.getByTestId('virtual-fk-row-vfk_migrated_encounters');
+    expect(within(migratedRow).queryByText('Legacy')).not.toBeInTheDocument();
+
+    // Removing a policy-level VFK removes it from top-level policyVirtualForeignKeys.
+    await user.click(screen.getByRole('button', { name: 'Remove virtual FK vfk_audit_patients' }));
+    expect(screen.getByTestId('policy-vfk-names')).toHaveTextContent(
+      'vfk_policy_audit,vfk_migrated_encounters',
+    );
+  });
+
+  it('validates target root_predicate against target catalog columns and checks RLIKE patterns with the server', async () => {
+    setBearerToken(issueMockSession('alex.steward').accessToken);
+    let failServer = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, async ({ request }) => {
+        if (failServer) {
+          return HttpResponse.json({ error: 'unavailable' }, { status: 503 });
+        }
+        const body = (await request.json()) as { predicate: string };
+        if (body.predicate.includes('(?=')) {
+          return HttpResponse.json({
+            valid: false,
+            error: 'invalid RLIKE regex: look-around is not supported',
+          });
+        }
+        return HttpResponse.json({ valid: true, error: null });
+      }),
+    );
+
+    try {
+      const catalogWithColumns: CatalogTable[] = CATALOG.map((ct) =>
+        ct.schema_name === 'dbo' && ct.table_name === 'Patients'
+          ? {
+              ...ct,
+              columns: [
+                {
+                  id: 'c-patient-id',
+                  name: 'patient_id',
+                  ordinal: 1,
+                  native_type: 'int',
+                  logical_type: 'int64',
+                  nullable: false,
+                  is_primary_key: true,
+                },
+                {
+                  id: 'c-mrn',
+                  name: 'mrn',
+                  ordinal: 2,
+                  native_type: 'varchar(64)',
+                  logical_type: 'utf8',
+                  nullable: false,
+                  is_primary_key: false,
+                },
+              ],
+            }
+          : ct,
+      );
+
+      function SubsettingValidationHarness() {
+        const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'predicate-validation-test',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        });
+        return (
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={catalogWithColumns}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        );
+      }
+
+      render(<SubsettingValidationHarness />);
+
+      const predicateInput = screen.getByRole('textbox', { name: 'Optional WHERE predicate' });
+
+      // Unknown column in dbo.Patients -> immediate error banner + aria-invalid
+      fireEvent.change(predicateInput, { target: { value: "ghost_col = 'x'" } });
+      expect(screen.getByTestId('subset-predicate-error-banner-0')).toHaveTextContent(
+        /Unknown column "ghost_col" in dbo\.Patients\./i,
+      );
+      expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Valid non-RLIKE column from CATALOG -> verified banner
+      fireEvent.change(predicateInput, { target: { value: 'patient_id > 100' } });
+      expect(screen.getByTestId('subset-predicate-valid-banner-0')).toHaveTextContent(
+        /Valid predicate/i,
+      );
+      expect(predicateInput).not.toHaveAttribute('aria-invalid');
+
+      // Invalid RLIKE regex -> debounced server rejection
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '(?=foo)bar'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-error-banner-0')).toHaveTextContent(
+          /look-around is not supported/i,
+        );
+      });
+      expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Valid RLIKE regex -> server verification succeeds
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-valid-banner-0')).toHaveTextContent(
+          /RLIKE pattern verified/i,
+        );
+      });
+      expect(predicateInput).not.toHaveAttribute('aria-invalid');
+
+      // Unreachable validation endpoint -> explicit warning banner
+      failServer = true;
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^ALT-[0-9]+$'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-warning-banner-0')).toHaveTextContent(
+          /Could not verify RLIKE pattern with the server/i,
+        );
+      });
+    } finally {
+      setBearerToken(null);
+    }
   });
 });

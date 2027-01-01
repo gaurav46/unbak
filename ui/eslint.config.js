@@ -550,7 +550,7 @@ const LEGACY_NON_INTERACTIVE_TITLE_EXEMPTIONS = [
 // Pre-existing legacy files outside the five target screens that call
 // `navigator.clipboard.writeText` directly. New code must use CopyButton or useCopyFeedback.
 const LEGACY_CLIPBOARD_WRITE_EXEMPTIONS = [
-  'src/screens/user-management/InvitationsSection.tsx',
+  'src/screens/user-management/PendingInvitationsCard.tsx',
   'src/screens/AccountScreen.tsx',
 ];
 
