@@ -4773,6 +4773,7 @@ struct StoreInner {
     table_masked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
     table_unmasked_samples: BTreeMap<(Uuid, String), Arc<crate::preview::StoredTableSampleRows>>,
     classifications: BTreeMap<Uuid, Vec<ClassificationRecord>>,
+    classifications_revision: u64,
     custom_rule_packs: BTreeMap<Uuid, ClassificationRulePackRecord>,
     custom_transform_presets: BTreeMap<Uuid, TransformPresetRecord>,
     previous_transform_preset_configs: BTreeMap<Uuid, Vec<TransformPresetConfigSnapshot>>,
@@ -5400,6 +5401,7 @@ impl StoreInner {
             table_masked_samples: BTreeMap::new(),
             table_unmasked_samples: BTreeMap::new(),
             classifications: BTreeMap::new(),
+            classifications_revision: 0,
             custom_rule_packs: BTreeMap::new(),
             custom_transform_presets: BTreeMap::new(),
             previous_transform_preset_configs: BTreeMap::new(),
@@ -10997,6 +10999,10 @@ impl StoreInner {
             .map(|record| record.label)
     }
 
+    fn bump_classifications_revision(&mut self) {
+        self.classifications_revision = self.classifications_revision.wrapping_add(1);
+    }
+
     fn collect_catalog_hydration(
         &self,
         workspace_id: Uuid,
@@ -12744,6 +12750,8 @@ pub struct InMemoryStore {
     pipeline_validation_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     usage_query_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    commit_privacy_report_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -13086,6 +13094,8 @@ impl InMemoryStore {
             pipeline_validation_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             usage_query_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            commit_privacy_report_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -13546,6 +13556,16 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.pipeline_validation_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_commit_privacy_report_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.commit_privacy_report_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -15214,6 +15234,233 @@ fn capture_run_planning_inputs(
         selected_tables,
     };
     (input, fingerprint)
+}
+
+struct CommitPrivacyReportInput {
+    run_id: Uuid,
+    policy_version: PolicyVersion,
+    policy_environment: PolicyEnvironment,
+    snapshot_hash: String,
+    catalog_tables: Option<Arc<Vec<CatalogTableDto>>>,
+    col_classification_overrides: Vec<(usize, usize, ClassificationLabel)>,
+}
+
+struct CommitPrivacyReportFingerprint {
+    policy_version_id: Uuid,
+    snapshot_id: Option<Uuid>,
+    snapshot_hash: String,
+    policy_environment: PolicyEnvironment,
+    catalog_tables: Option<Arc<Vec<CatalogTableDto>>>,
+    classifications_revision: u64,
+}
+
+impl CommitPrivacyReportFingerprint {
+    fn matches(
+        &self,
+        inner: &StoreInner,
+        policy_version_id: Uuid,
+        snapshot_id: Option<Uuid>,
+        snapshot_hash: &str,
+        policy_environment: PolicyEnvironment,
+    ) -> bool {
+        if self.policy_version_id != policy_version_id
+            || self.snapshot_id != snapshot_id
+            || self.snapshot_hash != snapshot_hash
+            || self.policy_environment != policy_environment
+            || self.classifications_revision != inner.classifications_revision
+        {
+            return false;
+        }
+        match (
+            &self.catalog_tables,
+            snapshot_id.and_then(|sid| inner.catalog_tables.get(&sid)),
+        ) {
+            (Some(captured), Some(current)) => Arc::ptr_eq(captured, current),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+fn capture_commit_privacy_report_inputs(
+    guard: &StoreInner,
+    actor: &AuthUser,
+    run_id: Uuid,
+) -> Result<(CommitPrivacyReportInput, CommitPrivacyReportFingerprint)> {
+    let run = guard
+        .runs
+        .get(&run_id)
+        .filter(|r| r.workspace_id == actor.workspace_id)
+        .ok_or(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        })?;
+    let (has_live_partitions, all_completed) = guard.run_partition_completion_state(run_id);
+    if !has_live_partitions {
+        return Err(ServerError::NotFound {
+            resource: "run",
+            id: run_id.to_string(),
+        });
+    }
+    if !all_completed {
+        return Err(ServerError::Conflict(
+            "cannot commit run until all partitions are completed".to_owned(),
+        ));
+    }
+    if matches!(run.status, RunStatus::Committed | RunStatus::Aborted) {
+        return Err(ServerError::Conflict(format!(
+            "run `{run_id}` is already in terminal state {:?}",
+            run.status
+        )));
+    }
+
+    let policy_version_id = run.policy_version_id;
+    let snapshot_id = run.snapshot_id;
+    let pv_key = guard
+        .policy_version_key_by_id
+        .get(&policy_version_id)
+        .copied()
+        .ok_or(ServerError::NotFound {
+            resource: "policy_version",
+            id: policy_version_id.to_string(),
+        })?;
+    let pv = guard
+        .policy_versions
+        .get(&pv_key)
+        .ok_or(ServerError::NotFound {
+            resource: "policy_version",
+            id: policy_version_id.to_string(),
+        })?;
+
+    let snapshot_hash = snapshot_id
+        .and_then(|sid| guard.snapshots.get(&sid))
+        .and_then(|s| s.content_hash.clone())
+        .unwrap_or_else(|| pv.definition_hash.clone());
+    let policy_environment = guard
+        .policies
+        .get(&pv.policy_id)
+        .map_or(PolicyEnvironment::ProdAnalytics, |p| p.environment);
+    let catalog_tables = snapshot_id
+        .and_then(|sid| guard.catalog_tables.get(&sid))
+        .map(Arc::clone);
+
+    let mut col_classification_overrides = Vec::new();
+    if let Some(tables) = catalog_tables.as_deref()
+        && !guard.classifications.is_empty()
+    {
+        for (table_idx, table) in tables.iter().enumerate() {
+            for (col_idx, col) in table.columns.iter().enumerate() {
+                if let Some(label) = guard.latest_classification_label_for_column(col.id) {
+                    col_classification_overrides.push((table_idx, col_idx, label));
+                }
+            }
+        }
+    }
+
+    let fingerprint = CommitPrivacyReportFingerprint {
+        policy_version_id,
+        snapshot_id,
+        snapshot_hash: snapshot_hash.clone(),
+        policy_environment,
+        catalog_tables: catalog_tables.as_ref().map(Arc::clone),
+        classifications_revision: guard.classifications_revision,
+    };
+    let input = CommitPrivacyReportInput {
+        run_id,
+        policy_version: pv.clone(),
+        policy_environment,
+        snapshot_hash,
+        catalog_tables,
+        col_classification_overrides,
+    };
+    Ok((input, fingerprint))
+}
+
+fn build_commit_privacy_report_off_lock(input: &CommitPrivacyReportInput) -> RunPrivacyReport {
+    let mut snapshot_classifications: BTreeMap<(String, String), ClassificationLabel> =
+        BTreeMap::new();
+    if let Some(tables) = input.catalog_tables.as_deref() {
+        let mut override_idx = 0usize;
+        for (table_idx, table) in tables.iter().enumerate() {
+            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+            for (col_idx, col) in table.columns.iter().enumerate() {
+                let override_label = if let Some(&(t_idx, c_idx, lbl)) =
+                    input.col_classification_overrides.get(override_idx)
+                    && t_idx == table_idx
+                    && c_idx == col_idx
+                {
+                    override_idx += 1;
+                    Some(lbl)
+                } else {
+                    None
+                };
+                let label = override_label.or_else(|| {
+                    col.classification_label
+                        .as_deref()
+                        .and_then(|s| s.parse::<ClassificationLabel>().ok())
+                });
+                if let Some(lbl) = label {
+                    snapshot_classifications.insert((table_ref.clone(), col.name.clone()), lbl);
+                }
+            }
+        }
+    }
+
+    let created_at = Timestamp::now();
+    crate::privacy::build_run_privacy_report(&crate::privacy::RunPrivacyReportInput {
+        run_id: input.run_id,
+        policy_id: input.policy_version.policy_id,
+        policy_version_id: input.policy_version.id,
+        policy_version: input.policy_version.version,
+        environment: input.policy_environment,
+        snapshot_hash: input.snapshot_hash.clone(),
+        definition: &input.policy_version.definition,
+        snapshot_classifications: &snapshot_classifications,
+        created_at,
+    })
+}
+
+fn build_commit_privacy_report_inline(
+    inner: &StoreInner,
+    run_id: Uuid,
+    pv: &PolicyVersion,
+    snapshot_id: Option<Uuid>,
+    snapshot_hash: &str,
+    policy_environment: PolicyEnvironment,
+) -> RunPrivacyReport {
+    let mut snapshot_classifications: BTreeMap<(String, String), ClassificationLabel> =
+        BTreeMap::new();
+    if let Some(sid) = snapshot_id
+        && let Some(tables) = inner.catalog_tables.get(&sid)
+    {
+        for table in tables.iter() {
+            let table_ref = format!("{}.{}", table.schema_name, table.table_name);
+            for col in &table.columns {
+                let label = inner
+                    .latest_classification_label_for_column(col.id)
+                    .or_else(|| {
+                        col.classification_label
+                            .as_deref()
+                            .and_then(|s| s.parse::<ClassificationLabel>().ok())
+                    });
+                if let Some(lbl) = label {
+                    snapshot_classifications.insert((table_ref.clone(), col.name.clone()), lbl);
+                }
+            }
+        }
+    }
+    let created_at = Timestamp::now();
+    crate::privacy::build_run_privacy_report(&crate::privacy::RunPrivacyReportInput {
+        run_id,
+        policy_id: pv.policy_id,
+        policy_version_id: pv.id,
+        policy_version: pv.version,
+        environment: policy_environment,
+        snapshot_hash: snapshot_hash.to_owned(),
+        definition: &pv.definition,
+        snapshot_classifications: &snapshot_classifications,
+        created_at,
+    })
 }
 
 fn compute_run_plan_from_slice(
@@ -21750,7 +21997,9 @@ impl MetadataStore for InMemoryStore {
                         guard.table_unmasked_samples.remove(&(*snap_id, tbl_ref));
                         for col in &table.columns {
                             guard.column_locations.remove(&col.id);
-                            guard.classifications.remove(&col.id);
+                            if guard.classifications.remove(&col.id).is_some() {
+                                guard.bump_classifications_revision();
+                            }
                         }
                     }
                 }
@@ -24595,6 +24844,7 @@ impl MetadataStore for InMemoryStore {
                 .entry(column_id)
                 .or_default()
                 .push(record.clone());
+            guard.bump_classifications_revision();
             guard.index_reviewed_classification(column_id, resolved_label);
             if resolved_label != ClassificationLabel::Public
                 && let Some(stored) = guard
@@ -32268,6 +32518,39 @@ impl MetadataStore for InMemoryStore {
                 "commit_id must be non-empty".to_owned(),
             ));
         }
+        // Phase 1 & 2: When `leak_scan_passed` is true, capture privacy report inputs under a
+        // brief read lock and build `snapshot_classifications` + `RunPrivacyReport` off-lock
+        // inside `spawn_blocking` so concurrent readers and writers are not stalled.
+        let mut precomputed_privacy = if req.leak_scan_passed {
+            let (privacy_input, fingerprint) = {
+                let guard = self.read()?;
+                capture_commit_privacy_report_inputs(&guard, actor, run_id)?
+            };
+
+            #[cfg(test)]
+            let privacy_gate = self
+                .commit_privacy_report_blocking_gate
+                .lock()
+                .ok()
+                .and_then(|slot| slot.clone());
+
+            let privacy_report = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = privacy_gate {
+                    entered.wait();
+                    release.wait();
+                }
+                build_commit_privacy_report_off_lock(&privacy_input)
+            })
+            .await
+            .map_err(|err| {
+                ServerError::Internal(format!("commit privacy report task failed: {err}"))
+            })?;
+            Some((fingerprint, privacy_report))
+        } else {
+            None
+        };
+
         // Kept outside `audited_write*`: enqueues `run.commit` (plus bounded post-job execution
         // events) on success and `run.commit_rejected` on canary leak failure before returning
         // `ServerError::Validation`.
@@ -32555,46 +32838,31 @@ impl MetadataStore for InMemoryStore {
                 }
                 let report_hash = hex::encode(report_hasher.finalize());
 
-                let mut snapshot_classifications: BTreeMap<(String, String), ClassificationLabel> =
-                    BTreeMap::new();
-                if let Some(sid) = snapshot_id
-                    && let Some(tables) = inner.catalog_tables.get(&sid)
-                {
-                    for table in tables.iter() {
-                        let table_ref = format!("{}.{}", table.schema_name, table.table_name);
-                        for col in &table.columns {
-                            let label = inner
-                                .latest_classification_label_for_column(col.id)
-                                .or_else(|| {
-                                    col.classification_label
-                                        .as_deref()
-                                        .and_then(|s| s.parse::<ClassificationLabel>().ok())
-                                });
-                            if let Some(lbl) = label {
-                                snapshot_classifications
-                                    .insert((table_ref.clone(), col.name.clone()), lbl);
-                            }
-                        }
-                    }
-                }
                 let policy_environment = inner
                     .policies
                     .get(&pv.policy_id)
                     .map_or(PolicyEnvironment::ProdAnalytics, |p| p.environment);
-                let privacy_report_created_at = Timestamp::now();
-                let privacy_report = crate::privacy::build_run_privacy_report(
-                    &crate::privacy::RunPrivacyReportInput {
-                        run_id,
-                        policy_id: pv.policy_id,
+                let privacy_report = if let Some((fingerprint, precomputed)) =
+                    precomputed_privacy.take()
+                    && fingerprint.matches(
+                        inner,
                         policy_version_id,
-                        policy_version: pv.version,
-                        environment: policy_environment,
-                        snapshot_hash: snapshot_hash.clone(),
-                        definition: &pv.definition,
-                        snapshot_classifications: &snapshot_classifications,
-                        created_at: privacy_report_created_at,
-                    },
-                );
+                        snapshot_id,
+                        &snapshot_hash,
+                        policy_environment,
+                    ) {
+                    precomputed
+                } else {
+                    build_commit_privacy_report_inline(
+                        inner,
+                        run_id,
+                        pv,
+                        snapshot_id,
+                        &snapshot_hash,
+                        policy_environment,
+                    )
+                };
+                let privacy_report_created_at = privacy_report.created_at;
 
                 let report = ComplianceReport {
                     id: Uuid::new_v4(),
@@ -70225,6 +70493,7 @@ mod tests {
                     },
                 ],
             );
+            guard.bump_classifications_revision();
             assert_eq!(
                 guard.latest_classification_label_for_column(col_doc_and_cls),
                 Some(ClassificationLabel::PhiDirect)
@@ -70432,6 +70701,7 @@ mod tests {
                         created_at: Timestamp::now(),
                     }],
                 );
+                guard.bump_classifications_revision();
             }
         }
 
@@ -89817,6 +90087,599 @@ mod tests {
             .await
             .expect("import create using another workspace's pipeline name must succeed");
         assert_eq!(imported.name, "shared-import-name");
+    }
+
+    struct CommitPrivacyFixture {
+        store: Arc<InMemoryStore>,
+        steward: AuthUser,
+        operator: AuthUser,
+        run_id: Uuid,
+        suggestion_id: Uuid,
+        snapshot_id: Uuid,
+        policy_version: PolicyVersion,
+    }
+
+    async fn setup_commit_privacy_fixture() -> CommitPrivacyFixture {
+        let store = Arc::new(InMemoryStore::new());
+        let steward = mk_user(&store, "priv-steward", vec![Role::DataSteward]).await;
+        let approver = mk_user(&store, "priv-approver", vec![Role::Approver]).await;
+        let operator = mk_user(&store, "priv-operator", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: "priv-conn".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({"path": "synthetic-priv.bak"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: "priv-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/priv-test".to_owned()),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let email_col_id = Uuid::new_v4();
+        let col =
+            |id: Uuid, ordinal: u32, name: &str, label: &str| crate::models::CatalogColumnDto {
+                id,
+                ordinal,
+                name: name.to_owned(),
+                native_type: if ordinal == 1 {
+                    "bigint".to_owned()
+                } else {
+                    "nvarchar(128)".to_owned()
+                },
+                logical_type: if ordinal == 1 {
+                    "Int64".to_owned()
+                } else {
+                    "Utf8".to_owned()
+                },
+                nullable: ordinal != 1,
+                is_primary_key: ordinal == 1,
+                unsupported_reason: None,
+                classification_label: Some(label.to_owned()),
+                description: None,
+            };
+        let catalog_tables = vec![CatalogTableDto {
+            id: Uuid::new_v4(),
+            schema_name: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            primary_key: vec!["id".to_owned()],
+            estimated_rows: Some(1_000),
+            estimated_bytes: Some(65_536),
+            description: None,
+            columns: vec![
+                col(Uuid::new_v4(), 1, "id", "public"),
+                col(email_col_id, 2, "email", "public"),
+                col(Uuid::new_v4(), 3, "ssn", "phi_direct"),
+            ],
+            foreign_keys: Vec::new(),
+        }];
+
+        let snapshot = store
+            .register_snapshot(
+                conn.id,
+                "priv-snap.bak".to_owned(),
+                Some("synthetic_priv_db".to_owned()),
+                None,
+                catalog_tables,
+            )
+            .await
+            .expect("register snapshot");
+
+        let suggestion = store
+            .register_classification_suggestion(NewClassificationSuggestion {
+                snapshot_id: snapshot.id,
+                column_id: email_col_id,
+                table_ref: "dbo.patients".to_owned(),
+                column_name: "email".to_owned(),
+                suggested_label: ClassificationLabel::Pii,
+                detector: "email_detector".to_owned(),
+                score: 0.95,
+                match_rate: Some(0.95),
+                masked_samples: vec!["***@example.test".to_owned()],
+                unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+            })
+            .await
+            .expect("register suggestion");
+
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "priv-policy".to_owned(),
+                    description: "privacy report off-lock test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        let col_rule = |name: &str, action: ColumnAction| PolicyColumnRule {
+            column: name.to_owned(),
+            output_name: None,
+            classification: None,
+            action,
+            entity_type: None,
+            key_name: None,
+            transform_params: None,
+            preset_id: None,
+            comment: None,
+            fk_override: false,
+            locked_for_children: false,
+        };
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "patients".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            incremental: None,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![
+                                col_rule("id", ColumnAction::Keep),
+                                col_rule("email", ColumnAction::Keep),
+                                col_rule("ssn", ColumnAction::Redact),
+                            ],
+                            rows: Vec::new(),
+                            where_filter: None,
+                        }],
+                        subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
+                    },
+                    override_patch: None,
+                },
+            )
+            .await
+            .expect("create pv");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit pv");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve pv");
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "priv-pipe".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    backfill_new_columns: false,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    stall_timeout_secs: None,
+                    memory_limit_bytes: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    include_destination_metadata_columns: false,
+                    dead_letter_policy: None,
+                    tag_ids: Vec::new(),
+                    worker_zone: None,
+                },
+            )
+            .await
+            .expect("create pipeline");
+
+        let run = store
+            .start_run(
+                &operator,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: Some(snapshot.id),
+                    partition_count: Some(1),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "priv-worker".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    run_id: Some(run.id),
+                    default_memory_limit_bytes: None,
+                    effective_memory_ceiling_bytes: None,
+                    zone: None,
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("partition available");
+        store
+            .complete_partition(
+                leased.id,
+                CompletePartitionRequest {
+                    worker_id: "priv-worker".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: leased.partition_id,
+                        rows_in: 100,
+                        rows_out: 100,
+                        bytes_written: 4096,
+                        artifact_ids: Vec::new(),
+                        rows_rejected: 0,
+                        rejection_reasons: BTreeMap::new(),
+                        dead_letter_artifacts: Vec::new(),
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete partition");
+
+        CommitPrivacyFixture {
+            store,
+            steward,
+            operator,
+            run_id: run.id,
+            suggestion_id: suggestion.id,
+            snapshot_id: snapshot.id,
+            policy_version: pv,
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_run_privacy_report_matches_inline_deterministically_and_releases_lock() {
+        let fx = setup_commit_privacy_fixture().await;
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+
+        let store_task = Arc::clone(&fx.store);
+        let op_task = fx.operator.clone();
+        let run_id = fx.run_id;
+        let commit_handle = tokio::spawn(async move {
+            store_task
+                .commit_run(
+                    &op_task,
+                    run_id,
+                    CommitRunRequest {
+                        commit_id: "commit-det-1".to_owned(),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: Vec::new(),
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("entered off-lock privacy report build");
+
+        assert!(
+            fx.store.inner.try_read().is_ok(),
+            "StoreInner read lock must not be blocked while commit_run builds privacy report"
+        );
+        assert!(
+            fx.store.inner.try_write().is_ok(),
+            "StoreInner write lock must not be held while commit_run builds privacy report"
+        );
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release off-lock privacy report build");
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(None);
+
+        let committed = commit_handle
+            .await
+            .expect("join commit")
+            .expect("commit_run succeeds");
+        assert_eq!(committed.status, RunStatus::Committed);
+
+        let privacy_report = fx
+            .store
+            .get_privacy_report(fx.run_id)
+            .await
+            .expect("get privacy report");
+        let compliance_report = fx
+            .store
+            .get_compliance_report(fx.run_id)
+            .await
+            .expect("get compliance report");
+        assert_eq!(compliance_report.created_at, privacy_report.created_at);
+
+        let expected = {
+            let guard = fx.store.read().expect("read store");
+            let snapshot_hash = guard
+                .snapshots
+                .get(&fx.snapshot_id)
+                .and_then(|s| s.content_hash.clone())
+                .unwrap_or_else(|| fx.policy_version.definition_hash.clone());
+            build_commit_privacy_report_inline(
+                &guard,
+                fx.run_id,
+                &fx.policy_version,
+                Some(fx.snapshot_id),
+                &snapshot_hash,
+                PolicyEnvironment::ProdAnalytics,
+            )
+        };
+        assert_eq!(privacy_report.total_columns, expected.total_columns);
+        assert_eq!(privacy_report.at_risk_columns, expected.at_risk_columns);
+        assert_eq!(privacy_report.protected_columns, expected.protected_columns);
+        assert_eq!(
+            privacy_report.not_sensitive_columns,
+            expected.not_sensitive_columns
+        );
+        assert_eq!(privacy_report.rank_counts, expected.rank_counts);
+        assert_eq!(privacy_report.columns, expected.columns);
+        assert_eq!(privacy_report.report_hash, expected.report_hash);
+    }
+
+    #[tokio::test]
+    async fn commit_run_recomputes_privacy_report_when_classification_reviewed_concurrently() {
+        let fx = setup_commit_privacy_fixture().await;
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+
+        let store_task = Arc::clone(&fx.store);
+        let op_task = fx.operator.clone();
+        let run_id = fx.run_id;
+        let commit_handle = tokio::spawn(async move {
+            store_task
+                .commit_run(
+                    &op_task,
+                    run_id,
+                    CommitRunRequest {
+                        commit_id: "commit-stale-1".to_owned(),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: Vec::new(),
+                    },
+                )
+                .await
+        });
+
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("entered off-lock privacy report build");
+
+        fx.store
+            .review_classification(
+                &fx.steward,
+                fx.suggestion_id,
+                ReviewClassificationRequest {
+                    decision: ReviewDecision::Override,
+                    label: Some(ClassificationLabel::Pii),
+                    rationale: Some("concurrent upgrade to pii".to_owned()),
+                },
+            )
+            .await
+            .expect("concurrent classification review");
+
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release off-lock privacy report build");
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(None);
+
+        commit_handle
+            .await
+            .expect("join commit")
+            .expect("commit_run succeeds with recomputed privacy report");
+
+        let privacy_report = fx
+            .store
+            .get_privacy_report(fx.run_id)
+            .await
+            .expect("get privacy report");
+        let email_col = privacy_report
+            .columns
+            .iter()
+            .find(|c| c.column == "email")
+            .expect("email column present");
+        assert_eq!(email_col.classification, "pii");
+        assert_eq!(
+            email_col.privacy_status,
+            crate::models::PrivacyStatus::AtRisk
+        );
+        assert_eq!(privacy_report.at_risk_columns, 1);
+    }
+
+    #[tokio::test]
+    async fn commit_run_rejects_concurrent_abort_and_duplicate_commit_races() {
+        // Race 1: concurrent abort_run while commit_run is in Phase 2.
+        let fx_abort = setup_commit_privacy_fixture().await;
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        fx_abort
+            .store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+        let st = Arc::clone(&fx_abort.store);
+        let op = fx_abort.operator.clone();
+        let rid = fx_abort.run_id;
+        let handle = tokio::spawn(async move {
+            st.commit_run(
+                &op,
+                rid,
+                CommitRunRequest {
+                    commit_id: "commit-race-abort".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered.wait())
+            .await
+            .expect("entered gate");
+        fx_abort
+            .store
+            .abort_run(
+                &fx_abort.operator,
+                fx_abort.run_id,
+                AbortRunRequest {
+                    reason: "aborted during precompute".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run");
+        tokio::task::spawn_blocking(move || release.wait())
+            .await
+            .expect("release gate");
+        fx_abort
+            .store
+            .set_commit_privacy_report_blocking_gate_for_test(None);
+        let err = handle.await.expect("join").expect_err("must conflict");
+        assert!(matches!(err, ServerError::Conflict(_)), "got {err:?}");
+        assert!(
+            fx_abort
+                .store
+                .get_privacy_report(fx_abort.run_id)
+                .await
+                .is_err()
+        );
+
+        // Race 2: concurrent commit_run completes while first commit_run is in Phase 2.
+        let fx_dup = setup_commit_privacy_fixture().await;
+        let entered2 = Arc::new(std::sync::Barrier::new(2));
+        let release2 = Arc::new(std::sync::Barrier::new(2));
+        fx_dup
+            .store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((
+                Arc::clone(&entered2),
+                Arc::clone(&release2),
+            )));
+        let st2 = Arc::clone(&fx_dup.store);
+        let op2 = fx_dup.operator.clone();
+        let rid2 = fx_dup.run_id;
+        let handle2 = tokio::spawn(async move {
+            st2.commit_run(
+                &op2,
+                rid2,
+                CommitRunRequest {
+                    commit_id: "commit-race-first".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered2.wait())
+            .await
+            .expect("entered gate 2");
+        fx_dup
+            .store
+            .set_commit_privacy_report_blocking_gate_for_test(None);
+        fx_dup
+            .store
+            .commit_run(
+                &fx_dup.operator,
+                fx_dup.run_id,
+                CommitRunRequest {
+                    commit_id: "commit-race-second".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect("second commit wins");
+        tokio::task::spawn_blocking(move || release2.wait())
+            .await
+            .expect("release gate 2");
+        let err2 = handle2
+            .await
+            .expect("join 2")
+            .expect_err("first must conflict");
+        assert!(matches!(err2, ServerError::Conflict(_)), "got {err2:?}");
+    }
+
+    #[tokio::test]
+    async fn commit_run_leak_scan_failed_skips_off_lock_precompute() {
+        let fx = setup_commit_privacy_fixture().await;
+        // Install a barrier that would block forever if Phase 2 were entered.
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let release = Arc::new(std::sync::Barrier::new(2));
+        fx.store
+            .set_commit_privacy_report_blocking_gate_for_test(Some((entered, release)));
+
+        let err = fx
+            .store
+            .commit_run(
+                &fx.operator,
+                fx.run_id,
+                CommitRunRequest {
+                    commit_id: "commit-leak-fail".to_owned(),
+                    leak_scan_passed: false,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: Vec::new(),
+                },
+            )
+            .await
+            .expect_err("leak_scan_passed=false must fail validation");
+        assert!(matches!(err, ServerError::Validation(_)), "got {err:?}");
+        assert!(fx.store.get_privacy_report(fx.run_id).await.is_err());
     }
 }
 
