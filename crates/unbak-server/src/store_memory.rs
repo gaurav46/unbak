@@ -2863,14 +2863,59 @@ impl Hash for TokenHashKey {
     }
 }
 
-struct StoredWorkspaceMember {
+struct StoredWorkspaceBinding {
     roles: Vec<String>,
     added_at: Timestamp,
 }
 
-struct StoredWorkspaceGroupBinding {
-    roles: Vec<String>,
-    added_at: Timestamp,
+#[derive(Clone, Copy)]
+enum WorkspaceBindingKind {
+    Member,
+    Group,
+}
+
+impl WorkspaceBindingKind {
+    const fn principal_resource(self) -> &'static str {
+        match self {
+            Self::Member => "user",
+            Self::Group => "group",
+        }
+    }
+
+    const fn empty_roles_message(self) -> &'static str {
+        match self {
+            Self::Member => "at least one role must be assigned to a workspace member",
+            Self::Group => "at least one role must be assigned to a workspace group",
+        }
+    }
+
+    const fn binding_resource(self) -> &'static str {
+        match self {
+            Self::Member => "workspace_member",
+            Self::Group => "workspace_group",
+        }
+    }
+
+    const fn roles_updated_action(self) -> &'static str {
+        match self {
+            Self::Member => "workspace.member_roles_updated",
+            Self::Group => "workspace.group_roles_updated",
+        }
+    }
+
+    const fn removed_action(self) -> &'static str {
+        match self {
+            Self::Member => "workspace.member_removed",
+            Self::Group => "workspace.group_removed",
+        }
+    }
+
+    const fn audit_principal_key(self) -> &'static str {
+        match self {
+            Self::Member => "user_id",
+            Self::Group => "group_id",
+        }
+    }
 }
 
 struct StoredToken {
@@ -4707,8 +4752,8 @@ fn scim_match_group(group: &StoredScimGroup, clause: &ScimFilterClause) -> bool 
 struct StoreInner {
     workspaces: BTreeMap<Uuid, Workspace>,
     workspace_ids_by_slug: HashMap<String, Uuid>,
-    workspace_members: BTreeMap<(Uuid, Uuid), StoredWorkspaceMember>,
-    workspace_group_roles: BTreeMap<(Uuid, Uuid), StoredWorkspaceGroupBinding>,
+    workspace_members: BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding>,
+    workspace_group_roles: BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding>,
     workspace_permission_overrides: BTreeMap<(Uuid, Uuid), Vec<PermissionOverride>>,
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
@@ -6039,7 +6084,7 @@ impl StoreInner {
         if !user.roles.is_empty() {
             self.workspace_members
                 .entry((DEFAULT_WORKSPACE_ID, user.id))
-                .or_insert_with(|| StoredWorkspaceMember {
+                .or_insert_with(|| StoredWorkspaceBinding {
                     roles: user.roles.clone(),
                     added_at: user.created_at,
                 });
@@ -6435,6 +6480,27 @@ impl StoreInner {
             workspace: summary,
             members,
             group_bindings,
+        }
+    }
+
+    fn has_workspace_binding_principal(
+        &self,
+        kind: WorkspaceBindingKind,
+        principal_id: Uuid,
+    ) -> bool {
+        match kind {
+            WorkspaceBindingKind::Member => self.users.contains_key(&principal_id),
+            WorkspaceBindingKind::Group => self.groups.contains_key(&principal_id),
+        }
+    }
+
+    fn workspace_bindings_mut(
+        &mut self,
+        kind: WorkspaceBindingKind,
+    ) -> &mut BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding> {
+        match kind {
+            WorkspaceBindingKind::Member => &mut self.workspace_members,
+            WorkspaceBindingKind::Group => &mut self.workspace_group_roles,
         }
     }
 
@@ -37081,7 +37147,7 @@ impl MetadataStore for InMemoryStore {
                                 .map_or_else(Timestamp::now, |b| b.added_at);
                             guard.workspace_members.insert(
                                 (DEFAULT_WORKSPACE_ID, user_id),
-                                StoredWorkspaceMember {
+                                StoredWorkspaceBinding {
                                     roles: u_roles,
                                     added_at,
                                 },
@@ -40975,61 +41041,13 @@ impl MetadataStore for InMemoryStore {
         user_id: Uuid,
         req: SetWorkspaceMemberRolesRequest,
     ) -> Result<WorkspaceDetail> {
-        actor.require_platform_admin()?;
-        self.audited_write(|guard| {
-            if !guard.workspaces.contains_key(&workspace_id) {
-                return Err(ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                });
-            }
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                });
-            }
-            let normalized_roles =
-                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
-            if normalized_roles.is_empty() {
-                return Err(ServerError::Validation(
-                    "at least one role must be assigned to a workspace member".to_owned(),
-                ));
-            }
-            let now = Timestamp::now();
-            guard
-                .workspace_members
-                .entry((workspace_id, user_id))
-                .and_modify(|m| m.roles = normalized_roles.clone())
-                .or_insert(StoredWorkspaceMember {
-                    roles: normalized_roles.clone(),
-                    added_at: now,
-                });
-            let ws = guard
-                .workspaces
-                .get(&workspace_id)
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                })?
-                .clone();
-            let detail = guard.workspace_detail(&ws, actor);
-            let audit_event = AuditEvent {
-                workspace_id,
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "workspace.member_roles_updated".to_owned(),
-                resource_kind: "workspace".to_owned(),
-                resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "user_id": user_id,
-                    "roles": normalized_roles,
-                }),
-                ..Default::default()
-            };
-            Ok((detail, audit_event))
-        })
+        self.set_workspace_binding_roles(
+            actor,
+            WorkspaceBindingKind::Member,
+            workspace_id,
+            user_id,
+            &req.roles,
+        )
         .await
     }
 
@@ -41039,47 +41057,8 @@ impl MetadataStore for InMemoryStore {
         workspace_id: Uuid,
         user_id: Uuid,
     ) -> Result<RemoveWorkspaceBindingResponse> {
-        actor.require_platform_admin()?;
-        self.audited_write(|guard| {
-            if !guard.workspaces.contains_key(&workspace_id) {
-                return Err(ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                });
-            }
-            let removed = guard
-                .workspace_members
-                .remove(&(workspace_id, user_id))
-                .is_some();
-            if !removed {
-                return Err(ServerError::NotFound {
-                    resource: "workspace_member",
-                    id: user_id.to_string(),
-                });
-            }
-            let audit_event = AuditEvent {
-                workspace_id,
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "workspace.member_removed".to_owned(),
-                resource_kind: "workspace".to_owned(),
-                resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "user_id": user_id,
-                }),
-                ..Default::default()
-            };
-            Ok((
-                RemoveWorkspaceBindingResponse {
-                    workspace_id,
-                    principal_id: user_id,
-                    removed: true,
-                },
-                audit_event,
-            ))
-        })
-        .await
+        self.remove_workspace_binding(actor, WorkspaceBindingKind::Member, workspace_id, user_id)
+            .await
     }
 
     async fn set_workspace_group_roles(
@@ -41089,6 +41068,36 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         req: SetWorkspaceGroupRolesRequest,
     ) -> Result<WorkspaceDetail> {
+        self.set_workspace_binding_roles(
+            actor,
+            WorkspaceBindingKind::Group,
+            workspace_id,
+            group_id,
+            &req.roles,
+        )
+        .await
+    }
+
+    async fn remove_workspace_group(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse> {
+        self.remove_workspace_binding(actor, WorkspaceBindingKind::Group, workspace_id, group_id)
+            .await
+    }
+}
+
+impl InMemoryStore {
+    async fn set_workspace_binding_roles(
+        &self,
+        actor: &AuthUser,
+        kind: WorkspaceBindingKind,
+        workspace_id: Uuid,
+        principal_id: Uuid,
+        roles: &[String],
+    ) -> Result<WorkspaceDetail> {
         actor.require_platform_admin()?;
         self.audited_write(|guard| {
             if !guard.workspaces.contains_key(&workspace_id) {
@@ -41097,25 +41106,24 @@ impl MetadataStore for InMemoryStore {
                     id: workspace_id.to_string(),
                 });
             }
-            if !guard.groups.contains_key(&group_id) {
+            if !guard.has_workspace_binding_principal(kind, principal_id) {
                 return Err(ServerError::NotFound {
-                    resource: "group",
-                    id: group_id.to_string(),
+                    resource: kind.principal_resource(),
+                    id: principal_id.to_string(),
                 });
             }
-            let normalized_roles =
-                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
+            let normalized_roles = normalize_workspace_role_names(&guard.role_ids_by_name, roles)?;
             if normalized_roles.is_empty() {
                 return Err(ServerError::Validation(
-                    "at least one role must be assigned to a workspace group".to_owned(),
+                    kind.empty_roles_message().to_owned(),
                 ));
             }
             let now = Timestamp::now();
             guard
-                .workspace_group_roles
-                .entry((workspace_id, group_id))
-                .and_modify(|g| g.roles = normalized_roles.clone())
-                .or_insert(StoredWorkspaceGroupBinding {
+                .workspace_bindings_mut(kind)
+                .entry((workspace_id, principal_id))
+                .and_modify(|binding| binding.roles = normalized_roles.clone())
+                .or_insert(StoredWorkspaceBinding {
                     roles: normalized_roles.clone(),
                     added_at: now,
                 });
@@ -41128,18 +41136,18 @@ impl MetadataStore for InMemoryStore {
                 })?
                 .clone();
             let detail = guard.workspace_detail(&ws, actor);
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("workspace_id".to_owned(), json!(workspace_id));
+            metadata.insert(kind.audit_principal_key().to_owned(), json!(principal_id));
+            metadata.insert("roles".to_owned(), json!(normalized_roles));
             let audit_event = AuditEvent {
                 workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
-                action: "workspace.group_roles_updated".to_owned(),
+                action: kind.roles_updated_action().to_owned(),
                 resource_kind: "workspace".to_owned(),
                 resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "group_id": group_id,
-                    "roles": normalized_roles,
-                }),
+                metadata: serde_json::Value::Object(metadata),
                 ..Default::default()
             };
             Ok((detail, audit_event))
@@ -41147,11 +41155,12 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn remove_workspace_group(
+    async fn remove_workspace_binding(
         &self,
         actor: &AuthUser,
+        kind: WorkspaceBindingKind,
         workspace_id: Uuid,
-        group_id: Uuid,
+        principal_id: Uuid,
     ) -> Result<RemoveWorkspaceBindingResponse> {
         actor.require_platform_admin()?;
         self.audited_write(|guard| {
@@ -41162,32 +41171,32 @@ impl MetadataStore for InMemoryStore {
                 });
             }
             let removed = guard
-                .workspace_group_roles
-                .remove(&(workspace_id, group_id))
+                .workspace_bindings_mut(kind)
+                .remove(&(workspace_id, principal_id))
                 .is_some();
             if !removed {
                 return Err(ServerError::NotFound {
-                    resource: "workspace_group",
-                    id: group_id.to_string(),
+                    resource: kind.binding_resource(),
+                    id: principal_id.to_string(),
                 });
             }
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("workspace_id".to_owned(), json!(workspace_id));
+            metadata.insert(kind.audit_principal_key().to_owned(), json!(principal_id));
             let audit_event = AuditEvent {
                 workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
-                action: "workspace.group_removed".to_owned(),
+                action: kind.removed_action().to_owned(),
                 resource_kind: "workspace".to_owned(),
                 resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "group_id": group_id,
-                }),
+                metadata: serde_json::Value::Object(metadata),
                 ..Default::default()
             };
             Ok((
                 RemoveWorkspaceBindingResponse {
                     workspace_id,
-                    principal_id: group_id,
+                    principal_id,
                     removed: true,
                 },
                 audit_event,
@@ -91203,7 +91212,7 @@ mod tests {
             // Insert a dangling workspace_members key whose user record does not exist.
             guard.workspace_members.insert(
                 (ws_b.id, orphan_user_id),
-                StoredWorkspaceMember {
+                StoredWorkspaceBinding {
                     roles: vec!["viewer".to_owned()],
                     added_at: Timestamp::now(),
                 },
@@ -91312,7 +91321,7 @@ mod tests {
             for &uid in &shared_users {
                 guard.workspace_members.insert(
                     (ws_id, uid),
-                    StoredWorkspaceMember {
+                    StoredWorkspaceBinding {
                         roles: vec!["viewer".to_owned()],
                         added_at: now,
                     },
@@ -91321,7 +91330,7 @@ mod tests {
             for &gid in &shared_groups {
                 guard.workspace_group_roles.insert(
                     (ws_id, gid),
-                    StoredWorkspaceGroupBinding {
+                    StoredWorkspaceBinding {
                         roles: vec!["viewer".to_owned()],
                         added_at: now,
                     },
