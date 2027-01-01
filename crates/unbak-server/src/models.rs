@@ -355,7 +355,7 @@ pub enum Role {
     DataSteward,
     /// Approve or reject policy versions and classifications; view unmasked samples (audited).
     Approver,
-    /// Configure connections and sinks; run and schedule pipelines; operate workers.
+    /// Configure connections and sinks; run and schedule pipelines.
     Operator,
     /// Manage users, roles, keys, retention, and audit inspection.
     Admin,
