@@ -401,7 +401,7 @@ impl Role {
                 "Approve or reject policy versions (four-eyes), review classifications, view unmasked samples (audited), and inspect keys and audit logs."
             }
             Self::Operator => {
-                "Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers."
+                "Configure connections and sinks, manage and dry-run pipelines, and execute runs."
             }
             Self::Admin => {
                 "Manage users, custom roles, granular permissions, encryption and PQC keys, and governance operations."

@@ -170,6 +170,10 @@ describe('SystemStatusPanel worker zones', () => {
     renderPanel();
 
     const remediation = await screen.findByTestId('worker-offline-remediation');
+    expect(remediation).toHaveTextContent(
+      /platform admin or worker service account token \(worker:execute\)/i,
+    );
+    expect(remediation).not.toHaveTextContent(/operator api token/i);
     const zoneInput = within(remediation).getByLabelText(/worker zone \(optional\)/i);
     await user.type(zoneInput, 'us-west-vpc');
     expect(within(remediation).getByTestId('worker-remediation-command')).toHaveTextContent(
