@@ -12,12 +12,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 20-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 21-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
   `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
   `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
-  `runs:diagnostic_logs`, `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`,
-  `notifications:manage`, `system:settings_manage`).
+  `runs:diagnostic_logs`, `worker:execute`, `keys:read`, `keys:manage`, `audit:read`,
+  `users:manage`, `roles:manage`, `notifications:manage`, `system:settings_manage`).
   Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
   while `/api/users`, `/api/roles`, `/api/groups`, and `/api/permissions` support custom roles,
@@ -46,8 +46,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     provisions an initial `approver` account; `--bootstrap-worker-user` /
     `--bootstrap-worker-password-file` provisions a worker service account with the built-in
     `operator` role (`catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`,
-    `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`; narrower than the bootstrap
-    admin, but not limited to `runs:execute`) via CLI bootstrap (each user/password-file pair is
+    `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`) plus the platform-only
+    `worker:execute` permission via `mark_service_account` (narrower than the bootstrap admin,
+    while granting `/api/worker/*` access) via CLI bootstrap (each user/password-file pair is
     enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
@@ -75,14 +76,19 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     timed-out sessions close with code `4401` (`WS_CLOSE_UNAUTHORIZED`), while connections
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
-  - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 60 event kinds per subscriber's effective permissions
+  - **Deny-by-default workspace isolation & RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
+    (`tokio::sync::broadcast`) enforces fail-closed workspace isolation before RBAC checks
+    (`event.workspace_id == Some(user.workspace_id)` for workspace-scoped events, rejecting
+    mismatched `workspace_id` on all other events) and filters all 63 event kinds via
+    `can_receive_event(user: &AuthUser, event: &RealtimeEvent)`
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
     `schema_drift_breaking`, `schema_drift_non_breaking`, `policy_updated`, `policy_archived`,
     `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`,
-    `group_created`, `group_updated`, `group_deleted` (gated on `users:manage`, `roles:manage`, or
-    `audit:read`),
+    `workspace_created`, `workspace_updated`, `workspace_membership_updated` (gated on
+    `user.is_platform_admin`),
+    `user_*`, `role_*`, `group_created`, `group_updated`, `group_deleted` (gated on
+    `user.is_platform_admin` alongside `users:manage`, `roles:manage`, or `audit:read`),
     `notification_channel_{created,updated,deleted}`, `notification_delivery_recorded` gated on
     `notifications:manage`, and `worker_fleet_updated` broadcast to all authenticated users, carrying typed
     `route_context` deep-link metadata and routing `key_created` / `key_updated` / `key_deleted` /
@@ -433,8 +439,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `PATCH /api/transform-presets/{id}`, and `DELETE /api/transform-presets/{id}` (`policies:author`)
   create, update, and delete presets and emit realtime events. Presets and column rules carry typed
   `TransformParams` fields scoped by transform action: `redact` (`mask_char`, `keep_last`),
-  `character_scramble` (`preserve_case`, `consistent`, `consistent_with`), `tokenize`
-  (`format_preserving`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
+  `character_scramble` (`preserve_case`, `consistent`, `consistent_with`),
+  `character_substitution` (`preserve_case`), `tokenize` (`format_preserving`), `integer_key`
+  (`min_int`, `max_int`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
   `generalize_over_89`, `consistent_with`), `generalize` (`mode`), `cast` (`target_type`),
   `json_mask` / `xml_mask` / `html_mask` (`path_rules`, `on_parse_error`), `csv_mask` (`delimiter`,
   `quote_char`, `preserve_quotes`, `index_rules`, `default_rule`, `on_parse_error`), `regex_mask`
@@ -455,7 +462,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `on_null_reference`), `algebraic` (`expression`,
   `algebraic_on_null`, `on_divide_by_zero`), `cross_table_sum` (`child_table`, `child_column`,
   `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`), and `array_map`
-  (`ColumnAction::ArrayMap` — the 32nd action in `ColumnAction::ALL`, applying an inner element
+  (`ColumnAction::ArrayMap` — the 33rd action in `ColumnAction::ALL`, applying an inner element
   transform with `preserve_null_elements` and element-error fallback over 1D `LogicalType::List` columns).
   Workspace transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
@@ -491,9 +498,11 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     output; when `false`, omits `version.definition` and populates `table_count`), `limit`, and
     `offset`.
 - **Append-only PQC-signed hash-chained audit log:** every mutating endpoint appends a SHA-256
-  hash-chained entry (`AuditEntry`, recording `status` (`succeeded` or `failed`) and optional
-  sanitized `error_message`; added in `migrations/0028_audit_log_status_and_error.up.sql`) with a
-  detached FIPS 204 `ML-DSA-65` signature verifiable via
+  hash-chained entry (`AuditEntry`, recording `workspace_id` added in
+  `migrations/0040_workspaces.up.sql`, `status` (`succeeded` or `failed`), and optional sanitized
+  `error_message` added in `migrations/0028_audit_log_status_and_error.up.sql`, hashed under the
+  `AUDIT_DOMAIN_V3` (`unbak:audit:v3\0`) canonical hash domain committing `workspace_id`, `status`,
+  and `error_message`) with a detached FIPS 204 `ML-DSA-65` signature verifiable via
   [`audit::verify_chain_segment_with_pqc_decoded`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
     returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
@@ -549,7 +558,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   and idempotent completion. Each `RunPartition` tracks `next_attempt_at` to gate backoff lease
   eligibility on transient failures, along with `started_at` (first lease timestamp) and
   `finished_at` (completion or terminal failure timestamp) for per-partition execution timing.
-  - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
+  - `POST /api/worker/work/lease` (`worker:execute`) accepts `LeaseWorkRequest` (`worker_id`,
     optional `run_id`, optional `lease_ttl_secs`, optional `default_memory_limit_bytes`, and
     optional `effective_memory_ceiling_bytes`) and returns tagged `LeasedWork` in strict
     priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
@@ -582,9 +591,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     execution history.
   - **Bounded & dual-tier diagnostic run logs:** `POST /api/worker/partitions/{id}/complete`
     (`CompletePartitionRequest`) and `POST /api/worker/partitions/{id}/fail`
-    (`FailPartitionRequest`) accept optional inline `log_entries` (`runs:execute`) to ingest
+    (`FailPartitionRequest`) accept optional inline `log_entries` (`worker:execute`) to ingest
     value-free, sanitized partition logs during completion and failure, while
-    `POST /api/worker/partitions/{id}/logs` (`runs:execute`) handles buffer-capacity overflow and
+    `POST /api/worker/partitions/{id}/logs` (`worker:execute`) handles buffer-capacity overflow and
     cancellation flushes. Operators inspect bounded run logs via `GET /api/runs/{id}/logs`
     (`catalog:read`, supporting `mode`, `partition_id`, `attempt`, `level` (`info`, `warn`,
     `error`), `q`, `cursor`, and `limit` query filters) and download them via
@@ -622,7 +631,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds). Workers primarily lease discovery work via
   `POST /api/worker/work/lease` and report progress via
   `POST /api/worker/discovery/{job_id}/heartbeat`, `POST /api/worker/discovery/{job_id}/complete`,
-  and `POST /api/worker/discovery/{job_id}/fail` (`runs:execute`); legacy
+  and `POST /api/worker/discovery/{job_id}/fail` (`worker:execute`); legacy
   `POST /api/worker/discovery/lease` remains available as a fallback endpoint for rolling
   upgrades. Active-job deduplication prevents concurrent scans for the same connection,
   queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
@@ -687,7 +696,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     lease probe work via `POST /api/worker/work/lease`, execute live authenticated data-plane
     probes, and report status via `/api/worker/probes/{job_id}/progress`,
     `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`
-    (`runs:execute`); legacy `/api/worker/probes/lease` remains available as a fallback endpoint
+    (`worker:execute`); legacy `/api/worker/probes/lease` remains available as a fallback endpoint
     for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
