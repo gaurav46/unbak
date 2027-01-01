@@ -24,6 +24,7 @@ import type {
   Role,
   UserProfile,
 } from '../api/types';
+import { clearAllWizardStates } from '../lib/pipelineSetupWizard';
 import { clearAllPolicyDrafts, clearOtherUserPolicyDrafts } from '../lib/policyDraftStorage';
 
 const ROLE_LABELS: Record<Role, string> = {
@@ -160,6 +161,7 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
       if (endKind === 'voluntary') {
         setLastSignedInUser(null);
         clearAllPolicyDrafts();
+        clearAllWizardStates();
       }
       // Drop every cached response so nothing from this session is shown to the next one.
       queryClient.clear();

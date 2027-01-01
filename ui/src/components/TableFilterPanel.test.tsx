@@ -329,4 +329,86 @@ describe('TableFilterPanel', () => {
     });
     expect(screen.queryByTestId('table-filter-pushdown-banner')).not.toBeInTheDocument();
   });
+
+  it('suppresses server validation and disables Validate for read-only RLIKE predicates', async () => {
+    let requestCount = 0;
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () => {
+        requestCount += 1;
+        return HttpResponse.json({ valid: true, referenced_columns: ['status'] });
+      }),
+    );
+
+    render(
+      <Harness
+        initialValue="status RLIKE '(?i)^active$'"
+        editable={false}
+        sourceConnection={PG_SOURCE}
+      />,
+    );
+
+    const validateButton = screen.getByRole('button', { name: 'Validate' });
+    expect(validateButton).toBeDisabled();
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toHaveTextContent(
+      /valid predicate/i,
+    );
+    expect(screen.queryByTestId('table-filter-checking-banner')).not.toBeInTheDocument();
+
+    fireEvent.click(validateButton);
+    await new Promise((r) => setTimeout(r, 320));
+
+    expect(requestCount).toBe(0);
+    expect(screen.getByTestId('table-filter-pushdown-banner')).toBeInTheDocument();
+  });
+
+  it('surfaces distinct warning messages for HTTP 429, 403, and 413 server responses', async () => {
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'too_many_requests',
+              message: 'predicate validation concurrency limit reached; retry shortly',
+            },
+          },
+          { status: 429 },
+        ),
+      ),
+    );
+
+    const { unmount } = render(<Harness sourceConnection={PG_SOURCE} />);
+    const input = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+    fireEvent.change(input, { target: { value: "status RLIKE '(?i)^active$'" } });
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+    await waitFor(() => {
+      const banner = screen.getByTestId('table-filter-warning-banner');
+      expect(banner).toHaveTextContent(/temporarily busy/i);
+      expect(banner).not.toHaveTextContent(/Could not verify RLIKE pattern/i);
+    });
+    unmount();
+
+    for (const [status, code, serverMsg] of [
+      [403, 'forbidden', 'Permission catalog:read is required.'],
+      [413, 'payload_too_large', 'Predicate payload exceeds maximum size.'],
+    ] as const) {
+      server.use(
+        http.post(`${API_BASE}/policies/validate-predicate`, () =>
+          HttpResponse.json({ error: { code, message: serverMsg } }, { status }),
+        ),
+      );
+
+      const view = render(<Harness sourceConnection={PG_SOURCE} />);
+      const filterInput = screen.getByLabelText(/SQL WHERE predicate for public\.patients/i);
+      fireEvent.change(filterInput, { target: { value: "status RLIKE '(?i)^active$'" } });
+      fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+
+      await waitFor(() => {
+        const banner = screen.getByTestId('table-filter-warning-banner');
+        expect(banner).toHaveTextContent(/public\.patients/i);
+        expect(banner).toHaveTextContent(serverMsg);
+      });
+      view.unmount();
+    }
+  });
 });

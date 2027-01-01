@@ -857,3 +857,365 @@ async fn retry_then_complete_reconciles_run_rejection_counts_without_double_coun
         "retry completion must reconcile previous attempt reason counts (2, not 4+2=6)"
     );
 }
+
+async fn create_pipeline_with_dlq(
+    fx: &TestFixture,
+    name: &str,
+    prefix: &str,
+    dlq: Option<Value>,
+) -> Pipeline {
+    let mut payload = json!({
+        "name": name,
+        "connection_id": fx.connection_id,
+        "sink_id": fx.sink_id,
+        "policy_id": fx.policy_id,
+        "policy_version": 1,
+        "target_mode": "raw",
+        "destination_table_prefix": prefix
+    });
+    if let Some(policy) = dlq {
+        payload["dead_letter_policy"] = policy;
+    }
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(payload),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "create pipeline {name}: {body}"
+    );
+    serde_json::from_value(body).expect("pipeline")
+}
+
+#[tokio::test]
+async fn clone_pipeline_inherits_overrides_and_clears_dead_letter_policy() {
+    let fx = setup_fixture().await;
+    let source = create_pipeline_with_dlq(
+        &fx,
+        "dlq-clone-source",
+        "src_",
+        Some(json!({
+            "mode": "quarantine_continue",
+            "max_rejected_rows_per_partition": 500,
+            "uri_prefix": "s3://clinical-dlq-prod/source",
+            "encryption_key_id": "dlq-kek-src",
+            "encryption_key_version": 2,
+            "allowed_columns": ["id"]
+        })),
+    )
+    .await;
+    let expected_source = source.dead_letter_policy.clone().expect("source dlq");
+
+    // 1. Omitting dead_letter_policy inherits source policy.
+    let (st, inherited_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-clone-inherit",
+            "destination_table_prefix": "inh_"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "inherit clone: {inherited_body}");
+    let inherited: Pipeline = serde_json::from_value(inherited_body).expect("inherited pipeline");
+    assert_eq!(inherited.dead_letter_policy, Some(expected_source));
+
+    // 2. Explicit dead_letter_policy overrides and normalizes the source policy.
+    let (st, overridden_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-clone-override",
+            "destination_table_prefix": "ovr_",
+            "dead_letter_policy": {
+                "mode": "quarantine_continue",
+                "max_rejected_rows_per_partition": 250,
+                "uri_prefix": "gs://clinical-dlq-override/prefix",
+                "encryption_key_id": "dlq-kek-override",
+                "encryption_key_version": 4,
+                "allowed_columns": ["id"]
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "override clone: {overridden_body}");
+    let overridden: Pipeline = serde_json::from_value(overridden_body).expect("override pipeline");
+    assert_eq!(
+        overridden.dead_letter_policy,
+        Some(DeadLetterPolicy {
+            mode: DeadLetterMode::QuarantineContinue,
+            max_rejected_rows_per_partition: Some(250),
+            uri_prefix: Some("gs://clinical-dlq-override/prefix/".to_owned()),
+            encryption_key_id: Some("dlq-kek-override".to_owned()),
+            encryption_key_version: Some(4),
+            allowed_columns: vec!["id".to_owned()],
+        })
+    );
+
+    // 3. Explicit null clears dead_letter_policy instead of inheriting source.
+    let (st, cleared_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-clone-clear",
+            "destination_table_prefix": "clr_",
+            "dead_letter_policy": null
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "clear clone: {cleared_body}");
+    let cleared: Pipeline = serde_json::from_value(cleared_body).expect("cleared pipeline");
+    assert_eq!(cleared.dead_letter_policy, None);
+}
+
+#[tokio::test]
+async fn clone_pipeline_rejects_invalid_dead_letter_policy_and_unknown_fields() {
+    let fx = setup_fixture().await;
+    let source = create_pipeline_with_dlq(&fx, "dlq-clone-guard-src", "gsrc_", None).await;
+
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-clone-invalid-uri",
+            "destination_table_prefix": "inv_",
+            "dead_letter_policy": {
+                "mode": "quarantine_continue",
+                "uri_prefix": "file:///tmp/not-allowed",
+                "encryption_key_id": "dlq-kek"
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "invalid dlq: {err}");
+    assert_eq!(err["error"]["code"], json!("validation_error"));
+
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/clone", source.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "dlq-clone-unknown-field",
+            "destination_table_prefix": "unk_",
+            "unexpected_field": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "unknown field: {err}");
+    assert_eq!(err["error"]["code"], json!("validation_error"));
+}
+
+#[tokio::test]
+async fn export_and_import_pipeline_round_trips_dead_letter_policy() {
+    let fx = setup_fixture().await;
+    let source = create_pipeline_with_dlq(
+        &fx,
+        "dlq-export-source",
+        "expsrc_",
+        Some(json!({
+            "mode": "quarantine_continue",
+            "max_rejected_rows_per_partition": 750,
+            "uri_prefix": "s3://clinical-dlq-prod/exported",
+            "encryption_key_id": "dlq-kek-exp",
+            "encryption_key_version": 3,
+            "allowed_columns": ["id"]
+        })),
+    )
+    .await;
+    let expected_policy = source.dead_letter_policy.clone().expect("source dlq");
+
+    // 1. Export emits dead_letter_policy under pipeline.
+    let (st, exported) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", source.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export: {exported}");
+    assert_eq!(exported["export_version"], json!("1"));
+    let exported_dlq: DeadLetterPolicy =
+        serde_json::from_value(exported["pipeline"]["dead_letter_policy"].clone())
+            .expect("exported dead_letter_policy");
+    assert_eq!(exported_dlq, expected_policy);
+
+    // 2. Create-mode import restores exact dead_letter_policy.
+    let mut create_bundle = exported.clone();
+    create_bundle["pipeline"]["destination_table_prefix"] = json!("imp_create_");
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": create_bundle,
+            "overrides": { "name": "dlq-import-created" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "import create: {created_body}");
+    let created: Pipeline = serde_json::from_value(created_body).expect("created pipeline");
+    assert_eq!(created.dead_letter_policy, Some(expected_policy.clone()));
+
+    // 3. Update-mode import applies exported dead_letter_policy onto a pipeline without one.
+    let target = create_pipeline_with_dlq(&fx, "dlq-import-target", "imptgt_", None).await;
+    let mut update_bundle = exported.clone();
+    update_bundle["pipeline"]["destination_table_prefix"] = json!("imptgt_");
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": target.id,
+            "export": update_bundle,
+            "overrides": { "name": "dlq-import-target" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "import update: {updated_body}");
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated pipeline");
+    assert_eq!(updated.dead_letter_policy, Some(expected_policy));
+
+    // 4. Exporting a pipeline without dead_letter_policy emits null and clears on update import.
+    let plain = create_pipeline_with_dlq(&fx, "dlq-export-plain", "plain_", None).await;
+    let (st, mut plain_export) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", plain.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "plain export: {plain_export}");
+    assert_eq!(plain_export["pipeline"]["dead_letter_policy"], Value::Null);
+    plain_export["pipeline"]["destination_table_prefix"] = json!("imptgt_");
+    let (st, cleared_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": target.id,
+            "export": plain_export,
+            "overrides": { "name": "dlq-import-target" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "import clear: {cleared_body}");
+    let cleared: Pipeline = serde_json::from_value(cleared_body).expect("cleared pipeline");
+    assert_eq!(cleared.dead_letter_policy, None);
+
+    // 5. Invalid dead_letter_policy in import bundle fails validation.
+    let mut bad_bundle = exported;
+    bad_bundle["pipeline"]["destination_table_prefix"] = json!("bad_imp_");
+    bad_bundle["pipeline"]["dead_letter_policy"]["uri_prefix"] = json!("http://not-allowed/dlq");
+    let (st, err) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": bad_bundle,
+            "overrides": { "name": "dlq-import-invalid" }
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "invalid import: {err}"
+    );
+    assert_eq!(err["error"]["code"], json!("validation_error"));
+}
+
+#[tokio::test]
+async fn import_legacy_v1_bundle_without_dead_letter_policy_is_backward_compatible() {
+    let fx = setup_fixture().await;
+    let source = create_pipeline_with_dlq(&fx, "dlq-legacy-base", "legbase_", None).await;
+    let (st, mut legacy_bundle) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/pipelines/{}/export", source.id),
+        Some(&fx.operator_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "export: {legacy_bundle}");
+    legacy_bundle["pipeline"]
+        .as_object_mut()
+        .expect("pipeline object")
+        .remove("dead_letter_policy");
+
+    // 1. Create mode defaults to None when dead_letter_policy is omitted.
+    let mut create_legacy = legacy_bundle.clone();
+    create_legacy["pipeline"]["destination_table_prefix"] = json!("leg_create_");
+    let (st, created_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "create",
+            "export": create_legacy,
+            "overrides": { "name": "dlq-legacy-created" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "legacy create: {created_body}");
+    let created: Pipeline = serde_json::from_value(created_body).expect("created pipeline");
+    assert_eq!(created.dead_letter_policy, None);
+
+    // 2. Update mode preserves target pipeline's existing dead_letter_policy when omitted.
+    let target = create_pipeline_with_dlq(
+        &fx,
+        "dlq-legacy-target",
+        "legtgt_",
+        Some(json!({
+            "mode": "quarantine_continue",
+            "max_rejected_rows_per_partition": 300,
+            "uri_prefix": "s3://clinical-dlq-prod/keep-me",
+            "encryption_key_id": "dlq-kek-keep",
+            "encryption_key_version": 1
+        })),
+    )
+    .await;
+    let expected_target = target.dead_letter_policy.clone().expect("target dlq");
+
+    legacy_bundle["pipeline"]["destination_table_prefix"] = json!("legtgt_");
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines/import",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "mode": "update",
+            "target_pipeline_id": target.id,
+            "export": legacy_bundle,
+            "overrides": { "name": "dlq-legacy-target" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "legacy update: {updated_body}");
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated pipeline");
+    assert_eq!(updated.dead_letter_policy, Some(expected_target));
+}

@@ -33,6 +33,7 @@ import {
 } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { PermissionGateNotice } from './PermissionGateNotice';
 import { PermissionNotice } from './PermissionNotice';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -220,9 +221,9 @@ export function EnvironmentSettingsPanel({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: EnvironmentSettingsPanelProps = {}) {
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin, user } = useSession();
   const announce = useLiveAnnounce();
-  const canManageSettings = hasPermission('system:settings_manage');
+  const canManageSettings = isPlatformAdmin && hasPermission('system:settings_manage');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<RuntimeEnvironmentSettingCategory | 'all'>(
@@ -261,7 +262,7 @@ export function EnvironmentSettingsPanel({
     setFocusTick((prev) => prev + 1);
   }, []);
 
-  const settingsQuery = useSystemSettings();
+  const settingsQuery = useSystemSettings({ enabled: isPlatformAdmin });
   const updateMutation = useUpdateSystemSetting();
   const resetMutation = useResetSystemSetting();
 
@@ -634,6 +635,19 @@ export function EnvironmentSettingsPanel({
 
   const isInitialLoadError = settingsQuery.isError && settings.length === 0;
   const isSavingLoopback = savingKey === 'probe_allow_loopback';
+
+  if (!isPlatformAdmin) {
+    return (
+      <PermissionGateNotice
+        title="Platform administrator access required"
+        actionDescription="Viewing and managing runtime environment settings"
+        platformAdminScopeMessage="Viewing and managing instance-wide runtime environment settings requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient (enforced server-side)."
+        requiredPermissions={['system:settings_manage']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+      />
+    );
+  }
 
   return (
     <div className="space-y-4">

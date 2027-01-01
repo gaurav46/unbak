@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import importlib.metadata
 import json
 from types import SimpleNamespace
 from typing import Any
@@ -47,16 +48,24 @@ def _fake_connection(
 
 
 def test_provider_info_metadata() -> None:
-    info = get_provider_info()
+    entry_points = importlib.metadata.entry_points(group="apache_airflow_provider")
+    matches = [
+        ep
+        for ep in entry_points
+        if ep.name == "provider_info"
+        and ep.value == "airflow.providers.unbak.get_provider_info:get_provider_info"
+    ]
+    assert len(matches) == 1
+    loaded = matches[0].load()
+    assert loaded is get_provider_info
+    info = loaded()
     assert info["package-name"] == "apache-airflow-providers-unbak"
     assert info["connection-types"][0]["connection-type"] == "unbak"
     assert "airflow.providers.unbak.hooks.unbak.UnbakHook" in info["hook-class-names"]
 
 
 def test_hook_connection_parsing_tls_defaults_and_test_connection() -> None:
-    transport = httpx.MockTransport(
-        lambda req: httpx.Response(200, json=[make_pipeline_payload()])
-    )
+    transport = httpx.MockTransport(lambda req: httpx.Response(200, json=[make_pipeline_payload()]))
     hook = UnbakHook(unbak_conn_id="unbak_default", transport=transport)
 
     with patch.object(
@@ -114,7 +123,9 @@ def test_operator_sync_mode_committed_failed_aborted_timeout_and_on_kill() -> No
             body = json.loads(request.content.decode())
             assert body["partition_count"] == 8
             assert body["selected_tables"] == ["dbo.orders"]
-            return httpx.Response(201, json=make_run_payload(status="planned", data_committed=False))
+            return httpx.Response(
+                201, json=make_run_payload(status="planned", data_committed=False)
+            )
         if request.method == "GET" and request.url.path == f"/api/runs/{RUN_ID}":
             st = next(statuses)
             return httpx.Response(200, json=make_run_payload(status=st))

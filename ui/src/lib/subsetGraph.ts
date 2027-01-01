@@ -8,6 +8,7 @@ import type {
   PolicyVirtualForeignKey,
   TableMode,
 } from '../api/types';
+import { getEffectiveVirtualForeignKeys } from './fkInheritance';
 
 export type SubsetPreviewRole =
   | 'root'
@@ -157,6 +158,7 @@ export function buildSubsetGraphPreview(
   tables: readonly SubsetTableSummary[],
   catalogTables: readonly CatalogTable[],
   subsetting: PolicySubsettingConfig | null | undefined,
+  policyVirtualForeignKeys?: readonly PolicyVirtualForeignKey[] | null,
 ): SubsetGraphPreview {
   if (!subsetting) {
     return {
@@ -175,7 +177,10 @@ export function buildSubsetGraphPreview(
     policyMap.set(tableKey(t.schema_name, t.table_name), t);
   }
 
-  const virtualFks = (subsetting.virtual_foreign_keys ?? []) as readonly PolicyVirtualForeignKey[];
+  const virtualFks = getEffectiveVirtualForeignKeys({
+    virtual_foreign_keys: policyVirtualForeignKeys,
+    subsetting,
+  });
   const orphanedVirtualFks: SubsetOrphanedVirtualFk[] = [];
   for (const vfk of virtualFks) {
     const childKey = tableKey(vfk.child_schema, vfk.child_table);

@@ -17,6 +17,7 @@ import type {
   PolicyIncrementalConfig,
   PolicyRowRule,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
   RegexCaptureGroupParam,
   RegexRuleParam,
   RowColumnOverride,
@@ -2034,6 +2035,59 @@ function validateTableRule(
   return { ok: true, rule };
 }
 
+function validateVirtualForeignKeys(
+  raw: unknown,
+  seenNames: Set<string>,
+  contextLabel: string,
+): { ok: true; entries: PolicyVirtualForeignKey[] } | { ok: false; error: string } {
+  if (!Array.isArray(raw)) {
+    return {
+      ok: false,
+      error: `${contextLabel}: virtual_foreign_keys must be an array.`,
+    };
+  }
+  const entries: PolicyVirtualForeignKey[] = [];
+  for (const vfk of raw) {
+    if (
+      !isRecord(vfk) ||
+      !isNonEmptyString(vfk.name) ||
+      !isNonEmptyString(vfk.child_schema) ||
+      !isNonEmptyString(vfk.child_table) ||
+      !isNonEmptyString(vfk.parent_schema) ||
+      !isNonEmptyString(vfk.parent_table) ||
+      !Array.isArray(vfk.child_columns) ||
+      !Array.isArray(vfk.parent_columns) ||
+      vfk.child_columns.length === 0 ||
+      vfk.child_columns.length !== vfk.parent_columns.length ||
+      !vfk.child_columns.every((c) => isNonEmptyString(c)) ||
+      !vfk.parent_columns.every((c) => isNonEmptyString(c))
+    ) {
+      return {
+        ok: false,
+        error: `${contextLabel}: each virtual_foreign_keys entry must have non-empty name, child_schema, child_table, parent_schema, parent_table, and equal-length non-empty child_columns and parent_columns.`,
+      };
+    }
+    const trimmedName = vfk.name.trim();
+    if (seenNames.has(trimmedName)) {
+      return {
+        ok: false,
+        error: `${contextLabel}: duplicate virtual foreign key name "${trimmedName}".`,
+      };
+    }
+    seenNames.add(trimmedName);
+    entries.push({
+      name: trimmedName,
+      child_schema: vfk.child_schema.trim(),
+      child_table: vfk.child_table.trim(),
+      child_columns: vfk.child_columns.map((c) => c.trim()),
+      parent_schema: vfk.parent_schema.trim(),
+      parent_table: vfk.parent_table.trim(),
+      parent_columns: vfk.parent_columns.map((c) => c.trim()),
+    });
+  }
+  return { ok: true, entries };
+}
+
 class ForbiddenPolicyJsonKeyError extends Error {
   readonly key: string;
 
@@ -2128,6 +2182,18 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
     const tableResult = validateTableRule(definitionCandidate.tables[i], i, seenTables);
     if (!tableResult.ok) return tableResult;
     tables.push(tableResult.rule);
+  }
+
+  const seenVfkNames = new Set<string>();
+  let topLevelVirtualForeignKeys: PolicyDefinition['virtual_foreign_keys'];
+  if (definitionCandidate.virtual_foreign_keys !== undefined) {
+    const vfkResult = validateVirtualForeignKeys(
+      definitionCandidate.virtual_foreign_keys,
+      seenVfkNames,
+      'Invalid policy definition',
+    );
+    if (!vfkResult.ok) return vfkResult;
+    topLevelVirtualForeignKeys = vfkResult.entries;
   }
 
   let subsetting: PolicyDefinition['subsetting'];
@@ -2286,56 +2352,16 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
         });
       }
     }
-    const virtualForeignKeys: NonNullable<
-      NonNullable<PolicyDefinition['subsetting']>['virtual_foreign_keys']
-    > = [];
+    let virtualForeignKeys:
+      NonNullable<PolicyDefinition['subsetting']>['virtual_foreign_keys'] | undefined;
     if (rawSub.virtual_foreign_keys !== undefined) {
-      if (!Array.isArray(rawSub.virtual_foreign_keys)) {
-        return {
-          ok: false,
-          error: 'Invalid subsetting: virtual_foreign_keys must be an array.',
-        };
-      }
-      const seenVfkNames = new Set<string>();
-      for (const vfk of rawSub.virtual_foreign_keys) {
-        if (
-          !isRecord(vfk) ||
-          !isNonEmptyString(vfk.name) ||
-          !isNonEmptyString(vfk.child_schema) ||
-          !isNonEmptyString(vfk.child_table) ||
-          !isNonEmptyString(vfk.parent_schema) ||
-          !isNonEmptyString(vfk.parent_table) ||
-          !Array.isArray(vfk.child_columns) ||
-          !Array.isArray(vfk.parent_columns) ||
-          vfk.child_columns.length === 0 ||
-          vfk.child_columns.length !== vfk.parent_columns.length ||
-          !vfk.child_columns.every((c) => isNonEmptyString(c)) ||
-          !vfk.parent_columns.every((c) => isNonEmptyString(c))
-        ) {
-          return {
-            ok: false,
-            error:
-              'Invalid subsetting: each virtual_foreign_keys entry must have non-empty name, child_schema, child_table, parent_schema, parent_table, and equal-length non-empty child_columns and parent_columns.',
-          };
-        }
-        const trimmedName = vfk.name.trim();
-        if (seenVfkNames.has(trimmedName)) {
-          return {
-            ok: false,
-            error: `Invalid subsetting: duplicate virtual foreign key name "${trimmedName}".`,
-          };
-        }
-        seenVfkNames.add(trimmedName);
-        virtualForeignKeys.push({
-          name: trimmedName,
-          child_schema: vfk.child_schema.trim(),
-          child_table: vfk.child_table.trim(),
-          child_columns: vfk.child_columns.map((c) => c.trim()),
-          parent_schema: vfk.parent_schema.trim(),
-          parent_table: vfk.parent_table.trim(),
-          parent_columns: vfk.parent_columns.map((c) => c.trim()),
-        });
-      }
+      const vfkResult = validateVirtualForeignKeys(
+        rawSub.virtual_foreign_keys,
+        seenVfkNames,
+        'Invalid subsetting',
+      );
+      if (!vfkResult.ok) return vfkResult;
+      virtualForeignKeys = vfkResult.entries;
     }
     subsetting = {
       targets,
@@ -2343,9 +2369,7 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
       lookup_mode: lookupMode,
       out_of_subset_mode: outOfSubsetMode,
       cycle_break_edges: cycleBreakEdges,
-      ...(rawSub.virtual_foreign_keys !== undefined
-        ? { virtual_foreign_keys: virtualForeignKeys }
-        : {}),
+      ...(virtualForeignKeys !== undefined ? { virtual_foreign_keys: virtualForeignKeys } : {}),
     };
   }
 
@@ -2354,6 +2378,9 @@ export function parsePolicyImportJson(raw: string): ParsePolicyImportResult {
     definition: {
       tables,
       ...(subsetting !== undefined ? { subsetting } : {}),
+      ...(topLevelVirtualForeignKeys !== undefined
+        ? { virtual_foreign_keys: topLevelVirtualForeignKeys }
+        : {}),
     },
   };
 }

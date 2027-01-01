@@ -34,7 +34,7 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
     ).toHaveCount(0);
 
     // Steward adds a row rule, saves draft v4, and submits it for four-eyes approval in Tab 1.
-    await stewardPage.getByLabel('Row rule expression').fill("facility_code = 'RT01'");
+    await stewardPage.getByLabel('Row rule expression').fill("zip_code = 'RT01'");
     await stewardPage.getByRole('button', { name: /^add rule$/i }).click();
     await stewardPage.getByRole('button', { name: /save as v4 \(draft\)/i }).click();
     await expect(stewardPage.getByRole('main').getByTestId('policy-status-region')).toContainText(

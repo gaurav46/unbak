@@ -437,6 +437,69 @@ describe('ArrayMapEditorSection', () => {
     fireEvent.click(screen.getByRole('button', { name: /Retry/i }));
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it('marks element key picker required with Select key… prompt and inline error for character_substitution and integer_key', () => {
+    for (const [action, expectedLabel] of [
+      ['character_substitution', 'Character Substitution'],
+      ['integer_key', 'Integer Key'],
+    ] as const) {
+      const { unmount } = render(
+        <ArrayMapEditorSection
+          params={{
+            preserve_null_elements: true,
+            on_element_error: 'null',
+            element_rule: { action },
+          }}
+          editable
+          environment="prod-analytics"
+          classification="pii"
+          maxKeepLast={4}
+          isLowerEnvPhiDirect={false}
+          draftSourceKey={`test-required-${action}`}
+          availableKeys={SAMPLE_KEYS}
+          canReadKeys
+          onChange={vi.fn()}
+        />,
+      );
+
+      const keySelect = screen.getByTestId('array-map-element-key-name');
+      expect(keySelect).toHaveAttribute('required');
+      expect(keySelect).toHaveAttribute('aria-required', 'true');
+      expect(keySelect).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByRole('option', { name: 'Select key…' })).toBeInTheDocument();
+      expect(
+        screen.queryByRole('option', { name: 'Workspace default key' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByText(new RegExp(`^Select a tokenization key for ${expectedLabel}\\.$`, 'i')),
+      ).toBeInTheDocument();
+      unmount();
+    }
+
+    // Optional-key actions keep Workspace default key and show no error when blank.
+    render(
+      <ArrayMapEditorSection
+        params={{
+          preserve_null_elements: true,
+          on_element_error: 'null',
+          element_rule: { action: 'tokenize' },
+        }}
+        editable
+        environment="prod-analytics"
+        classification="pii"
+        maxKeepLast={4}
+        isLowerEnvPhiDirect={false}
+        draftSourceKey="test-optional-tokenize"
+        availableKeys={SAMPLE_KEYS}
+        canReadKeys
+        onChange={vi.fn()}
+      />,
+    );
+    const optionalKeySelect = screen.getByTestId('array-map-element-key-name');
+    expect(optionalKeySelect).not.toHaveAttribute('required');
+    expect(optionalKeySelect).not.toHaveAttribute('aria-invalid');
+    expect(screen.getByRole('option', { name: 'Workspace default key' })).toBeInTheDocument();
+  });
 });
 
 describe('ArrayMapPreviewList', () => {

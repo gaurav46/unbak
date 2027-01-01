@@ -1048,4 +1048,99 @@ describe('JsonDocumentViewModal', () => {
     fireEvent.click(applyBtn);
     expect(onApplyRules).toHaveBeenCalledTimes(1);
   });
+
+  it('disables Apply with specific reasons and shows inline alerts for missing required keys and invalid leaf parameters', () => {
+    const onApplyRules = vi.fn();
+    renderModal({
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'character_substitution',
+        },
+      ],
+      onApplyRules,
+    });
+    const dialog = screen.getByRole('dialog');
+
+    const keySelect = within(dialog).getByLabelText<HTMLSelectElement>(
+      /Key reference\*\s*\(required\)/i,
+    );
+    expect(keySelect).toHaveAttribute('aria-invalid', 'true');
+    const applyBtn = within(dialog).getByTestId('doc-view-apply-button');
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+    const describedById = applyBtn.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    expect(document.getElementById(describedById!)).toHaveTextContent(/tokenization key/i);
+
+    // Selecting a key clears the error and enables Apply.
+    fireEvent.change(keySelect, { target: { value: 'patient-token-key' } });
+    expect(keySelect).not.toHaveAttribute('aria-invalid');
+    expect(applyBtn).not.toHaveAttribute('aria-disabled');
+  });
+
+  it('blocks Apply and shows inline inspector alert for invalid custom_categorical, random_number, random_timestamp, fake, and find_and_replace leaf params', () => {
+    const cases: Array<{
+      rule: PathRuleParam;
+      expectedPattern: RegExp;
+    }> = [
+      {
+        rule: {
+          path: '$.patient.ssn',
+          action: 'custom_categorical',
+          transform_params: { values: [] },
+        },
+        expectedPattern: /Add at least one category value/i,
+      },
+      {
+        rule: {
+          path: '$.patient.ssn',
+          action: 'random_number',
+          transform_params: { min: 50, max: 10 },
+        },
+        expectedPattern: /Min \(inclusive\) must be strictly less than Max \(exclusive\)/i,
+      },
+      {
+        rule: {
+          path: '$.patient.ssn',
+          action: 'random_timestamp',
+          transform_params: {
+            start_timestamp: '2026-06-01T00:00:00Z',
+            end_timestamp: '2025-06-01T00:00:00Z',
+          },
+        },
+        expectedPattern: /Start \(inclusive\) must be strictly earlier than End \(exclusive\)/i,
+      },
+      {
+        rule: {
+          path: '$.patient.ssn',
+          action: 'fake',
+          transform_params: { kind: 'email', email_domain: 'not valid@domain' },
+        },
+        expectedPattern: /Email domain/i,
+      },
+      {
+        rule: {
+          path: '$.patient.ssn',
+          action: 'find_and_replace',
+          transform_params: { find: '', replace: 'MASK', use_regex: false },
+        },
+        expectedPattern: /Find text is required/i,
+      },
+    ];
+
+    for (const testCase of cases) {
+      const { unmount } = renderModal({
+        pathRules: [testCase.rule],
+        onApplyRules: vi.fn(),
+      });
+      const dialog = screen.getByRole('dialog');
+      const leafAlert = within(dialog).getByTestId('inspector-leaf-param-error');
+      expect(leafAlert).toHaveAttribute('role', 'alert');
+      expect(leafAlert).toHaveTextContent(testCase.expectedPattern);
+
+      const applyBtn = within(dialog).getByTestId('doc-view-apply-button');
+      expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
+      unmount();
+    }
+  });
 });

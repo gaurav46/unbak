@@ -62,6 +62,30 @@ describe('subsetEstimate helpers', () => {
     expect(projectPolicyDefinitionForSubsetEstimate(tables, null).subsetting).toBeNull();
   });
 
+  it('includes policy-level virtual_foreign_keys when provided and omits when empty', () => {
+    const tables: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'Patients', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'Encounters', mode: 'de_identify' },
+    ];
+    const policyVfks = [
+      {
+        name: 'vfk_encounters_patients',
+        child_schema: 'dbo',
+        child_table: 'Encounters',
+        child_columns: ['patient_id'],
+        parent_schema: 'dbo',
+        parent_table: 'Patients',
+        parent_columns: ['patient_id'],
+      },
+    ];
+
+    const withVfks = projectPolicyDefinitionForSubsetEstimate(tables, null, policyVfks);
+    expect(withVfks.virtual_foreign_keys).toEqual(policyVfks);
+
+    const withEmpty = projectPolicyDefinitionForSubsetEstimate(tables, null, []);
+    expect('virtual_foreign_keys' in withEmpty).toBe(false);
+  });
+
   it('produces a deterministic 32-char hex hash without invoking JSON.stringify', () => {
     const stringifySpy = vi.spyOn(JSON, 'stringify');
     try {
