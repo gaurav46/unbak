@@ -875,7 +875,7 @@ describe('AppShell sticky header offset', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'SIGNOUT01'",
+      "zip_code = 'SIGNOUT01'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -929,7 +929,7 @@ describe('AppShell sticky header offset', () => {
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.type(
       within(rowRulesSection).getByLabelText(/row rule expression/i),
-      "facility_code = 'SAVESIGNOUT'",
+      "zip_code = 'SAVESIGNOUT'",
     );
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
@@ -1210,7 +1210,7 @@ describe('AppShell sticky header offset', () => {
     // Make the policy draft dirty so navigation triggers UnsavedChangesDialog.
     const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
     await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
-    await user.paste("facility_code = 'PALETTESTAY'");
+    await user.paste("zip_code = 'PALETTESTAY'");
     await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
 
     // 1. Open palette from sidebar Search trigger, pick another screen, and click Stay.
