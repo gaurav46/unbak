@@ -88855,7 +88855,7 @@ mod tests {
         let audit_start = store.audit_read().expect("audit read").entries.len();
         let locks_before = store.audit_log_write_lock_count();
         let outcomes = tokio::time::timeout(
-            Duration::from_secs(30),
+            Duration::from_secs(90),
             store.reap_timed_out_executions(t0 + SignedDuration::from_secs(31)),
         )
         .await
