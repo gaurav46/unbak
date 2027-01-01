@@ -198,7 +198,8 @@ server:
       # and oidc.requireSsoAuth are both true and worker.auth.mode is "credentials" (otherwise
       # use worker.auth.mode: "tokenFile"). Provisions a dedicated worker service account with
       # the built-in Operator role (catalog:read, connections:manage, pipelines:manage,
-      # pipelines:dry_run, runs:execute, runs:diagnostic_logs, notifications:manage).
+      # pipelines:dry_run, runs:execute, runs:diagnostic_logs, notifications:manage) plus the
+      # platform-only worker:execute permission granted via mark_service_account.
       # Set existingSecretName to a pre-created Secret holding the worker password (a separate
       # Secret from worker.auth.existingSecretName per Risk R7, holding the same password).
       # When set and worker.auth.username is empty, workers sign in as this user.
@@ -392,7 +393,8 @@ worker:
     #   bearer token and re-authenticates automatically on HTTP 401.
     # - "tokenFile": passes --token-file for externally minted ML-DSA-65 tokens.
     mode: "credentials"
-    # Control-plane username used when mode is "credentials" (must hold runs:execute).
+    # Control-plane username used when mode is "credentials" (must hold platform-only worker:execute,
+    # granted only to bootstrapped worker service accounts and instance-level platform admins).
     # Empty (default): server.bootstrap.worker.user when server.bootstrap.worker.existingSecretName
     # is set, otherwise "admin" (the previous default, kept so existing releases upgrade cleanly).
     username: ""

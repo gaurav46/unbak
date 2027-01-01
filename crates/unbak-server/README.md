@@ -46,8 +46,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     provisions an initial `approver` account; `--bootstrap-worker-user` /
     `--bootstrap-worker-password-file` provisions a worker service account with the built-in
     `operator` role (`catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`,
-    `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`; narrower than the bootstrap
-    admin, but not limited to `runs:execute`) via CLI bootstrap (each user/password-file pair is
+    `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`) plus the platform-only
+    `worker:execute` permission via `mark_service_account` (narrower than the bootstrap admin,
+    while granting `/api/worker/*` access) via CLI bootstrap (each user/password-file pair is
     enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
@@ -557,7 +558,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   and idempotent completion. Each `RunPartition` tracks `next_attempt_at` to gate backoff lease
   eligibility on transient failures, along with `started_at` (first lease timestamp) and
   `finished_at` (completion or terminal failure timestamp) for per-partition execution timing.
-  - `POST /api/worker/work/lease` (`runs:execute`) accepts `LeaseWorkRequest` (`worker_id`,
+  - `POST /api/worker/work/lease` (`worker:execute`) accepts `LeaseWorkRequest` (`worker_id`,
     optional `run_id`, optional `lease_ttl_secs`, optional `default_memory_limit_bytes`, and
     optional `effective_memory_ceiling_bytes`) and returns tagged `LeasedWork` in strict
     priority order (`probe` > `discovery` > `partition` > `none`), allowing workers to acquire
@@ -590,9 +591,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     execution history.
   - **Bounded & dual-tier diagnostic run logs:** `POST /api/worker/partitions/{id}/complete`
     (`CompletePartitionRequest`) and `POST /api/worker/partitions/{id}/fail`
-    (`FailPartitionRequest`) accept optional inline `log_entries` (`runs:execute`) to ingest
+    (`FailPartitionRequest`) accept optional inline `log_entries` (`worker:execute`) to ingest
     value-free, sanitized partition logs during completion and failure, while
-    `POST /api/worker/partitions/{id}/logs` (`runs:execute`) handles buffer-capacity overflow and
+    `POST /api/worker/partitions/{id}/logs` (`worker:execute`) handles buffer-capacity overflow and
     cancellation flushes. Operators inspect bounded run logs via `GET /api/runs/{id}/logs`
     (`catalog:read`, supporting `mode`, `partition_id`, `attempt`, `level` (`info`, `warn`,
     `error`), `q`, `cursor`, and `limit` query filters) and download them via
@@ -630,7 +631,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds). Workers primarily lease discovery work via
   `POST /api/worker/work/lease` and report progress via
   `POST /api/worker/discovery/{job_id}/heartbeat`, `POST /api/worker/discovery/{job_id}/complete`,
-  and `POST /api/worker/discovery/{job_id}/fail` (`runs:execute`); legacy
+  and `POST /api/worker/discovery/{job_id}/fail` (`worker:execute`); legacy
   `POST /api/worker/discovery/lease` remains available as a fallback endpoint for rolling
   upgrades. Active-job deduplication prevents concurrent scans for the same connection,
   queued/retained jobs enforce documented caps (`MAX_ACTIVE_DISCOVERY_JOBS`, `MAX_DISCOVERY_JOBS`),
@@ -695,7 +696,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     lease probe work via `POST /api/worker/work/lease`, execute live authenticated data-plane
     probes, and report status via `/api/worker/probes/{job_id}/progress`,
     `/api/worker/probes/{job_id}/complete`, and `/api/worker/probes/{job_id}/fail`
-    (`runs:execute`); legacy `/api/worker/probes/lease` remains available as a fallback endpoint
+    (`worker:execute`); legacy `/api/worker/probes/lease` remains available as a fallback endpoint
     for rolling upgrades.
   - **Probe secret hardening (ADR 0008):** only secrets whose `purpose` is in
     `ALLOWED_CREDENTIAL_SECRET_PURPOSES` (`connection_credential`, `sink_credential`,
