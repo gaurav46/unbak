@@ -817,4 +817,27 @@ describe('EnvironmentSettingsPanel accessibility', () => {
     });
     expect(within(maxLenRow).getByText('(1d)')).toBeVisible();
   });
+
+  it('skips GET /api/system/settings and shows platform-admin notice when rendered for a non-platform-admin', async () => {
+    const settingsSpy = vi.fn();
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () => {
+        settingsSpy();
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
+    renderPanel('riley.operator');
+
+    expect(await screen.findByText(/platform administrator access required/i)).toBeVisible();
+    expect(
+      screen.queryByRole('table', { name: 'Runtime environment settings' }),
+    ).not.toBeInTheDocument();
+    expect(settingsSpy).not.toHaveBeenCalled();
+  });
 });

@@ -110,7 +110,11 @@ describe('screenAccess registry', () => {
     expect(canAccessScreen('keys', ['catalog:read'])).toBe(false);
     expect(canAccessScreen('keys', [])).toBe(false);
     expect(canAccessScreen('presets', ['catalog:read'])).toBe(true);
-    expect(canAccessScreen('users', ['roles:manage'])).toBe(true);
+    expect(canAccessScreen('users', ['roles:manage'])).toBe(false);
+    expect(canAccessScreen('users', ['users:manage'], false)).toBe(false);
+    expect(canAccessScreen('users', ['roles:manage'], true)).toBe(true);
+    expect(canAccessScreen('users', ['users:manage'], true)).toBe(true);
+    expect(canAccessScreen('users', [], true)).toBe(false);
     expect(canAccessScreen('alerts', ['notifications:manage'])).toBe(true);
     expect(canAccessScreen('security', ['notifications:manage'])).toBe(false);
     expect(canAccessScreen('security', ['catalog:read'])).toBe(false);
@@ -147,8 +151,11 @@ describe('screenAccess registry', () => {
     expect(resolveDefaultScreen(['catalog:read', 'audit:read'])).toBe('catalog');
     expect(resolveDefaultScreen(['keys:read', 'audit:read'])).toBe('keys');
     expect(resolveDefaultScreen(['keys:manage'])).toBe('keys');
-    expect(resolveDefaultScreen(['users:manage', 'audit:read'])).toBe('users');
-    expect(resolveDefaultScreen(['roles:manage'])).toBe('users');
+    expect(resolveDefaultScreen(['users:manage', 'audit:read'])).toBe('security');
+    expect(resolveDefaultScreen(['roles:manage'])).toBe('account');
+    expect(resolveDefaultScreen(['users:manage', 'audit:read'], false)).toBe('security');
+    expect(resolveDefaultScreen(['users:manage', 'audit:read'], true)).toBe('users');
+    expect(resolveDefaultScreen(['roles:manage'], true)).toBe('users');
     expect(resolveDefaultScreen(['notifications:manage'])).toBe('alerts');
     expect(resolveDefaultScreen(['audit:read'])).toBe('security');
     expect(resolveDefaultScreen([])).toBe('account');
@@ -211,6 +218,26 @@ describe('screenAccess registry', () => {
     expect(zeroPermAction?.label).toBe('Go to Account Settings');
     zeroPermAction?.onClick();
     expect(onNavigate).toHaveBeenCalledWith('account');
+
+    const nonPlatformUsersAction = buildDefaultScreenAction(
+      'connections',
+      ['users:manage', 'audit:read'],
+      onNavigate,
+      false,
+    );
+    expect(nonPlatformUsersAction?.label).toBe('Go to Audit Log');
+    nonPlatformUsersAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('security');
+
+    const platformUsersAction = buildDefaultScreenAction(
+      'connections',
+      ['users:manage', 'audit:read'],
+      onNavigate,
+      true,
+    );
+    expect(platformUsersAction?.label).toBe('Go to Users & Access');
+    platformUsersAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('users');
 
     expect(buildDefaultScreenAction('security', ['audit:read'], onNavigate)).toBeUndefined();
     expect(

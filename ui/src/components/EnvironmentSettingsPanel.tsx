@@ -220,9 +220,9 @@ export function EnvironmentSettingsPanel({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: EnvironmentSettingsPanelProps = {}) {
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const announce = useLiveAnnounce();
-  const canManageSettings = hasPermission('system:settings_manage');
+  const canManageSettings = isPlatformAdmin && hasPermission('system:settings_manage');
 
   const [searchQuery, setSearchQuery] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<RuntimeEnvironmentSettingCategory | 'all'>(
@@ -261,7 +261,7 @@ export function EnvironmentSettingsPanel({
     setFocusTick((prev) => prev + 1);
   }, []);
 
-  const settingsQuery = useSystemSettings();
+  const settingsQuery = useSystemSettings({ enabled: isPlatformAdmin });
   const updateMutation = useUpdateSystemSetting();
   const resetMutation = useResetSystemSetting();
 
@@ -634,6 +634,20 @@ export function EnvironmentSettingsPanel({
 
   const isInitialLoadError = settingsQuery.isError && settings.length === 0;
   const isSavingLoopback = savingKey === 'probe_allow_loopback';
+
+  if (!isPlatformAdmin) {
+    return (
+      <div className="space-y-4">
+        <PermissionNotice
+          title="Platform administrator access required"
+          badge="Platform admin only"
+        >
+          Viewing and overriding live runtime environment settings requires an instance-level
+          platform administrator account (enforced server-side).
+        </PermissionNotice>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

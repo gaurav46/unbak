@@ -89,10 +89,11 @@ export function App({ initialScreen, initialSession }: AppProps) {
 }
 
 function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
-  const { user, sessionEndKind, logout } = useSession();
+  const { user, isPlatformAdmin, sessionEndKind, logout } = useSession();
   const announce = useLiveAnnounce();
   const defaultScreen: ScreenId =
-    initialScreen ?? (user ? resolveDefaultScreen(user.permissions) : 'connections');
+    initialScreen ??
+    (user ? resolveDefaultScreen(user.permissions, isPlatformAdmin) : 'connections');
   const [activeScreen, setActiveScreen] = useState<ScreenId>(
     () => resolveInitialRoute(defaultScreen).screen,
   );

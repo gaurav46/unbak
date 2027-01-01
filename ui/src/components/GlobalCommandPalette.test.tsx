@@ -99,6 +99,7 @@ function renderPalette(overrides: Partial<GlobalCommandPaletteProps> = {}) {
     onNavigate,
     activeScreen: 'connections',
     permissions: defaultPermissions,
+    isPlatformAdmin: true,
     ...overrides,
   };
 
@@ -784,5 +785,21 @@ describe('GlobalCommandPalette', () => {
     expect(
       await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i }),
     ).toBeVisible();
+  });
+
+  it('omits Users & Access from screen results when isPlatformAdmin is false even if users:manage is present', async () => {
+    const user = userEvent.setup();
+    renderPalette({
+      isPlatformAdmin: false,
+      permissions: ['catalog:read', 'users:manage', 'roles:manage'],
+    });
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const searchInput = within(dialog).getByRole('combobox');
+    await user.type(searchInput, 'Users & Access');
+
+    expect(
+      within(dialog).queryByRole('option', { name: /users & access/i }),
+    ).not.toBeInTheDocument();
   });
 });

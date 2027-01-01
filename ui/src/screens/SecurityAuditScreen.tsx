@@ -363,12 +363,12 @@ export interface SecurityAuditScreenProps {
 
 export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const announce = useLiveAnnounce();
 
   const canReadAudit = hasPermission('audit:read');
-  const canReadUsers = hasPermission('users:manage');
-  const canReadRoles = canReadUsers || hasPermission('roles:manage');
+  const canReadUsers = isPlatformAdmin && hasPermission('users:manage');
+  const canReadRoles = isPlatformAdmin && (canReadUsers || hasPermission('roles:manage'));
 
   const pqcKeysQuery = usePqcKeys({ enabled: canReadAudit });
   const rolesQuery = useRoles(canReadAudit && canReadRoles);

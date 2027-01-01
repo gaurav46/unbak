@@ -2,7 +2,7 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import type { PqcPublicKeysResponse } from '../api/types';
 import { SessionProvider } from '../context/SessionContext';
@@ -223,5 +223,52 @@ describe('PqcKeyManagementPanel', () => {
         level: 2,
       }),
     ).toBeInTheDocument();
+  });
+
+  it('renders PQC posture read-only without rotation form or dirty guard for workspace-scoped admins with keys:manage', async () => {
+    const baseSession = issueMockSession('pat.viewer');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        roles: ['admin'],
+        permissions: ['keys:read', 'keys:manage'] as const,
+        is_platform_admin: false,
+      },
+    };
+    const registerDirtyGuard = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider
+          initialSession={{
+            ...workspaceAdminSession,
+            user: {
+              ...workspaceAdminSession.user,
+              permissions: [...workspaceAdminSession.user.permissions],
+            },
+          }}
+        >
+          <main id="main-content" tabIndex={-1}>
+            <PqcKeyManagementPanel onRegisterDirtyGuard={registerDirtyGuard} />
+          </main>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      await screen.findByRole('region', { name: 'Active post-quantum keys' }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('form', { name: 'Rotate post-quantum keys' }),
+    ).not.toBeInTheDocument();
+    expect(registerDirtyGuard).toHaveBeenCalledWith(null);
+    expect(registerDirtyGuard.mock.calls.every(([guard]) => guard === null)).toBe(true);
   });
 });

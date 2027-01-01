@@ -4,6 +4,7 @@ import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
+import type { Permission } from '../api/types';
 import { formatTimestamp } from '../lib/format';
 import * as pqcVerifyClient from '../lib/pqcVerifyClient';
 import { issueMockSession } from '../mocks/handlers';
@@ -3513,5 +3514,51 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
     for (const note of aliasedActorNotes) {
       expect(note).toHaveClass('sr-only');
     }
+  });
+
+  it('skips GET /api/users and GET /api/roles and renders no directory filter error banner for non-platform-admins', async () => {
+    const usersSpy = vi.fn();
+    const rolesSpy = vi.fn();
+    server.use(
+      http.get(`${API_BASE}/users`, () => {
+        usersSpy();
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, () => {
+        rolesSpy();
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
+    const patSession = issueMockSession('pat.viewer');
+    const workspaceAdminSession = {
+      ...patSession,
+      user: {
+        ...patSession.user,
+        roles: ['admin'],
+        permissions: ['audit:read', 'users:manage', 'roles:manage'] as Permission[],
+        is_platform_admin: false,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+
+    render(<App initialSession={workspaceAdminSession} initialScreen="security" />);
+
+    expect(await screen.findByText('system.pqc.bootstrap')).toBeInTheDocument();
+    expect(
+      screen.queryByText(/unable to load user directory|unable to load custom roles/i),
+    ).not.toBeInTheDocument();
+    expect(usersSpy).not.toHaveBeenCalled();
+    expect(rolesSpy).not.toHaveBeenCalled();
   });
 });

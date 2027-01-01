@@ -1609,6 +1609,12 @@ function authenticate(request: Request): UserProfile {
         wsRoles,
         u.permission_overrides,
         state.roles,
+      ).filter(
+        (perm) =>
+          perm !== 'users:manage' &&
+          perm !== 'roles:manage' &&
+          perm !== 'system:settings_manage' &&
+          perm !== 'worker:execute',
       );
       profile.active_workspace_id = ws.id;
     }
@@ -4055,7 +4061,17 @@ export const handlers: HttpHandler[] = [
       roles: effectiveRoles,
       permissions: isPlatformAdmin
         ? caller.permissions
-        : resolveEffectivePermissions(effectiveRoles, caller.permission_overrides, state.roles),
+        : resolveEffectivePermissions(
+            effectiveRoles,
+            caller.permission_overrides,
+            state.roles,
+          ).filter(
+            (perm) =>
+              perm !== 'users:manage' &&
+              perm !== 'roles:manage' &&
+              perm !== 'system:settings_manage' &&
+              perm !== 'worker:execute',
+          ),
       active_workspace_id: ws.id,
       is_platform_admin: isPlatformAdmin,
     };

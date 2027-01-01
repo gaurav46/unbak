@@ -165,7 +165,8 @@ export function AppShell({
     return true;
   };
   const user = useCurrentUser();
-  const { logout, hasPermission, activeWorkspaceId, workspaceVersion } = useSession();
+  const { logout, hasPermission, isPlatformAdmin, activeWorkspaceId, workspaceVersion } =
+    useSession();
   const workspacesQuery = useWorkspaces({ enabled: Boolean(user) });
   const activeWorkspace = (() => {
     const list = workspacesQuery.data ?? [];
@@ -438,7 +439,7 @@ export function AppShell({
           {NAV_ITEMS_BY_GROUP[group.id].map((item) => {
             const Icon = item.icon;
             const isActive = item.id === activeScreen;
-            const isRestricted = !canAccessScreen(item.id, user.permissions);
+            const isRestricted = !canAccessScreen(item.id, user.permissions, isPlatformAdmin);
             const href = hrefForScreen
               ? hrefForScreen(item.id)
               : serializeRoute({ screen: item.id, params: {} });
@@ -1195,6 +1196,7 @@ export function AppShell({
               onNavigate={handleCommandPaletteNavigate}
               activeScreen={activeScreen}
               permissions={user.permissions}
+              isPlatformAdmin={isPlatformAdmin}
               returnFocusRef={
                 commandPaletteOrigin === 'header'
                   ? headerSearchButtonRef

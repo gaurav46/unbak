@@ -27,8 +27,9 @@ export interface PqcKeyManagementPanelProps {
 }
 
 export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagementPanelProps = {}) {
-  const { hasPermission } = useSession();
+  const { hasPermission, isPlatformAdmin } = useSession();
   const canManageKeys = hasPermission('keys:manage');
+  const canRotatePqcKeys = isPlatformAdmin && canManageKeys;
   const canViewPqcKeys = hasPermission('keys:read') || canManageKeys || hasPermission('audit:read');
 
   const pqcKeysQuery = usePqcKeys({ enabled: canViewPqcKeys });
@@ -46,7 +47,7 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
   } | null>(null);
   const cancelRotateModalRef = useRef<HTMLButtonElement | null>(null);
 
-  const isDirty = canManageKeys && rotateReason.trim().length > 0;
+  const isDirty = canRotatePqcKeys && rotateReason.trim().length > 0;
 
   useEffect(() => {
     if (!onRegisterDirtyGuard) return;
@@ -170,7 +171,7 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
         </section>
       )}
 
-      {canManageKeys && (
+      {canRotatePqcKeys && (
         <>
           <form
             noValidate

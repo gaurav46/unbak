@@ -3904,7 +3904,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     }
   });
 
-  it('omits Workspaces tab and redirects direct ?tab=workspaces links for workspace-scoped admins while preserving it for platform admins', async () => {
+  it('gates all Users & Access tabs behind PermissionGateNotice for workspace-scoped admins while preserving all tabs for platform admins', async () => {
     const user = userEvent.setup();
     const patSession = issueMockSession('pat.viewer');
     const adminSession = issueMockSession('casey.admin');
@@ -3919,41 +3919,73 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       },
     };
 
+    const unauthorizedCalls: string[] = [];
+    server.use(
+      http.get(`${API_BASE}/users`, () => {
+        unauthorizedCalls.push('GET /api/users');
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, () => {
+        unauthorizedCalls.push('GET /api/roles');
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/groups`, () => {
+        unauthorizedCalls.push('GET /api/groups');
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/oauth/applications`, () => {
+        unauthorizedCalls.push('GET /api/oauth/applications');
+        return HttpResponse.json(
+          {
+            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
+          },
+          { status: 403 },
+        );
+      }),
+    );
+
     try {
       // 1. Direct URL to /users?tab=workspaces&openCreate=true for a workspace-scoped admin
-      //    omits the Workspaces tab, falls back to Users, and never renders WorkspacesTab or the create modal.
+      //    hides all tabs, renders PermissionGateNotice, and fires zero platform-admin queries.
       window.history.replaceState(null, '', '/users?tab=workspaces&openCreate=true');
       const wsAdminRender = render(<App initialSession={workspaceScopedAdminSession} />);
 
-      const tabs = await screen.findAllByRole('tab');
-      expect(tabs.map((t) => t.textContent)).toEqual([
-        'Users',
-        'Groups',
-        'Roles & Permissions',
-        'Applications',
-        'SCIM Provisioning',
-      ]);
-      expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
-      expect(screen.getByRole('tab', { name: /^users$/i })).toHaveAttribute(
-        'aria-selected',
-        'true',
-      );
+      expect(
+        await screen.findByText(/platform administrator permissions required/i),
+      ).toBeInTheDocument();
+      expect(screen.queryAllByRole('tab')).toHaveLength(0);
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
-      await waitFor(() => {
-        expect(window.location.search).toBe('?tab=users');
-      });
+      expect(unauthorizedCalls).toEqual([]);
       wsAdminRender.unmount();
 
       // 2. Direct URL to /users?tab=workspaces for a user without admin permissions shows PermissionGateNotice.
       window.history.replaceState(null, '', '/users?tab=workspaces');
       const viewerRender = render(<App initialSession={patSession} />);
-      expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+      expect(
+        await screen.findByText(/platform administrator permissions required/i),
+      ).toBeInTheDocument();
       expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
       viewerRender.unmount();
 
-      // 3. Platform admin (is_platform_admin: true) retains full access to the Workspaces tab.
+      // 3. Platform admin (is_platform_admin: true) retains full access to all tabs including Workspaces.
+      server.resetHandlers();
       window.history.replaceState(null, '', '/users?tab=workspaces');
       renderAppAs('casey.admin');
       const workspacesTab = await screen.findByRole('tab', { name: /^workspaces$/i });
@@ -3961,6 +3993,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(await screen.findByRole('heading', { name: /^workspaces$/i })).toBeInTheDocument();
 
       // Verify MSW /auth/me scopes workspace-admin roles without setting is_platform_admin,
+      // omits platform-only permissions while keeping workspace hybrid permissions,
       // and rejects workspace creation with 403 Forbidden.
       const meRes = await fetch(`${API_BASE}/auth/me`, {
         headers: {
@@ -3972,7 +4005,11 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       const scopedProfile = (await meRes.json()) as UserProfile;
       expect(scopedProfile.is_platform_admin).toBe(false);
       expect(scopedProfile.roles).toContain('admin');
-      expect(scopedProfile.permissions).toContain('users:manage');
+      expect(scopedProfile.permissions).toContain('keys:manage');
+      expect(scopedProfile.permissions).toContain('notifications:manage');
+      expect(scopedProfile.permissions).not.toContain('users:manage');
+      expect(scopedProfile.permissions).not.toContain('roles:manage');
+      expect(scopedProfile.permissions).not.toContain('system:settings_manage');
 
       const createWsRes = await fetch(`${API_BASE}/workspaces`, {
         method: 'POST',

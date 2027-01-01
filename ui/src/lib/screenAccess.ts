@@ -18,6 +18,11 @@ export interface ScreenAccessRule {
    * Settings while remaining able to open System Status directly).
    */
   readonly excludeFromDefaultLanding?: boolean;
+  /**
+   * When true, access requires an instance-level platform administrator (`isPlatformAdmin === true`)
+   * in addition to any listed `requiredAnyPermissions`.
+   */
+  readonly requiresPlatformAdmin?: boolean;
 }
 
 /**
@@ -74,7 +79,7 @@ export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
     requiredAnyPermissions: ['keys:read', 'keys:manage', 'audit:read'],
     defaultLandingPermissions: ['keys:read', 'keys:manage'],
   },
-  users: { requiredAnyPermissions: ['users:manage', 'roles:manage'] },
+  users: { requiredAnyPermissions: ['users:manage', 'roles:manage'], requiresPlatformAdmin: true },
   alerts: { requiredAnyPermissions: ['notifications:manage'] },
   security: { requiredAnyPermissions: ['audit:read'] },
   system: { requiredAnyPermissions: [], excludeFromDefaultLanding: true },
@@ -89,13 +94,16 @@ function hasPermissionIn(
 }
 
 /**
- * Returns true when the given effective permissions satisfy the screen's read access requirement.
+ * Returns true when the given effective permissions (and platform-admin status when required)
+ * satisfy the screen's read access requirement.
  */
 export function canAccessScreen(
   screen: ScreenId,
   permissions: readonly Permission[] | ReadonlySet<Permission>,
+  isPlatformAdmin = false,
 ): boolean {
-  const { requiredAnyPermissions } = SCREEN_ACCESS_REGISTRY[screen];
+  const { requiredAnyPermissions, requiresPlatformAdmin } = SCREEN_ACCESS_REGISTRY[screen];
+  if (requiresPlatformAdmin && !isPlatformAdmin) return false;
   if (requiredAnyPermissions.length === 0) return true;
   return requiredAnyPermissions.some((perm) => hasPermissionIn(permissions, perm));
 }
@@ -106,10 +114,12 @@ export function canAccessScreen(
  */
 export function resolveDefaultScreen(
   permissions: readonly Permission[] | ReadonlySet<Permission>,
+  isPlatformAdmin = false,
 ): ScreenId {
   for (const screen of SCREEN_LANDING_PRIORITY) {
     const rule = SCREEN_ACCESS_REGISTRY[screen];
     if (rule.excludeFromDefaultLanding) continue;
+    if (rule.requiresPlatformAdmin && !isPlatformAdmin) continue;
     const landingPermissions = rule.defaultLandingPermissions ?? rule.requiredAnyPermissions;
     const eligible =
       landingPermissions.length === 0 ||
@@ -134,9 +144,10 @@ export function buildDefaultScreenAction(
   currentScreen: ScreenId,
   permissions: readonly Permission[] | ReadonlySet<Permission>,
   onNavigateToScreen?: (screen: ScreenId) => void,
+  isPlatformAdmin = false,
 ): DefaultScreenAction | undefined {
   if (!onNavigateToScreen) return undefined;
-  const target = resolveDefaultScreen(permissions);
+  const target = resolveDefaultScreen(permissions, isPlatformAdmin);
   if (target === currentScreen) return undefined;
   const targetMeta = getScreenMeta(target);
   return {

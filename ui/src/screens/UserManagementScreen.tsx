@@ -90,10 +90,10 @@ export function UserManagementScreen({
   const currentUser = useCurrentUser();
   const { hasPermission, isPlatformAdmin } = useSession();
 
-  const canManageUsers = hasPermission('users:manage');
-  const canManageRoles = hasPermission('roles:manage');
+  const canManageUsers = isPlatformAdmin && hasPermission('users:manage');
+  const canManageRoles = isPlatformAdmin && hasPermission('roles:manage');
 
-  const permissionsQuery = usePermissions();
+  const permissionsQuery = usePermissions(isPlatformAdmin);
 
   const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
     const tabs: TabItem<AccessTab>[] = [];
@@ -166,8 +166,8 @@ export function UserManagementScreen({
     <div className="space-y-5">
       {availableTabs.length === 0 ? (
         <PermissionGateNotice
-          title="Administrator permissions required"
-          actionDescription="Managing users, custom roles, and granular permissions"
+          title="Platform administrator permissions required"
+          actionDescription="Managing users, groups, custom roles, applications, SCIM provisioning, and workspaces"
           requiredPermissions={['users:manage', 'roles:manage']}
           username={currentUser.username}
           effectivePermissions={currentUser.permissions}
