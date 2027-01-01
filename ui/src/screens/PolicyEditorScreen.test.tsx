@@ -8081,4 +8081,126 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
       expect(versionPostCalls).toBe(1);
     });
   });
+
+  it('classifies HTTP 429, 403, 413, 503, and network errors from predicate validation during save', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+    let nextValidateResponse: () => Response = () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: 'too_many_requests',
+            message: 'predicate validation concurrency limit reached; retry shortly',
+          },
+        },
+        { status: 429 },
+      );
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () => nextValidateResponse()),
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000100',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const patientsFilterInput = await screen.findByLabelText(
+      /SQL WHERE predicate for dbo\.Patients/i,
+    );
+    fireEvent.change(patientsFilterInput, { target: { value: "mrn RLIKE '(?i)^MRN-[0-9]+$'" } });
+
+    // Switch to another table so we also verify table selection + focus restoration on save failure.
+    await user.click(screen.getByRole('button', { name: 'dbo.Encounters' }));
+    await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+
+    // 1. HTTP 429: shows throttling/busy retry copy, NOT unreachable copy, and restores focus.
+    await user.click(saveBtn);
+    await waitFor(() => {
+      const alert = screen.getByTestId('policy-status-alert');
+      expect(alert).toHaveTextContent(
+        /Predicate validation for dbo\.Patients is temporarily busy\. Retry shortly before saving\./i,
+      );
+      expect(alert).not.toHaveTextContent(/unreachable/i);
+    });
+    expect(versionPostCalls).toBe(0);
+    const refocusedInput = await screen.findByLabelText(/SQL WHERE predicate for dbo\.Patients/i);
+    await waitFor(() => {
+      expect(refocusedInput).toHaveFocus();
+    });
+
+    // 2. HTTP 403: surfaces server permission message with table context.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        { error: { code: 'forbidden', message: 'Endpoint requires permission `catalog:read`.' } },
+        { status: 403 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not validate RLIKE table filter for dbo\.Patients: Endpoint requires permission `catalog:read`\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 3. HTTP 413: surfaces server payload error with table context.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        {
+          error: {
+            code: 'payload_too_large',
+            message: 'Predicate request exceeds the 64 KiB body limit.',
+          },
+        },
+        { status: 413 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not validate RLIKE table filter for dbo\.Patients: Predicate request exceeds the 64 KiB body limit\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 4. HTTP 503: preserves unreachable-endpoint fallback message.
+    nextValidateResponse = () =>
+      HttpResponse.json(
+        { error: { code: 'SERVER_UNREACHABLE', message: 'Service unavailable' } },
+        { status: 503 },
+      );
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not verify RLIKE table filter for dbo\.Patients because the validation endpoint is unreachable\. Try again before saving\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // 5. Network failure: preserves unreachable-endpoint fallback message.
+    nextValidateResponse = () => HttpResponse.error();
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Could not verify RLIKE table filter for dbo\.Patients because the validation endpoint is unreachable\. Try again before saving\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+  });
 });
