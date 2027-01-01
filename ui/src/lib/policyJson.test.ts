@@ -1667,88 +1667,6 @@ describe('parsePolicyImportJson', () => {
     });
   });
 
-  it('rejects nested integer_key inside semi-structured and regex composite rules while permitting top-level and array_map integer_key', () => {
-    const buildPolicy = (
-      action: PolicyDefinition['tables'][number]['columns'][number]['action'],
-      transformParams: PolicyDefinition['tables'][number]['columns'][number]['transform_params'],
-    ): string =>
-      JSON.stringify({
-        tables: [
-          {
-            schema_name: 'dbo',
-            table_name: 'Patients',
-            columns: [
-              {
-                column: 'payload',
-                action,
-                classification: 'phi.direct',
-                transform_params: transformParams,
-              },
-            ],
-            rows: [],
-          },
-        ],
-      });
-
-    for (const semiAction of ['json_mask', 'xml_mask', 'html_mask'] as const) {
-      const res = parsePolicyImportJson(
-        buildPolicy(semiAction, {
-          path_rules: [
-            { path: semiAction === 'json_mask' ? '$.id' : '/root/id', action: 'integer_key' },
-          ],
-        }),
-      );
-      expect(res.ok).toBe(false);
-      if (!res.ok) {
-        expect(res.error).toContain('integer_key');
-        expect(res.error).toContain('not supported inside composite transforms');
-      }
-    }
-
-    const csvIndexRes = parsePolicyImportJson(
-      buildPolicy('csv_mask', {
-        index_rules: [{ index: 0, action: 'integer_key' }],
-      }),
-    );
-    expect(csvIndexRes.ok).toBe(false);
-    if (!csvIndexRes.ok) {
-      expect(csvIndexRes.error).toContain('integer_key');
-      expect(csvIndexRes.error).toContain('not supported inside composite transforms');
-    }
-
-    const csvDefaultRes = parsePolicyImportJson(
-      buildPolicy('csv_mask', {
-        default_rule: { action: 'integer_key' },
-      }),
-    );
-    expect(csvDefaultRes.ok).toBe(false);
-    if (!csvDefaultRes.ok) {
-      expect(csvDefaultRes.error).toContain('integer_key');
-      expect(csvDefaultRes.error).toContain('not supported inside composite transforms');
-    }
-
-    const regexRes = parsePolicyImportJson(
-      buildPolicy('regex_mask', {
-        regex_rules: [{ pattern: '(\\d+)', groups: [{ action: 'integer_key' }] }],
-      }),
-    );
-    expect(regexRes.ok).toBe(false);
-    if (!regexRes.ok) {
-      expect(regexRes.error).toContain('integer_key');
-      expect(regexRes.error).toContain('not supported inside composite transforms');
-    }
-
-    // Top-level integer_key and array_map.element_rule with integer_key remain valid.
-    const arrayMapRes = parsePolicyImportJson(
-      buildPolicy('array_map', {
-        element_rule: { action: 'integer_key', transform_params: { min_int: 1, max_int: 9999 } },
-        preserve_null_elements: true,
-        on_element_error: 'null',
-      }),
-    );
-    expect(arrayMapRes.ok).toBe(true);
-  });
-
   it('validates action, key_name, and nested transform_params across all leaf rule branches', () => {
     const buildPolicy = (action: string, transformParams: Record<string, unknown>) =>
       JSON.stringify({
@@ -1863,9 +1781,9 @@ describe('parsePolicyImportJson', () => {
         buildPolicy(
           tc.action,
           tc.wrapLeaf({
-            action: 'redact',
+            action: 'tokenize',
             key_name: 'leaf-key',
-            transform_params: { mask_char: '#', keep_last: 4 },
+            transform_params: { format_preserving: true },
           }),
         ),
       );
@@ -1875,9 +1793,9 @@ describe('parsePolicyImportJson', () => {
           ?.transform_params as Record<string, unknown>;
         expect(tc.extractLeaf(parsedParams)).toEqual({
           ...(tc.baseFields ?? {}),
-          action: 'redact',
+          action: 'tokenize',
           key_name: 'leaf-key',
-          transform_params: { mask_char: '#', keep_last: 4 },
+          transform_params: { format_preserving: true },
         });
       }
 
@@ -1910,5 +1828,87 @@ describe('parsePolicyImportJson', () => {
       }),
     );
     expect(csvExtraKeysRes.ok).toBe(true);
+  });
+
+  it('rejects nested integer_key inside semi-structured and regex composite rules while permitting top-level and array_map integer_key', () => {
+    const buildPolicy = (
+      action: PolicyDefinition['tables'][number]['columns'][number]['action'],
+      transformParams: PolicyDefinition['tables'][number]['columns'][number]['transform_params'],
+    ): string =>
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'payload',
+                action,
+                classification: 'phi.direct',
+                transform_params: transformParams,
+              },
+            ],
+            rows: [],
+          },
+        ],
+      });
+
+    for (const semiAction of ['json_mask', 'xml_mask', 'html_mask'] as const) {
+      const res = parsePolicyImportJson(
+        buildPolicy(semiAction, {
+          path_rules: [
+            { path: semiAction === 'json_mask' ? '$.id' : '/root/id', action: 'integer_key' },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.error).toContain('integer_key');
+        expect(res.error).toContain('not supported inside composite transforms');
+      }
+    }
+
+    const csvIndexRes = parsePolicyImportJson(
+      buildPolicy('csv_mask', {
+        index_rules: [{ index: 0, action: 'integer_key' }],
+      }),
+    );
+    expect(csvIndexRes.ok).toBe(false);
+    if (!csvIndexRes.ok) {
+      expect(csvIndexRes.error).toContain('integer_key');
+      expect(csvIndexRes.error).toContain('not supported inside composite transforms');
+    }
+
+    const csvDefaultRes = parsePolicyImportJson(
+      buildPolicy('csv_mask', {
+        default_rule: { action: 'integer_key' },
+      }),
+    );
+    expect(csvDefaultRes.ok).toBe(false);
+    if (!csvDefaultRes.ok) {
+      expect(csvDefaultRes.error).toContain('integer_key');
+      expect(csvDefaultRes.error).toContain('not supported inside composite transforms');
+    }
+
+    const regexRes = parsePolicyImportJson(
+      buildPolicy('regex_mask', {
+        regex_rules: [{ pattern: '(\\d+)', groups: [{ action: 'integer_key' }] }],
+      }),
+    );
+    expect(regexRes.ok).toBe(false);
+    if (!regexRes.ok) {
+      expect(regexRes.error).toContain('integer_key');
+      expect(regexRes.error).toContain('not supported inside composite transforms');
+    }
+
+    // Top-level integer_key and array_map.element_rule with integer_key remain valid.
+    const arrayMapRes = parsePolicyImportJson(
+      buildPolicy('array_map', {
+        element_rule: { action: 'integer_key', transform_params: { min_int: 1, max_int: 9999 } },
+        preserve_null_elements: true,
+        on_element_error: 'null',
+      }),
+    );
+    expect(arrayMapRes.ok).toBe(true);
   });
 });
