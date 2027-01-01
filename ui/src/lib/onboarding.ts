@@ -152,31 +152,44 @@ export function computeNextSetupStep(input: NextSetupStepInput): NextSetupStepSt
   };
 }
 
-function dismissalKey(userId: string): string {
-  return `${ONBOARDING_DISMISSED_STORAGE_PREFIX}${userId}`;
+const DEFAULT_ONBOARDING_WORKSPACE_SCOPE = 'default';
+
+function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
+  const trimmed = workspaceId?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_ONBOARDING_WORKSPACE_SCOPE;
+}
+
+function dismissalKey(userId: string, workspaceId: string | null | undefined): string {
+  return `${ONBOARDING_DISMISSED_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}`;
 }
 
 /**
- * Read whether the Getting Started checklist has been dismissed for `userId` in `localStorage`.
+ * Read whether the Getting Started checklist has been dismissed for `(userId, workspaceId)` in `localStorage`.
  * Safely falls back to `false` when `userId` is missing or storage is unavailable.
  */
-export function isOnboardingDismissed(userId: string | null | undefined): boolean {
+export function isOnboardingDismissed(
+  userId: string | null | undefined,
+  workspaceId: string | null | undefined,
+): boolean {
   if (!userId) return false;
   try {
-    return window.localStorage.getItem(dismissalKey(userId)) === 'true';
+    return window.localStorage.getItem(dismissalKey(userId, workspaceId)) === 'true';
   } catch {
     return false;
   }
 }
 
 /**
- * Persist Getting Started dismissal for `userId` in `localStorage`.
+ * Persist Getting Started dismissal for `(userId, workspaceId)` in `localStorage`.
  * Silently ignores storage quota or restricted-environment errors so in-memory state still works.
  */
-export function dismissOnboarding(userId: string | null | undefined): void {
+export function dismissOnboarding(
+  userId: string | null | undefined,
+  workspaceId: string | null | undefined,
+): void {
   if (!userId) return;
   try {
-    window.localStorage.setItem(dismissalKey(userId), 'true');
+    window.localStorage.setItem(dismissalKey(userId, workspaceId), 'true');
   } catch {
     // Ignore storage quota or restricted-environment errors; in-memory state still works.
   }

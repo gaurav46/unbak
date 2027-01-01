@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { defaultWizardState, loadWizardState, saveWizardState } from '../lib/pipelineSetupWizard';
+import { DEFAULT_WORKSPACE_ID } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -776,7 +777,7 @@ describe('GuidedPipelineSetupWizard', () => {
     );
 
     // Seed an existing complete selection on Step 1
-    saveWizardState(USER_ID, {
+    saveWizardState(USER_ID, null, {
       ...defaultWizardState(),
       activeStep: 1,
       connectionId: CONN_CLINICAL,
@@ -806,7 +807,7 @@ describe('GuidedPipelineSetupWizard', () => {
 
     // Re-selecting the already-selected source keeps policyId, policyVersion, snapshotId, and pipelineName intact
     await user.click(sourceA);
-    expect(loadWizardState(USER_ID)).toMatchObject({
+    expect(loadWizardState(USER_ID, null)).toMatchObject({
       connectionId: CONN_CLINICAL,
       snapshotId: SNAP_CLINICAL,
       policyId: POLICY_CLINICAL,
@@ -817,7 +818,7 @@ describe('GuidedPipelineSetupWizard', () => {
     // Clicking a different source clears snapshotId, policyId, policyVersion, and pipelineName
     await user.click(sourceB);
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_B,
         snapshotId: null,
         sinkId: SINK_CH,
@@ -847,7 +848,7 @@ describe('GuidedPipelineSetupWizard', () => {
     sourceAAgain.focus();
     await user.keyboard('{ArrowRight}');
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_B,
         snapshotId: null,
         policyId: null,
@@ -873,7 +874,7 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(within(wizard).getByRole('button', { name: /^register source$/i }));
 
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_NEW,
         snapshotId: null,
         policyId: null,
@@ -931,7 +932,7 @@ describe('GuidedPipelineSetupWizard', () => {
       }),
     );
 
-    saveWizardState(USER_ID, {
+    saveWizardState(USER_ID, null, {
       ...defaultWizardState(),
       activeStep: 2,
       connectionId: CONN_CLINICAL,
@@ -960,7 +961,7 @@ describe('GuidedPipelineSetupWizard', () => {
 
     // Re-selecting the current sink preserves policyId, policyVersion, and pipelineName
     await user.click(sinkA);
-    expect(loadWizardState(USER_ID)).toMatchObject({
+    expect(loadWizardState(USER_ID, null)).toMatchObject({
       connectionId: CONN_CLINICAL,
       snapshotId: SNAP_CLINICAL,
       sinkId: SINK_CH,
@@ -972,7 +973,7 @@ describe('GuidedPipelineSetupWizard', () => {
     // Clicking a different sink clears policyId, policyVersion, and pipelineName while keeping connectionId & snapshotId
     await user.click(sinkB);
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_CLINICAL,
         snapshotId: SNAP_CLINICAL,
         sinkId: SINK_B,
@@ -999,7 +1000,7 @@ describe('GuidedPipelineSetupWizard', () => {
     sinkAAgain.focus();
     await user.keyboard('{ArrowRight}');
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_CLINICAL,
         snapshotId: SNAP_CLINICAL,
         sinkId: SINK_B,
@@ -1024,7 +1025,7 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
 
     await waitFor(() => {
-      expect(loadWizardState(USER_ID)).toMatchObject({
+      expect(loadWizardState(USER_ID, null)).toMatchObject({
         connectionId: CONN_CLINICAL,
         snapshotId: SNAP_CLINICAL,
         sinkId: SINK_NEW,
@@ -4613,5 +4614,72 @@ describe('GuidedPipelineSetupWizard', () => {
 
     await waitFor(() => expect(capturedCreateBodies).toHaveLength(1));
     expect(capturedCreateBodies[0]?.backfill_new_columns).toBe(true);
+  });
+
+  it('isolates wizard drafts per workspace when switching workspaces and restores Workspace A draft on return', async () => {
+    const user = userEvent.setup();
+    const FINANCE_WORKSPACE_ID = '00000000-0000-0000-0000-000000000002';
+    const baseSession = issueMockSession('casey.admin');
+    const session = {
+      ...baseSession,
+      user: { ...baseSession.user, active_workspace_id: DEFAULT_WORKSPACE_ID },
+    };
+    const userId = session.user.id;
+
+    const wsADraft = {
+      ...defaultWizardState(),
+      activeStep: 3 as const,
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'ws-a-clinical-draft',
+    };
+    saveWizardState(userId, DEFAULT_WORKSPACE_ID, wsADraft);
+
+    window.history.replaceState(null, '', '/pipelines?wizard=setup');
+    render(<App initialScreen="pipelines" initialSession={session} />);
+
+    // Default Workspace hydrates its saved Step 3 draft
+    const wizardInDefault = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizardInDefault).findByTestId('wizard-step-3')).toBeInTheDocument();
+
+    // Switch to Finance Analytics workspace via workspace switcher
+    const switcherTrigger = screen.getByRole('button', { name: /switch workspace/i });
+    await user.click(switcherTrigger);
+    const wsMenu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(wsMenu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Finance Analytics',
+      );
+    });
+
+    // Open Guided Pipeline Setup in Finance Analytics: must start cleanly on Step 1 with no Workspace A IDs
+    await user.click(await screen.findByRole('button', { name: /guided setup/i }));
+    const wizardInFinance = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizardInFinance).findByTestId('wizard-step-1')).toBeInTheDocument();
+    expect(within(wizardInFinance).queryByTestId('wizard-step-3')).not.toBeInTheDocument();
+
+    expect(loadWizardState(userId, FINANCE_WORKSPACE_ID)).toEqual(defaultWizardState());
+    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toEqual(wsADraft);
+
+    // Switch back to Default Workspace and reopen Guided Pipeline Setup: Workspace A's draft is intact
+    await user.click(screen.getByRole('button', { name: /switch workspace/i }));
+    const wsMenuBack = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(wsMenuBack).getByRole('menuitemradio', { name: /default workspace/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+    });
+
+    await user.click(await screen.findByRole('button', { name: /guided setup/i }));
+    const wizardBackInDefault = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizardBackInDefault).findByTestId('wizard-step-3')).toBeInTheDocument();
+    expect(loadWizardState(userId, DEFAULT_WORKSPACE_ID)).toEqual(wsADraft);
   });
 });

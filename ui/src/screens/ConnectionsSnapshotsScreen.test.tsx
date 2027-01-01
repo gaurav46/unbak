@@ -25,7 +25,7 @@ import { RealtimeConnectionContext, RealtimeProvider } from '../context/Realtime
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
 import * as useLiveClockModule from '../lib/useLiveClock';
-import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
+import { DEFAULT_WORKSPACE_ID, SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -2882,7 +2882,9 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     expect(
-      window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
+      window.localStorage.getItem(
+        `unbak.onboardingDismissed.v1:${operatorSession.user.id}:default`,
+      ),
     ).toBe('true');
     firstMount.unmount();
 
@@ -8558,5 +8560,68 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(submittedSinkPayloads).toHaveLength(1);
     });
     expect(submittedSinkPayloads[0]?.worker_zone).toBe('ap-south-1');
+  });
+
+  it('scopes Next step dismissal per workspace so dismissing in Workspace A keeps it active in Workspace B', async () => {
+    const user = userEvent.setup();
+    const FINANCE_WORKSPACE_ID = '00000000-0000-0000-0000-000000000002';
+    window.localStorage.clear();
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const adminSession = {
+      ...baseSession,
+      user: { ...baseSession.user, active_workspace_id: DEFAULT_WORKSPACE_ID },
+    };
+    render(<App initialScreen="connections" initialSession={adminSession} />);
+
+    // Dismiss Next step in Default Workspace (Workspace A)
+    const onboardingDefault = await screen.findByRole('region', { name: /next step/i });
+    await user.click(within(onboardingDefault).getByRole('button', { name: /dismiss next step/i }));
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
+    expect(
+      window.localStorage.getItem(
+        `unbak.onboardingDismissed.v1:${adminSession.user.id}:${DEFAULT_WORKSPACE_ID}`,
+      ),
+    ).toBe('true');
+    expect(
+      window.localStorage.getItem(
+        `unbak.onboardingDismissed.v1:${adminSession.user.id}:${FINANCE_WORKSPACE_ID}`,
+      ),
+    ).toBeNull();
+
+    // Switch to Finance Analytics (Workspace B): Next step checklist must still be visible
+    await user.click(screen.getByRole('button', { name: /switch workspace/i }));
+    const wsMenu = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(wsMenu).getByRole('menuitemradio', { name: /finance analytics/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Finance Analytics',
+      );
+    });
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+
+    // Switch back to Default Workspace (Workspace A): Next step remains dismissed
+    await user.click(screen.getByRole('button', { name: /switch workspace/i }));
+    const wsMenuBack = await screen.findByRole('menu', { name: /workspaces/i });
+    await user.click(within(wsMenuBack).getByRole('menuitemradio', { name: /default workspace/i }));
+
+    await waitFor(() => {
+      expect(screen.getByTestId('active-workspace-pill')).toHaveTextContent(
+        'Workspace: Default Workspace',
+      );
+    });
+    const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+    expect(
+      await within(sourcesSection).findByText('No source connections yet'),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
   });
 });

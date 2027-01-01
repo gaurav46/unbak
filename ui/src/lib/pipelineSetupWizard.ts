@@ -47,9 +47,15 @@ export interface PipelineWizardRouteParams {
 }
 
 const WIZARD_STORAGE_PREFIX = 'unbak.pipelineSetupWizard.v1:';
+const DEFAULT_WIZARD_WORKSPACE_SCOPE = 'default';
 
-function storageKey(userId: string): string {
-  return `${WIZARD_STORAGE_PREFIX}${userId}`;
+function normalizeWorkspaceScope(workspaceId: string | null | undefined): string {
+  const trimmed = workspaceId?.trim();
+  return trimmed && trimmed.length > 0 ? trimmed : DEFAULT_WIZARD_WORKSPACE_SCOPE;
+}
+
+function storageKey(userId: string, workspaceId: string | null | undefined): string {
+  return `${WIZARD_STORAGE_PREFIX}${userId}:${normalizeWorkspaceScope(workspaceId)}`;
 }
 
 export function parseWizardStep(raw: string | number | null | undefined): WizardStepNumber {
@@ -90,10 +96,11 @@ function normalizeOptionalId(value: unknown): string | null {
 
 export function loadWizardState(
   userId: string | null | undefined,
+  workspaceId: string | null | undefined,
 ): PipelineWizardPersistedState | null {
   if (!userId || typeof window === 'undefined') return null;
   try {
-    const raw = window.sessionStorage.getItem(storageKey(userId));
+    const raw = window.sessionStorage.getItem(storageKey(userId, workspaceId));
     if (!raw) return null;
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== 'object') return null;
@@ -122,20 +129,24 @@ export function loadWizardState(
 
 export function saveWizardState(
   userId: string | null | undefined,
+  workspaceId: string | null | undefined,
   state: PipelineWizardPersistedState,
 ): void {
   if (!userId || typeof window === 'undefined') return;
   try {
-    window.sessionStorage.setItem(storageKey(userId), JSON.stringify(state));
+    window.sessionStorage.setItem(storageKey(userId, workspaceId), JSON.stringify(state));
   } catch {
     // Ignore storage quota or restricted-environment errors.
   }
 }
 
-export function clearWizardState(userId: string | null | undefined): void {
+export function clearWizardState(
+  userId: string | null | undefined,
+  workspaceId: string | null | undefined,
+): void {
   if (!userId || typeof window === 'undefined') return;
   try {
-    window.sessionStorage.removeItem(storageKey(userId));
+    window.sessionStorage.removeItem(storageKey(userId, workspaceId));
   } catch {
     // Ignore storage errors.
   }
@@ -200,9 +211,10 @@ export function applyWizardStateTransition(
  */
 export function resolveInitialWizardState(
   userId: string | null | undefined,
+  workspaceId: string | null | undefined,
   routeParams: PipelineWizardRouteParams,
 ): PipelineWizardPersistedState {
-  const stored = loadWizardState(userId) ?? defaultWizardState();
+  const stored = loadWizardState(userId, workspaceId) ?? defaultWizardState();
   const hasExplicitRoute =
     Boolean(routeParams.step) ||
     Boolean(routeParams.connectionId) ||
