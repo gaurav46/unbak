@@ -299,6 +299,10 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
 
     queryClient.setQueryData(['connections'], []);
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
     queryClient.setQueryData(['connections', 'conn-1', 'snapshots'], []);
     queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
     queryClient.setQueryData(['connections', 'conn-2', 'snapshots'], []);
@@ -308,7 +312,7 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     queryClient.setQueryData(['snapshots', 'snap-2', 'catalog'], { tables: [] });
     queryClient.setQueryData(['snapshots', 'snap-2', 'classifications'], []);
 
-    // 1. connection_created invalidates only ['connections'] exact.
+    // 1. connection_created invalidates ['connections'] exact, ['connections', 'overview'], and ['workspaces'].
     applyResolvedInvalidations(
       queryClient,
       remoteEvent({
@@ -318,6 +322,16 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       }),
     );
     expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+    ).toBe(true);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+    ).toBe(true);
     expect(queryClient.getQueryState(['connections', 'conn-1', 'snapshots'])?.isInvalidated).toBe(
       false,
     );
@@ -345,8 +359,12 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       queryClient.getQueryState(['connections', 'conn-2', 'discovery-jobs'])?.isInvalidated,
     ).toBe(false);
 
-    // Reset conn-1 discovery-jobs fresh before testing snapshot_discovered.
+    // Reset conn-1 discovery-jobs, overview, and workspaces fresh before testing snapshot_discovered.
     queryClient.setQueryData(['connections', 'conn-1', 'discovery-jobs'], []);
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+    queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
     queryClient.setQueryData(['policies'], [{ id: 'pol-1' }]);
     queryClient.setQueryData(['policies', 'pol-1', 'versions', 1], { version: { id: 'ver-1' } });
     queryClient.setQueryData(['policies', 'pol-1', 'subset-estimate', 'hash-1'], { rows: 10 });
@@ -359,8 +377,8 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       snapshot_id: 'snap-2',
     });
 
-    // 3. snapshot_discovered invalidates parent connection's snapshots/discovery-jobs, ['snapshots', resource_id],
-    //    and cached privacy-summary queries without invalidating unrelated policies or subset-estimate caches.
+    // 3. snapshot_discovered invalidates parent connection's snapshots/discovery-jobs, ['connections', 'overview'],
+    //    ['snapshots', resource_id], and cached privacy-summary queries without invalidating unrelated caches.
     applyResolvedInvalidations(
       queryClient,
       remoteEvent({
@@ -376,6 +394,10 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     expect(
       queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
     ).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+    ).toBe(true);
     expect(queryClient.getQueryState(['snapshots', 'snap-1', 'catalog'])?.isInvalidated).toBe(true);
     expect(
       queryClient.getQueryState(['snapshots', 'snap-1', 'classifications'])?.isInvalidated,
@@ -387,7 +409,13 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       queryClient.getQueryState(['policies', 'pol-2', 'privacy-summary', 'hash-2'])?.isInvalidated,
     ).toBe(true);
 
-    // Unrelated connection, snapshot, policy list, version, and subset-estimate caches remain untouched.
+    // Unrelated connection, workspace, snapshot, policy list, version, and subset-estimate caches remain untouched.
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+    ).toBe(false);
+    expect(
+      queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+    ).toBe(false);
     expect(queryClient.getQueryState(['connections', 'conn-2', 'snapshots'])?.isInvalidated).toBe(
       false,
     );
@@ -409,27 +437,77 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     ).toBe(false);
   });
 
-  it('emits exact ["connections"] invalidations for connection, drift, and pipeline realtime events without invalidating per-connection child caches', () => {
+  it('emits exact ["connections"] invalidations with overview and workspace invalidations without invalidating per-connection child caches', () => {
     const connIds = Array.from({ length: 5 }, (_, idx) => `conn-${idx + 1}`);
     const cases: {
       kind: RealtimeEventKind;
       expectedOtherKeys: readonly (readonly string[])[];
+      expectOverviewInvalidated: boolean;
+      expectWorkspacesInvalidated: boolean;
     }[] = [
-      { kind: 'connection_updated', expectedOtherKeys: [['audit']] },
-      { kind: 'connection_deleted', expectedOtherKeys: [['audit']] },
+      {
+        kind: 'connection_created',
+        expectedOtherKeys: [['connections', 'overview'], ['workspaces'], ['audit']],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: true,
+      },
+      {
+        kind: 'connection_updated',
+        expectedOtherKeys: [['connections', 'overview'], ['audit']],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: false,
+      },
+      {
+        kind: 'connection_deleted',
+        expectedOtherKeys: [['connections', 'overview'], ['workspaces'], ['audit']],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: true,
+      },
       {
         kind: 'schema_drift_detected',
         expectedOtherKeys: [['schema-changes'], ['snapshots'], ['audit']],
+        expectOverviewInvalidated: false,
+        expectWorkspacesInvalidated: false,
       },
-      { kind: 'pipeline_created', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
-      { kind: 'pipeline_updated', expectedOtherKeys: [['pipelines'], ['sinks'], ['audit']] },
+      {
+        kind: 'pipeline_created',
+        expectedOtherKeys: [
+          ['connections', 'overview'],
+          ['workspaces'],
+          ['pipelines'],
+          ['sinks'],
+          ['audit'],
+        ],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: true,
+      },
+      {
+        kind: 'pipeline_updated',
+        expectedOtherKeys: [['connections', 'overview'], ['pipelines'], ['sinks'], ['audit']],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: false,
+      },
       {
         kind: 'pipeline_deleted',
-        expectedOtherKeys: [['pipelines'], ['sinks'], ['runs', 'list'], ['audit']],
+        expectedOtherKeys: [
+          ['connections', 'overview'],
+          ['workspaces'],
+          ['pipelines'],
+          ['sinks'],
+          ['runs', 'list'],
+          ['audit'],
+        ],
+        expectOverviewInvalidated: true,
+        expectWorkspacesInvalidated: true,
       },
     ];
 
-    for (const { kind, expectedOtherKeys } of cases) {
+    for (const {
+      kind,
+      expectedOtherKeys,
+      expectOverviewInvalidated,
+      expectWorkspacesInvalidated,
+    } of cases) {
       const event = remoteEvent({ kind });
       const targets = resolveRealtimeInvalidations(event);
 
@@ -442,10 +520,14 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
         expect(targets.map((t) => t.filter.queryKey)).toContainEqual(otherKey);
       }
 
-      // Applying the event to a cache with N = 5 connections must only invalidate ['connections'].
+      // Applying the event to a cache with N = 5 connections must invalidate overview/workspaces as expected
+      // while leaving per-connection child caches untouched.
       const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
       queryClient.setQueryData(['connections'], []);
       queryClient.setQueryData(['connections', 'overview'], []);
+      queryClient.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+      queryClient.setQueryData(['workspaces', { includeArchived: false }], []);
+      queryClient.setQueryData(['workspaces', { includeArchived: true }], []);
       for (const id of connIds) {
         queryClient.setQueryData(['connections', id, 'snapshots'], []);
         queryClient.setQueryData(['connections', id, 'discovery-jobs'], []);
@@ -454,7 +536,19 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       applyResolvedInvalidations(queryClient, event);
 
       expect(queryClient.getQueryState(['connections'])?.isInvalidated).toBe(true);
-      expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(false);
+      expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(
+        expectOverviewInvalidated,
+      );
+      expect(
+        queryClient.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])
+          ?.isInvalidated,
+      ).toBe(expectOverviewInvalidated);
+      expect(
+        queryClient.getQueryState(['workspaces', { includeArchived: false }])?.isInvalidated,
+      ).toBe(expectWorkspacesInvalidated);
+      expect(
+        queryClient.getQueryState(['workspaces', { includeArchived: true }])?.isInvalidated,
+      ).toBe(expectWorkspacesInvalidated);
       for (const id of connIds) {
         expect(queryClient.getQueryState(['connections', id, 'snapshots'])?.isInvalidated).toBe(
           false,
