@@ -18,7 +18,9 @@ class UnbakResource(ConfigurableResource):
     least-privilege permissions (``catalog:read`` and ``runs:execute``).
     """
 
-    base_url: str = Field(description="Base URL of the unbak server (e.g. https://unbak.example.com).")
+    base_url: str = Field(
+        description="Base URL of the unbak server (e.g. https://unbak.example.com)."
+    )
     api_token: str = Field(description="Personal API Bearer token (never logged).", repr=False)
     verify_ssl: bool = Field(
         default=True,
@@ -29,10 +31,18 @@ class UnbakResource(ConfigurableResource):
         description="Optional path to a custom CA bundle PEM file for TLS verification.",
     )
     timeout: float = Field(default=30.0, gt=0.0, description="Per-request HTTP timeout in seconds.")
-    max_retries: int = Field(default=3, ge=0, description="Max retries for transient network/5xx errors.")
-    retry_initial_delay: float = Field(default=0.5, ge=0.0, description="Initial backoff delay in seconds.")
-    retry_max_delay: float = Field(default=10.0, ge=0.0, description="Maximum backoff delay in seconds.")
-    poll_interval: float = Field(default=5.0, gt=0.0, description="Run status poll interval in seconds.")
+    max_retries: int = Field(
+        default=3, ge=0, description="Max retries for transient network/5xx errors."
+    )
+    retry_initial_delay: float = Field(
+        default=0.5, ge=0.0, description="Initial backoff delay in seconds."
+    )
+    retry_max_delay: float = Field(
+        default=10.0, ge=0.0, description="Maximum backoff delay in seconds."
+    )
+    poll_interval: float = Field(
+        default=5.0, gt=0.0, description="Run status poll interval in seconds."
+    )
     run_timeout: float | None = Field(
         default=None,
         description="Optional maximum wall-clock seconds to wait for a run to commit.",

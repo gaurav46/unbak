@@ -6,10 +6,17 @@ import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { AppRoute, SystemTab } from '../lib/router';
 
-const SYSTEM_TABS: readonly TabItem<SystemTab>[] = [
-  { id: 'status', label: 'Status & Workers', testId: 'system-tab-status' },
-  { id: 'settings', label: 'Environment Settings', testId: 'system-tab-settings' },
-];
+const STATUS_TAB: TabItem<SystemTab> = {
+  id: 'status',
+  label: 'Status & Workers',
+  testId: 'system-tab-status',
+};
+
+const SETTINGS_TAB: TabItem<SystemTab> = {
+  id: 'settings',
+  label: 'Environment Settings',
+  testId: 'system-tab-settings',
+};
 
 export interface SystemStatusScreenProps {
   selectedTab?: SystemTab | null;
@@ -28,23 +35,24 @@ export function SystemStatusScreen({
 }: SystemStatusScreenProps = {}) {
   const { isPlatformAdmin } = useSession();
   const [localTab, setLocalTab] = useState<SystemTab>('status');
-  const availableTabs = useMemo(
-    () => (isPlatformAdmin ? SYSTEM_TABS : SYSTEM_TABS.filter((tab) => tab.id !== 'settings')),
+  const availableTabs = useMemo<readonly TabItem<SystemTab>[]>(
+    () => (isPlatformAdmin ? [STATUS_TAB, SETTINGS_TAB] : [STATUS_TAB]),
     [isPlatformAdmin],
   );
+
   const requestedTab: SystemTab = selectedTab ?? localTab;
   const activeTab: SystemTab =
-    requestedTab === 'settings' && !isPlatformAdmin ? 'status' : requestedTab;
+    !isPlatformAdmin && requestedTab === 'settings' ? 'status' : requestedTab;
 
   useEffect(() => {
     if (!isPlatformAdmin && selectedTab === 'settings') {
       onSelectTab?.('status');
     }
-  }, [isPlatformAdmin, onSelectTab, selectedTab]);
+  }, [isPlatformAdmin, selectedTab, onSelectTab]);
 
   const handleTabChange = (tab: SystemTab) => {
     if (tab === activeTab) return;
-    if (tab === 'settings' && !isPlatformAdmin) return;
+    if (!isPlatformAdmin && tab === 'settings') return;
     const apply = () => {
       setLocalTab(tab);
       onSelectTab?.(tab);

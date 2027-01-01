@@ -41,7 +41,7 @@ Start here for repository-wide rules and CI-enforced checks.
 Enable the versioned native Git hooks once per clone with `git config core.hooksPath .githooks`
 (configured automatically by `bash .agents/install.sh`). They run staged checks on `pre-commit`
 (`cargo fmt --all --check` for workspace and `fuzz/`, `cd ui && npm run format:check && npm run lint`,
-`cd python && ruff check .` (preferring `.venv-python-sdk/bin/ruff`), `gofmt -l` on staged Go files in `terraform-provider-unbak/`,
+`cd python && ruff format --check . && ruff check .` (preferring `.venv-python-sdk/bin/ruff`), `gofmt -l` on staged Go files in `terraform-provider-unbak/`,
 `docs/deck/build.py` freshness, `deploy/dev` Python unit tests, `check_doc_sync.py`, and required offline
 `lychee` for Markdown commits), enforce DCO `Signed-off-by` on `commit-msg`, and run path-scoped static
 checks on `pre-push` (`python3 .github/scripts/check_ignored_tests.py` on Rust or workflow/script
@@ -50,7 +50,7 @@ changes; `cargo check --locked --bin unbak --bin unbak-server --bin unbak-worker
 and `cargo deny` on fuzz, manifest/lockfile, or fuzz path-dependency changes including `crates/unbak-policy/*`; non-mutating UI OpenAPI
 schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`,
 `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change — fix with
-`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` changes; `cd terraform-provider-unbak && go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
+`(cd ui && npm run gen:api)` — and `cd ui && npm run check:unused && npm run typecheck`; `cd python && ruff format --check . && ruff check . && pytest -v` (preferring `.venv-python-sdk/bin/`) on `python/*` or `docs/api/openapi.json` changes; `cd terraform-provider-unbak && gofmt -l .` (must be empty) + `go vet ./... && go test -count=1 ./...` on `terraform-provider-unbak/*` or `docs/api/openapi.json` changes; `python3 .github/scripts/check_release_version.py` on `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`,
 `ui/package.json`, `ui/package-lock.json`, the Python package version files
 (`python/unbak-sdk/pyproject.toml`, `python/unbak-sdk/src/unbak_sdk/__init__.py`,
 `python/apache-airflow-providers-unbak/pyproject.toml`,
@@ -127,7 +127,8 @@ Pull requests in `.github/workflows/ci.yml` and `.github/workflows/codeql.yml` u
 `ubuntu-latest` through `rust` and `deny` on fuzz-only pull requests while skipping root workspace
 checks, aggregating every active CI job behind the unified `if: always() && !cancelled()`
 `ci-required` (`CI · required`) check — the single required CI check for `main`, alongside
-`PR title · Conventional Commits`, `No internal names`, and CodeQL when enabled — while keeping
+`PR title · Conventional Commits`, `No internal names`, and `codeql-required` (`CodeQL · required`)
+when `ENABLE_CODE_SCANNING=true` — while keeping
 the five existing scope pass-through aggregators `rust-gate`, `deny-gate`, `docs-gate`,
 `fuzz-smoke`, and `ui` intact during rollout and leaving `dco` and `internal-terms` independent),
 while `push` to `main`, `merge_group`, `schedule`, and `workflow_dispatch` enable all present
@@ -139,6 +140,14 @@ rejecting bare `nightly`, enforcing one shared dated `nightly-YYYY-MM-DD` pin (c
 `fuzz/rust-toolchain.toml`, because `fuzz/` `fmt` and `clippy` run on stable `1.100.1`), and
 requiring exact `X.Y.Z` pins on `mlugg/setup-zig` and `taiki-e/install-action` (`<tool>@X.Y.Z`) steps.
 
+`.github/required-checks.yml` is the declarative manifest for `main` required status checks
+(`CI · required`, `PR title · Conventional Commits`, and `No internal names`, all `app_id: 15368`,
+without redundant `Detect components` or `Docs · deck up to date, links`). `check_branch_protection.py`
+validates the manifest statically against `.github/workflows/ci.yml` and `.github/workflows/pr-title.yml`
+in `ci.yml` (`workflows` job), runs read-only live drift checks in `nightly.yml` using `RUNNER_CHECK_TOKEN`
+(exiting cleanly with a notice when unset), and provides an explicit human-only `--apply` mode for
+maintainers (disabled inside GitHub Actions; see [docs/ci.md#one-time-repository-settings](docs/ci.md#one-time-repository-settings)).
+
 ```bash
 python3 .github/scripts/detect_changed_scopes.py --event-name pull_request --base-sha main --head-sha HEAD
 python3 .github/scripts/check_workflow_timeouts.py
@@ -147,6 +156,7 @@ python3 .github/scripts/check_container_pins.py
 python3 .github/scripts/check_toolchain_sync.py
 python3 .github/scripts/check_release_version.py
 python3 .github/scripts/check_ignored_tests.py
+python3 .github/scripts/check_branch_protection.py
 python3 -m unittest discover -s .github/scripts -p 'test_*.py' -v
 ```
 
@@ -169,18 +179,16 @@ python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
 ### Python SDK and orchestrators (`python-sdk` job)
 
-CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and adds the three local source trees via `$SITE_PACKAGES/unbak_local.pth`. On Linux `x86_64` with Python `3.14`, mirror CI with:
+CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and builds and installs the three local packages offline with `--no-deps --no-build-isolation`. On Linux `x86_64` with Python `3.14`, mirror CI with:
 
 ```bash
 python3 -m venv .venv-python-sdk
 .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
-SITE_PACKAGES="$(.venv-python-sdk/bin/python -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"
-printf '%s\n' \
-  "$PWD/python/unbak-sdk/src" \
-  "$PWD/python/apache-airflow-providers-unbak/src" \
-  "$PWD/python/dagster-unbak/src" \
-  > "$SITE_PACKAGES/unbak_local.pth"
-(cd python && ../.venv-python-sdk/bin/pytest -v && ../.venv-python-sdk/bin/ruff check .)
+.venv-python-sdk/bin/pip install --no-deps --no-build-isolation \
+  ./python/unbak-sdk \
+  ./python/apache-airflow-providers-unbak \
+  ./python/dagster-unbak
+(cd python && ../.venv-python-sdk/bin/pytest -v && ../.venv-python-sdk/bin/ruff format --check . && ../.venv-python-sdk/bin/ruff check .)
 ```
 
 Contributors on macOS or other non-Linux hosts cannot install the Linux-targeted `x86_64-manylinux_2_17` wheels from `python/requirements-ci.txt` directly; use the editable local setup in [python/README.md](python/README.md) instead.
@@ -205,8 +213,8 @@ cargo build --locked --bin unbak --bin unbak-server
 diff -u docs/api/openapi.json /tmp/openapi.generated.json
 diff -u ui/src/api/openapi.json /tmp/openapi.generated.json
 
-# Go vet and unit/contract tests
-(cd terraform-provider-unbak && go vet ./... && go test -v -count=1 ./...)
+# Go format, vet, and unit/contract tests
+(cd terraform-provider-unbak && unformatted="$(gofmt -l .)" && test -z "$unformatted" && go vet ./... && go test -v -count=1 ./...)
 ```
 
 To run the live CLI and Terraform provider acceptance tests against a local `unbak-server` (mirroring the `terraform-and-openapi` job; kept out of `pre-push` because they require a running server):

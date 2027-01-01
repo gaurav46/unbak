@@ -13,8 +13,21 @@ import type {
 } from '../lib/dirtyGuard';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AccessTab } from '../lib/router';
-import { OidcStatusCard } from './user-management/OidcStatusCard';
-import { UsersTab } from './user-management/UsersTab';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
+
+const UsersTab = lazyWithRetry(
+  () => import('./user-management/UsersTab').then((m) => ({ default: m.UsersTab })),
+  { id: 'user-management-users-tab' },
+);
+
+const OidcStatusCard = lazyWithRetry(
+  () =>
+    import('./user-management/OidcStatusCard').then((m) => ({
+      default: m.OidcStatusCard,
+    })),
+  { id: 'user-management-oidc-status-card' },
+);
 
 const GroupsTab = lazyWithRetry(
   () => import('./user-management/GroupsTab').then((m) => ({ default: m.GroupsTab })),
@@ -65,6 +78,7 @@ export interface UserManagementScreenProps {
   onSelectUser?: (userId: string | null) => void;
   onSelectGroup?: (groupId: string | null) => void;
   onSelectRole?: (roleId: string | null) => void;
+  onSelectScreen?: (screen: ScreenId) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
   onRequestWorkspaceSwitch?: RequestWorkspaceSwitch;
@@ -83,6 +97,7 @@ export function UserManagementScreen({
   onSelectUser,
   onSelectGroup,
   onSelectRole,
+  onSelectScreen,
   onRegisterDirtyGuard,
   onRequestNavigation,
   onRequestWorkspaceSwitch,
@@ -96,11 +111,12 @@ export function UserManagementScreen({
   const permissionsQuery = usePermissions(canManageUsers || canManageRoles);
 
   const availableTabs = useMemo<TabItem<AccessTab>[]>(() => {
+    if (!isPlatformAdmin) return [];
     const tabs: TabItem<AccessTab>[] = [];
     if (canManageUsers) tabs.push({ id: 'users', label: 'Users' });
     if (canManageUsers || canManageRoles) tabs.push({ id: 'groups', label: 'Groups' });
     if (canManageRoles) tabs.push({ id: 'roles', label: 'Roles & Permissions' });
-    if (isPlatformAdmin) tabs.push({ id: 'workspaces', label: 'Workspaces' });
+    tabs.push({ id: 'workspaces', label: 'Workspaces' });
     if (canManageUsers) tabs.push({ id: 'applications', label: 'Applications' });
     if (canManageUsers) tabs.push({ id: 'scim', label: 'SCIM Provisioning' });
     return tabs;
@@ -161,16 +177,31 @@ export function UserManagementScreen({
   };
 
   const permissions = permissionsQuery.data ?? [];
+  const defaultScreenAction = buildDefaultScreenAction(
+    'users',
+    currentUser.permissions,
+    onSelectScreen,
+    isPlatformAdmin,
+  );
+  const systemStatusAction = onSelectScreen
+    ? {
+        label: 'View System Status',
+        onClick: () => onSelectScreen('system'),
+      }
+    : undefined;
 
   return (
     <div className="space-y-5">
       {availableTabs.length === 0 ? (
         <PermissionGateNotice
-          title="Platform administrator permissions required"
-          actionDescription="Managing users, groups, custom roles, applications, SCIM provisioning, and workspaces"
+          title="Platform administrator access required"
+          actionDescription="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces"
+          platformAdminScopeMessage="Managing global users, groups, custom roles, applications, SCIM provisioning, and workspaces requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient for instance-wide administration (enforced server-side)."
           requiredPermissions={['users:manage', 'roles:manage']}
           username={currentUser.username}
           effectivePermissions={currentUser.permissions}
+          primaryAction={defaultScreenAction}
+          secondaryAction={systemStatusAction}
         />
       ) : (
         <>
@@ -200,16 +231,28 @@ export function UserManagementScreen({
                 if (tabId === 'users' && canManageUsers) {
                   return (
                     <div className="space-y-5">
-                      <UsersTab
-                        currentUserId={currentUser.id}
-                        callerPermissions={currentUser.permissions}
-                        permissions={permissions}
-                        selectedUserId={selectedUserId}
-                        onSelectUser={onSelectUser}
-                        onRegisterDirtyGuard={onRegisterDirtyGuard}
-                        onRequestNavigation={onRequestNavigation}
-                      />
-                      <OidcStatusCard />
+                      <LazyInlineSection
+                        loader={UsersTab}
+                        title="Unable to load Users tab."
+                        loadingLabel="Loading users…"
+                      >
+                        <UsersTab
+                          currentUserId={currentUser.id}
+                          callerPermissions={currentUser.permissions}
+                          permissions={permissions}
+                          selectedUserId={selectedUserId}
+                          onSelectUser={onSelectUser}
+                          onRegisterDirtyGuard={onRegisterDirtyGuard}
+                          onRequestNavigation={onRequestNavigation}
+                        />
+                      </LazyInlineSection>
+                      <LazyInlineSection
+                        loader={OidcStatusCard}
+                        title="Unable to load Single Sign-On configuration."
+                        loadingLabel="Loading Single Sign-On configuration…"
+                      >
+                        <OidcStatusCard />
+                      </LazyInlineSection>
                     </div>
                   );
                 }

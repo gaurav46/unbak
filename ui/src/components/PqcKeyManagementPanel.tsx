@@ -16,6 +16,7 @@ import {
 } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { PermissionNotice } from './PermissionNotice';
 import { PqcPostureBanner } from './PqcPostureBanner';
 import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
@@ -28,9 +29,9 @@ export interface PqcKeyManagementPanelProps {
 
 export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagementPanelProps = {}) {
   const { hasPermission, isPlatformAdmin } = useSession();
-  const canManageKeys = hasPermission('keys:manage');
-  const canRotatePqcKeys = isPlatformAdmin && canManageKeys;
-  const canViewPqcKeys = hasPermission('keys:read') || canManageKeys || hasPermission('audit:read');
+  const hasKeysManage = hasPermission('keys:manage');
+  const canRotatePqcKeys = isPlatformAdmin && hasKeysManage;
+  const canViewPqcKeys = hasPermission('keys:read') || hasKeysManage || hasPermission('audit:read');
 
   const pqcKeysQuery = usePqcKeys({ enabled: canViewPqcKeys });
   const rotateKeys = useRotatePqcKeys();
@@ -171,6 +172,16 @@ export function PqcKeyManagementPanel({ onRegisterDirtyGuard }: PqcKeyManagement
         </section>
       )}
 
+      {!canRotatePqcKeys && hasKeysManage && (
+        <PermissionNotice title="Platform administrator access required" badge="Read only">
+          Rotating global post-quantum keys requires a platform administrator account with{' '}
+          <code className="font-mono text-xs bg-white/80 text-indigo-950 px-1.5 py-0.5 rounded border border-indigo-200">
+            keys:manage
+          </code>{' '}
+          (enforced server-side). Your workspace-scoped permissions provide read-only visibility
+          into active PQC key posture.
+        </PermissionNotice>
+      )}
       {canRotatePqcKeys && (
         <>
           <form

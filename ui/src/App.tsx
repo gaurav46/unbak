@@ -7,6 +7,7 @@ import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
 import { pushIndexedHistoryState, replaceIndexedHistoryState } from './lib/historyState';
 import { lazyWithRetry } from './lib/lazyWithRetry';
+import { clearAllWizardStates } from './lib/pipelineSetupWizard';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
 import {
@@ -213,6 +214,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
       const isInvoluntaryExpiry = nextUserId === null && sessionEndKind === 'involuntary';
       if (!isInvoluntaryExpiry) {
         clearAllPolicyDrafts(prevUserId);
+        clearAllWizardStates(prevUserId);
         const keepPublicRouteUrl = nextUserId === null && publicRoute !== null;
         if (!keepPublicRouteUrl) {
           const nextUrl =

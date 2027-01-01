@@ -225,15 +225,15 @@ describe('PqcKeyManagementPanel', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders PQC posture read-only without rotation form or dirty guard for workspace-scoped admins with keys:manage', async () => {
-    const baseSession = issueMockSession('pat.viewer');
+  it('shows read-only PQC key posture without dirty guard and replaces the rotation form with a platform-admin scope note for workspace admins', async () => {
+    const baseSession = issueMockSession('casey.admin');
     const workspaceAdminSession = {
       ...baseSession,
       user: {
         ...baseSession.user,
-        roles: ['admin'],
-        permissions: ['keys:read', 'keys:manage'] as const,
+        username: 'alex.workspace-admin',
         is_platform_admin: false,
+        permissions: ['keys:read' as const, 'keys:manage' as const, 'audit:read' as const],
       },
     };
     const registerDirtyGuard = vi.fn();
@@ -246,15 +246,7 @@ describe('PqcKeyManagementPanel', () => {
 
     render(
       <QueryClientProvider client={queryClient}>
-        <SessionProvider
-          initialSession={{
-            ...workspaceAdminSession,
-            user: {
-              ...workspaceAdminSession.user,
-              permissions: [...workspaceAdminSession.user.permissions],
-            },
-          }}
-        >
+        <SessionProvider initialSession={workspaceAdminSession}>
           <main id="main-content" tabIndex={-1}>
             <PqcKeyManagementPanel onRegisterDirtyGuard={registerDirtyGuard} />
           </main>
@@ -262,12 +254,16 @@ describe('PqcKeyManagementPanel', () => {
       </QueryClientProvider>,
     );
 
-    expect(
-      await screen.findByRole('region', { name: 'Active post-quantum keys' }),
-    ).toBeInTheDocument();
+    const activeSection = await screen.findByRole('region', {
+      name: 'Active post-quantum keys',
+    });
+    expect(activeSection).toBeVisible();
     expect(
       screen.queryByRole('form', { name: 'Rotate post-quantum keys' }),
     ).not.toBeInTheDocument();
+    const scopeNote = screen.getByRole('note');
+    expect(scopeNote).toHaveTextContent(/platform administrator access required/i);
+    expect(scopeNote).toHaveTextContent(/read-only visibility/i);
     expect(registerDirtyGuard).toHaveBeenCalledWith(null);
     expect(registerDirtyGuard.mock.calls.every(([guard]) => guard === null)).toBe(true);
   });

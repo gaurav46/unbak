@@ -10454,4 +10454,154 @@ mod tests {
             "openapi_json_bytes must reuse the same cached Bytes allocation across calls"
         );
     }
+
+    fn sample_value_for_schema(
+        prop_schema: &Value,
+        schemas: &serde_json::Map<String, Value>,
+    ) -> Value {
+        if let Some(ref_path) = prop_schema.get("$ref").and_then(Value::as_str) {
+            let name = ref_path
+                .strip_prefix("#/components/schemas/")
+                .expect("schema ref prefix");
+            let target = schemas
+                .get(name)
+                .unwrap_or_else(|| panic!("missing referenced schema {name}"));
+            return sample_value_for_schema(target, schemas);
+        }
+        if let Some(any_of) = prop_schema.get("anyOf").and_then(Value::as_array) {
+            for branch in any_of {
+                if branch.get("type").and_then(Value::as_str) != Some("null") {
+                    return sample_value_for_schema(branch, schemas);
+                }
+            }
+            return Value::Null;
+        }
+        if let Some(enum_vals) = prop_schema.get("enum").and_then(Value::as_array) {
+            return enum_vals.first().cloned().unwrap_or(Value::Null);
+        }
+        let ty = match prop_schema.get("type") {
+            Some(Value::String(s)) => s.as_str(),
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|t| *t != "null")
+                .unwrap_or("null"),
+            _ => "object",
+        };
+        match ty {
+            "string" => match prop_schema.get("format").and_then(Value::as_str) {
+                Some("uuid") => json!("00000000-0000-0000-0000-000000000001"),
+                _ => json!("sample"),
+            },
+            "integer" => prop_schema
+                .get("minimum")
+                .cloned()
+                .unwrap_or_else(|| json!(1)),
+            "number" => prop_schema
+                .get("minimum")
+                .cloned()
+                .unwrap_or_else(|| json!(1.5)),
+            "boolean" => json!(true),
+            "array" => json!([]),
+            "object" => {
+                let mut obj = serde_json::Map::new();
+                if let Some(props) = prop_schema.get("properties").and_then(Value::as_object) {
+                    for (k, v) in props {
+                        obj.insert(k.clone(), sample_value_for_schema(v, schemas));
+                    }
+                }
+                Value::Object(obj)
+            }
+            _ => Value::Null,
+        }
+    }
+
+    fn build_full_schema_payload(
+        schema_name: &str,
+        schemas: &serde_json::Map<String, Value>,
+    ) -> serde_json::Map<String, Value> {
+        let props = schemas[schema_name]["properties"]
+            .as_object()
+            .unwrap_or_else(|| panic!("{schema_name} properties object"));
+        assert!(!props.is_empty(), "{schema_name} must declare properties");
+        props
+            .iter()
+            .map(|(k, v)| (k.clone(), sample_value_for_schema(v, schemas)))
+            .collect()
+    }
+
+    #[test]
+    fn clone_pipeline_request_matches_openapi_properties_and_rejects_unknown_fields() {
+        let spec = build_openapi_spec();
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas");
+
+        let mut payload = build_full_schema_payload("ClonePipelineRequest", schemas);
+        assert!(
+            payload.contains_key("dead_letter_policy"),
+            "ClonePipelineRequest OpenAPI schema must declare dead_letter_policy"
+        );
+        let parsed: crate::models::ClonePipelineRequest =
+            serde_json::from_value(Value::Object(payload.clone()))
+                .expect("every OpenAPI property on ClonePipelineRequest must deserialize");
+        assert!(
+            matches!(parsed.dead_letter_policy, Some(Some(_))),
+            "populated dead_letter_policy must deserialize as Some(Some(_))"
+        );
+
+        payload.insert("dead_letter_policy".to_owned(), Value::Null);
+        let cleared: crate::models::ClonePipelineRequest =
+            serde_json::from_value(Value::Object(payload.clone()))
+                .expect("null dead_letter_policy must deserialize");
+        assert_eq!(cleared.dead_letter_policy, Some(None));
+
+        payload.remove("dead_letter_policy");
+        let omitted: crate::models::ClonePipelineRequest =
+            serde_json::from_value(Value::Object(payload.clone()))
+                .expect("omitted dead_letter_policy must deserialize");
+        assert_eq!(omitted.dead_letter_policy, None);
+
+        payload.insert("__unknown_contract_guard__".to_owned(), json!(true));
+        let err =
+            serde_json::from_value::<crate::models::ClonePipelineRequest>(Value::Object(payload))
+                .expect_err("ClonePipelineRequest must reject unknown JSON fields");
+        assert!(
+            err.to_string().contains("unknown field"),
+            "expected unknown field error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn pipeline_export_config_matches_openapi_properties_and_supports_legacy_v1() {
+        let spec = build_openapi_spec();
+        let schemas = spec["components"]["schemas"]
+            .as_object()
+            .expect("components.schemas");
+
+        let mut payload = build_full_schema_payload("PipelineExportConfig", schemas);
+        assert!(
+            payload.contains_key("dead_letter_policy"),
+            "PipelineExportConfig OpenAPI schema must declare dead_letter_policy"
+        );
+        let parsed: crate::models::PipelineExportConfig =
+            serde_json::from_value(Value::Object(payload.clone()))
+                .expect("every OpenAPI property on PipelineExportConfig must deserialize");
+        assert!(
+            matches!(parsed.dead_letter_policy, Some(Some(_))),
+            "populated dead_letter_policy must deserialize as Some(Some(_))"
+        );
+
+        payload.insert("dead_letter_policy".to_owned(), Value::Null);
+        let cleared: crate::models::PipelineExportConfig =
+            serde_json::from_value(Value::Object(payload.clone()))
+                .expect("null dead_letter_policy must deserialize");
+        assert_eq!(cleared.dead_letter_policy, Some(None));
+
+        payload.remove("dead_letter_policy");
+        let legacy: crate::models::PipelineExportConfig =
+            serde_json::from_value(Value::Object(payload))
+                .expect("legacy v1 bundle omitting dead_letter_policy must deserialize");
+        assert_eq!(legacy.dead_letter_policy, None);
+    }
 }

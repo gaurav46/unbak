@@ -19,8 +19,8 @@ export interface ScreenAccessRule {
    */
   readonly excludeFromDefaultLanding?: boolean;
   /**
-   * When true, access requires an instance-level platform administrator (`isPlatformAdmin === true`)
-   * in addition to any listed `requiredAnyPermissions`.
+   * When true, accessing this screen requires an instance-level platform administrator account
+   * (`user.is_platform_admin === true`) in addition to any required permissions.
    */
   readonly requiresPlatformAdmin?: boolean;
 }
@@ -94,8 +94,8 @@ function hasPermissionIn(
 }
 
 /**
- * Returns true when the given effective permissions (and platform-admin status when required)
- * satisfy the screen's read access requirement.
+ * Returns true when the given effective permissions and platform-admin scope satisfy the screen's
+ * read access requirement.
  */
 export function canAccessScreen(
   screen: ScreenId,

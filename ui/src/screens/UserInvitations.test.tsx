@@ -42,7 +42,7 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     // Open Invite user form and send an invitation.
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     await user.type(within(inviteForm).getByLabelText(/email/i), 'nina.patel@acme.example');
     await user.type(within(inviteForm).getByLabelText(/display name/i), 'Nina Patel');
     await user.type(within(inviteForm).getByLabelText(/username/i), 'nina.patel');
@@ -127,7 +127,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     await screen.findByText('Casey Morales');
 
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     expect(within(inviteForm).getByText(/workspace smtp is not configured/i)).toBeInTheDocument();
 
     await user.type(within(inviteForm).getByLabelText(/email/i), 'manual.user@acme.example');
@@ -239,7 +239,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     await screen.findByRole('region', { name: /^invitations$/i });
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
 
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     const emailInput = within(inviteForm).getByLabelText(/email address/i);
     await user.click(emailInput);
     await user.paste('roles.check@acme.example');
@@ -326,7 +326,7 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     // Create a fresh invitation link to test live announcer on copy success and failure.
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     const emailInput = within(inviteForm).getByLabelText(/email address/i);
     await user.click(emailInput);
     await user.paste('copy.status@acme.example');
@@ -368,7 +368,7 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     // Opening focuses first input; Escape closes and restores focus to trigger.
     await user.click(inviteTrigger);
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     expect(inviteTrigger).toHaveAttribute('aria-expanded', 'true');
     expect(inviteTrigger).toHaveAttribute('aria-controls');
     expect(within(inviteForm).getByLabelText(/email address/i)).toHaveFocus();
@@ -379,14 +379,14 @@ describe('Email invitations, activation, and password reset flows', () => {
 
     // Clicking Cancel closes and restores focus to trigger.
     await user.click(inviteTrigger);
-    const reopenedForm = screen.getByRole('form', { name: /invite user/i });
+    const reopenedForm = await screen.findByRole('form', { name: /invite user/i });
     await user.click(within(reopenedForm).getByRole('button', { name: /^cancel$/i }));
     expect(screen.queryByRole('form', { name: /invite user/i })).not.toBeInTheDocument();
     expect(inviteTrigger).toHaveFocus();
 
     // Submitting moves focus to the status feedback region (not overridden by disclosure trigger).
     await user.click(inviteTrigger);
-    const submitForm = screen.getByRole('form', { name: /invite user/i });
+    const submitForm = await screen.findByRole('form', { name: /invite user/i });
     const emailInput = within(submitForm).getByLabelText(/email address/i);
     await user.click(emailInput);
     await user.paste('focus.check@acme.example');
@@ -457,7 +457,7 @@ describe('Email invitations, activation, and password reset flows', () => {
     await screen.findByText('Casey Morales');
 
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     const emailInput = within(inviteForm).getByLabelText(/email address/i);
     await user.click(emailInput);
     await user.paste('solo.invite@acme.example');

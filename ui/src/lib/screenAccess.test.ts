@@ -112,6 +112,7 @@ describe('screenAccess registry', () => {
     expect(canAccessScreen('presets', ['catalog:read'])).toBe(true);
     expect(canAccessScreen('users', ['roles:manage'])).toBe(false);
     expect(canAccessScreen('users', ['users:manage'], false)).toBe(false);
+    expect(canAccessScreen('users', ['users:manage', 'roles:manage'], false)).toBe(false);
     expect(canAccessScreen('users', ['roles:manage'], true)).toBe(true);
     expect(canAccessScreen('users', ['users:manage'], true)).toBe(true);
     expect(canAccessScreen('users', [], true)).toBe(false);
@@ -152,9 +153,9 @@ describe('screenAccess registry', () => {
     expect(resolveDefaultScreen(['keys:read', 'audit:read'])).toBe('keys');
     expect(resolveDefaultScreen(['keys:manage'])).toBe('keys');
     expect(resolveDefaultScreen(['users:manage', 'audit:read'])).toBe('security');
-    expect(resolveDefaultScreen(['roles:manage'])).toBe('account');
     expect(resolveDefaultScreen(['users:manage', 'audit:read'], false)).toBe('security');
     expect(resolveDefaultScreen(['users:manage', 'audit:read'], true)).toBe('users');
+    expect(resolveDefaultScreen(['roles:manage'])).toBe('account');
     expect(resolveDefaultScreen(['roles:manage'], true)).toBe('users');
     expect(resolveDefaultScreen(['notifications:manage'])).toBe('alerts');
     expect(resolveDefaultScreen(['audit:read'])).toBe('security');
@@ -238,6 +239,28 @@ describe('screenAccess registry', () => {
     expect(platformUsersAction?.label).toBe('Go to Users & Access');
     platformUsersAction?.onClick();
     expect(onNavigate).toHaveBeenCalledWith('users');
+
+    const workspaceAdminUsersAction = buildDefaultScreenAction(
+      'users',
+      BUILT_IN_ROLE_PERMISSIONS.admin,
+      onNavigate,
+      false,
+    );
+    expect(workspaceAdminUsersAction?.label).toBe('Go to Connections & Snapshots');
+    workspaceAdminUsersAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('connections');
+
+    const workspaceRolesOnlyAction = buildDefaultScreenAction(
+      'users',
+      ['roles:manage'],
+      onNavigate,
+      false,
+    );
+    expect(workspaceRolesOnlyAction?.label).toBe('Go to Account Settings');
+    workspaceRolesOnlyAction?.onClick();
+    expect(onNavigate).toHaveBeenCalledWith('account');
+
+    expect(buildDefaultScreenAction('users', ['roles:manage'], onNavigate, true)).toBeUndefined();
 
     expect(buildDefaultScreenAction('security', ['audit:read'], onNavigate)).toBeUndefined();
     expect(

@@ -905,6 +905,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
           'security',
           currentUser.permissions,
           onSelectScreen,
+          isPlatformAdmin,
         )}
       />
     );

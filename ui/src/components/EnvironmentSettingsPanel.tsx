@@ -33,6 +33,7 @@ import {
 } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { PermissionGateNotice } from './PermissionGateNotice';
 import { PermissionNotice } from './PermissionNotice';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -220,7 +221,7 @@ export function EnvironmentSettingsPanel({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: EnvironmentSettingsPanelProps = {}) {
-  const { hasPermission, isPlatformAdmin } = useSession();
+  const { hasPermission, isPlatformAdmin, user } = useSession();
   const announce = useLiveAnnounce();
   const canManageSettings = isPlatformAdmin && hasPermission('system:settings_manage');
 
@@ -637,15 +638,14 @@ export function EnvironmentSettingsPanel({
 
   if (!isPlatformAdmin) {
     return (
-      <div className="space-y-4">
-        <PermissionNotice
-          title="Platform administrator access required"
-          badge="Platform admin only"
-        >
-          Viewing and overriding live runtime environment settings requires an instance-level
-          platform administrator account (enforced server-side).
-        </PermissionNotice>
-      </div>
+      <PermissionGateNotice
+        title="Platform administrator access required"
+        actionDescription="Viewing and managing runtime environment settings"
+        platformAdminScopeMessage="Viewing and managing instance-wide runtime environment settings requires a platform administrator account. Workspace-scoped permissions apply only to the active workspace and are not sufficient (enforced server-side)."
+        requiredPermissions={['system:settings_manage']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+      />
     );
   }
 

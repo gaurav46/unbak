@@ -7,6 +7,7 @@ import type {
   PolicyPreviewResponse,
   PolicyTableRule,
 } from '../api/types';
+import { buildPreviewTableRule } from '../lib/previewTableRule';
 import { PREVIEW_DEBOUNCE_MS } from './useColumnPreview';
 
 export const MAX_PREVIEW_COLUMNS = 64;
@@ -129,19 +130,28 @@ export function useTablePreview({
   );
 
   const baseTableRule = useMemo(
-    () => ({
-      schema_name: tableRule.schema_name,
-      table_name: tableRule.table_name,
-      entity_type: tableRule.entity_type ?? null,
-      entity_key_column: tableRule.entity_key_column ?? null,
-      columns: visibleColumns,
-      rows: tableRule.rows ?? [],
-    }),
+    () =>
+      buildPreviewTableRule(
+        {
+          schema_name: tableRule.schema_name,
+          table_name: tableRule.table_name,
+          mode: tableRule.mode,
+          incremental: tableRule.incremental,
+          entity_type: tableRule.entity_type,
+          entity_key_column: tableRule.entity_key_column,
+          where_filter: tableRule.where_filter,
+          rows: tableRule.rows,
+        },
+        visibleColumns,
+      ),
     [
       tableRule.schema_name,
       tableRule.table_name,
+      tableRule.mode,
+      tableRule.incremental,
       tableRule.entity_type,
       tableRule.entity_key_column,
+      tableRule.where_filter,
       visibleColumns,
       tableRule.rows,
     ],

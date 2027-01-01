@@ -80,7 +80,15 @@ export function findOrphanedVirtualForeignKeys(
  * Returns all policy-level and legacy subsetting-level virtual foreign keys.
  */
 export function getEffectiveVirtualForeignKeys(
-  definition: PolicyDefinition | null | undefined,
+  definition:
+    | {
+        readonly virtual_foreign_keys?: readonly PolicyVirtualForeignKey[] | null;
+        readonly subsetting?: {
+          readonly virtual_foreign_keys?: readonly PolicyVirtualForeignKey[] | null;
+        } | null;
+      }
+    | null
+    | undefined,
 ): PolicyVirtualForeignKey[] {
   if (!definition) return [];
   return [

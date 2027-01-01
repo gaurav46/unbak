@@ -93,6 +93,7 @@ import {
   compileRustRegexForJs,
   defaultPathRulesForAction,
   defaultRegexRules,
+  getCompositeLeafValidationError,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   getIntegerKeyValidationError,
@@ -661,6 +662,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     params,
   );
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+  const compositeLeafValidationError = getCompositeLeafValidationError(
+    effectiveRule.action,
+    params,
+    { columnContext },
+  );
+  const hasInvalidCompositeLeaf = compositeLeafValidationError !== null;
 
   const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
   const [integerKeyDraftError, setIntegerKeyDraftError] = useState<string | null>(null);
@@ -1230,6 +1237,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasActiveLinkGroupError ||
     hasInvalidCsvMask ||
     hasInvalidFindAndReplace ||
+    hasInvalidCompositeLeaf ||
     hasInvalidContinuous ||
     hasInvalidIntegerKey ||
     hasMissingRequiredKey
@@ -1395,6 +1403,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasInvalidTemplate ||
     hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
+    hasInvalidCompositeLeaf ||
     hasInvalidCsvMask ||
     hasInvalidContinuous ||
     hasInvalidIntegerKey ||
@@ -1425,6 +1434,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidFindAndReplace) {
       setPredicateError(null);
       setOverrideError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidCompositeLeaf) {
+      setPredicateError(null);
+      setOverrideError(compositeLeafValidationError);
       return;
     }
     if (hasInvalidCsvMask) {
@@ -1522,6 +1536,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasInvalidFindAndReplace) {
       setPresetNameError(null);
       setPresetError(findAndReplaceValidationError);
+      return;
+    }
+    if (hasInvalidCompositeLeaf) {
+      setPresetNameError(null);
+      setPresetError(compositeLeafValidationError);
       return;
     }
     if (hasInvalidCsvMask) {
@@ -2443,7 +2462,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     type="button"
                     data-testid="apply-override-button"
                     disabled={isApplyOverrideDisabled}
-                    disabledReason={missingRequiredKeyError ?? undefined}
+                    disabledReason={
+                      missingRequiredKeyError ?? compositeLeafValidationError ?? undefined
+                    }
                     onClick={handleApplyOverride}
                   >
                     Apply Override
@@ -2753,12 +2774,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasInvalidTemplate ||
                   hasInvalidNumeric ||
                   hasInvalidFindAndReplace ||
+                  hasInvalidCompositeLeaf ||
                   hasInvalidCsvMask ||
                   hasInvalidContinuous ||
                   hasInvalidIntegerKey ||
                   hasMissingRequiredKey
                 }
-                disabledReason={missingRequiredKeyError ?? undefined}
+                disabledReason={
+                  missingRequiredKeyError ?? compositeLeafValidationError ?? undefined
+                }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending

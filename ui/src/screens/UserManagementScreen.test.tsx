@@ -26,10 +26,12 @@ async function openMoreMenu(user: ReturnType<typeof userEvent.setup>, card: HTML
 }
 
 describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
-  it('blocks non-admin Viewer with clear notice and no cryptography banner while displaying own effective permissions', async () => {
+  it('blocks non-admin Viewer with clear notice and no cryptography banner while displaying own workspace permissions', async () => {
     renderAppAs('pat.viewer', 'users');
 
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -37,7 +39,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       screen.queryByText(/end-to-end nist post-quantum cryptography active/i),
     ).not.toBeInTheDocument();
 
-    const myPerms = screen.getByRole('list', { name: /your effective permissions/i });
+    const myPerms = screen.getByRole('list', { name: /your workspace permissions/i });
     expect(within(myPerms).getByText('catalog:read')).toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /^users$/i })).not.toBeInTheDocument();
     expect(screen.queryByRole('tab', { name: /roles & permissions/i })).not.toBeInTheDocument();
@@ -46,7 +48,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
   it('blocks Approver on Users & Access with no cryptography banner (audit lives in Security & Audit)', async () => {
     renderAppAs('morgan.approver', 'users');
 
-    expect(await screen.findByText(/administrator permissions required/i)).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('region', { name: /post-quantum security posture/i }),
     ).not.toBeInTheDocument();
@@ -117,7 +121,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // Create a new user with high-risk role guardrail + permission override.
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'taylor.auditor');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Taylor Auditor');
     await user.type(within(createForm).getByLabelText(/initial password/i), 'synthetic-pqc-pass-9');
@@ -144,7 +148,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // Edit taylor.auditor's access: add a deny override on samples:unmask.
     const taylorCard = screen.getByRole('article', { name: /user taylor\.auditor/i });
     await user.click(within(taylorCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(taylorCard).getByRole('form', {
+    const editForm = await within(taylorCard).findByRole('form', {
       name: /edit access for taylor\.auditor/i,
     });
     await user.selectOptions(
@@ -160,7 +164,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // Reset password via More actions menu + ML-KEM-768.
     let taylorMenu = await openMoreMenu(user, taylorCard);
     await user.click(within(taylorMenu).getByRole('menuitem', { name: /reset password/i }));
-    const resetForm = within(taylorCard).getByRole('form', {
+    const resetForm = await within(taylorCard).findByRole('form', {
       name: /reset password for taylor\.auditor/i,
     });
     await user.type(
@@ -329,7 +333,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(newUserBtn).toHaveAttribute('aria-expanded', 'true');
     const newUserPanelId = newUserBtn.getAttribute('aria-controls');
     expect(newUserPanelId).toBeTruthy();
-    const createUserForm = screen.getByRole('form', { name: /create user/i });
+    const createUserForm = await screen.findByRole('form', { name: /create user/i });
     expect(document.getElementById(newUserPanelId!)).toContainElement(createUserForm);
     expect(within(createUserForm).getByLabelText(/^username$/i)).toHaveFocus();
 
@@ -354,7 +358,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(editBtn);
     expect(editBtn).toHaveAttribute('aria-expanded', 'true');
 
-    const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
+    const editForm = await within(alexCard).findByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
     expect(within(editForm).getByLabelText(/display name/i)).toHaveFocus();
     const assignedRolesFieldset = within(editForm).getByRole('group', {
       name: /assigned roles/i,
@@ -554,7 +560,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Alex Chen')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const createPermSelect = within(createForm).getByLabelText(/override permission/i);
     const createEffectSelect = within(createForm).getByLabelText(/override effect/i);
     const createReasonInput = within(createForm).getByLabelText(/override reason/i);
@@ -592,7 +598,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(alexCard).getByRole('form', { name: /edit access for alex\.steward/i });
+    const editForm = await within(alexCard).findByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
     const editPermSelect = within(editForm).getByLabelText(/edit override permission/i);
     const editEffectSelect = within(editForm).getByLabelText(/edit override effect/i);
     const editReasonInput = within(editForm).getByLabelText(/edit override reason/i);
@@ -638,7 +646,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     });
     await user.click(within(cancelDialog).getByRole('button', { name: /discard changes/i }));
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const reopenedEditForm = within(alexCard).getByRole('form', {
+    const reopenedEditForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     expect(
@@ -661,7 +669,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // 1. CreateUserForm tags Approver as Delegated and shows the separation-of-duties notice.
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     expect(within(createForm).getByText('Delegated')).toBeInTheDocument();
     await user.click(within(createForm).getByLabelText(/^approver$/i));
     expect(
@@ -692,7 +700,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // 2. EditUserAccessPanel on caller's own row disables Approver and unheld grant overrides.
     const selfCard = screen.getByRole('article', { name: /user casey\.admin/i });
     await user.click(within(selfCard).getByRole('button', { name: /edit access/i }));
-    const selfEditForm = within(selfCard).getByRole('form', {
+    const selfEditForm = await within(selfCard).findByRole('form', {
       name: /edit access for casey\.admin/i,
     });
     expect(within(selfEditForm).getByLabelText(/^approver$/i)).toBeDisabled();
@@ -954,7 +962,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
       // 1. CreateUserForm: shows blocker banner, hides green Encrypted transport pill, disables Create user.
       await user.click(screen.getByRole('button', { name: /create manually/i }));
-      const createForm = screen.getByRole('form', { name: /create user/i });
+      const createForm = await screen.findByRole('form', { name: /create user/i });
       expect(within(createForm).getByRole('alert')).toHaveTextContent(
         /secure connection required/i,
       );
@@ -965,7 +973,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
       const alexMenu = await openMoreMenu(user, alexCard);
       await user.click(within(alexMenu).getByRole('menuitem', { name: /reset password/i }));
-      const resetForm = within(alexCard).getByRole('form', {
+      const resetForm = await within(alexCard).findByRole('form', {
         name: /reset password for alex\.steward/i,
       });
       expect(within(resetForm).getByRole('alert')).toHaveTextContent(/secure connection required/i);
@@ -1062,7 +1070,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const patCard = screen.getByRole('article', { name: /user pat\.viewer/i });
 
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const alexForm = within(alexCard).getByRole('form', {
+    const alexForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const displayNameInput = within(alexForm).getByLabelText(/display name/i);
@@ -1099,7 +1107,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // 1. CreateUserForm: fill override without clicking Add override, then submit.
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'jordan.analyst');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Jordan Analyst');
     await user.type(within(createForm).getByLabelText(/initial password/i), 'synthetic-pqc-pass-9');
@@ -1141,7 +1149,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // 2. EditUserAccessPanel: fill a Deny override without clicking Apply override, then submit.
     await user.click(within(jordanCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(jordanCard).getByRole('form', {
+    const editForm = await within(jordanCard).findByRole('form', {
       name: /edit access for jordan\.analyst/i,
     });
     await user.selectOptions(
@@ -1211,7 +1219,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // 2. Dirty open editor stays pinned above filtered rows across search, status, role, and Reset filters.
     await user.click(within(alexCardAfterClear).getByRole('button', { name: /edit access/i }));
-    const editForm = within(alexCardAfterClear).getByRole('form', {
+    const editForm = await within(alexCardAfterClear).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const displayNameInput = within(editForm).getByLabelText(/display name/i);
@@ -1446,7 +1454,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
       const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
       await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-      const editForm = within(alexCard).getByRole('form', {
+      const editForm = await within(alexCard).findByRole('form', {
         name: /edit access for alex\.steward/i,
       });
       const displayNameInput = within(editForm).getByLabelText(/display name/i);
@@ -1510,7 +1518,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(await screen.findByText('Casey Morales')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const permissionSelect = within(createForm).getByLabelText(/override permission/i);
     const addOverrideBtn = within(createForm).getByRole('button', { name: /add override/i });
 
@@ -1679,7 +1687,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const userEditForm = within(alexCard).getByRole('form', {
+    const userEditForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const userDisplayInput = within(userEditForm).getByLabelText(/display name/i);
@@ -1768,7 +1776,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     //    disabled save button, cleared dirty guard, locked inputs, and focus restore on Return to users.
     const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(alexCard).getByRole('form', {
+    const editForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const displayNameInput = within(editForm).getByLabelText(/display name/i);
@@ -2009,7 +2017,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // CreateUserForm shows inline role error with Retry and disables Create user.
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const createRolesError = within(createForm).getByTestId('create-user-roles-error-banner');
     expect(createRolesError).toHaveTextContent(/roles could not be loaded/i);
     expect(within(createForm).getByRole('button', { name: /^create user$/i })).toBeDisabled();
@@ -2017,7 +2025,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // EditUserAccessPanel shows inline role error, replaces preview with unavailable notice,
     // disables Save user access, and reports saveDisabledReason in the dirty guard.
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(alexCard).getByRole('form', {
+    const editForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const editRolesError = within(editForm).getByTestId('edit-user-roles-error-banner');
@@ -2102,7 +2110,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // 1. Dismiss deleted user via Close editor without calling onRequestNavigation.
     const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const alexForm = within(alexCard).getByRole('form', {
+    const alexForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const alexDisplayName = within(alexForm).getByLabelText(/display name/i);
@@ -2126,7 +2134,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // 2. Dismiss deleted user via Cancel without calling onRequestNavigation.
     const patCard = screen.getByRole('article', { name: /user pat\.viewer/i });
     await user.click(within(patCard).getByRole('button', { name: /edit access/i }));
-    const patForm = within(patCard).getByRole('form', {
+    const patForm = await within(patCard).findByRole('form', {
       name: /edit access for pat\.viewer/i,
     });
     const patDisplayName = within(patForm).getByLabelText(/display name/i);
@@ -2414,7 +2422,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await screen.findByText('Casey Morales');
 
     await user.click(screen.getByRole('button', { name: /^invite user$/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
 
     // Role load error renders QueryErrorBanner and blocks submission.
     const rolesErrorBanner = await within(inviteForm).findByTestId(
@@ -2730,7 +2738,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // InviteUserForm
     await user.click(screen.getByRole('button', { name: /invite user/i }));
-    const inviteForm = screen.getByRole('form', { name: /invite user/i });
+    const inviteForm = await screen.findByRole('form', { name: /invite user/i });
     const inviteReason = within(inviteForm).getByLabelText(/invite override reason/i);
     await user.click(inviteReason);
     await user.paste('Invite audit override');
@@ -2751,7 +2759,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // CreateUserForm
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const createReason = within(createForm).getByLabelText(/override reason/i);
     await user.click(createReason);
     await user.paste('Create audit override');
@@ -2771,7 +2779,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // EditUserAccessPanel
     const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const editForm = within(alexCard).getByRole('form', {
+    const editForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const editReason = within(editForm).getByLabelText(/edit override reason/i);
@@ -2912,7 +2920,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // 1. CreateUserForm with zero roles selected.
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     await user.type(within(createForm).getByLabelText(/^username$/i), 'roleless.user');
     await user.type(within(createForm).getByLabelText(/display name/i), 'Roleless User');
     await user.type(within(createForm).getByLabelText(/initial password/i), 'StrongPass123!');
@@ -2949,7 +2957,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // 2. EditUserAccessPanel on casey.admin (self-edit has disabled Approver checkbox due to SoD).
     const caseyCard = screen.getByRole('article', { name: /user casey\.admin/i });
     await user.click(within(caseyCard).getByRole('button', { name: /edit access/i }));
-    const editForm = screen.getByRole('form', { name: /edit access for casey\.admin/i });
+    const editForm = await screen.findByRole('form', { name: /edit access for casey\.admin/i });
     const editRolesGroup = within(editForm).getByRole('group', { name: /assigned roles/i });
 
     const editBoxes = within(editRolesGroup).getAllByRole('checkbox');
@@ -3021,7 +3029,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await screen.findByText('Casey Morales');
 
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const usernameInput = within(createForm).getByLabelText(/^username$/i);
     const displayNameInput = within(createForm).getByLabelText(/display name/i);
     const passwordInput = within(createForm).getByLabelText(/initial password/i);
@@ -3117,7 +3125,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const alexMenu = await openMoreMenu(user, alexCard);
     await user.click(within(alexMenu).getByRole('menuitem', { name: /reset password/i }));
 
-    const resetForm = within(alexCard).getByRole('form', {
+    const resetForm = await within(alexCard).findByRole('form', {
       name: /reset password for alex\.steward/i,
     });
     const passwordInput = within(resetForm).getByLabelText(/new password for alex\.steward/i);
@@ -3265,7 +3273,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await screen.findByText('Casey Morales');
 
     await user.click(screen.getByRole('button', { name: /create manually/i }));
-    const createForm = screen.getByRole('form', { name: /create user/i });
+    const createForm = await screen.findByRole('form', { name: /create user/i });
     const usernameInput = within(createForm).getByLabelText(/^username$/i);
     const displayNameInput = within(createForm).getByLabelText(/display name/i);
     const emailInput = within(createForm).getByLabelText(/email \(optional\)/i);
@@ -3327,7 +3335,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const alexForm = within(alexCard).getByRole('form', {
+    const alexForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     const emailInput = within(alexForm).getByLabelText(/email \(optional\)/i);
@@ -3469,7 +3477,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(screen.getByRole('tab', { name: /^users$/i }));
     const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-    const alexForm = within(alexCard).getByRole('form', {
+    const alexForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
     await user.click(within(alexForm).getByRole('checkbox', { name: /assigned auditor/i }));
@@ -3715,7 +3723,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
-    const alexForm = within(alexCard).getByRole('form', {
+    const alexForm = await within(alexCard).findByRole('form', {
       name: /edit access for alex\.steward/i,
     });
 
@@ -3875,7 +3883,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(
       within(ssoCardAfter).getByRole('button', { name: /edit access for priya\.nair/i }),
     );
-    const editForm = within(ssoCardAfter).getByRole('form', {
+    const editForm = await within(ssoCardAfter).findByRole('form', {
       name: /edit access for priya\.nair/i,
     });
     expect(
@@ -3919,41 +3927,40 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       },
     };
 
-    const unauthorizedCalls: string[] = [];
+    const forbiddenPathsRequested: string[] = [];
     server.use(
       http.get(`${API_BASE}/users`, () => {
-        unauthorizedCalls.push('GET /api/users');
+        forbiddenPathsRequested.push('/users');
         return HttpResponse.json(
-          {
-            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
-          },
-          { status: 403 },
-        );
-      }),
-      http.get(`${API_BASE}/roles`, () => {
-        unauthorizedCalls.push('GET /api/roles');
-        return HttpResponse.json(
-          {
-            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
-          },
+          { error: { code: 'forbidden', message: 'Forbidden' } },
           { status: 403 },
         );
       }),
       http.get(`${API_BASE}/groups`, () => {
-        unauthorizedCalls.push('GET /api/groups');
+        forbiddenPathsRequested.push('/groups');
         return HttpResponse.json(
-          {
-            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
-          },
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/roles`, () => {
+        forbiddenPathsRequested.push('/roles');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
           { status: 403 },
         );
       }),
       http.get(`${API_BASE}/oauth/applications`, () => {
-        unauthorizedCalls.push('GET /api/oauth/applications');
+        forbiddenPathsRequested.push('/oauth/applications');
         return HttpResponse.json(
-          {
-            error: { code: 'forbidden', message: 'endpoint requires platform administrator role' },
-          },
+          { error: { code: 'forbidden', message: 'Forbidden' } },
+          { status: 403 },
+        );
+      }),
+      http.get(`${API_BASE}/scim/activity`, () => {
+        forbiddenPathsRequested.push('/scim/activity');
+        return HttpResponse.json(
+          { error: { code: 'forbidden', message: 'Forbidden' } },
           { status: 403 },
         );
       }),
@@ -3961,35 +3968,48 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     try {
       // 1. Direct URL to /users?tab=workspaces&openCreate=true for a workspace-scoped admin
-      //    hides all tabs, renders PermissionGateNotice, and fires zero platform-admin queries.
+      //    renders the platform-admin PermissionGateNotice with a return button and sends zero
+      //    requests to platform-admin identity endpoints.
       window.history.replaceState(null, '', '/users?tab=workspaces&openCreate=true');
       const wsAdminRender = render(<App initialSession={workspaceScopedAdminSession} />);
 
       expect(
-        await screen.findByText(/platform administrator permissions required/i),
-      ).toBeInTheDocument();
+        await screen.findByRole('heading', { name: /platform administrator access required/i }),
+      ).toBeVisible();
       expect(screen.queryAllByRole('tab')).toHaveLength(0);
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('dialog', { name: /new workspace/i })).not.toBeInTheDocument();
-      expect(unauthorizedCalls).toEqual([]);
+      expect(screen.getByRole('button', { name: /go to connections & snapshots/i })).toBeVisible();
+      expect(forbiddenPathsRequested).toEqual([]);
       wsAdminRender.unmount();
 
       // 2. Direct URL to /users?tab=workspaces for a user without admin permissions shows PermissionGateNotice.
       window.history.replaceState(null, '', '/users?tab=workspaces');
       const viewerRender = render(<App initialSession={patSession} />);
       expect(
-        await screen.findByText(/platform administrator permissions required/i),
+        await screen.findByRole('heading', { name: /platform administrator access required/i }),
       ).toBeInTheDocument();
       expect(screen.queryByRole('tab', { name: /^workspaces$/i })).not.toBeInTheDocument();
       expect(screen.queryByRole('heading', { name: /^workspaces$/i })).not.toBeInTheDocument();
+      expect(forbiddenPathsRequested).toEqual([]);
       viewerRender.unmount();
 
-      // 3. Platform admin (is_platform_admin: true) retains full access to all tabs including Workspaces.
+      // Reset MSW overrides before platform-admin verification so default mock handlers serve data.
       server.resetHandlers();
+
+      // 3. Platform admin (is_platform_admin: true) retains full access to all six identity tabs.
       window.history.replaceState(null, '', '/users?tab=workspaces');
       renderAppAs('casey.admin');
       const workspacesTab = await screen.findByRole('tab', { name: /^workspaces$/i });
       expect(workspacesTab).toHaveAttribute('aria-selected', 'true');
+      expect(screen.getAllByRole('tab').map((t) => t.textContent)).toEqual([
+        'Users',
+        'Groups',
+        'Roles & Permissions',
+        'Workspaces',
+        'Applications',
+        'SCIM Provisioning',
+      ]);
       expect(await screen.findByRole('heading', { name: /^workspaces$/i })).toBeInTheDocument();
 
       // Verify MSW /auth/me scopes workspace-admin roles without setting is_platform_admin,

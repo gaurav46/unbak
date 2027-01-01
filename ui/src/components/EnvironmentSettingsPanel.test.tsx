@@ -834,10 +834,59 @@ describe('EnvironmentSettingsPanel accessibility', () => {
 
     renderPanel('riley.operator');
 
-    expect(await screen.findByText(/platform administrator access required/i)).toBeVisible();
+    expect(
+      await screen.findByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeVisible();
     expect(
       screen.queryByRole('table', { name: 'Runtime environment settings' }),
     ).not.toBeInTheDocument();
     expect(settingsSpy).not.toHaveBeenCalled();
+  });
+
+  it('skips /api/system/settings and renders a platform-admin gate notice for workspace admins', () => {
+    let settingsRequested = false;
+    server.use(
+      http.get(`${API_BASE}/system/settings`, () => {
+        settingsRequested = true;
+        return HttpResponse.json({ settings: [] });
+      }),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const workspaceAdminSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        username: 'alex.workspace-admin',
+        is_platform_admin: false,
+        permissions: ['catalog:read' as const, 'system:settings_manage' as const],
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false },
+        mutations: { retry: false },
+      },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={workspaceAdminSession}>
+          <LiveAnnouncerProvider>
+            <main id="main-content" tabIndex={-1}>
+              <EnvironmentSettingsPanel />
+            </main>
+          </LiveAnnouncerProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    expect(
+      screen.getByRole('heading', { name: /platform administrator access required/i }),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole('table', { name: 'Runtime environment settings' }),
+    ).not.toBeInTheDocument();
+    expect(settingsRequested).toBe(false);
   });
 });

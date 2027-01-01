@@ -1,6 +1,6 @@
 import { memo, Suspense, useMemo, useState } from 'react';
 import { GitBranch } from 'lucide-react';
-import type { CatalogTable, PolicySubsettingConfig } from '../api/types';
+import type { CatalogTable, PolicySubsettingConfig, PolicyVirtualForeignKey } from '../api/types';
 import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { SubsetTableSummary } from '../lib/subsetGraph';
 import { ErrorBoundary } from './ErrorBoundary';
@@ -16,25 +16,37 @@ export interface SubsettingPanelProps {
   tables: readonly SubsetTableSummary[];
   catalogTables: readonly CatalogTable[];
   subsetting: PolicySubsettingConfig | null | undefined;
+  policyVirtualForeignKeys?: readonly PolicyVirtualForeignKey[] | null;
   editable: boolean;
   onChange: (next: PolicySubsettingConfig | null) => void;
+  onChangePolicyVirtualForeignKeys?: (next: PolicyVirtualForeignKey[]) => void;
+  onMigrateLegacyVirtualForeignKey?: (
+    nextSubsetting: PolicySubsettingConfig,
+    nextPolicyVirtualForeignKeys: PolicyVirtualForeignKey[],
+  ) => void;
   /** Optional policy ID enabling live server-side volume estimation via `POST /api/policies/{id}/subset-estimate`. */
   policyId?: string | null;
   /** Optional catalog snapshot ID passed to the subset estimator. */
   snapshotId?: string | null;
   /** Whether the upstream snapshots query has settled (defaults to `true` for standalone callers). */
   snapshotReady?: boolean;
+  /** Optional focus request emitted when save-time validation rejects a target's root_predicate. */
+  predicateFocusRequest?: { targetIndex: number; token: number } | null;
 }
 
 export const SubsettingPanel = memo(function SubsettingPanel({
   tables,
   catalogTables,
   subsetting,
+  policyVirtualForeignKeys,
   editable,
   onChange,
+  onChangePolicyVirtualForeignKeys,
+  onMigrateLegacyVirtualForeignKey,
   policyId = null,
   snapshotId = null,
   snapshotReady = true,
+  predicateFocusRequest = null,
 }: SubsettingPanelProps) {
   const eligibleTargets = useMemo(
     () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
@@ -128,12 +140,16 @@ export const SubsettingPanel = memo(function SubsettingPanel({
               tables={tables}
               catalogTables={catalogTables}
               subsetting={subsetting}
+              policyVirtualForeignKeys={policyVirtualForeignKeys}
               editable={editable}
               onChange={onChange}
+              onChangePolicyVirtualForeignKeys={onChangePolicyVirtualForeignKeys}
+              onMigrateLegacyVirtualForeignKey={onMigrateLegacyVirtualForeignKey}
               policyId={policyId}
               snapshotId={snapshotId}
               snapshotReady={snapshotReady}
               onWaveCountChange={setWaveCount}
+              predicateFocusRequest={predicateFocusRequest}
             />
           </Suspense>
         </ErrorBoundary>
