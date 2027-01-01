@@ -22,8 +22,8 @@ import {
   actionSupportsKeyName,
   defaultArrayMapParams,
   formatColumnActionLabel,
-  getLeafMissingRequiredKeyError,
   seedTransformParamsForAction,
+  validateCompositeLeafRule,
 } from '../lib/transformParams';
 import {
   CsvMaskRulesEditor,
@@ -94,7 +94,19 @@ export function ArrayMapEditorSection({
   const isElemLeaf = !isElemSemiStructured && !isElemRegex && !isElemCsv;
   const elemSupportsKey = actionSupportsKeyName(elemAction, elemParams);
   const elemRequiresKey = actionRequiresKeyName(elemAction);
-  const elemMissingKeyError = getLeafMissingRequiredKeyError(elemAction, elemKeyName);
+  const elemLeafValidation = validateCompositeLeafRule(
+    {
+      action: elemAction,
+      key_name: elemKeyName,
+      transform_params: elemParams,
+    },
+    {
+      columnContext: {
+        environment,
+        classification,
+      },
+    },
+  );
 
   useEffect(() => {
     if (!isElemLeaf || elemAction !== 'integer_key') {
@@ -374,7 +386,7 @@ export function ArrayMapEditorSection({
             editable={editable}
             compact
             required={elemRequiresKey}
-            error={editable ? elemMissingKeyError : null}
+            error={editable ? elemLeafValidation.keyError : null}
             showUnregisteredBadge
             onChange={(nextKey) => handleElementKeyChange(nextKey ?? '')}
           />

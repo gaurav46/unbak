@@ -16,7 +16,6 @@ import type {
   PathRuleParam,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyTableRule,
   RegexCaptureGroupParam,
   RegexRuleParam,
   RowColumnOverride,
@@ -1126,6 +1125,388 @@ export function getFindAndReplaceValidationError(
   return null;
 }
 
+/** Maximum UTF-8 byte length for `key_name` references (mirrors `MAX_TRANSFORM_PRESET_KEY_NAME_LEN`). */
+export const MAX_KEY_NAME_BYTES = 128;
+
+/** Maximum number of entries in `custom_categorical.values` (mirrors `MAX_CUSTOM_CATEGORIES`). */
+export const MAX_CUSTOM_CATEGORIES = 1024;
+
+/** Maximum `redact.keep_last` value (mirrors `MAX_REDACT_KEEP_LAST`). */
+export const MAX_REDACT_KEEP_LAST = 8;
+
+const CONSISTENT_KEY_REQUIRED_ACTIONS: ReadonlySet<ColumnAction> = new Set<ColumnAction>([
+  'character_scramble',
+  'noise',
+  'categorical',
+  'custom_categorical',
+  'random_number',
+  'random_boolean',
+  'random_timestamp',
+  'continuous',
+  'event_timestamps',
+  'geo',
+]);
+
+export interface CompositeLeafRuleInput {
+  action: ColumnAction;
+  key_name?: string | null;
+  transform_params?: TransformParams | null;
+}
+
+export interface CompositeLeafValidationOptions {
+  /**
+   * When `false`, mirrors backend `csv_mask` parity where missing `transform_params` on
+   * `find_and_replace` is allowed. Defaults to `true`.
+   */
+  requireFindAndReplaceParams?: boolean;
+  /** Optional column context for lower-env `redact.keep_last` checks. */
+  columnContext?: PolicyColumnContext;
+}
+
+export interface CompositeLeafValidationResult {
+  keyError: string | null;
+  paramError: string | null;
+  firstError: string | null;
+  valid: boolean;
+}
+
+export interface CompositeLeafValidationIssue {
+  location: string;
+  action: ColumnAction;
+  keyError: string | null;
+  paramError: string | null;
+  message: string;
+}
+
+/**
+ * Validate a single composite leaf rule against the rules enforced by
+ * `validate_composite_leaf_rule` and `validate_transform_params` in
+ * `crates/unbak-server/src/store.rs`.
+ */
+export function validateCompositeLeafRule(
+  rule: CompositeLeafRuleInput,
+  options?: CompositeLeafValidationOptions,
+): CompositeLeafValidationResult {
+  const { action } = rule;
+  const params = rule.transform_params ?? null;
+  const rawKey = rule.key_name ?? null;
+  const trimmedKey = rawKey?.trim() ?? '';
+
+  let keyError: string | null = null;
+  if (actionRequiresKeyName(action) && trimmedKey.length === 0) {
+    keyError = `Select a tokenization key for ${formatColumnActionLabel(action)}.`;
+  } else if (rawKey !== null && rawKey.length > 0) {
+    if (!actionSupportsKeyName(action, params)) {
+      keyError = `Action "${action}" does not accept a key reference.`;
+    } else if (FIND_AND_REPLACE_UTF8_ENCODER.encode(rawKey).length > MAX_KEY_NAME_BYTES) {
+      keyError = `Key reference exceeds maximum of ${MAX_KEY_NAME_BYTES} bytes.`;
+    }
+  }
+
+  let paramError: string | null = null;
+
+  if (action === 'custom_categorical') {
+    const values = params?.values;
+    if (!Array.isArray(values) || values.length === 0) {
+      paramError = 'Add at least one category value for custom categorical.';
+    } else if (values.length > MAX_CUSTOM_CATEGORIES) {
+      paramError = `Custom categorical supports at most ${MAX_CUSTOM_CATEGORIES} values.`;
+    } else {
+      for (let idx = 0; idx < values.length; idx += 1) {
+        const entry = values[idx];
+        if (!entry || typeof entry.value !== 'string' || entry.value.length === 0) {
+          paramError = `Category value #${idx + 1} must be non-empty.`;
+          break;
+        }
+        if (
+          entry.weight !== undefined &&
+          entry.weight !== null &&
+          (!Number.isInteger(entry.weight) || entry.weight < 1)
+        ) {
+          paramError = `Category value #${idx + 1} weight must be an integer >= 1.`;
+          break;
+        }
+      }
+    }
+  } else if (action === 'random_number') {
+    const min = params?.min;
+    const max = params?.max;
+    if (
+      typeof min !== 'number' ||
+      !Number.isFinite(min) ||
+      typeof max !== 'number' ||
+      !Number.isFinite(max)
+    ) {
+      paramError = 'Enter both finite Min (inclusive) and Max (exclusive) bounds.';
+    } else if (min >= max) {
+      paramError = 'Min (inclusive) must be strictly less than Max (exclusive).';
+    }
+  } else if (action === 'random_timestamp') {
+    const start = params?.start_timestamp;
+    const end = params?.end_timestamp;
+    if (
+      typeof start !== 'string' ||
+      start.trim().length === 0 ||
+      typeof end !== 'string' ||
+      end.trim().length === 0
+    ) {
+      paramError = 'Enter both Start (inclusive) and End (exclusive) timestamp bounds.';
+    } else {
+      paramError = validateRandomTimestampBounds(start, end);
+    }
+  } else if (action === 'find_and_replace') {
+    const requireParams = options?.requireFindAndReplaceParams ?? true;
+    if (params !== null || requireParams) {
+      const result = validateFindAndReplaceParams(params);
+      paramError = result.findError ?? result.replaceError;
+    }
+  } else if (action === 'fake') {
+    if (params?.email_domain !== undefined && params.email_domain !== null) {
+      if (!isEmailFakeKind(params.kind)) {
+        paramError = 'Email domain requires fake kind "email" or "unique_email".';
+      } else {
+        paramError = validateEmailDomain(params.email_domain);
+      }
+    }
+    if (paramError === null && params?.link_group !== undefined && params.link_group !== null) {
+      paramError = validateLinkGroupName(params.link_group);
+    }
+  } else if (action === 'random_boolean') {
+    if (
+      params?.percent_true !== undefined &&
+      params.percent_true !== null &&
+      (!Number.isFinite(params.percent_true) ||
+        params.percent_true < 0 ||
+        params.percent_true > 100)
+    ) {
+      paramError = 'Percent true must be between 0 and 100.';
+    }
+  } else if (action === 'noise') {
+    if (
+      params?.scale !== undefined &&
+      params.scale !== null &&
+      (!Number.isFinite(params.scale) || params.scale <= 0)
+    ) {
+      paramError = 'Noise scale must be strictly greater than 0.';
+    } else if (
+      typeof params?.min === 'number' &&
+      typeof params?.max === 'number' &&
+      params.min > params.max
+    ) {
+      paramError = 'Noise min bound cannot exceed max bound.';
+    }
+  } else if (action === 'redact') {
+    if (params?.mask_char !== undefined && params.mask_char !== null) {
+      const chars = [...params.mask_char];
+      if (chars.length !== 1 || isCsvControlCharacter(chars[0]!)) {
+        paramError = 'Mask character must be a single non-control character.';
+      }
+    }
+    if (paramError === null && params?.keep_last !== undefined && params.keep_last !== null) {
+      if (
+        !Number.isInteger(params.keep_last) ||
+        params.keep_last < 0 ||
+        params.keep_last > MAX_REDACT_KEEP_LAST
+      ) {
+        paramError = `Keep last must be an integer between 0 and ${MAX_REDACT_KEEP_LAST}.`;
+      } else if (
+        options?.columnContext?.environment === 'lower-env' &&
+        (options.columnContext.classification === 'phi.direct' ||
+          options.columnContext.classification === 'free_text_possible_phi') &&
+        params.keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
+      ) {
+        paramError = `Keep last must be <= ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST} in lower-env for ${options.columnContext.classification}.`;
+      }
+    }
+  } else if (action === 'date_shift') {
+    if (
+      params?.max_days !== undefined &&
+      params.max_days !== null &&
+      (!Number.isInteger(params.max_days) || params.max_days < 1)
+    ) {
+      paramError = 'Max days must be at least 1.';
+    }
+  } else if (action === 'generalize') {
+    if (
+      params?.mode &&
+      typeof params.mode === 'object' &&
+      'bucket' in params.mode &&
+      (!Number.isInteger(params.mode.bucket) || params.mode.bucket < 2)
+    ) {
+      paramError = 'Generalize bucket width must be at least 2.';
+    }
+  } else if (action === 'sequential_integer') {
+    if (
+      params?.step !== undefined &&
+      params.step !== null &&
+      (!Number.isInteger(params.step) || params.step < 1)
+    ) {
+      paramError = 'Step must be at least 1.';
+    }
+  }
+
+  if (
+    paramError === null &&
+    params?.consistent_with !== undefined &&
+    params.consistent_with !== null
+  ) {
+    if (params.consistent_with.trim().length === 0) {
+      paramError = 'Consistent-with column name must be non-empty.';
+    } else if (CONSISTENT_KEY_REQUIRED_ACTIONS.has(action) && params.consistent !== true) {
+      paramError = `consistent_with requires consistent: true for ${action}.`;
+    }
+  }
+
+  const firstError = keyError ?? paramError;
+  return {
+    keyError,
+    paramError,
+    firstError,
+    valid: firstError === null,
+  };
+}
+
+/**
+ * Recursively collect composite leaf validation issues across `path_rules`, `index_rules`,
+ * `default_rule`, `regex_rules[].groups`, and `array_map.element_rule` (including nested
+ * `array_map` inside `array_map`).
+ */
+export function collectCompositeLeafValidationIssues(
+  action: ColumnAction,
+  params?: TransformParams | null,
+  options?: CompositeLeafValidationOptions,
+): CompositeLeafValidationIssue[] {
+  const issues: CompositeLeafValidationIssue[] = [];
+
+  if (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') {
+    const pathRules = params?.path_rules ?? [];
+    for (let idx = 0; idx < pathRules.length; idx += 1) {
+      const sub = pathRules[idx]!;
+      const result = validateCompositeLeafRule(sub, options);
+      if (!result.valid && result.firstError !== null) {
+        const trimmedPath = sub.path?.trim();
+        const location = trimmedPath ? `path_rules[${idx}] (${trimmedPath})` : `path_rules[${idx}]`;
+        issues.push({
+          location,
+          action: sub.action,
+          keyError: result.keyError,
+          paramError: result.paramError,
+          message: result.firstError,
+        });
+      }
+    }
+    return issues;
+  }
+
+  if (action === 'csv_mask') {
+    const csvOptions: CompositeLeafValidationOptions = {
+      ...options,
+      requireFindAndReplaceParams: false,
+    };
+    const indexRules = params?.index_rules ?? [];
+    for (let idx = 0; idx < indexRules.length; idx += 1) {
+      const sub = indexRules[idx]!;
+      const result = validateCompositeLeafRule(sub, csvOptions);
+      if (!result.valid && result.firstError !== null) {
+        issues.push({
+          location: `index_rules[${idx}] (field ${sub.index})`,
+          action: sub.action,
+          keyError: result.keyError,
+          paramError: result.paramError,
+          message: result.firstError,
+        });
+      }
+    }
+    if (params?.default_rule) {
+      const result = validateCompositeLeafRule(params.default_rule, csvOptions);
+      if (!result.valid && result.firstError !== null) {
+        issues.push({
+          location: 'default_rule',
+          action: params.default_rule.action,
+          keyError: result.keyError,
+          paramError: result.paramError,
+          message: result.firstError,
+        });
+      }
+    }
+    return issues;
+  }
+
+  if (action === 'regex_mask') {
+    const regexRules = params?.regex_rules ?? [];
+    for (let ruleIdx = 0; ruleIdx < regexRules.length; ruleIdx += 1) {
+      const rule = regexRules[ruleIdx]!;
+      const groups = rule.groups ?? [];
+      for (let groupIdx = 0; groupIdx < groups.length; groupIdx += 1) {
+        const group = groups[groupIdx]!;
+        const result = validateCompositeLeafRule(group, options);
+        if (!result.valid && result.firstError !== null) {
+          issues.push({
+            location: `regex_rules[${ruleIdx}].groups[${groupIdx}]`,
+            action: group.action,
+            keyError: result.keyError,
+            paramError: result.paramError,
+            message: result.firstError,
+          });
+        }
+      }
+    }
+    return issues;
+  }
+
+  if (action === 'array_map' && params?.element_rule) {
+    const elem = params.element_rule;
+    if (
+      elem.action === 'array_map' ||
+      elem.action === 'json_mask' ||
+      elem.action === 'xml_mask' ||
+      elem.action === 'html_mask' ||
+      elem.action === 'csv_mask' ||
+      elem.action === 'regex_mask'
+    ) {
+      const nested = collectCompositeLeafValidationIssues(
+        elem.action,
+        elem.transform_params,
+        options,
+      );
+      for (const issue of nested) {
+        issues.push({
+          ...issue,
+          location: `element_rule -> ${issue.location}`,
+        });
+      }
+    } else {
+      const result = validateCompositeLeafRule(elem, options);
+      if (!result.valid && result.firstError !== null) {
+        issues.push({
+          location: 'element_rule',
+          action: elem.action,
+          keyError: result.keyError,
+          paramError: result.paramError,
+          message: result.firstError,
+        });
+      }
+    }
+    return issues;
+  }
+
+  return issues;
+}
+
+/**
+ * Return the first formatted composite leaf validation error for `action` + `params`, or `null`
+ * when every nested leaf rule is valid.
+ */
+export function getCompositeLeafValidationError(
+  action: ColumnAction,
+  params?: TransformParams | null,
+  options?: CompositeLeafValidationOptions,
+): string | null {
+  const issues = collectCompositeLeafValidationIssues(action, params, options);
+  const first = issues[0];
+  return first ? `${first.location}: ${first.message}` : null;
+}
+
 /** Maximum number of `csv_mask` `index_rules` entries (mirrors `MAX_CSV_INDEX_RULES`). */
 export const MAX_CSV_INDEX_RULES = 64;
 
@@ -1491,186 +1872,6 @@ export function actionSupportsKeyName(
 
 export function actionRequiresKeyName(action: ColumnAction): boolean {
   return action === 'character_substitution' || action === 'integer_key';
-}
-
-export interface RequiredKeyRuleInput {
-  action: ColumnAction;
-  key_name?: string | null;
-  transform_params?: TransformParams | null;
-}
-
-export interface MissingRequiredKeyIssue {
-  /** Nested path within the rule (empty string for top-level rules). */
-  path: string;
-  /** Action that requires a non-empty tokenization key. */
-  action: ColumnAction;
-  /** User-facing validation error naming the action and nested location when applicable. */
-  message: string;
-}
-
-function formatRequiredKeyActionName(action: ColumnAction): string {
-  if (action === 'integer_key') return 'Integer Key';
-  if (action === 'character_substitution') return 'Character Substitution';
-  return formatColumnActionLabel(action);
-}
-
-/**
- * Return an inline validation error when a single leaf/element rule requires a tokenization key
- * and its `key_name` is missing or whitespace-only.
- */
-export function getLeafMissingRequiredKeyError(
-  action: ColumnAction,
-  keyName: string | null | undefined,
-): string | null {
-  if (!actionRequiresKeyName(action) || keyName?.trim()) {
-    return null;
-  }
-  return `Select a tokenization key for ${formatRequiredKeyActionName(action)}.`;
-}
-
-function joinRequiredKeyPath(prefix: string, segment: string): string {
-  return prefix ? `${prefix}.${segment}` : segment;
-}
-
-/**
- * Recursively collect missing required tokenization key issues for a rule, including
- * `array_map.element_rule` and composite sub-rules (`json_mask`, `xml_mask`, `html_mask`,
- * `csv_mask`, `regex_mask`).
- */
-export function collectMissingRequiredKeyIssues(
-  rule: RequiredKeyRuleInput,
-  pathPrefix = '',
-): MissingRequiredKeyIssue[] {
-  const issues: MissingRequiredKeyIssue[] = [];
-
-  if (actionRequiresKeyName(rule.action) && !rule.key_name?.trim()) {
-    const actionLabel = formatRequiredKeyActionName(rule.action);
-    issues.push({
-      path: pathPrefix,
-      action: rule.action,
-      message: pathPrefix
-        ? `Select a tokenization key for ${actionLabel} (${pathPrefix}).`
-        : `Select a tokenization key for ${actionLabel}.`,
-    });
-  }
-
-  const params = rule.transform_params;
-  if (!params) {
-    return issues;
-  }
-
-  if (rule.action === 'array_map' && params.element_rule) {
-    issues.push(
-      ...collectMissingRequiredKeyIssues(
-        params.element_rule,
-        joinRequiredKeyPath(pathPrefix, 'element_rule'),
-      ),
-    );
-  }
-
-  if (
-    (rule.action === 'json_mask' || rule.action === 'xml_mask' || rule.action === 'html_mask') &&
-    params.path_rules
-  ) {
-    for (let idx = 0; idx < params.path_rules.length; idx += 1) {
-      const sub = params.path_rules[idx];
-      if (!sub) continue;
-      issues.push(
-        ...collectMissingRequiredKeyIssues(
-          sub,
-          joinRequiredKeyPath(pathPrefix, `path_rules[${idx}]`),
-        ),
-      );
-    }
-  }
-
-  if (rule.action === 'regex_mask' && params.regex_rules) {
-    for (let ruleIdx = 0; ruleIdx < params.regex_rules.length; ruleIdx += 1) {
-      const regexRule = params.regex_rules[ruleIdx];
-      if (!regexRule?.groups) continue;
-      for (let groupIdx = 0; groupIdx < regexRule.groups.length; groupIdx += 1) {
-        const group = regexRule.groups[groupIdx];
-        if (!group) continue;
-        issues.push(
-          ...collectMissingRequiredKeyIssues(
-            group,
-            joinRequiredKeyPath(pathPrefix, `regex_rules[${ruleIdx}].groups[${groupIdx}]`),
-          ),
-        );
-      }
-    }
-  }
-
-  if (rule.action === 'csv_mask') {
-    if (params.index_rules) {
-      for (let idx = 0; idx < params.index_rules.length; idx += 1) {
-        const sub = params.index_rules[idx];
-        if (!sub) continue;
-        issues.push(
-          ...collectMissingRequiredKeyIssues(
-            sub,
-            joinRequiredKeyPath(pathPrefix, `index_rules[${idx}]`),
-          ),
-        );
-      }
-    }
-    if (params.default_rule) {
-      issues.push(
-        ...collectMissingRequiredKeyIssues(
-          params.default_rule,
-          joinRequiredKeyPath(pathPrefix, 'default_rule'),
-        ),
-      );
-    }
-  }
-
-  return issues;
-}
-
-/**
- * Return the first recursive missing-required-key error message for a rule, or `null` when valid.
- */
-export function getMissingRequiredKeyError(rule: RequiredKeyRuleInput): string | null {
-  return collectMissingRequiredKeyIssues(rule)[0]?.message ?? null;
-}
-
-/**
- * Collect formatted target labels for every missing required tokenization key across all tables,
- * columns, row overrides, `array_map` element rules, and composite sub-rules in a policy draft.
- */
-export function collectPolicyMissingRequiredKeyIssues(
-  tables: readonly PolicyTableRule[],
-): string[] {
-  const issues: string[] = [];
-  for (const t of tables) {
-    if (t.mode === 'preserve_destination') continue;
-    const tKey = `${t.schema_name}.${t.table_name}`;
-    for (const col of t.columns) {
-      for (const issue of collectMissingRequiredKeyIssues(col)) {
-        const actionLabel = formatRequiredKeyActionName(issue.action);
-        issues.push(
-          issue.path
-            ? `${tKey}.${col.column} (${issue.path}: ${actionLabel})`
-            : `${tKey}.${col.column} (${actionLabel})`,
-        );
-      }
-    }
-    for (const row of t.rows ?? []) {
-      for (const [colName, rawOverride] of Object.entries(row.column_overrides ?? {})) {
-        const spec: RequiredKeyRuleInput =
-          typeof rawOverride === 'string' ? { action: rawOverride } : rawOverride;
-        for (const issue of collectMissingRequiredKeyIssues(spec)) {
-          const actionLabel = formatRequiredKeyActionName(issue.action);
-          issues.push(
-            issue.path
-              ? `${tKey}.${colName} (row override, ${issue.path}: ${actionLabel})`
-              : `${tKey}.${colName} (row override: ${actionLabel})`,
-          );
-        }
-      }
-    }
-  }
-  return issues;
 }
 
 export function formatFakeKind(kind: FakeKind): string {

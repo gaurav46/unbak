@@ -35,7 +35,6 @@ import {
   defaultRegexCaptureGroup,
   defaultRegexRules,
   formatNoMatchFallback,
-  getLeafMissingRequiredKeyError,
   inspectRegexPattern,
   COMPOSITE_LEAF_ACTIONS,
   isCompositeLeafActionSupported,
@@ -44,6 +43,7 @@ import {
   MAX_PATH_RULES,
   NO_MATCH_FALLBACKS,
   pickPriorityDiscoveredJsonPath,
+  validateCompositeLeafRule,
   validateCsvDelimiter,
   validateCsvMaskParams,
   validateCsvQuoteChar,
@@ -1362,10 +1362,13 @@ export function CsvMaskRulesEditor({
                 required={actionRequiresKeyName(currentCsvDefaultRule.action)}
                 error={
                   editable
-                    ? getLeafMissingRequiredKeyError(
-                        currentCsvDefaultRule.action,
-                        currentCsvDefaultRule.key_name,
-                      )
+                    ? validateCompositeLeafRule(currentCsvDefaultRule, {
+                        requireFindAndReplaceParams: false,
+                        columnContext: {
+                          environment,
+                          classification,
+                        },
+                      }).keyError
                     : null
                 }
                 showUnregisteredBadge

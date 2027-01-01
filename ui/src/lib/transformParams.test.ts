@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type {
+  ColumnAction,
   JsonColumnSchema,
   PolicyColumnRule,
   PolicyDefinition,
@@ -12,10 +13,6 @@ import { diffPolicyDefinitions } from './policyDiff';
 import { formatPolicyExportJson, parsePolicyImportJson, POLICY_COLUMN_ACTIONS } from './policyJson';
 import {
   actionRequiresKeyName,
-  collectMissingRequiredKeyIssues,
-  collectPolicyMissingRequiredKeyIssues,
-  getLeafMissingRequiredKeyError,
-  getMissingRequiredKeyError,
   actionSupportsConsistentWith,
   actionSupportsKeyName,
   allowedLowerEnvLeafActions,
@@ -23,6 +20,7 @@ import {
   applyPresetTransformParams,
   applyRuleActionChange,
   ARRAY_MAP_ELEMENT_ACTIONS,
+  collectCompositeLeafValidationIssues,
   compileRustRegexForJs,
   COMPOSITE_LEAF_ACTIONS,
   defaultCustomCategories,
@@ -36,6 +34,7 @@ import {
   formatFakeKind,
   formatRowOverrideSummary,
   formatTransformParamsForDiff,
+  getCompositeLeafValidationError,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   getIntegerKeyValidationError,
@@ -48,11 +47,15 @@ import {
   LEAF_COLUMN_ACTIONS,
   MAX_CSV_FIELD_INDEX,
   MAX_CSV_INDEX_RULES,
+  MAX_CUSTOM_CATEGORIES,
+  MAX_KEY_NAME_BYTES,
+  MAX_REDACT_KEEP_LAST,
   pickPriorityDiscoveredJsonPath,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateCompositeLeafRule,
   validateCsvDelimiter,
   validateCsvMaskParams,
   validateCsvQuoteChar,
@@ -3334,138 +3337,264 @@ describe('policyJson and policyDiff with transform_params', () => {
       expect(actionRequiresKeyName('redact')).toBe(false);
       expect(actionRequiresKeyName('keep')).toBe(false);
     });
+  });
 
-    it('recursively detects missing and whitespace-only keys across array_map and composite rules', () => {
-      // Top-level leaf
-      expect(getLeafMissingRequiredKeyError('character_substitution', '')).toBe(
-        'Select a tokenization key for Character Substitution.',
-      );
-      expect(getLeafMissingRequiredKeyError('integer_key', '   ')).toBe(
-        'Select a tokenization key for Integer Key.',
-      );
-      expect(getLeafMissingRequiredKeyError('tokenize', '')).toBeNull();
-      expect(getLeafMissingRequiredKeyError('character_substitution', 'k1')).toBeNull();
+  describe('validateCompositeLeafRule and collectCompositeLeafValidationIssues parity with validate_composite_leaf_rule', () => {
+    it('accepts valid configurations for every supported composite leaf action', () => {
+      const validByAction: Partial<
+        Record<ColumnAction, { key_name?: string; transform_params?: TransformParams | null }>
+      > = {
+        keep: {},
+        drop: {},
+        null: {},
+        redact: { transform_params: { mask_char: '*', keep_last: 4 } },
+        tokenize: { key_name: 'patient-key' },
+        fake: {
+          key_name: 'patient-key',
+          transform_params: { kind: 'email', email_domain: 'qa.example.test' },
+        },
+        date_shift: { key_name: 'patient-key', transform_params: { max_days: 90 } },
+        generalize: { transform_params: { mode: { bucket: 10 } } },
+        cast: { transform_params: { target_type: 'utf8' } },
+        character_scramble: {
+          key_name: 'patient-key',
+          transform_params: { consistent: true, preserve_case: true },
+        },
+        character_substitution: { key_name: 'patient-key' },
+        find_and_replace: {
+          transform_params: { find: 'SSN', replace: 'MASK', use_regex: false },
+        },
+        noise: {
+          key_name: 'patient-key',
+          transform_params: {
+            noise_mode: 'additive',
+            scale: 5,
+            min: 0,
+            max: 100,
+            consistent: true,
+          },
+        },
+        constant: { transform_params: { value: 'REDACTED', preserve_nulls: true } },
+        custom_categorical: {
+          transform_params: {
+            values: [
+              { value: 'Gold', weight: 2 },
+              { value: 'Silver', weight: 1 },
+            ],
+          },
+        },
+        sequential_integer: { transform_params: { start: 1, step: 1 } },
+        random_number: { transform_params: { min: 0, max: 100 } },
+        random_boolean: { transform_params: { percent_true: 50 } },
+        random_timestamp: {
+          transform_params: {
+            start_timestamp: '2024-01-01T00:00:00Z',
+            end_timestamp: '2025-01-01T00:00:00Z',
+          },
+        },
+      };
 
-      // array_map -> element_rule (character_substitution & integer_key)
-      for (const blankKey of [undefined, null, '', '   ']) {
-        expect(
-          getMissingRequiredKeyError({
-            action: 'array_map',
-            transform_params: {
-              element_rule: { action: 'character_substitution', key_name: blankKey },
-            },
-          }),
-        ).toBe('Select a tokenization key for Character Substitution (element_rule).');
+      for (const action of COMPOSITE_LEAF_ACTIONS) {
+        const config = validByAction[action];
+        expect(config, `missing test fixture for ${action}`).toBeDefined();
+        const result = validateCompositeLeafRule({ action, ...config });
+        expect(result.valid, `expected ${action} to be valid, got ${result.firstError}`).toBe(true);
+        expect(result.firstError).toBeNull();
+      }
+    });
 
-        expect(
-          getMissingRequiredKeyError({
-            action: 'array_map',
-            transform_params: {
-              element_rule: { action: 'integer_key', key_name: blankKey },
-            },
-          }),
-        ).toBe('Select a tokenization key for Integer Key (element_rule).');
+    it('enforces required key_name, unsupported key_name, and MAX_KEY_NAME_BYTES', () => {
+      // Missing and whitespace-only required keys on character_substitution and integer_key
+      for (const action of ['character_substitution', 'integer_key'] as const) {
+        for (const blankKey of [undefined, null, '', '   ']) {
+          const result = validateCompositeLeafRule({ action, key_name: blankKey });
+          expect(result.valid).toBe(false);
+          expect(result.keyError).toMatch(/Select a tokenization key/i);
+        }
+        expect(validateCompositeLeafRule({ action, key_name: 'k1' }).valid).toBe(true);
       }
 
-      // Optional-key actions inside array_map remain valid without a key
-      expect(
-        getMissingRequiredKeyError({
-          action: 'array_map',
-          transform_params: {
-            element_rule: { action: 'tokenize', key_name: null },
-          },
-        }),
-      ).toBeNull();
+      // Unsupported key_name on redact or non-consistent noise
+      const unsupportedRedact = validateCompositeLeafRule({ action: 'redact', key_name: 'k1' });
+      expect(unsupportedRedact.valid).toBe(false);
+      expect(unsupportedRedact.keyError).toMatch(/does not accept a key reference/i);
 
-      // Composite rules: json_mask path_rules, regex_mask groups, csv_mask index_rules + default_rule
+      const unsupportedNoise = validateCompositeLeafRule({
+        action: 'noise',
+        key_name: 'k1',
+        transform_params: { scale: 5, consistent: false },
+      });
+      expect(unsupportedNoise.valid).toBe(false);
+      expect(unsupportedNoise.keyError).toMatch(/does not accept a key reference/i);
+
+      // Oversized key_name (> 128 UTF-8 bytes)
+      const oversizedKey = validateCompositeLeafRule({
+        action: 'tokenize',
+        key_name: 'k'.repeat(MAX_KEY_NAME_BYTES + 1),
+      });
+      expect(oversizedKey.valid).toBe(false);
+      expect(oversizedKey.keyError).toContain(`${MAX_KEY_NAME_BYTES} bytes`);
+    });
+
+    it('rejects invalid parameters for custom_categorical, random_number, random_timestamp, find_and_replace, fake, and other leaf actions', () => {
+      expect(validateCompositeLeafRule({ action: 'custom_categorical' }).paramError).toMatch(
+        /at least one category value/i,
+      );
       expect(
-        getMissingRequiredKeyError({
-          action: 'json_mask',
+        validateCompositeLeafRule({
+          action: 'custom_categorical',
           transform_params: {
-            path_rules: [{ path: '$.ssn', action: 'character_substitution', key_name: '  ' }],
+            values: Array.from({ length: MAX_CUSTOM_CATEGORIES + 1 }, (_, i) => ({
+              value: `v${i}`,
+              weight: 1,
+            })),
           },
-        }),
-      ).toBe('Select a tokenization key for Character Substitution (path_rules[0]).');
+        }).paramError,
+      ).toContain(`${MAX_CUSTOM_CATEGORIES}`);
 
       expect(
-        getMissingRequiredKeyError({
-          action: 'regex_mask',
+        validateCompositeLeafRule({
+          action: 'random_number',
+          transform_params: { min: 10, max: 10 },
+        }).paramError,
+      ).toMatch(/strictly less than Max/i);
+
+      expect(
+        validateCompositeLeafRule({
+          action: 'random_timestamp',
           transform_params: {
-            regex_rules: [
+            start_timestamp: '2026-01-01T00:00:00Z',
+            end_timestamp: '2025-01-01T00:00:00Z',
+          },
+        }).paramError,
+      ).toMatch(/strictly earlier/i);
+
+      expect(validateCompositeLeafRule({ action: 'find_and_replace' }).paramError).toMatch(
+        /Find text is required/i,
+      );
+      expect(
+        validateCompositeLeafRule(
+          { action: 'find_and_replace' },
+          { requireFindAndReplaceParams: false },
+        ).valid,
+      ).toBe(true);
+
+      expect(
+        validateCompositeLeafRule({
+          action: 'fake',
+          transform_params: { kind: 'unique_email', email_domain: 'bad domain@!' },
+        }).paramError,
+      ).toMatch(/Email domain/i);
+
+      expect(
+        validateCompositeLeafRule({
+          action: 'redact',
+          transform_params: { keep_last: MAX_REDACT_KEEP_LAST + 1 },
+        }).paramError,
+      ).toContain(`${MAX_REDACT_KEEP_LAST}`);
+      expect(
+        validateCompositeLeafRule(
+          { action: 'redact', transform_params: { keep_last: 5 } },
+          { columnContext: { environment: 'lower-env', classification: 'phi.direct' } },
+        ).paramError,
+      ).toMatch(/<= 4 in lower-env/i);
+    });
+
+    it('recursively collects structured locations across path_rules, index_rules, default_rule, regex_rules.groups, and nested array_map', () => {
+      const jsonIssues = collectCompositeLeafValidationIssues('json_mask', {
+        path_rules: [
+          { path: '$.patient.ssn', action: 'character_substitution', key_name: '  ' },
+          {
+            path: '$.patient.score',
+            action: 'random_number',
+            transform_params: { min: 5, max: 5 },
+          },
+        ],
+      });
+      expect(jsonIssues).toHaveLength(2);
+      expect(jsonIssues[0]?.location).toBe('path_rules[0] ($.patient.ssn)');
+      expect(jsonIssues[1]?.location).toBe('path_rules[1] ($.patient.score)');
+
+      // csv_mask allows find_and_replace with missing transform_params (mirrors store.rs)
+      expect(
+        collectCompositeLeafValidationIssues('csv_mask', {
+          index_rules: [{ index: 0, action: 'find_and_replace' }],
+          default_rule: { action: 'find_and_replace' },
+        }),
+      ).toEqual([]);
+
+      const csvIssues = collectCompositeLeafValidationIssues('csv_mask', {
+        index_rules: [{ index: 3, action: 'custom_categorical', transform_params: { values: [] } }],
+        default_rule: { action: 'character_substitution', key_name: ' ' },
+      });
+      expect(csvIssues).toHaveLength(2);
+      expect(csvIssues[0]?.location).toBe('index_rules[0] (field 3)');
+      expect(csvIssues[1]?.location).toBe('default_rule');
+
+      const regexIssues = collectCompositeLeafValidationIssues('regex_mask', {
+        regex_rules: [
+          {
+            pattern: '([0-9]+)-([a-z]+)',
+            groups: [
+              { action: 'redact' },
               {
-                pattern: '(a)(b)',
-                groups: [{ action: 'redact' }, { action: 'character_substitution', key_name: '' }],
+                action: 'fake',
+                transform_params: { kind: 'email', email_domain: 'not-a-domain' },
               },
             ],
           },
+        ],
+      });
+      expect(regexIssues).toHaveLength(1);
+      expect(regexIssues[0]?.location).toBe('regex_rules[0].groups[1]');
+
+      // array_map element_rule with integer_key and optional tokenize
+      expect(
+        getCompositeLeafValidationError('array_map', {
+          element_rule: { action: 'integer_key', key_name: '  ' },
         }),
-      ).toBe('Select a tokenization key for Character Substitution (regex_rules[0].groups[1]).');
-
+      ).toContain('element_rule: Select a tokenization key for Integer key.');
       expect(
-        collectMissingRequiredKeyIssues({
-          action: 'csv_mask',
+        getCompositeLeafValidationError('array_map', {
+          element_rule: { action: 'tokenize', key_name: null },
+        }),
+      ).toBeNull();
+
+      // array_map wrapping xml_mask
+      const arrayMapXmlError = getCompositeLeafValidationError('array_map', {
+        element_rule: {
+          action: 'xml_mask',
           transform_params: {
-            index_rules: [{ index: 0, action: 'character_substitution', key_name: null }],
-            default_rule: { action: 'character_substitution', key_name: ' ' },
+            path_rules: [
+              {
+                path: '/record/ts',
+                action: 'random_timestamp',
+                transform_params: {
+                  start_timestamp: '2026-01-01T00:00:00Z',
+                  end_timestamp: '2025-01-01T00:00:00Z',
+                },
+              },
+            ],
           },
-        }).map((i) => i.path),
-      ).toEqual(['index_rules[0]', 'default_rule']);
+        },
+      });
+      expect(arrayMapXmlError).toContain('element_rule -> path_rules[0] (/record/ts)');
 
-      // array_map wrapping json_mask with blank character_substitution leaf
-      expect(
-        getMissingRequiredKeyError({
+      // Nested array_map inside array_map
+      const nestedArrayMapError = getCompositeLeafValidationError('array_map', {
+        element_rule: {
           action: 'array_map',
           transform_params: {
             element_rule: {
-              action: 'json_mask',
-              transform_params: {
-                path_rules: [{ path: '$.code', action: 'character_substitution' }],
-              },
+              action: 'character_substitution',
+              key_name: ' ',
             },
           },
-        }),
-      ).toBe('Select a tokenization key for Character Substitution (element_rule.path_rules[0]).');
-
-      // Policy-level aggregation across columns and row overrides (skipping preserve_destination)
-      const issues = collectPolicyMissingRequiredKeyIssues([
-        {
-          schema_name: 'dbo',
-          table_name: 'preserved',
-          mode: 'preserve_destination',
-          columns: [{ column: 'mrn', action: 'character_substitution' }],
         },
-        {
-          schema_name: 'dbo',
-          table_name: 'patients',
-          mode: 'de_identify',
-          columns: [
-            {
-              column: 'tags',
-              action: 'array_map',
-              transform_params: {
-                element_rule: { action: 'integer_key', key_name: '  ' },
-              },
-            },
-          ],
-          rows: [
-            {
-              when: 'status = 1',
-              column_overrides: {
-                payload: {
-                  action: 'json_mask',
-                  transform_params: {
-                    path_rules: [{ path: '$.mrn', action: 'character_substitution' }],
-                  },
-                },
-              },
-            },
-          ],
-        },
-      ]);
-      expect(issues).toEqual([
-        'dbo.patients.tags (element_rule: Integer Key)',
-        'dbo.patients.payload (row override, path_rules[0]: Character Substitution)',
-      ]);
+      });
+      expect(nestedArrayMapError).toContain(
+        'element_rule -> element_rule: Select a tokenization key for Character substitution.',
+      );
     });
   });
 });

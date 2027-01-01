@@ -93,11 +93,10 @@ import {
   compileRustRegexForJs,
   defaultPathRulesForAction,
   defaultRegexRules,
+  getCompositeLeafValidationError,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
   getIntegerKeyValidationError,
-  getLeafMissingRequiredKeyError,
-  getMissingRequiredKeyError,
   inspectRegexPattern,
   sanitizeTransformParamsForAction,
   stripConsistentWithFromParams,
@@ -663,6 +662,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     params,
   );
   const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+  const compositeLeafValidationError = getCompositeLeafValidationError(
+    effectiveRule.action,
+    params,
+    { columnContext },
+  );
+  const hasInvalidCompositeLeaf = compositeLeafValidationError !== null;
 
   const [continuousDraftError, setContinuousDraftError] = useState<string | null>(null);
   const [integerKeyDraftError, setIntegerKeyDraftError] = useState<string | null>(null);
@@ -1223,20 +1228,16 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       : null);
   const hasInvalidIntegerKey = integerKeyValidationError !== null;
   const isKeyNameRequired = actionRequiresKeyName(effectiveRule.action);
-  const topLevelMissingRequiredKeyError = getLeafMissingRequiredKeyError(
-    effectiveRule.action,
-    effectiveRule.key_name,
-  );
-  const missingRequiredKeyError = getMissingRequiredKeyError({
-    action: effectiveRule.action,
-    key_name: effectiveRule.key_name,
-    transform_params: params,
-  });
+  const missingRequiredKeyError =
+    isKeyNameRequired && !effectiveRule.key_name?.trim()
+      ? `Select a tokenization key for ${effectiveRule.action === 'integer_key' ? 'Integer Key' : 'Character Substitution'}.`
+      : null;
   const hasMissingRequiredKey = missingRequiredKeyError !== null;
   const activeOverrideError =
     hasActiveLinkGroupError ||
     hasInvalidCsvMask ||
     hasInvalidFindAndReplace ||
+    hasInvalidCompositeLeaf ||
     hasInvalidContinuous ||
     hasInvalidIntegerKey ||
     hasMissingRequiredKey
@@ -1402,6 +1403,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     hasInvalidTemplate ||
     hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
+    hasInvalidCompositeLeaf ||
     hasInvalidCsvMask ||
     hasInvalidContinuous ||
     hasInvalidIntegerKey ||
@@ -1434,6 +1436,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setOverrideError(findAndReplaceValidationError);
       return;
     }
+    if (hasInvalidCompositeLeaf) {
+      setPredicateError(null);
+      setOverrideError(compositeLeafValidationError);
+      return;
+    }
     if (hasInvalidCsvMask) {
       setPredicateError(null);
       setOverrideError(csvMaskError);
@@ -1453,9 +1460,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasMissingRequiredKey) {
       setPredicateError(null);
       setOverrideError(missingRequiredKeyError);
-      if (topLevelMissingRequiredKeyError) {
-        focusFieldById(keyInputId);
-      }
+      focusFieldById(keyInputId);
       return;
     }
     if (
@@ -1533,6 +1538,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setPresetError(findAndReplaceValidationError);
       return;
     }
+    if (hasInvalidCompositeLeaf) {
+      setPresetNameError(null);
+      setPresetError(compositeLeafValidationError);
+      return;
+    }
     if (hasInvalidCsvMask) {
       setPresetNameError(null);
       setPresetError(csvMaskError);
@@ -1552,9 +1562,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasMissingRequiredKey) {
       setPresetNameError(null);
       setPresetError(missingRequiredKeyError);
-      if (topLevelMissingRequiredKeyError) {
-        focusFieldById(keyInputId);
-      }
+      focusFieldById(keyInputId);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2454,7 +2462,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     type="button"
                     data-testid="apply-override-button"
                     disabled={isApplyOverrideDisabled}
-                    disabledReason={missingRequiredKeyError ?? undefined}
+                    disabledReason={
+                      missingRequiredKeyError ?? compositeLeafValidationError ?? undefined
+                    }
                     onClick={handleApplyOverride}
                   >
                     Apply Override
@@ -2764,12 +2774,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   hasInvalidTemplate ||
                   hasInvalidNumeric ||
                   hasInvalidFindAndReplace ||
+                  hasInvalidCompositeLeaf ||
                   hasInvalidCsvMask ||
                   hasInvalidContinuous ||
                   hasInvalidIntegerKey ||
                   hasMissingRequiredKey
                 }
-                disabledReason={missingRequiredKeyError ?? undefined}
+                disabledReason={
+                  missingRequiredKeyError ?? compositeLeafValidationError ?? undefined
+                }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending
@@ -2816,7 +2829,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           keysQueryStatus={keysQueryStatus}
           editable={editable}
           required={isKeyNameRequired}
-          error={editable ? topLevelMissingRequiredKeyError : null}
+          error={editable ? missingRequiredKeyError : null}
           onChange={(nextKey) => applyRulePatch({ key_name: nextKey, preset_id: null })}
         />
       )}

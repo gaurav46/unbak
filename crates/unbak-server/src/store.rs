@@ -10884,6 +10884,7 @@ pub fn validate_custom_transform_preset(
             "transform preset description exceeds maximum of {MAX_TRANSFORM_PRESET_DESCRIPTION_LEN} bytes"
         )));
     }
+    validate_required_key_name("transform preset", action, key_name)?;
     if let Some(key) = key_name {
         if !action_supports_key_name_with_params(action, transform_params) {
             return Err(unsupported_key_name_error("transform preset", action));
@@ -16286,6 +16287,35 @@ mod tests {
                     "unexpected array_map preset error: {msg}"
                 );
             }
+
+            // 0. Top-level transform preset with required-key action.
+            for blank_key in [None, Some(""), Some("   ")] {
+                let err = validate_custom_transform_preset(
+                    "Top Level Key Preset",
+                    "desc",
+                    action,
+                    blank_key,
+                    None,
+                )
+                .expect_err("blank top-level transform preset key_name must be rejected");
+                let msg = err.to_string();
+                assert!(
+                    msg.contains("transform preset")
+                        && msg.contains(&format!(
+                            "action `{}` requires a non-empty `key_name`",
+                            action.as_str()
+                        )),
+                    "unexpected top-level preset error: {msg}"
+                );
+            }
+            validate_custom_transform_preset(
+                "Valid Top Level Key Preset",
+                "desc",
+                action,
+                Some("patient-key"),
+                None,
+            )
+            .expect("non-empty top-level transform preset key_name must succeed");
 
             // Valid non-empty key on array_map element_rule succeeds.
             let valid_params = TransformParams {

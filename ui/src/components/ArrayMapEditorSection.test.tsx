@@ -440,8 +440,8 @@ describe('ArrayMapEditorSection', () => {
 
   it('marks element key picker required with Select key… prompt and inline error for character_substitution and integer_key', () => {
     for (const [action, expectedLabel] of [
-      ['character_substitution', 'Character Substitution'],
-      ['integer_key', 'Integer Key'],
+      ['character_substitution', 'Character substitution'],
+      ['integer_key', 'Integer key'],
     ] as const) {
       const { unmount } = render(
         <ArrayMapEditorSection
