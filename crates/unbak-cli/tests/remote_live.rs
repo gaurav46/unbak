@@ -201,6 +201,7 @@ async fn remote_cli_auth_tokens_crud_and_runs_against_live_server() {
         server_url: Some(base_url.clone()),
         token: Some(Sensitive::new(raw_pqt.clone())),
         profile: None,
+        workspace: None,
         config_path: Some(tmp.join("unused.json")),
         home_dir: None,
         allow_insecure_http: false,
@@ -678,6 +679,365 @@ async fn keys_create_enforces_secret_input_and_uploads_pqc_from_file_and_stdin()
     .await;
     assert_eq!(ext_out.command, "keys.create");
     assert_eq!(ext_out.data["storage_backend"], "aws_secrets_manager");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn remote_cli_multi_workspace_context_isolation_and_pinned_tokens() {
+    use unbak_server::AuthUser;
+    use unbak_server::models::{CreateWorkspaceRequest, DEFAULT_WORKSPACE_ID};
+
+    let (base_url, store, admin_pw, _approver_pw) = spawn_live_server().await;
+
+    // Create a second workspace (`analytics`) directly in the store as the platform admin.
+    let users = store.list_users().await.expect("list users");
+    let admin_profile = users
+        .into_iter()
+        .find(|u| u.username == "cli_admin")
+        .expect("find cli_admin");
+    let admin_actor = AuthUser::interactive(admin_profile);
+    let analytics_ws = store
+        .create_workspace(
+            &admin_actor,
+            CreateWorkspaceRequest {
+                slug: "analytics".to_owned(),
+                display_name: "Analytics Workspace".to_owned(),
+                description: "Synthetic analytics workspace".to_owned(),
+            },
+        )
+        .await
+        .expect("create analytics workspace");
+
+    let tmp = std::env::temp_dir().join(format!("unbak-cli-ws-live-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&tmp).expect("mkdir tmp");
+    let config_path = tmp.join("config.json");
+    let pw_file = tmp.join("admin.pw");
+    let slug_pqt_file = tmp.join("analytics-slug.token");
+    let uuid_pqt_file = tmp.join("analytics-uuid.token");
+    std::fs::write(&pw_file, format!("{admin_pw}\n")).expect("write pw");
+
+    let cfg_str = config_path.to_string_lossy().into_owned();
+    let pw_str = pw_file.to_string_lossy().into_owned();
+    let slug_pqt_str = slug_pqt_file.to_string_lossy().into_owned();
+    let uuid_pqt_str = uuid_pqt_file.to_string_lossy().into_owned();
+
+    // 1. Login targeting `--workspace analytics` saves workspace in profile and reports active_workspace_id.
+    let login_out = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--server",
+            &base_url,
+            "--config",
+            &cfg_str,
+            "auth",
+            "login",
+            "--workspace",
+            "analytics",
+            "--username",
+            "cli_admin",
+            "--password-file",
+            &pw_str,
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(login_out.command, "auth.login");
+    assert_eq!(login_out.data["workspace"], "analytics");
+    assert_eq!(
+        login_out.data["active_workspace_id"],
+        analytics_ws.id.to_string()
+    );
+    assert!(
+        login_out.human_text.contains(&analytics_ws.id.to_string()),
+        "login human text should include active workspace ID: {}",
+        login_out.human_text
+    );
+
+    // 2. `auth status` shows both configured workspace and active_workspace_id in JSON and human text.
+    let status_out = run_cli(
+        &["unbak", "--json", "--config", &cfg_str, "auth", "status"],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(status_out.command, "auth.status");
+    assert_eq!(status_out.data["workspace"], "analytics");
+    assert_eq!(
+        status_out.data["active_workspace_id"],
+        analytics_ws.id.to_string()
+    );
+    assert!(
+        status_out.human_text.contains("analytics")
+            && status_out.human_text.contains(&analytics_ws.id.to_string()),
+        "auth status human text should display configured and active workspace: {}",
+        status_out.human_text
+    );
+
+    // 3. `workspaces list` returns both default and analytics workspaces.
+    let list_ws = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "workspaces",
+            "list",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(list_ws.command, "workspaces.list");
+    let ws_slugs: Vec<&str> = list_ws.data["workspaces"]
+        .as_array()
+        .expect("workspaces array")
+        .iter()
+        .filter_map(|w| w["slug"].as_str())
+        .collect();
+    assert!(ws_slugs.contains(&"default"));
+    assert!(ws_slugs.contains(&"analytics"));
+
+    // 4. `workspaces use` rejects unknown workspaces without clobbering the saved profile.
+    let bad_use_cli = Cli::try_parse_from([
+        "unbak",
+        "--json",
+        "--config",
+        &cfg_str,
+        "workspaces",
+        "use",
+        "nonexistent-ws",
+    ])
+    .expect("parse bad use");
+    execute_with_env(bad_use_cli, RemoteContextEnv::default())
+        .await
+        .expect_err("unknown workspace must fail verification");
+
+    // Switch profile to `default` and verify persistence.
+    let use_default = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "workspaces",
+            "use",
+            "default",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(use_default.command, "workspaces.use");
+    assert_eq!(use_default.data["workspace"], "default");
+    assert_eq!(
+        use_default.data["active_workspace_id"],
+        DEFAULT_WORKSPACE_ID.to_string()
+    );
+
+    // 5. Create one connection in `default` (from profile) and another in `analytics` (via `--workspace`).
+    let default_conn = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "connections",
+            "create",
+            "--name",
+            "default-ws-conn",
+            "--kind",
+            "postgres",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(default_conn.command, "connections.create");
+
+    let analytics_conn = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "--workspace",
+            "analytics",
+            "connections",
+            "create",
+            "--name",
+            "analytics-ws-conn",
+            "--kind",
+            "postgres",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(analytics_conn.command, "connections.create");
+
+    // Verify isolation: default profile sees only `default-ws-conn`.
+    let default_list = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "connections",
+            "list",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    let default_names: Vec<&str> = default_list.data["connections"]
+        .as_array()
+        .expect("default connections")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(default_names, vec!["default-ws-conn"]);
+
+    // Verify `UNBAK_WORKSPACE=analytics` overrides profile and sees only `analytics-ws-conn`.
+    let env_analytics_list = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "connections",
+            "list",
+        ],
+        RemoteContextEnv {
+            workspace: Some("analytics".to_owned()),
+            ..RemoteContextEnv::default()
+        },
+    )
+    .await;
+    let analytics_names: Vec<&str> = env_analytics_list.data["connections"]
+        .as_array()
+        .expect("analytics connections")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(analytics_names, vec!["analytics-ws-conn"]);
+
+    // 6. Mint workspace-pinned tokens by slug (with `--save-profile`) and by UUID.
+    let slug_tok_out = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "auth",
+            "token",
+            "create",
+            "--name",
+            "analytics-ci-slug",
+            "--workspace",
+            "analytics",
+            "--output-file",
+            &slug_pqt_str,
+            "--save-profile",
+            "analytics-bot",
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(slug_tok_out.command, "auth.token.create");
+    assert_eq!(
+        slug_tok_out.data["token"]["workspace_id"],
+        analytics_ws.id.to_string()
+    );
+    assert!(
+        !slug_tok_out.data.to_string().contains("unbak_pqt_")
+            && !slug_tok_out.human_text.contains("unbak_pqt_"),
+        "token output must never print raw token"
+    );
+
+    let analytics_ws_uuid = analytics_ws.id.to_string();
+    let uuid_tok_out = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "auth",
+            "token",
+            "create",
+            "--name",
+            "analytics-ci-uuid",
+            "--workspace",
+            &analytics_ws_uuid,
+            "--output-file",
+            &uuid_pqt_str,
+        ],
+        RemoteContextEnv::default(),
+    )
+    .await;
+    assert_eq!(uuid_tok_out.command, "auth.token.create");
+    assert_eq!(
+        uuid_tok_out.data["token"]["workspace_id"],
+        analytics_ws.id.to_string()
+    );
+
+    // Verify saved profile includes workspace.
+    let saved_cfg = unbak_cli::config::load_config(&config_path).expect("load saved config");
+    assert_eq!(
+        saved_cfg
+            .profiles
+            .get("analytics-bot")
+            .and_then(|p| p.workspace.as_deref()),
+        Some("analytics")
+    );
+
+    // Verify the pinned token stays locked to `analytics` even when NO `--workspace` or `UNBAK_WORKSPACE` is passed.
+    let pinned_pqt = std::fs::read_to_string(&slug_pqt_file)
+        .expect("read pinned token")
+        .trim()
+        .to_owned();
+    let pinned_list = run_cli(
+        &[
+            "unbak",
+            "--json",
+            "--config",
+            &cfg_str,
+            "connections",
+            "list",
+        ],
+        RemoteContextEnv {
+            server_url: Some(base_url.clone()),
+            token: Some(Sensitive::new(pinned_pqt.clone())),
+            profile: Some("unconfigured-empty-profile".to_owned()),
+            ..RemoteContextEnv::default()
+        },
+    )
+    .await;
+    let pinned_names: Vec<&str> = pinned_list.data["connections"]
+        .as_array()
+        .expect("pinned connections")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(pinned_names, vec!["analytics-ws-conn"]);
+
+    // Verify passing a conflicting `--workspace default` with the analytics-pinned token is rejected.
+    let conflict_cli = Cli::try_parse_from([
+        "unbak",
+        "--json",
+        "--config",
+        &cfg_str,
+        "--workspace",
+        "default",
+        "connections",
+        "list",
+    ])
+    .expect("parse conflict cli");
+    execute_with_env(
+        conflict_cli,
+        RemoteContextEnv {
+            server_url: Some(base_url),
+            token: Some(Sensitive::new(pinned_pqt)),
+            ..RemoteContextEnv::default()
+        },
+    )
+    .await
+    .expect_err("pinned token must reject requests targeting another workspace");
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

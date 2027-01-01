@@ -240,13 +240,6 @@ impl TargetSchema {
             destination_naming: None,
         }
     }
-
-    /// Attach a per-pipeline [`DestinationNamingConfig`] to this target schema.
-    #[must_use]
-    pub fn with_destination_naming(mut self, naming: DestinationNamingConfig) -> Self {
-        self.destination_naming = Some(naming);
-        self
-    }
 }
 
 /// Validated column and primary-key name sets extracted from a [`TargetSchema`] by

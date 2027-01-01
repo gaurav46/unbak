@@ -895,10 +895,11 @@ where
                         .timer(TokioTimer::new())
                         .header_read_timeout(header_read_timeout);
 
-                    let conn = builder
-                        .serve_connection(io, hyper_service)
-                        .with_upgrades();
-                    tokio::pin!(conn);
+                    let mut conn = std::pin::pin!(
+                        builder
+                            .serve_connection(io, hyper_service)
+                            .with_upgrades()
+                    );
 
                     tokio::select! {
                         res = &mut conn => {

@@ -2801,16 +2801,16 @@ mod tests {
                 .to_arrow_field("id", false)
                 .expect("id"),
         ]));
-        let target = TargetSchema::new(
-            TableId::new("public", "orders"),
+        let target = TargetSchema {
+            table: TableId::new("public", "orders"),
             arrow_schema,
-            vec!["id".to_owned()],
-        )
-        .with_destination_naming(DestinationNamingConfig {
-            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
-            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
-            table_prefix: Some("stg_".to_owned()),
-        });
+            primary_key: vec!["id".to_owned()],
+            destination_naming: Some(DestinationNamingConfig {
+                namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+                namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+                table_prefix: Some("stg_".to_owned()),
+            }),
+        };
 
         let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).expect("budget"));
         let ctx = Ctx::new(

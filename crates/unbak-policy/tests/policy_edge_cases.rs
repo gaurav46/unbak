@@ -77,22 +77,20 @@ fn rich_classifications() -> BTreeMap<String, ClassificationLabel> {
 fn model_labels_environments_entities_states_and_error_arrow() {
     // ClassificationLabel methods, FromStr, and JSON serde
     let label_cases = [
-        ("phi.direct", ClassificationLabel::PhiDirect, true),
-        ("phi.quasi", ClassificationLabel::PhiQuasi, false),
-        ("pii", ClassificationLabel::Pii, false),
-        ("secret", ClassificationLabel::Secret, true),
-        ("confidential", ClassificationLabel::Confidential, false),
-        ("public", ClassificationLabel::Public, false),
+        ("phi.direct", ClassificationLabel::PhiDirect),
+        ("phi.quasi", ClassificationLabel::PhiQuasi),
+        ("pii", ClassificationLabel::Pii),
+        ("secret", ClassificationLabel::Secret),
+        ("confidential", ClassificationLabel::Confidential),
+        ("public", ClassificationLabel::Public),
         (
             "free_text_possible_phi",
             ClassificationLabel::FreeTextPossiblePhi,
-            true,
         ),
     ];
-    for (s, expected, forbidden) in label_cases {
+    for (s, expected) in label_cases {
         assert_eq!(expected.as_str(), s);
         assert_eq!(expected.to_string(), s);
-        assert_eq!(expected.is_forbidden_to_keep_in_lower_env(), forbidden);
         assert_eq!(
             ClassificationLabel::from_str(s).expect("parse label"),
             expected

@@ -34,7 +34,7 @@ and `civil_from_unix_days`).
   row/byte counters, and bounded staged artifact references (`MAX_CHECKPOINT_ARTIFACTS`,
   `MAX_CHECKPOINT_ARTIFACT_ID_LEN`, `MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES`).
   `PartitionCheckpoint::validate` rejects `PgWalLsn { lsn: 0 }` and `PgCtid { offset: 0, .. }`.
-  `format_pg_lsn` and `parse_pg_lsn` (re-exported at the crate root) format and parse 64-bit
+  `format_pg_lsn` (re-exported at the crate root) formats 64-bit
   PostgreSQL WAL LSNs in canonical `X/Y` hexadecimal notation. `CheckpointTracker` coordinates
   cursor advancement strictly after durable sink flushes so interrupted or reclaimed partitions
   resume without persisting raw row values or PII.
