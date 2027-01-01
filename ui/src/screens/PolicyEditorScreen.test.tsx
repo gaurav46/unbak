@@ -8559,4 +8559,207 @@ describe('PolicyEditorScreen output_name conflict detection and row height expan
     expect(overrideReason).toContain('dbo.Patients.mrn (row override)');
     expect(overrideReason).toContain('index_rules[0] (field 2)');
   });
+
+  it('validates conditional row rule predicates inline and blocks Add Rule on invalid syntax, unknown columns, invalid RLIKE, and unreachable server', async () => {
+    const user = userEvent.setup();
+    let failServer = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, async ({ request }) => {
+        if (failServer) {
+          return HttpResponse.json({ error: 'service unavailable' }, { status: 503 });
+        }
+        const body = (await request.json()) as { predicate: string };
+        if (body.predicate.includes('(?=')) {
+          return HttpResponse.json({
+            valid: false,
+            error: 'invalid RLIKE regex: look-around is not supported',
+          });
+        }
+        return HttpResponse.json({ valid: true, error: null });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const exprInput = await screen.findByLabelText('Row rule expression');
+    const addRuleBtn = screen.getByRole('button', { name: 'Add Rule' });
+
+    // Unknown column: inline error shown, clicking Add Rule blocks and focuses the expression input.
+    fireEvent.change(exprInput, { target: { value: "ghost_col = 'x'" } });
+    expect(screen.getByTestId('row-rule-predicate-error-banner')).toHaveTextContent(
+      /Unknown column "ghost_col" in dbo\.Patients\./i,
+    );
+    await user.click(addRuleBtn);
+    expect(exprInput).toHaveFocus();
+    expect(screen.queryByText(/exclude when ghost_col/i)).not.toBeInTheDocument();
+
+    // Invalid RLIKE regex: server rejects and Add Rule is blocked.
+    fireEvent.change(exprInput, { target: { value: "mrn RLIKE '(?=foo)bar'" } });
+    await user.click(addRuleBtn);
+    await waitFor(() => {
+      expect(screen.getByTestId('row-rule-predicate-error-banner')).toHaveTextContent(
+        /look-around is not supported/i,
+      );
+    });
+    expect(exprInput).toHaveFocus();
+    expect(screen.queryByText(/exclude when mrn RLIKE '\(\?=foo\)bar'/i)).not.toBeInTheDocument();
+
+    // Unreachable server on RLIKE: debounced warning shown, and Add Rule is blocked.
+    failServer = true;
+    fireEvent.change(exprInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+    await waitFor(() => {
+      expect(screen.getByTestId('row-rule-predicate-warning-banner')).toHaveTextContent(
+        /Could not verify RLIKE pattern with the server/i,
+      );
+    });
+    await user.click(addRuleBtn);
+    expect(exprInput).toHaveFocus();
+    expect(
+      screen.queryByText(/exclude when mrn RLIKE '\^MRN-\[0-9\]\+\$'/i),
+    ).not.toBeInTheDocument();
+
+    // Once server recovers, Add Rule succeeds and appends the rule.
+    failServer = false;
+    await user.click(addRuleBtn);
+    await waitFor(() => {
+      expect(screen.getByText(/exclude when mrn RLIKE '\^MRN-\[0-9\]\+\$'/i)).toBeInTheDocument();
+    });
+  });
+
+  it('blocks saving drafts when subsetting root_predicate is invalid, focuses the offending target input, and allows saving once fixed', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000101',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Enable subsetting.
+    const subsetCheckbox = await screen.findByRole('checkbox', {
+      name: /enable percentage subsetting/i,
+    });
+    await user.click(subsetCheckbox);
+
+    const predicateInput = await screen.findByRole('textbox', {
+      name: 'Optional WHERE predicate',
+    });
+    fireEvent.change(predicateInput, { target: { value: "nonexistent_col = 'x'" } });
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Invalid subsetting root predicate for dbo\.Patients: Unknown column "nonexistent_col" in dbo\.Patients\./i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+    await waitFor(() => {
+      expect(predicateInput).toHaveFocus();
+    });
+
+    // Fix the subsetting root_predicate -> save now succeeds.
+    fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(versionPostCalls).toBe(1);
+    });
+  });
+
+  it('blocks saving drafts when an existing policy row rule has an invalid predicate and switches to that table', async () => {
+    const user = userEvent.setup();
+    let versionPostCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/:id/export`, async ({ request }) => {
+        if (request.headers.get('x-test-passthrough') === '1') {
+          return undefined;
+        }
+        const headers = new Headers(request.headers);
+        headers.set('x-test-passthrough', '1');
+        const res = await fetch(new Request(request.url, { method: request.method, headers }));
+        const json = (await res.json()) as {
+          version: {
+            definition: {
+              tables: Array<{
+                schema_name: string;
+                table_name: string;
+                rows?: Array<Record<string, unknown>>;
+              }>;
+            };
+          };
+        };
+        const patients = json.version?.definition?.tables?.find(
+          (t) => t.schema_name === 'dbo' && t.table_name === 'Patients',
+        );
+        if (patients) {
+          patients.rows = [{ exclude_when: "mrn LIKE 'TEST%'", column_overrides: {} }];
+        }
+        return HttpResponse.json(json);
+      }),
+      http.post(`${API_BASE}/policies/:id/versions`, async ({ params, request }) => {
+        versionPostCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000102',
+            policy_id: String(params.id),
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: 'u-steward',
+            created_at: '2026-12-31T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Switch to dbo.Encounters and make a trivial edit so Save is dirty.
+    await user.click(await screen.findByRole('button', { name: 'dbo.Encounters' }));
+    const encFilter = await screen.findByLabelText(/SQL WHERE predicate for dbo\.Encounters/i);
+    fireEvent.change(encFilter, { target: { value: 'encounter_id > 0' } });
+
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /Invalid row rule #1 \(exclude_when\) for dbo\.Patients:/i,
+      );
+    });
+    expect(versionPostCalls).toBe(0);
+
+    // Editor switches back to dbo.Patients and focuses the row rule expression input.
+    const rowRuleInput = await screen.findByLabelText('Row rule expression');
+    await waitFor(() => {
+      expect(rowRuleInput).toHaveFocus();
+    });
+  });
 });

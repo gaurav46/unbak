@@ -978,7 +978,9 @@ describe('ApprovalsScreen', () => {
     expect(within(fullPanel).getByText('dbo.Encounters')).toBeInTheDocument();
     expect(within(fullPanel).getAllByText(/patient via patient_id/i).length).toBeGreaterThan(0);
     expect(within(fullPanel).getAllByText(/key=patient-token-key/i).length).toBeGreaterThan(0);
-    expect(within(fullPanel).getByText(/when diagnosis_code LIKE 'F%'/i)).toBeInTheDocument();
+    expect(
+      within(fullPanel).getByText(/when diagnosis_code IN \('F32', 'F41'\)/i),
+    ).toBeInTheDocument();
 
     // 3. Open ColumnPreviewDrawer from Full policy tab and close with Escape -> focus returns.
     const fullPreviewBtn = within(fullPanel).getByRole('button', {

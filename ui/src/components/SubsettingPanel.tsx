@@ -30,6 +30,8 @@ export interface SubsettingPanelProps {
   snapshotId?: string | null;
   /** Whether the upstream snapshots query has settled (defaults to `true` for standalone callers). */
   snapshotReady?: boolean;
+  /** Optional focus request emitted when save-time validation rejects a target's root_predicate. */
+  predicateFocusRequest?: { targetIndex: number; token: number } | null;
 }
 
 export const SubsettingPanel = memo(function SubsettingPanel({
@@ -44,6 +46,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
   policyId = null,
   snapshotId = null,
   snapshotReady = true,
+  predicateFocusRequest = null,
 }: SubsettingPanelProps) {
   const eligibleTargets = useMemo(
     () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
@@ -146,6 +149,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
               snapshotId={snapshotId}
               snapshotReady={snapshotReady}
               onWaveCountChange={setWaveCount}
+              predicateFocusRequest={predicateFocusRequest}
             />
           </Suspense>
         </ErrorBoundary>
