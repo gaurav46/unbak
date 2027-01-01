@@ -268,7 +268,11 @@ impl ChunkIndexBudget<'_> {
         }
         let remaining = MAX_CHUNKS.saturating_sub(chunks.capacity());
         if remaining == 0 {
-            return Ok(());
+            return Err(BakError::DecompressionBomb {
+                context: "mssqlbak_chunk_count",
+                actual: chunks.len(),
+                limit: MAX_CHUNKS,
+            });
         }
         let elem_size = std::mem::size_of::<CompressedChunkDesc>();
         let held = self.permit.as_ref().map_or(0, BudgetPermit::bytes);
