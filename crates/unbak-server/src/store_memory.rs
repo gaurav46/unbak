@@ -21088,7 +21088,7 @@ impl MetadataStore for InMemoryStore {
                 {
                     guard.workspace_members.insert(
                         (DEFAULT_WORKSPACE_ID, existing_id),
-                        StoredWorkspaceMember {
+                        StoredWorkspaceBinding {
                             roles: u_roles,
                             added_at: Timestamp::now(),
                         },
