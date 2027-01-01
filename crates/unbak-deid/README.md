@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 21 de-identification techniques:
+Arrow `RecordBatch`es with 23 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -166,6 +166,18 @@ Arrow `RecordBatch`es with 21 de-identification techniques:
     `preserve_null_elements` and `on_element_error` via `ParseErrorFallback`), and reconstructing
     the output `ListArray` while preserving list offsets, row `NULL`s, empty arrays, and optional
     element `NULL`s.
+22. **Keyed Monoalphabetic Character Substitution** (`character_substitution.rs`):
+    `character_substitution_array` builds deterministic keyed Fisher-Yates permutations from
+    `FramedHmacPrefix` (`DOMAIN_CHAR_SUBSTITUTION`) so ASCII uppercase/lowercase letters, ASCII
+    digits, and non-ASCII Unicode letter/digit blocks map bijectively within their character class
+    and Unicode block (combining uppercase and lowercase into a single bijective alphabet when
+    `preserve_case == false`) while leaving whitespace, punctuation, and symbols untouched,
+    preserving uniqueness, substring consistency, and referential integrity across foreign keys.
+23. **Bijective Integer Key FPE** (`tokenize.rs`): `integer_key_array` deterministically permutes
+    `Int8`, `Int16`, `Int32`, `Int64`, and `UInt8` columns via bijective cycle-walking 8-round
+    Feistel FPE (`DOMAIN_INTEGER_KEY`) over the inclusive integer domain `[min, max]` (defaulting
+    to `[1, type_max]` when omitted), preserving `NULL`s and failing closed with
+    `DeidError::ValueOutOfRange` if any non-null source value falls outside `[min, max]`.
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
