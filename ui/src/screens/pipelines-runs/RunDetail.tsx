@@ -36,7 +36,6 @@ import {
 import { ApiClientError, errorMessage } from '../../api/client';
 import { DetailPopover } from '../../components/DetailPopover';
 import { VirtualizedList } from '../../components/VirtualizedList';
-import { RunRejectedRecordsPanel } from '../../components/RunRejectedRecordsPanel';
 import {
   isRunActive,
   useAbortRun,
@@ -107,7 +106,6 @@ import {
   TableRollupStatusBadge,
   useDiagnosticTtlStatus,
 } from './shared';
-import { RunPrivacyReportPanel } from './RunPrivacyReportPanel';
 
 const RunTimelinePanel = lazyWithRetry(
   () =>
@@ -123,6 +121,22 @@ const JobLogPanel = lazyWithRetry(
       default: m.JobLogPanel,
     })),
   { id: 'job-log-panel' },
+);
+
+const RunRejectedRecordsPanel = lazyWithRetry(
+  () =>
+    import('../../components/RunRejectedRecordsPanel').then((m) => ({
+      default: m.RunRejectedRecordsPanel,
+    })),
+  { id: 'run-rejected-records-panel' },
+);
+
+const RunPrivacyReportPanel = lazyWithRetry(
+  () =>
+    import('./RunPrivacyReportPanel').then((m) => ({
+      default: m.RunPrivacyReportPanel,
+    })),
+  { id: 'run-privacy-report-panel' },
 );
 
 function isUnknownSelectedTableError(error: unknown): boolean {
@@ -3440,22 +3454,36 @@ export function RunDetail({
                   )}
                 </div>
               ) : tabId === 'rejected' ? (
-                <RunRejectedRecordsPanel
-                  run={run}
-                  onConfigureDeadLetterPolicy={
-                    onConfigureDeadLetterPolicy && run.pipeline_id
-                      ? () => {
-                          const targetPipelineId = run.pipeline_id;
-                          if (targetPipelineId) onConfigureDeadLetterPolicy(targetPipelineId);
-                        }
-                      : undefined
-                  }
-                />
+                <LazyInlineSection
+                  loader={RunRejectedRecordsPanel}
+                  title="Unable to load Rejected Records."
+                  loadingLabel="Loading rejected records…"
+                  headingLevel="h4"
+                >
+                  <RunRejectedRecordsPanel
+                    run={run}
+                    onConfigureDeadLetterPolicy={
+                      onConfigureDeadLetterPolicy && run.pipeline_id
+                        ? () => {
+                            const targetPipelineId = run.pipeline_id;
+                            if (targetPipelineId) onConfigureDeadLetterPolicy(targetPipelineId);
+                          }
+                        : undefined
+                    }
+                  />
+                </LazyInlineSection>
               ) : (
-                <RunPrivacyReportPanel
-                  runId={run.id}
-                  enabled={committed && effectiveActiveTab === 'privacy_report'}
-                />
+                <LazyInlineSection
+                  loader={RunPrivacyReportPanel}
+                  title="Unable to load Privacy Report."
+                  loadingLabel="Loading privacy report…"
+                  headingLevel="h4"
+                >
+                  <RunPrivacyReportPanel
+                    runId={run.id}
+                    enabled={committed && effectiveActiveTab === 'privacy_report'}
+                  />
+                </LazyInlineSection>
               )
             }
           />

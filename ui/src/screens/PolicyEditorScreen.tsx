@@ -110,6 +110,7 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DetailPopover } from '../components/DetailPopover';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { ErrorBoundary } from '../components/ErrorBoundary';
+import { LazyInlineSection } from '../components/LazyInlineSection';
 import type { GeoColumnPairUpdate } from '../components/GeoRuleDrawer';
 import { TransformPresetOptions } from '../components/TransformPresetOptions';
 import { EmptyState } from '../components/EmptyState';
@@ -131,10 +132,9 @@ import { useDisclosureFocus } from '../components/useDisclosureFocus';
 import {
   defaultIncrementalConfig,
   evaluateIncrementalWatermarkValidation,
-  IncrementalTableModeConfig,
   resolveIncrementalSourceConnection,
   type IncrementalSourceConnection,
-} from '../components/IncrementalTableModeConfig';
+} from '../lib/incrementalTableMode';
 import { TableFilterPanel } from '../components/TableFilterPanel';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
@@ -341,6 +341,13 @@ const TablePreviewPanel = lazyWithRetry(
       default: m.TablePreviewPanel,
     })),
   { id: 'table-preview-panel' },
+);
+const IncrementalTableModeConfig = lazyWithRetry(
+  () =>
+    import('../components/IncrementalTableModeConfig').then((m) => ({
+      default: m.IncrementalTableModeConfig,
+    })),
+  { id: 'incremental-table-mode-config' },
 );
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
@@ -7860,18 +7867,25 @@ function TableRuleEditor({
                 </p>
               )}
               {rule.mode === 'incremental' && (
-                <IncrementalTableModeConfig
+                <LazyInlineSection
                   key={`${policyId}:${tableKey(rule)}`}
-                  policyId={policyId}
-                  rule={rule}
-                  catalog={catalog}
-                  sourceConnection={sourceConnection}
-                  editable={editable}
-                  onOpenConnection={onOpenConnection}
-                  onChange={(nextIncremental) =>
-                    onChange({ ...rule, incremental: nextIncremental })
-                  }
-                />
+                  loader={IncrementalTableModeConfig}
+                  headingLevel="h4"
+                  title="Unable to load incremental configuration."
+                  loadingLabel="Loading incremental configuration…"
+                >
+                  <IncrementalTableModeConfig
+                    policyId={policyId}
+                    rule={rule}
+                    catalog={catalog}
+                    sourceConnection={sourceConnection}
+                    editable={editable}
+                    onOpenConnection={onOpenConnection}
+                    onChange={(nextIncremental) =>
+                      onChange({ ...rule, incremental: nextIncremental })
+                    }
+                  />
+                </LazyInlineSection>
               )}
               {rule.mode === 'full_refresh_append' && (
                 <div

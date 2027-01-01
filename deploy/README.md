@@ -94,7 +94,7 @@ curl -fsS http://127.0.0.1:8080/healthz
 docker compose -f deploy/docker-compose.yml --profile app --profile ui up -d --force-recreate unbak-build unbak-server unbak-worker
 ```
 
-Because Compose runs `unbak-worker` in credential mode (`--username` and `--password-file`) with `restart: unless-stopped`, you do not need to recreate `worker-secrets` or all four services when `unbak-server` restarts or the 12-hour in-memory session expires. In credential mode (used by both Compose and Helm), the worker automatically re-authenticates once via `POST /api/auth/login` on HTTP 401 and continues polling if re-login succeeds, exiting non-zero immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on HTTP 403; if `unbak-server` stays down longer than the login retry budget, `restart: unless-stopped` restarts `unbak-worker` automatically until the server returns. (Re-run `worker-secrets` only if you change `.dev-secrets/worker-password` or `.dev-secrets/kek.json`.) In static-token mode (`--token-file`, for standalone or remote workers using personal API tokens), the worker retries transient transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits immediately with a non-zero exit code (logging the HTTP status) on HTTP 401 or HTTP 403 (missing `runs:execute` permission).
+Because Compose runs `unbak-worker` in credential mode (`--username` and `--password-file`) with `restart: unless-stopped`, you do not need to recreate `worker-secrets` or all four services when `unbak-server` restarts or the 12-hour in-memory session expires. In credential mode (used by both Compose and Helm), the worker automatically re-authenticates once via `POST /api/auth/login` on HTTP 401 and continues polling if re-login succeeds, exiting non-zero immediately only if re-login fails with a 4xx status, if HTTP 401 repeats after refresh, or on HTTP 403; if `unbak-server` stays down longer than the login retry budget, `restart: unless-stopped` restarts `unbak-worker` automatically until the server returns. (Re-run `worker-secrets` only if you change `.dev-secrets/worker-password` or `.dev-secrets/kek.json`.) In static-token mode (`--token-file`, for standalone or remote workers using personal API tokens), the worker retries transient transport errors, HTTP 429, and HTTP 5xx responses with bounded backoff capped at 5 seconds, and exits immediately with a non-zero exit code (logging the HTTP status) on HTTP 401 or HTTP 403 (missing `worker:execute` permission).
 
 Stop the stack (add `-v` to also delete its volumes: databases, build cache and the staged worker secrets):
 
@@ -179,11 +179,12 @@ kubectl -n unbak create secret generic unbak-bootstrap-approver \
   --from-literal=password='<BOOTSTRAP_APPROVER_PASSWORD>'
 
 # 5. (Optional, recommended) Dedicated bootstrap worker password Secret (provisions a `worker`
-#    account with the built-in Operator role on unbak-server, so workers stop signing in as `admin`;
+#    service account on unbak-server with the built-in Operator role plus the platform-only
+#    `worker:execute` permission via mark_service_account, so workers stop signing in as `admin`;
 #    holds the same `<WORKER_ACCOUNT_PASSWORD>` as `unbak-worker-auth` below in a separate
 #    Kubernetes Secret per Risk R7). The Operator role grants catalog:read, connections:manage,
 #    pipelines:manage, pipelines:dry_run, runs:execute, runs:diagnostic_logs, and
-#    notifications:manage.
+#    notifications:manage, while service-account status adds worker:execute.
 kubectl -n unbak create secret generic unbak-bootstrap-worker \
   --from-literal=password='<WORKER_ACCOUNT_PASSWORD>'
 
