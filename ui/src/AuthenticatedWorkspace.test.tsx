@@ -116,7 +116,7 @@ describe('AuthenticatedWorkspace centralized dirty guard and indexed history', (
       expect(dispatchBeforeUnload().defaultPrevented).toBe(false);
       const alexCard = await screen.findByRole('article', { name: /user alex\.steward/i });
       await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
-      const editForm = within(alexCard).getByRole('form', {
+      const editForm = await within(alexCard).findByRole('form', {
         name: /edit access for alex\.steward/i,
       });
       const displayNameInput = within(editForm).getByLabelText(/display name/i);

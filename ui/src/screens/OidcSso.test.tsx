@@ -11,7 +11,7 @@ import { parsePublicAuthRoute } from '../lib/router';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { OidcCallbackScreen } from './OidcCallbackScreen';
-import { PendingInvitationsCard } from './user-management/InvitationsSection';
+import { PendingInvitationsCard } from './user-management/PendingInvitationsCard';
 
 const OIDC_STATUS_URL = `${API_BASE}/auth/oidc/status`;
 const OIDC_EXCHANGE_URL = `${API_BASE}/auth/oidc/exchange`;

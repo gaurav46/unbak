@@ -338,7 +338,7 @@ describe('Secondary query error recovery and retry controls', () => {
     await screen.findByRole('article', { name: 'User casey.admin' });
 
     await user.click(screen.getByRole('button', { name: /Create manually/i }));
-    const createForm = screen.getByRole('form', { name: 'Create user' });
+    const createForm = await screen.findByRole('form', { name: 'Create user' });
     const createAlert = await within(createForm).findByRole('alert');
     expect(createAlert).toHaveTextContent('Unable to load encryption key.');
     expect(createAlert).toHaveTextContent('Encryption key endpoint unreachable');
