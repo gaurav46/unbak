@@ -16,7 +16,7 @@ use unbak_core::{
     Ctx, Error, PostCommitSqlOutcome, Result, sanitize_sql_error, validate_post_commit_sql,
 };
 
-use crate::catalog::{CatalogTableEntry, LakeCatalog};
+use crate::catalog::CatalogTableEntry;
 use crate::type_mapper::{MAX_IDENT_LEN, validate_ident};
 
 /// Descriptor for a single Iceberg table exposed as a `DuckDB` view.
@@ -135,17 +135,6 @@ pub fn render_duckdb_views_sql(views: &[DuckDbViewSpec]) -> Result<String> {
         out.push('\n');
         Ok(out)
     }
-}
-
-/// Load all tables from `catalog` in deterministic `(namespace, table)` order and render their
-/// `DuckDB` views SQL via [`render_duckdb_views_sql`].
-///
-/// # Errors
-/// Returns [`Error`] on catalog lookup failure or view validation failure.
-pub async fn render_duckdb_views_from_catalog(catalog: &dyn LakeCatalog) -> Result<String> {
-    let entries = catalog.list_tables().await?;
-    let specs: Vec<DuckDbViewSpec> = entries.iter().map(DuckDbViewSpec::from).collect();
-    render_duckdb_views_sql(&specs)
 }
 
 /// Asynchronous executor for running `DuckDB` post-commit SQL scripts against committed Iceberg

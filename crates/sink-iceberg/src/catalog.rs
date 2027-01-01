@@ -1,6 +1,5 @@
-//! Apache Iceberg SQL Catalog abstraction (`LakeCatalog`), canonical Postgres SQL queries
-//! targeting `iceberg.iceberg_tables`, and an exact compare-and-swap (CAS) in-memory catalog
-//! implementation (ADR 0004).
+//! Apache Iceberg SQL Catalog abstraction (`LakeCatalog`) and an exact compare-and-swap (CAS)
+//! in-memory catalog implementation (ADR 0004).
 
 #[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
@@ -14,50 +13,6 @@ use unbak_core::Error;
 
 #[cfg(any(test, feature = "test-support"))]
 use crate::type_mapper::validate_ident;
-
-/// Canonical Postgres DDL creating the dedicated `iceberg` schema inside unbak's metadata DB
-/// (ADR 0004).
-pub const SQL_CREATE_ICEBERG_SCHEMA: &str = "CREATE SCHEMA IF NOT EXISTS iceberg";
-
-/// Canonical Postgres DDL creating `iceberg.iceberg_tables` matching the iceberg-rust / JDBC SQL
-/// catalog layout.
-pub const SQL_CREATE_ICEBERG_TABLES_DDL: &str = "\
-CREATE TABLE IF NOT EXISTS iceberg.iceberg_tables (
-    catalog_name VARCHAR(255) NOT NULL,
-    table_namespace VARCHAR(255) NOT NULL,
-    table_name VARCHAR(255) NOT NULL,
-    metadata_location VARCHAR(1000) NOT NULL,
-    previous_metadata_location VARCHAR(1000),
-    PRIMARY KEY (catalog_name, table_namespace, table_name)
-)";
-
-/// Canonical Postgres query to load a table's current metadata pointer from
-/// `iceberg.iceberg_tables`.
-pub const SQL_LOAD_TABLE: &str = "\
-SELECT catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location \
-FROM iceberg.iceberg_tables \
-WHERE catalog_name = $1 AND table_namespace = $2 AND table_name = $3";
-
-/// Canonical Postgres query to register a new Iceberg table in `iceberg.iceberg_tables`.
-pub const SQL_CREATE_TABLE: &str = "\
-INSERT INTO iceberg.iceberg_tables \
-(catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location) \
-VALUES ($1, $2, $3, $4, NULL)";
-
-/// Canonical Postgres compare-and-swap (CAS) statement advancing `metadata_location` atomically
-/// only when the currently stored `metadata_location` still equals `$2`.
-pub const SQL_COMMIT_METADATA_CAS: &str = "\
-UPDATE iceberg.iceberg_tables \
-SET metadata_location = $1, previous_metadata_location = $2 \
-WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND metadata_location = $2";
-
-/// Canonical Postgres query listing all Iceberg tables registered under a catalog in deterministic
-/// order.
-pub const SQL_LIST_TABLES: &str = "\
-SELECT catalog_name, table_namespace, table_name, metadata_location, previous_metadata_location \
-FROM iceberg.iceberg_tables \
-WHERE catalog_name = $1 \
-ORDER BY table_namespace, table_name";
 
 /// Row stored in `iceberg.iceberg_tables` identifying a table's current and previous Iceberg v2
 /// metadata locations.
@@ -187,7 +142,7 @@ pub trait LakeCatalog: Send + Sync {
     ) -> std::result::Result<CatalogTableEntry, CatalogError>;
 
     /// Atomically advance `metadata_location` from `expected_prev_location` to `new_location`
-    /// using compare-and-swap semantics (`SQL_COMMIT_METADATA_CAS`).
+    /// using compare-and-swap semantics.
     ///
     /// # Errors
     /// Returns [`CatalogError::TableNotFound`] if the table is missing,
@@ -363,19 +318,6 @@ impl LakeCatalog for InMemorySqlCatalog {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn canonical_sql_targets_iceberg_tables_with_cas_predicate() {
-        assert!(SQL_COMMIT_METADATA_CAS.contains("UPDATE iceberg.iceberg_tables"));
-        assert!(
-            SQL_COMMIT_METADATA_CAS
-                .contains("SET metadata_location = $1, previous_metadata_location = $2")
-        );
-        assert!(SQL_COMMIT_METADATA_CAS.contains(
-            "WHERE catalog_name = $3 AND table_namespace = $4 AND table_name = $5 AND metadata_location = $2"
-        ));
-        assert!(SQL_CREATE_ICEBERG_TABLES_DDL.contains("iceberg.iceberg_tables"));
-    }
 
     #[tokio::test]
     async fn in_memory_sql_catalog_enforces_exact_cas_semantics() {

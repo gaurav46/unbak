@@ -37,7 +37,7 @@ use unbak_types::LogicalType;
 use sink_iceberg::{
     DuckDbViewSpec, ICEBERG_FORMAT_VERSION, IcebergConfig, IcebergSink, IcebergTypeMapper,
     InMemorySqlCatalog, LakeCatalog, TableMetadataV2, deterministic_data_file_path,
-    read_parquet_batches, render_duckdb_views_from_catalog, render_duckdb_views_sql,
+    read_parquet_batches, render_duckdb_views_sql,
 };
 
 static TEST_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -759,9 +759,9 @@ async fn duckdb_views_generation_and_sqli_rejection() {
             .expect("commit");
     }
 
-    let sql = render_duckdb_views_from_catalog(catalog.as_ref())
-        .await
-        .expect("render views from catalog");
+    let entries = catalog.list_tables().await.expect("list catalog tables");
+    let specs: Vec<DuckDbViewSpec> = entries.iter().map(DuckDbViewSpec::from).collect();
+    let sql = render_duckdb_views_sql(&specs).expect("render views from catalog");
 
     let patients_entry = catalog
         .load_table("dbo", "p0_synthetic_patients")

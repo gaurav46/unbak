@@ -3,16 +3,15 @@
 //! Provides:
 //! - [`IcebergTypeMapper`] mapping all 19 canonical [`unbak_types::LogicalType`] variants to
 //!   Apache Iceberg v2 primitive types with deterministic column field IDs (`1..=N`).
-//! - [`LakeCatalog`] async trait and canonical Postgres `iceberg.iceberg_tables` SQL queries
-//!   (plus `InMemorySqlCatalog` under the `test-support` Cargo feature or crate unit tests with
-//!   exact compare-and-swap (CAS) commit semantics).
+//! - [`LakeCatalog`] async trait (plus `InMemorySqlCatalog` under the `test-support` Cargo feature
+//!   or crate unit tests with exact compare-and-swap (CAS) commit semantics).
 //! - [`TableMetadataV2`] and [`SnapshotManifest`] builders serialized atomically to
 //!   `<location>/metadata/v<seq>-<hash>.metadata.json`.
 //! - Rolling ZSTD-compressed Parquet writer ([`PartitionParquetWriter`], [`write_parquet_batch`])
 //!   streaming deterministic run-scoped partition-keyed files
 //!   (`data/<run_segment>-<partition_id>-<file_seq:06>.parquet`) under [`unbak_core::ByteBudget`].
 //! - [`IcebergSink`] implementing [`unbak_core::Sink`] (`prepare` -> `write` -> `commit`/`abort`).
-//! - Safe `DuckDB` view generator ([`render_duckdb_views_sql`], [`render_duckdb_views_from_catalog`]).
+//! - Safe `DuckDB` view generator ([`render_duckdb_views_sql`]).
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
@@ -26,14 +25,10 @@ pub mod writer;
 
 #[cfg(any(test, feature = "test-support"))]
 pub use catalog::InMemorySqlCatalog;
-pub use catalog::{
-    CatalogError, CatalogTableEntry, LakeCatalog, SQL_COMMIT_METADATA_CAS,
-    SQL_CREATE_ICEBERG_SCHEMA, SQL_CREATE_ICEBERG_TABLES_DDL, SQL_CREATE_TABLE, SQL_LIST_TABLES,
-    SQL_LOAD_TABLE,
-};
+pub use catalog::{CatalogError, CatalogTableEntry, LakeCatalog};
 pub use duckdb::{
     CliDuckDbExecutor, DuckDbSqlExecutor, DuckDbViewSpec, escape_sql_string_literal,
-    render_duckdb_views_from_catalog, render_duckdb_views_sql,
+    render_duckdb_views_sql,
 };
 pub use metadata::{
     ColumnMetric, DEFAULT_LAST_PARTITION_ID, DEFAULT_MAX_SNAPSHOT_LOG, DEFAULT_MAX_SNAPSHOTS,
