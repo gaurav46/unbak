@@ -164,7 +164,6 @@ export interface ChannelEditorFormProps {
   pipelineNameById: ReadonlyMap<string, string>;
   smtpConfigured: boolean;
   smtpIsSuccess: boolean;
-  canConfigureSmtp?: boolean;
   configureSmtpButtonRef: RefObject<HTMLButtonElement | null>;
   onOpenSmtpDialog: () => void;
   onEditingChannelIdChange: (channelId: string | null) => void;
@@ -191,7 +190,6 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
   pipelineNameById,
   smtpConfigured,
   smtpIsSuccess,
-  canConfigureSmtp = false,
   configureSmtpButtonRef,
   onOpenSmtpDialog,
   onEditingChannelIdChange,
@@ -285,8 +283,7 @@ export const ChannelEditorForm = memo(function ChannelEditorForm({
     'webhook' | { kind: 'custom_header'; rowId: string } | null
   >(null);
 
-  const showInlineSmtpWarning =
-    canConfigureSmtp && kind === 'email' && smtpIsSuccess && !smtpConfigured;
+  const showInlineSmtpWarning = kind === 'email' && smtpIsSuccess && !smtpConfigured;
   const armInlineSmtpBannerFocusRestore = useDismissFocusRestore({
     isVisible: showInlineSmtpWarning,
     returnFocusRef: configureSmtpButtonRef,

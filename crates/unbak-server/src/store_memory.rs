@@ -40771,14 +40771,6 @@ impl MetadataStore for InMemoryStore {
             &user.permission_overrides,
             ws_overrides,
         );
-        if !is_platform_admin {
-            effective_perms.retain(|p| {
-                !p.requires_platform_admin()
-                    || (*p == Permission::WorkerExecute
-                        && user.is_service_account
-                        && caller.pinned_workspace_id.is_none())
-            });
-        }
         if caller.pinned_workspace_id.is_some() {
             effective_perms.retain(|p| !p.is_platform_only());
         }

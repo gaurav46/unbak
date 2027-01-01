@@ -10,7 +10,6 @@ import { useSession } from '../context/SessionContext';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { ChannelEditorForm, type ChannelEditorFormHandle } from './ChannelEditorForm';
 import { ConfiguredChannelsList } from './ConfiguredChannelsList';
-import { PermissionNotice } from './PermissionNotice';
 import {
   RecentDeliveriesSection,
   type RecentDeliveriesSectionHandle,
@@ -26,12 +25,12 @@ export function NotificationChannelsPanel({
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: NotificationChannelsPanelProps = {}) {
-  const { hasPermission, isPlatformAdmin } = useSession();
+  const { hasPermission } = useSession();
   const canReadKeys = hasPermission('keys:read');
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
 
-  const smtpQuery = useWorkspaceSmtpSettings(isPlatformAdmin);
+  const smtpQuery = useWorkspaceSmtpSettings(true);
   const channelsQuery = useNotificationChannels(true);
   const keysQuery = useKeys(canReadKeys);
   const pipelinesQuery = usePipelines(canReadCatalog);
@@ -106,34 +105,27 @@ export function NotificationChannelsPanel({
 
   return (
     <div className="space-y-5">
-      {isPlatformAdmin ? (
-        <WorkspaceSmtpSection
-          sectionRef={smtpSectionRef}
-          smtpSettings={smtpQuery.data}
-          smtpIsLoading={smtpQuery.isLoading}
-          smtpIsError={smtpQuery.isError}
-          smtpIsSuccess={smtpQuery.isSuccess}
-          smtpIsFetching={smtpQuery.isFetching}
-          smtpErrorUpdateCount={smtpQuery.errorUpdateCount}
-          onRetrySmtp={handleRetrySmtp}
-          secrets={secrets}
-          keysIsLoading={keysQuery.isLoading}
-          keysError={keysQuery.error}
-          keysIsFetching={keysQuery.isFetching}
-          onRetryKeys={handleRetryKeys}
-          canReadKeys={canReadKeys}
-          canManageKeys={canManageKeys}
-          activeEmailChannelCount={activeEmailChannelCount}
-          totalEmailChannelCount={totalEmailChannelCount}
-          configureSmtpButtonRef={configureSmtpButtonRef}
-          onSmtpSaved={handleSmtpSaved}
-        />
-      ) : (
-        <PermissionNotice title="Platform-managed SMTP relay" badge="Platform admin only">
-          Platform administrators manage SMTP relay settings for email delivery. You can still
-          create and edit alert channels and review delivery history for this workspace.
-        </PermissionNotice>
-      )}
+      <WorkspaceSmtpSection
+        sectionRef={smtpSectionRef}
+        smtpSettings={smtpQuery.data}
+        smtpIsLoading={smtpQuery.isLoading}
+        smtpIsError={smtpQuery.isError}
+        smtpIsSuccess={smtpQuery.isSuccess}
+        smtpIsFetching={smtpQuery.isFetching}
+        smtpErrorUpdateCount={smtpQuery.errorUpdateCount}
+        onRetrySmtp={handleRetrySmtp}
+        secrets={secrets}
+        keysIsLoading={keysQuery.isLoading}
+        keysError={keysQuery.error}
+        keysIsFetching={keysQuery.isFetching}
+        onRetryKeys={handleRetryKeys}
+        canReadKeys={canReadKeys}
+        canManageKeys={canManageKeys}
+        activeEmailChannelCount={activeEmailChannelCount}
+        totalEmailChannelCount={totalEmailChannelCount}
+        configureSmtpButtonRef={configureSmtpButtonRef}
+        onSmtpSaved={handleSmtpSaved}
+      />
 
       {/* Main 12-column configuration split */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -173,7 +165,6 @@ export function NotificationChannelsPanel({
           pipelineNameById={pipelineNameById}
           smtpConfigured={Boolean(smtpQuery.data?.configured)}
           smtpIsSuccess={smtpQuery.isSuccess}
-          canConfigureSmtp={isPlatformAdmin}
           configureSmtpButtonRef={configureSmtpButtonRef}
           onOpenSmtpDialog={handleOpenSmtpDialog}
           onEditingChannelIdChange={setEditingChannelId}
