@@ -4,13 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { API_BASE } from '../api/client';
+import { API_BASE, setBearerToken } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
   setLazyImportInterceptor,
 } from '../lib/lazyWithRetry';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import type {
   CatalogTable,
@@ -4465,5 +4466,128 @@ describe('SubsettingPanel', () => {
     expect(vfkToggle).toHaveAttribute('aria-expanded', 'false');
     expect(vfkToggle).not.toHaveAttribute('aria-controls');
     expect(document.getElementById(panelId!)).toBeNull();
+  });
+
+  it('validates target root_predicate against target catalog columns and checks RLIKE patterns with the server', async () => {
+    setBearerToken(issueMockSession('alex.steward').accessToken);
+    let failServer = false;
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, async ({ request }) => {
+        if (failServer) {
+          return HttpResponse.json({ error: 'unavailable' }, { status: 503 });
+        }
+        const body = (await request.json()) as { predicate: string };
+        if (body.predicate.includes('(?=')) {
+          return HttpResponse.json({
+            valid: false,
+            error: 'invalid RLIKE regex: look-around is not supported',
+          });
+        }
+        return HttpResponse.json({ valid: true, error: null });
+      }),
+    );
+
+    try {
+      const catalogWithColumns: CatalogTable[] = CATALOG.map((ct) =>
+        ct.schema_name === 'dbo' && ct.table_name === 'Patients'
+          ? {
+              ...ct,
+              columns: [
+                {
+                  id: 'c-patient-id',
+                  name: 'patient_id',
+                  ordinal: 1,
+                  native_type: 'int',
+                  logical_type: 'int64',
+                  nullable: false,
+                  is_primary_key: true,
+                },
+                {
+                  id: 'c-mrn',
+                  name: 'mrn',
+                  ordinal: 2,
+                  native_type: 'varchar(64)',
+                  logical_type: 'utf8',
+                  nullable: false,
+                  is_primary_key: false,
+                },
+              ],
+            }
+          : ct,
+      );
+
+      function SubsettingValidationHarness() {
+        const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'predicate-validation-test',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+        });
+        return (
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={catalogWithColumns}
+            subsetting={subsetting}
+            editable={true}
+            onChange={setSubsetting}
+          />
+        );
+      }
+
+      render(<SubsettingValidationHarness />);
+
+      const predicateInput = screen.getByRole('textbox', { name: 'Optional WHERE predicate' });
+
+      // Unknown column in dbo.Patients -> immediate error banner + aria-invalid
+      fireEvent.change(predicateInput, { target: { value: "ghost_col = 'x'" } });
+      expect(screen.getByTestId('subset-predicate-error-banner-0')).toHaveTextContent(
+        /Unknown column "ghost_col" in dbo\.Patients\./i,
+      );
+      expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Valid non-RLIKE column from CATALOG -> verified banner
+      fireEvent.change(predicateInput, { target: { value: 'patient_id > 100' } });
+      expect(screen.getByTestId('subset-predicate-valid-banner-0')).toHaveTextContent(
+        /Valid predicate/i,
+      );
+      expect(predicateInput).not.toHaveAttribute('aria-invalid');
+
+      // Invalid RLIKE regex -> debounced server rejection
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '(?=foo)bar'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-error-banner-0')).toHaveTextContent(
+          /look-around is not supported/i,
+        );
+      });
+      expect(predicateInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Valid RLIKE regex -> server verification succeeds
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^MRN-[0-9]+$'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-valid-banner-0')).toHaveTextContent(
+          /RLIKE pattern verified/i,
+        );
+      });
+      expect(predicateInput).not.toHaveAttribute('aria-invalid');
+
+      // Unreachable validation endpoint -> explicit warning banner
+      failServer = true;
+      fireEvent.change(predicateInput, { target: { value: "mrn RLIKE '^ALT-[0-9]+$'" } });
+      await waitFor(() => {
+        expect(screen.getByTestId('subset-predicate-warning-banner-0')).toHaveTextContent(
+          /Could not verify RLIKE pattern with the server/i,
+        );
+      });
+    } finally {
+      setBearerToken(null);
+    }
   });
 });

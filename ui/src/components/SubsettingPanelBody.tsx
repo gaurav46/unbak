@@ -67,6 +67,7 @@ import {
 import { LazyInlineSection } from './LazyInlineSection';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
+import { RowPredicateField } from './RowPredicateField';
 import { ScrollableRegion } from './ScrollableRegion';
 import type { SubsetCascadeGraphHandle } from './SubsetCascadeGraph';
 import { VirtualizedList } from './VirtualizedList';
@@ -127,6 +128,8 @@ export interface SubsettingPanelBodyProps {
   snapshotReady?: boolean;
   /** Reports the computed cascade wave count to the synchronous header shell. */
   onWaveCountChange?: (waveCount: number) => void;
+  /** Optional focus request emitted when save-time validation rejects a target's root_predicate. */
+  predicateFocusRequest?: { targetIndex: number; token: number } | null;
 }
 
 function tableKey(t: { schema_name: string; table_name: string }): string {
@@ -1617,7 +1620,24 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   snapshotId = null,
   snapshotReady = true,
   onWaveCountChange,
+  predicateFocusRequest = null,
 }: SubsettingPanelBodyProps) {
+  const catalogColumnsByTableKey = useMemo(() => {
+    const map = new Map<string, readonly string[]>();
+    for (const ct of catalogTables) {
+      map.set(
+        tableKey(ct),
+        ct.columns.map((c) => c.name),
+      );
+    }
+    return map;
+  }, [catalogTables]);
+
+  const targetPredicateInputRefs = useRef<Map<number, HTMLInputElement | null>>(new Map());
+  useEffect(() => {
+    if (!predicateFocusRequest) return;
+    targetPredicateInputRefs.current.get(predicateFocusRequest.targetIndex)?.focus();
+  }, [predicateFocusRequest]);
   const eligibleTargets = useMemo(
     () => tables.filter((t) => (t.mode ?? 'de_identify') === 'de_identify'),
     [tables],
@@ -2270,24 +2290,46 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                     </span>
                   </div>
 
-                  <label className="block space-y-1">
-                    <span className="text-[11px] font-medium text-slate-700">
+                  <div className="space-y-1">
+                    <label
+                      htmlFor={`${rowSelectId}-root-predicate`}
+                      className="block text-[11px] font-medium text-slate-700"
+                    >
                       Optional WHERE predicate
-                    </span>
-                    <TextInput
-                      disabled={!editable}
-                      value={target.root_predicate ?? ''}
-                      onChange={(e) => patchTarget(idx, { root_predicate: e.target.value || null })}
+                    </label>
+                    <RowPredicateField
+                      layout="compact"
+                      id={`${rowSelectId}-root-predicate`}
+                      inputRef={(el) => {
+                        if (el) {
+                          targetPredicateInputRefs.current.set(idx, el);
+                        } else {
+                          targetPredicateInputRefs.current.delete(idx);
+                        }
+                      }}
+                      tableName={rowTargetKey}
+                      value={target.root_predicate}
+                      catalogColumnNames={catalogColumnsByTableKey.get(rowTargetKey) ?? []}
+                      editable={editable}
+                      showValidateButton={true}
+                      clearLabel={`Clear WHERE predicate for ${rowTargetKey}`}
+                      placeholder="e.g. region_code = 'US'"
+                      statusBannerTestIds={{
+                        valid: `subset-predicate-valid-banner-${idx}`,
+                        invalid: `subset-predicate-error-banner-${idx}`,
+                        checking: `subset-predicate-checking-banner-${idx}`,
+                        warning: `subset-predicate-warning-banner-${idx}`,
+                      }}
+                      onChange={(next) => patchTarget(idx, { root_predicate: next || null })}
+                      onClear={() => patchTarget(idx, { root_predicate: null })}
                       onBlur={(e) => {
                         const normalized = e.target.value.trim() || null;
                         if ((target.root_predicate ?? null) !== normalized) {
                           patchTarget(idx, { root_predicate: normalized });
                         }
                       }}
-                      placeholder="e.g. region_code = 'US'"
-                      className="w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
                     />
-                  </label>
+                  </div>
 
                   <div className="flex md:pt-5 justify-end">
                     <button

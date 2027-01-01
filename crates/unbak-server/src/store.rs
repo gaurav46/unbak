@@ -5882,7 +5882,37 @@ pub(crate) fn validate_policy_definition_with_lookup(
             col_info.insert(col.column.as_str(), (effective_label, col.action));
         }
 
-        for row_rule in &table.rows {
+        for (row_idx, row_rule) in table.rows.iter().enumerate() {
+            if let Some(raw_exclude) = row_rule.exclude_when.as_deref() {
+                let trimmed = raw_exclude.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "table `{table_key}` row rule #{} `exclude_when` must be non-empty when set",
+                        row_idx + 1
+                    )));
+                }
+                unbak_policy::RowPredicate::parse(trimmed).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "table `{table_key}` row rule #{} invalid `exclude_when` predicate: {err}",
+                        row_idx + 1
+                    ))
+                })?;
+            }
+            if let Some(raw_when) = row_rule.when.as_deref() {
+                let trimmed = raw_when.trim();
+                if trimmed.is_empty() {
+                    return Err(ServerError::Validation(format!(
+                        "table `{table_key}` row rule #{} `when` must be non-empty when set",
+                        row_idx + 1
+                    )));
+                }
+                unbak_policy::RowPredicate::parse(trimmed).map_err(|err| {
+                    ServerError::Validation(format!(
+                        "table `{table_key}` row rule #{} invalid `when` predicate: {err}",
+                        row_idx + 1
+                    ))
+                })?;
+            }
             for (col_name, override_spec) in &row_rule.column_overrides {
                 let Some((label_opt, base_action)) = col_info.get(col_name.as_str()).copied()
                 else {
@@ -13283,7 +13313,7 @@ mod tests {
                 "rows": [
                     {
                         "exclude_when": null,
-                        "when": "diagnosis_code LIKE 'F%'",
+                        "when": "diagnosis_code RLIKE '^F'",
                         "column_overrides": {
                             "notes": {
                                 "action": "redact",
@@ -13403,6 +13433,64 @@ mod tests {
             validate_policy_definition(PolicyEnvironment::LowerEnv, &bad_keep_last),
             Err(ServerError::Validation(_))
         ));
+    }
+
+    #[test]
+    fn row_rule_predicates_are_validated_with_row_predicate_parser() {
+        // Invalid syntax in `when` is rejected with ServerError::Validation.
+        let mut invalid_when =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        invalid_when.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("col_a LIKE 'foo%'".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Null.into())]),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &invalid_when),
+            Err(ServerError::Validation(msg)) if msg.contains("row rule #1") && msg.contains("`when`")
+        ));
+
+        // Invalid syntax in `exclude_when` is rejected with ServerError::Validation.
+        let mut invalid_exclude =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        invalid_exclude.tables[0].rows.push(PolicyRowRule {
+            exclude_when: Some("col_a RLIKE '(?=lookahead)'".to_owned()),
+            when: None,
+            column_overrides: BTreeMap::new(),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &invalid_exclude),
+            Err(ServerError::Validation(msg)) if msg.contains("row rule #1") && msg.contains("`exclude_when`")
+        ));
+
+        // Blank `when` or `exclude_when` strings are rejected with ServerError::Validation.
+        let mut blank_exclude =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        blank_exclude.tables[0].rows.push(PolicyRowRule {
+            exclude_when: Some("   ".to_owned()),
+            when: None,
+            column_overrides: BTreeMap::new(),
+        });
+        assert!(matches!(
+            validate_policy_definition(PolicyEnvironment::LowerEnv, &blank_exclude),
+            Err(ServerError::Validation(msg)) if msg.contains("row rule #1") && msg.contains("`exclude_when`")
+        ));
+
+        // Valid `when` and `exclude_when` predicates (including Rust RLIKE) pass validation.
+        let mut valid_rules =
+            single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
+        valid_rules.tables[0].rows.push(PolicyRowRule {
+            exclude_when: Some("col_a RLIKE '(?i)^TEST-[0-9]+$'".to_owned()),
+            when: None,
+            column_overrides: BTreeMap::new(),
+        });
+        valid_rules.tables[0].rows.push(PolicyRowRule {
+            exclude_when: None,
+            when: Some("col_a IN ('A', 'B') AND col_a IS NOT NULL".to_owned()),
+            column_overrides: BTreeMap::from([("col_a".to_owned(), ColumnAction::Null.into())]),
+        });
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &valid_rules)
+            .expect("valid row rule predicates pass validation");
     }
 
     #[test]

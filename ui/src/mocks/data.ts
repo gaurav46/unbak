@@ -1827,7 +1827,7 @@ const CLINICAL_V3: PolicyDefinition = {
       ],
       rows: [
         { exclude_when: "facility_code = 'BH01'", column_overrides: {} },
-        { when: "diagnosis_code LIKE 'F%'", column_overrides: { diagnosis_code: 'null' } },
+        { when: "diagnosis_code IN ('F32', 'F41')", column_overrides: { diagnosis_code: 'null' } },
       ],
     },
   ],
