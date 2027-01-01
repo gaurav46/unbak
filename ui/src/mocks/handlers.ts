@@ -1604,12 +1604,21 @@ function authenticate(request: Request): UserProfile {
     const ws = state.workspaces.find((w) => w.id === requestedWs && w.status === 'active');
     const wsRoles = ws?.members[u.id];
     if (ws && wsRoles && wsRoles.length > 0) {
+      const globalPerms = new Set(profile.permissions);
       profile.roles = [...wsRoles];
       profile.permissions = resolveEffectivePermissions(
         wsRoles,
         u.permission_overrides,
         state.roles,
-      );
+      ).filter((perm) => {
+        if (perm === 'system:settings_manage' || perm === 'worker:execute') {
+          return false;
+        }
+        if (perm === 'users:manage' || perm === 'roles:manage') {
+          return globalPerms.has(perm);
+        }
+        return true;
+      });
       profile.active_workspace_id = ws.id;
     }
   }
@@ -4055,12 +4064,28 @@ export const handlers: HttpHandler[] = [
       throw forbidden('You are not a member of this workspace');
     }
     const effectiveRoles = isPlatformAdmin ? caller.roles : wsRoles;
+    const storedUser = state.users.find((candidate) => candidate.id === caller.id);
+    const globalPerms = new Set(
+      storedUser ? toProfile(storedUser, state).permissions : caller.permissions,
+    );
     return {
       ...caller,
       roles: effectiveRoles,
       permissions: isPlatformAdmin
         ? caller.permissions
-        : resolveEffectivePermissions(effectiveRoles, caller.permission_overrides, state.roles),
+        : resolveEffectivePermissions(
+            effectiveRoles,
+            caller.permission_overrides,
+            state.roles,
+          ).filter((perm) => {
+            if (perm === 'system:settings_manage' || perm === 'worker:execute') {
+              return false;
+            }
+            if (perm === 'users:manage' || perm === 'roles:manage') {
+              return globalPerms.has(perm);
+            }
+            return true;
+          }),
       active_workspace_id: ws.id,
       is_platform_admin: isPlatformAdmin,
     };
