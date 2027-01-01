@@ -169,12 +169,12 @@ python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v
 
 ### Python SDK and orchestrators (`python-sdk` job)
 
-CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and builds and installs the three local packages offline with `--no-deps --no-build-isolation`. On Linux `x86_64` with Python `3.14`, mirror CI with:
+CI pins Python `3.14` on Linux (`x86_64-manylinux_2_17` wheels locked in `python/requirements-ci.txt`) and builds and installs the three local packages offline with `--no-index --no-deps --no-build-isolation`. On Linux `x86_64` with Python `3.14`, mirror CI with:
 
 ```bash
 python3 -m venv .venv-python-sdk
 .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
-.venv-python-sdk/bin/pip install --no-deps --no-build-isolation \
+.venv-python-sdk/bin/pip install --no-index --no-deps --no-build-isolation \
   ./python/unbak-sdk \
   ./python/apache-airflow-providers-unbak \
   ./python/dagster-unbak

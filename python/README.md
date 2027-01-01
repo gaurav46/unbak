@@ -31,12 +31,12 @@ The OpenAPI contract suite (`python/tests/test_openapi_contract.py`) verifies th
 
 ## CI hash-pinned environment
 
-The `python-sdk` CI job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) pins Python `3.14` on Linux (`x86_64-manylinux_2_17`), installs hash-verified third-party dependencies from [`requirements-ci.txt`](requirements-ci.txt) (compiled from [`requirements-ci.in`](requirements-ci.in)), and builds and installs the three local packages offline with `--no-deps --no-build-isolation`:
+The `python-sdk` CI job in [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) pins Python `3.14` on Linux (`x86_64-manylinux_2_17`), installs hash-verified third-party dependencies from [`requirements-ci.txt`](requirements-ci.txt) (compiled from [`requirements-ci.in`](requirements-ci.in)), and builds and installs the three local packages offline with `--no-index --no-deps --no-build-isolation`:
 
 ```bash
 python3 -m venv .venv-python-sdk
 .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
-.venv-python-sdk/bin/pip install --no-deps --no-build-isolation \
+.venv-python-sdk/bin/pip install --no-index --no-deps --no-build-isolation \
   ./python/unbak-sdk \
   ./python/apache-airflow-providers-unbak \
   ./python/dagster-unbak

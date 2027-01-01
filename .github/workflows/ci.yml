@@ -594,7 +594,7 @@ jobs:
         run: |
           python3 -m venv .venv-python-sdk
           .venv-python-sdk/bin/pip install --require-hashes --no-deps -r python/requirements-ci.txt
-          .venv-python-sdk/bin/pip install --no-deps --no-build-isolation \
+          .venv-python-sdk/bin/pip install --no-index --no-deps --no-build-isolation \
             ./python/unbak-sdk \
             ./python/apache-airflow-providers-unbak \
             ./python/dagster-unbak
