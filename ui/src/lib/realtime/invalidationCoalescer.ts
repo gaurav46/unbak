@@ -115,7 +115,7 @@ export function resolveRealtimeInvalidations(event: RealtimeEvent): readonly Inv
       if (event.parent_id) {
         targets.push(opTarget(['connections', event.parent_id, 'discovery-jobs'], { exact: true }));
       }
-      targets.push(auditTarget());
+      targets.push(opTarget(['connections', 'overview']), auditTarget());
       return targets;
     }
     case 'probe_job_updated':

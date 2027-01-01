@@ -8,6 +8,7 @@ import {
   type InfiniteData,
   type Query,
   type QueryClient,
+  type QueryKey,
 } from '@tanstack/react-query';
 import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { isActiveRunStatus } from '../lib/runMetrics';
@@ -244,34 +245,50 @@ export function useConnectionsOverview(options?: {
     enabled: options?.enabled ?? true,
     staleTime: CONNECTIONS_HYDRATION_STALE_TIME_MS,
     queryFn: async ({ signal }) => {
+      const priorUpdateCounts = new Map<string, number>();
+      for (const cached of queryClient.getQueryCache().findAll({ queryKey: ['connections'] })) {
+        priorUpdateCounts.set(cached.queryHash, cached.state.dataUpdateCount);
+      }
+
       const overview = await apiCall('get', '/connections/overview', {
         ...(query ? { query } : {}),
         signal,
       });
-      queryClient.setQueryData(
-        ['connections'],
-        overview.map((entry) => entry.connection),
-      );
-      for (const entry of overview) {
-        const existingSnapshots = queryClient.getQueryData<SourceSnapshot[]>([
-          'connections',
-          entry.connection.id,
-          'snapshots',
-        ]);
-        if (
-          !existingSnapshots ||
-          !entry.has_more_snapshots ||
-          existingSnapshots.length <= entry.snapshots.length
-        ) {
-          queryClient.setQueryData(
-            ['connections', entry.connection.id, 'snapshots'],
-            entry.snapshots,
-          );
+
+      const shouldSeedFromOverview = (targetKey: QueryKey): boolean => {
+        const cached = queryClient.getQueryCache().find({ queryKey: targetKey, exact: true });
+        if (!cached) {
+          return true;
         }
+        if (cached.state.fetchStatus === 'fetching') {
+          return false;
+        }
+        const priorCount = priorUpdateCounts.get(cached.queryHash) ?? 0;
+        return cached.state.dataUpdateCount === priorCount;
+      };
+
+      if (shouldSeedFromOverview(['connections'])) {
         queryClient.setQueryData(
-          ['connections', entry.connection.id, 'discovery-jobs'],
-          entry.discovery_jobs,
+          ['connections'],
+          overview.map((entry) => entry.connection),
         );
+      }
+      for (const entry of overview) {
+        const snapshotsKey = ['connections', entry.connection.id, 'snapshots'] as const;
+        if (shouldSeedFromOverview(snapshotsKey)) {
+          const existingSnapshots = queryClient.getQueryData<SourceSnapshot[]>(snapshotsKey);
+          if (
+            !existingSnapshots ||
+            !entry.has_more_snapshots ||
+            existingSnapshots.length <= entry.snapshots.length
+          ) {
+            queryClient.setQueryData(snapshotsKey, entry.snapshots);
+          }
+        }
+        const discoveryJobsKey = ['connections', entry.connection.id, 'discovery-jobs'] as const;
+        if (shouldSeedFromOverview(discoveryJobsKey)) {
+          queryClient.setQueryData(discoveryJobsKey, entry.discovery_jobs);
+        }
       }
       return overview;
     },
@@ -535,9 +552,14 @@ export function useTriggerDiscovery(connectionId: string) {
         path: { id: connectionId },
       }),
     onSuccess: () =>
-      queryClient.invalidateQueries({
-        queryKey: ['connections', connectionId, 'discovery-jobs'],
-      }),
+      Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ['connections', connectionId, 'discovery-jobs'],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['connections', 'overview'],
+        }),
+      ]),
   });
 }
 
@@ -550,9 +572,14 @@ export function useCancelDiscovery(connectionId: string) {
         path: { id: connectionId, job_id: jobId },
       }),
     onSuccess: () =>
-      queryClient.invalidateQueries({
-        queryKey: ['connections', connectionId, 'discovery-jobs'],
-      }),
+      Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: ['connections', connectionId, 'discovery-jobs'],
+        }),
+        queryClient.invalidateQueries({
+          queryKey: ['connections', 'overview'],
+        }),
+      ]),
   });
 }
 

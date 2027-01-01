@@ -34,11 +34,13 @@ import {
   useAuditLog,
   useBulkResolveSchemaChanges,
   useBulkUpdatePipelineSchedule,
+  useCancelDiscovery,
   useCatalog,
   useClassifications,
   useClearPipeline,
   useClonePipeline,
   useClonePolicy,
+  useConnectionsOverview,
   useCreateConnection,
   useCreateKey,
   useCreateNotificationChannel,
@@ -77,6 +79,7 @@ import {
   useSubmitPolicyVersion,
   useTestNotificationChannelDraft,
   useTestWorkspaceSmtpSettings,
+  useTriggerDiscovery,
   useUpdateConnection,
   useUpdateKey,
   useUpdateNotificationChannel,
@@ -994,6 +997,300 @@ describe('useDiscoveryJobs polling behavior with WebSocket connection state', ()
     expect(getJobsCount).toBe(countAtReconnect);
 
     unmount();
+  });
+});
+
+describe('useTriggerDiscovery and useCancelDiscovery overview invalidation', () => {
+  it('invalidates both per-connection discovery-jobs and ["connections", "overview"] without touching unrelated connection caches', async () => {
+    const targetConnId = '00000000-0000-4000-8002-000000000901';
+    const otherConnId = '00000000-0000-4000-8002-000000000902';
+    const jobId = '00000000-0000-4000-8013-000000000901';
+    server.use(
+      http.post(`${API_BASE}/connections/${targetConnId}/discover`, () =>
+        HttpResponse.json(
+          {
+            id: jobId,
+            connection_id: targetConnId,
+            status: 'pending',
+            requested_by: null,
+            lease_owner: null,
+            lease_expires_at: null,
+            snapshot_id: null,
+            tables_discovered: 0,
+            suggestions_registered: 0,
+            error_detail: null,
+            created_at: '2026-12-14T00:00:00Z',
+            started_at: null,
+            finished_at: null,
+          },
+          { status: 202 },
+        ),
+      ),
+      http.post(`${API_BASE}/connections/${targetConnId}/discovery-jobs/${jobId}/cancel`, () =>
+        HttpResponse.json({
+          id: jobId,
+          connection_id: targetConnId,
+          status: 'cancelled',
+          requested_by: null,
+          lease_owner: null,
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: '2026-12-14T00:00:00Z',
+          started_at: null,
+          finished_at: '2026-12-14T00:00:05Z',
+        }),
+      ),
+    );
+
+    const makeSeededClient = () => {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+      qc.setQueryData(['connections', 'overview'], []);
+      qc.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
+      qc.setQueryData(['connections', targetConnId, 'discovery-jobs'], []);
+      qc.setQueryData(['connections', targetConnId, 'snapshots'], []);
+      qc.setQueryData(['connections', otherConnId, 'discovery-jobs'], []);
+      return qc;
+    };
+
+    // 1. useTriggerDiscovery
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useTriggerDiscovery(targetConnId), { wrapper });
+      await result.current.mutateAsync();
+
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['connections', targetConnId, 'discovery-jobs'],
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(qc.getQueryState(['connections', targetConnId, 'discovery-jobs'])?.isInvalidated).toBe(
+        true,
+      );
+      expect(qc.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['connections', targetConnId, 'snapshots'])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['connections', otherConnId, 'discovery-jobs'])?.isInvalidated).toBe(
+        false,
+      );
+    }
+
+    // 2. useCancelDiscovery
+    {
+      const qc = makeSeededClient();
+      const invalidateSpy = vi.spyOn(qc, 'invalidateQueries');
+      const wrapper = ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={qc}>{children}</QueryClientProvider>
+      );
+      const { result } = renderHook(() => useCancelDiscovery(targetConnId), { wrapper });
+      await result.current.mutateAsync(jobId);
+
+      expect(invalidateSpy).toHaveBeenCalledWith({
+        queryKey: ['connections', targetConnId, 'discovery-jobs'],
+      });
+      expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['connections', 'overview'] });
+      expect(qc.getQueryState(['connections', targetConnId, 'discovery-jobs'])?.isInvalidated).toBe(
+        true,
+      );
+      expect(qc.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+      expect(
+        qc.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
+      ).toBe(true);
+      expect(qc.getQueryState(['connections', targetConnId, 'snapshots'])?.isInvalidated).toBe(
+        false,
+      );
+      expect(qc.getQueryState(['connections', otherConnId, 'discovery-jobs'])?.isInvalidated).toBe(
+        false,
+      );
+    }
+  });
+});
+
+describe('useConnectionsOverview refetch race protection', () => {
+  it('does not overwrite discovery-jobs that updated while GET /connections/overview was in flight', async () => {
+    const connId = '00000000-0000-4000-8002-000000000911';
+    const staleJob = {
+      id: '00000000-0000-4000-8013-000000000911',
+      connection_id: connId,
+      status: 'leased',
+      requested_by: null,
+      lease_owner: 'worker-1',
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: '2026-12-14T00:00:00Z',
+      started_at: '2026-12-14T00:00:01Z',
+      finished_at: null,
+    };
+    const freshJob = {
+      ...staleJob,
+      status: 'completed',
+      snapshot_id: 'snap-911',
+      tables_discovered: 4,
+      finished_at: '2026-12-14T00:00:05Z',
+    };
+
+    let resolveOverview!: () => void;
+    const overviewInFlight = new Promise<void>((resolve) => {
+      resolveOverview = resolve;
+    });
+    let overviewStarted!: () => void;
+    const overviewStartedPromise = new Promise<void>((resolve) => {
+      overviewStarted = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, async () => {
+        overviewStarted();
+        await overviewInFlight;
+        return HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'race-source',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'claims' },
+              secret_id: null,
+              created_by: null,
+              created_at: '2026-12-14T00:00:00Z',
+            },
+            snapshots: [],
+            total_snapshot_count: 0,
+            has_more_snapshots: false,
+            discovery_jobs: [staleJob],
+          },
+        ]);
+      }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    queryClient.setQueryData(['connections', connId, 'discovery-jobs'], [staleJob]);
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useConnectionsOverview(), { wrapper });
+
+    await overviewStartedPromise;
+
+    // Simulate a faster dedicated discovery-jobs refetch landing while overview is still in flight.
+    queryClient.setQueryData(['connections', connId, 'discovery-jobs'], [freshJob]);
+
+    resolveOverview();
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    expect(queryClient.getQueryData(['connections', connId, 'discovery-jobs'])).toEqual([freshJob]);
+  });
+
+  it('does not overwrite discovery-jobs while a dedicated discovery-jobs fetch is actively in flight', async () => {
+    const connId = '00000000-0000-4000-8002-000000000912';
+    const staleJob = {
+      id: '00000000-0000-4000-8013-000000000912',
+      connection_id: connId,
+      status: 'pending',
+      requested_by: null,
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: '2026-12-14T00:00:00Z',
+      started_at: null,
+      finished_at: null,
+    };
+    const latestJob = {
+      ...staleJob,
+      status: 'completed',
+      snapshot_id: 'snap-912',
+      tables_discovered: 7,
+      finished_at: '2026-12-14T00:00:06Z',
+    };
+
+    let resolveJobsFetch!: () => void;
+    const jobsFetchInFlight = new Promise<void>((resolve) => {
+      resolveJobsFetch = resolve;
+    });
+    let jobsFetchStarted!: () => void;
+    const jobsFetchStartedPromise = new Promise<void>((resolve) => {
+      jobsFetchStarted = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/connections/${connId}/discovery-jobs`, async () => {
+        jobsFetchStarted();
+        await jobsFetchInFlight;
+        return HttpResponse.json([latestJob]);
+      }),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: connId,
+              name: 'inflight-race-source',
+              kind: 'postgres',
+              config: { host: 'db.example.com', port: 5432, database: 'claims' },
+              secret_id: null,
+              created_by: null,
+              created_at: '2026-12-14T00:00:00Z',
+            },
+            snapshots: [],
+            total_snapshot_count: 0,
+            has_more_snapshots: false,
+            discovery_jobs: [staleJob],
+          },
+        ]),
+      ),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    // Kick off a dedicated discovery-jobs fetch first and keep it in flight.
+    const jobsPromise = queryClient.fetchQuery({
+      queryKey: ['connections', connId, 'discovery-jobs'],
+      queryFn: async () => {
+        const res = await fetch(`${API_BASE}/connections/${connId}/discovery-jobs`);
+        return (await res.json()) as unknown[];
+      },
+    });
+    await jobsFetchStartedPromise;
+
+    const wrapper = ({ children }: { children: ReactNode }) => (
+      <QueryClientProvider client={queryClient}>{children}</QueryClientProvider>
+    );
+    const { result } = renderHook(() => useConnectionsOverview(), { wrapper });
+
+    await waitFor(() => {
+      expect(result.current.isSuccess).toBe(true);
+    });
+
+    // Overview completed while discovery-jobs was fetching; it must not have seeded staleJob.
+    expect(queryClient.getQueryData(['connections', connId, 'discovery-jobs'])).toBeUndefined();
+
+    resolveJobsFetch();
+    await jobsPromise;
+    expect(queryClient.getQueryData(['connections', connId, 'discovery-jobs'])).toEqual([
+      latestJob,
+    ]);
   });
 });
 

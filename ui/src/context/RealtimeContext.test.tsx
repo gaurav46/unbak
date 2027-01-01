@@ -339,7 +339,9 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
       queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
     ).toBe(false);
 
-    // 2. discovery_job_updated invalidates only ['connections', parent_id, 'discovery-jobs'] exact.
+    // 2. discovery_job_updated invalidates ['connections', parent_id, 'discovery-jobs'] exact and ['connections', 'overview'].
+    queryClient.setQueryData(['connections', 'overview'], []);
+    queryClient.setQueryData(['connections', 'overview', { snapshot_limit: 5 }], []);
     applyResolvedInvalidations(
       queryClient,
       remoteEvent({
@@ -351,6 +353,10 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     );
     expect(
       queryClient.getQueryState(['connections', 'conn-1', 'discovery-jobs'])?.isInvalidated,
+    ).toBe(true);
+    expect(queryClient.getQueryState(['connections', 'overview'])?.isInvalidated).toBe(true);
+    expect(
+      queryClient.getQueryState(['connections', 'overview', { snapshot_limit: 5 }])?.isInvalidated,
     ).toBe(true);
     expect(queryClient.getQueryState(['connections', 'conn-1', 'snapshots'])?.isInvalidated).toBe(
       false,

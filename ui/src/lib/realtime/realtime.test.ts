@@ -1089,6 +1089,27 @@ describe('canUserReceiveEvent RBAC parity', () => {
         filter: { queryKey: ['connections', 'overview'] },
       }),
     );
+
+    const discoveryJobTargets = resolveRealtimeInvalidations(
+      makeEvent({
+        kind: 'discovery_job_updated',
+        screen: 'connections',
+        resource_kind: 'discovery_job',
+        parent_id: 'conn-1',
+      }),
+    );
+    expect(discoveryJobTargets).toContainEqual(
+      expect.objectContaining({
+        lane: 'operational',
+        filter: { queryKey: ['connections', 'conn-1', 'discovery-jobs'], exact: true },
+      }),
+    );
+    expect(discoveryJobTargets).toContainEqual(
+      expect.objectContaining({
+        lane: 'operational',
+        filter: { queryKey: ['connections', 'overview'] },
+      }),
+    );
   });
 
   it('invalidates keys, connections credential-keys, and audit on key realtime events', () => {
