@@ -2276,7 +2276,17 @@ fn compute_run_privacy_report_hash(
 /// column protection strength rankings and a SHA-256 `report_hash`.
 #[must_use]
 pub fn build_run_privacy_report(input: &RunPrivacyReportInput<'_>) -> RunPrivacyReport {
-    let mut columns = Vec::new();
+    let total_policy_columns = input
+        .definition
+        .tables
+        .iter()
+        .fold(0usize, |acc, table| acc.saturating_add(table.columns.len()));
+    let mut columns = Vec::with_capacity(total_policy_columns);
+    let snapshot_lookup: HashMap<(&str, &str), ClassificationLabel> = input
+        .snapshot_classifications
+        .iter()
+        .map(|((table, column), &label)| ((table.as_str(), column.as_str()), label))
+        .collect();
     let mut at_risk_columns: u32 = 0;
     let mut protected_columns: u32 = 0;
     let mut not_sensitive_columns: u32 = 0;
@@ -2287,9 +2297,8 @@ pub fn build_run_privacy_report(input: &RunPrivacyReportInput<'_>) -> RunPrivacy
         let emits_source_rows = table.mode.emits_source_rows();
         for col in &table.columns {
             let effective_label = col.classification.or_else(|| {
-                input
-                    .snapshot_classifications
-                    .get(&(table_ref.clone(), col.column.clone()))
+                snapshot_lookup
+                    .get(&(table_ref.as_str(), col.column.as_str()))
                     .copied()
             });
             let sensitive = effective_label.is_some_and(is_sensitive_label);
