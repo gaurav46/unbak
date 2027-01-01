@@ -435,7 +435,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `TransformParams` fields scoped by transform action: `redact` (`mask_char`, `keep_last`),
   `character_scramble` (`preserve_case`, `consistent`, `consistent_with`),
   `character_substitution` (`preserve_case`), `tokenize` (`format_preserving`), `integer_key`
-  (`min`, `max`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
+  (`min_int`, `max_int`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
   `generalize_over_89`, `consistent_with`), `generalize` (`mode`), `cast` (`target_type`),
   `json_mask` / `xml_mask` / `html_mask` (`path_rules`, `on_parse_error`), `csv_mask` (`delimiter`,
   `quote_char`, `preserve_quotes`, `index_rules`, `default_rule`, `on_parse_error`), `regex_mask`
