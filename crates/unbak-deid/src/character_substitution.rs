@@ -451,7 +451,9 @@ impl CompiledCharacterSubstitution {
             Arc::clone(existing)
         } else {
             let resolved = self.resolve_unicode_block(cache_key);
-            cache.blocks.insert(cache_key, Arc::clone(&resolved));
+            if cache.blocks.len() < MAX_CACHED_UNICODE_BLOCKS {
+                cache.blocks.insert(cache_key, Arc::clone(&resolved));
+            }
             resolved
         };
         let mapped = perm.map(ch);
@@ -968,6 +970,20 @@ mod tests {
         for (&(ch, _), &exp) in reps[..32].iter().zip(&expected[..32]) {
             assert_eq!(compiled.substitute_char(ch), exp);
         }
+
+        // BatchUnicodeBlockCache.blocks must also stay capped at MAX_CACHED_UNICODE_BLOCKS
+        // on high-diversity batches while preserving exact output.
+        let batch_input: String = reps.iter().map(|&(ch, _)| ch).collect();
+        let expected_str: String = expected.iter().copied().collect();
+        let mut batch_cache = BatchUnicodeBlockCache::new();
+        let mut batch_out = String::new();
+        compiled.substitute_str_into_with_batch_cache(
+            &batch_input,
+            &mut batch_out,
+            &mut batch_cache,
+        );
+        assert_eq!(batch_out, expected_str);
+        assert_eq!(batch_cache.blocks.len(), MAX_CACHED_UNICODE_BLOCKS);
     }
 
     #[test]
