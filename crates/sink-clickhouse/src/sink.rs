@@ -519,8 +519,7 @@ async fn acquire_cancellable_with_in_flight(
     in_flight: &mut JoinSet<Result<CompletedFlush>>,
     totals: &mut WriteTotals,
 ) -> Result<BudgetPermit> {
-    let acquire_fut = ctx.budget().acquire_cancellable(bytes, ctx.cancel());
-    tokio::pin!(acquire_fut);
+    let mut acquire_fut = std::pin::pin!(ctx.budget().acquire_cancellable(bytes, ctx.cancel()));
 
     loop {
         tokio::select! {
