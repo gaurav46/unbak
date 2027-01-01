@@ -131,10 +131,9 @@ import { useDisclosureFocus } from '../components/useDisclosureFocus';
 import {
   defaultIncrementalConfig,
   evaluateIncrementalWatermarkValidation,
-  IncrementalTableModeConfig,
   resolveIncrementalSourceConnection,
   type IncrementalSourceConnection,
-} from '../components/IncrementalTableModeConfig';
+} from '../lib/incrementalTableMode';
 import { TableFilterPanel } from '../components/TableFilterPanel';
 import { predicateContainsRlike, validateRowPredicate } from '../lib/rowPredicate';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
@@ -341,6 +340,13 @@ const TablePreviewPanel = lazyWithRetry(
       default: m.TablePreviewPanel,
     })),
   { id: 'table-preview-panel' },
+);
+const IncrementalTableModeConfig = lazyWithRetry(
+  () =>
+    import('../components/IncrementalTableModeConfig').then((m) => ({
+      default: m.IncrementalTableModeConfig,
+    })),
+  { id: 'incremental-table-mode-config' },
 );
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
@@ -7860,18 +7866,34 @@ function TableRuleEditor({
                 </p>
               )}
               {rule.mode === 'incremental' && (
-                <IncrementalTableModeConfig
-                  key={`${policyId}:${tableKey(rule)}`}
-                  policyId={policyId}
-                  rule={rule}
-                  catalog={catalog}
-                  sourceConnection={sourceConnection}
-                  editable={editable}
-                  onOpenConnection={onOpenConnection}
-                  onChange={(nextIncremental) =>
-                    onChange({ ...rule, incremental: nextIncremental })
-                  }
-                />
+                <ErrorBoundary
+                  title="Unable to load incremental configuration."
+                  description="Something went wrong while loading the incremental table configuration panel. Your policy edits are still intact."
+                  onReset={() => {
+                    IncrementalTableModeConfig.reset();
+                  }}
+                >
+                  <Suspense
+                    fallback={
+                      <LoadingStatus as="p" className="text-xs text-slate-600">
+                        Loading incremental configuration…
+                      </LoadingStatus>
+                    }
+                  >
+                    <IncrementalTableModeConfig
+                      key={`${policyId}:${tableKey(rule)}`}
+                      policyId={policyId}
+                      rule={rule}
+                      catalog={catalog}
+                      sourceConnection={sourceConnection}
+                      editable={editable}
+                      onOpenConnection={onOpenConnection}
+                      onChange={(nextIncremental) =>
+                        onChange({ ...rule, incremental: nextIncremental })
+                      }
+                    />
+                  </Suspense>
+                </ErrorBoundary>
               )}
               {rule.mode === 'full_refresh_append' && (
                 <div

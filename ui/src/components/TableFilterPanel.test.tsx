@@ -6,7 +6,7 @@ import { API_BASE, setBearerToken } from '../api/client';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { TableFilterPanel } from './TableFilterPanel';
-import type { IncrementalSourceConnection } from './IncrementalTableModeConfig';
+import type { IncrementalSourceConnection } from '../lib/incrementalTableMode';
 
 function Harness({
   initialValue,
