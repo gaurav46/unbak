@@ -722,6 +722,41 @@ async fn remote_cli_multi_workspace_context_isolation_and_pinned_tokens() {
     let slug_pqt_str = slug_pqt_file.to_string_lossy().into_owned();
     let uuid_pqt_str = uuid_pqt_file.to_string_lossy().into_owned();
 
+    // 0. Login targeting an unknown workspace fails verification, revokes the freshly minted session,
+    // and does not persist a profile.
+    let bad_login_cli = Cli::try_parse_from([
+        "unbak",
+        "--json",
+        "--server",
+        &base_url,
+        "--config",
+        &cfg_str,
+        "auth",
+        "login",
+        "--workspace",
+        "nonexistent-ws",
+        "--username",
+        "cli_admin",
+        "--password-file",
+        &pw_str,
+    ])
+    .expect("parse bad login");
+    execute_with_env(bad_login_cli, RemoteContextEnv::default())
+        .await
+        .expect_err("auth login with unknown workspace must fail verification");
+    let leaked_sessions = store
+        .list_user_sessions(admin_actor.id(), &[0u8; 32])
+        .await
+        .expect("list user sessions after failed login");
+    assert!(
+        leaked_sessions.is_empty(),
+        "failed auth login must best-effort logout the newly minted session, found {leaked_sessions:?}"
+    );
+    assert!(
+        !config_path.exists(),
+        "failed auth login must not write CLI config file"
+    );
+
     // 1. Login targeting `--workspace analytics` saves workspace in profile and reports active_workspace_id.
     let login_out = run_cli(
         &[

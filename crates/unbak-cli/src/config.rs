@@ -296,6 +296,11 @@ pub fn resolve_remote_context(
         (None, "none")
     };
 
+    let stored_matches_server = match (server_url.as_deref(), stored) {
+        (Some(resolved), Some(profile)) => server_urls_match(resolved, &profile.server_url),
+        _ => false,
+    };
+
     let workspace = overrides
         .workspace
         .as_deref()
@@ -308,8 +313,9 @@ pub fn resolve_remote_context(
                 .filter(|s| !s.is_empty())
         })
         .or_else(|| {
-            stored
-                .and_then(|p| p.workspace.as_deref())
+            stored_matches_server
+                .then(|| stored.and_then(|p| p.workspace.as_deref()))
+                .flatten()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
@@ -324,6 +330,18 @@ pub fn resolve_remote_context(
         workspace,
         allow_insecure_http: overrides.allow_insecure_http || env.allow_insecure_http,
     })
+}
+
+fn server_urls_match(a: &str, b: &str) -> bool {
+    let a_trimmed = a.trim().trim_end_matches('/');
+    let b_trimmed = b.trim().trim_end_matches('/');
+    match (
+        reqwest::Url::parse(a_trimmed),
+        reqwest::Url::parse(b_trimmed),
+    ) {
+        (Ok(ua), Ok(ub)) => ua.as_str().trim_end_matches('/') == ub.as_str().trim_end_matches('/'),
+        _ => a_trimmed == b_trimmed,
+    }
 }
 
 fn is_loopback_host(host: &str) -> bool {
@@ -516,7 +534,7 @@ mod tests {
         // 4. Empty/whitespace overrides fall through cleanly.
         let ctx = resolve_remote_context(
             &RemoteOverrides {
-                config_path: Some(cfg_path),
+                config_path: Some(cfg_path.clone()),
                 workspace: Some("   ".to_owned()),
                 ..RemoteOverrides::default()
             },
@@ -527,6 +545,43 @@ mod tests {
         )
         .expect("resolve whitespace fallthrough");
         assert_eq!(ctx.workspace.as_deref(), Some("profile-ws"));
+
+        // 5. Same server URL (even with trailing slash) retains stored profile workspace.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path.clone()),
+                server_url: Some("http://127.0.0.1:8080/".to_owned()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv::default(),
+        )
+        .expect("resolve same server");
+        assert_eq!(ctx.workspace.as_deref(), Some("profile-ws"));
+
+        // 6. Different --server URL ignores stored profile workspace unless explicitly overridden.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path.clone()),
+                server_url: Some("http://127.0.0.1:9090".to_owned()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv::default(),
+        )
+        .expect("resolve different server");
+        assert_eq!(ctx.workspace, None);
+
+        // 7. Explicit --workspace or UNBAK_WORKSPACE still applies when --server targets another URL.
+        let ctx = resolve_remote_context(
+            &RemoteOverrides {
+                config_path: Some(cfg_path),
+                server_url: Some("http://127.0.0.1:9090".to_owned()),
+                workspace: Some("other-ws".to_owned()),
+                ..RemoteOverrides::default()
+            },
+            &RemoteContextEnv::default(),
+        )
+        .expect("resolve different server with explicit workspace");
+        assert_eq!(ctx.workspace.as_deref(), Some("other-ws"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

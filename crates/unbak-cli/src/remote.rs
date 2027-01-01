@@ -758,7 +758,15 @@ pub async fn run_auth(
                 ctx.allow_insecure_http,
             )?
             .with_workspace(ctx.workspace.clone());
-            let me = authed_client.me().await?;
+            let me = match authed_client.me().await {
+                Ok(me) => me,
+                Err(err) => {
+                    // Best-effort revoke the freshly minted session without the failing workspace
+                    // header so the server's AuthUser extractor allows POST /api/auth/logout.
+                    let _ = authed_client.with_workspace(None).logout().await;
+                    return Err(err);
+                }
+            };
 
             let mut cfg = load_config(&ctx.config_path)?;
             cfg.default_profile = ctx.profile_name.clone();
