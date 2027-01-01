@@ -1923,6 +1923,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     if (!editable || !subsetting) return;
     const entry = unifiedVirtualForeignKeys[unifiedIdx];
     if (!entry) return;
+    if (entry.source === 'policy' && !onChangePolicyVirtualForeignKeys) return;
     const vfk = entry.edge;
     const pairs: VirtualFkColumnPair[] = vfk.child_columns.map((col, i) => ({
       childColumn: col,
@@ -1947,6 +1948,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     if (!editable || !subsetting) return;
     const entry = unifiedVirtualForeignKeys[unifiedIdx];
     if (!entry) return;
+    if (entry.source === 'policy' && !onChangePolicyVirtualForeignKeys) return;
     if (armListFocus) {
       armVirtualFkRemovalFocus(unifiedIdx);
     }
@@ -1974,8 +1976,9 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
       }
     }
     if (entry.source === 'policy') {
+      if (!onChangePolicyVirtualForeignKeys) return;
       const nextPolicy = topLevelVirtualForeignKeys.filter((_, i) => i !== entry.sourceIndex);
-      onChangePolicyVirtualForeignKeys?.(nextPolicy);
+      onChangePolicyVirtualForeignKeys(nextPolicy);
       return;
     }
     const nextLegacy = legacyVirtualForeignKeys.filter((_, i) => i !== entry.sourceIndex);
@@ -1986,6 +1989,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     if (!editable || !subsetting) return;
     const idx = unifiedVirtualForeignKeys.findIndex((entry) => entry.edge.name === name);
     if (idx === -1) return;
+    const entry = unifiedVirtualForeignKeys[idx]!;
+    if (entry.source === 'policy' && !onChangePolicyVirtualForeignKeys) return;
     pendingCycleBreakFocusRef.current = true;
     handleRemoveVirtualFk(idx, false);
   };
@@ -2096,8 +2101,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
       parent_columns: parentColumns,
     };
 
-    armVfkEditorCloseFocus();
     if (onChangePolicyVirtualForeignKeys) {
+      armVfkEditorCloseFocus();
       if (editingTarget === null) {
         onChangePolicyVirtualForeignKeys([...topLevelVirtualForeignKeys, saved]);
       } else if (editingTarget.source === 'policy') {
@@ -2120,6 +2125,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
         }
       }
     } else {
+      if (editingTarget?.source === 'policy') return;
+      armVfkEditorCloseFocus();
       const next =
         editingTarget !== null
           ? legacyVirtualForeignKeys.map((v, i) => (i === editingTarget.sourceIndex ? saved : v))
@@ -2526,6 +2533,9 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                   const childMissing = !policyTableKeys.has(childKey);
                   const parentMissing = !policyTableKeys.has(parentKey);
                   const isOrphaned = childMissing || parentMissing;
+                  const canMutateEntry =
+                    editable &&
+                    (entry.source !== 'policy' || Boolean(onChangePolicyVirtualForeignKeys));
                   return (
                     <li
                       key={`${entry.source}-${vfk.name}-${entry.sourceIndex}`}
@@ -2574,7 +2584,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
-                          disabled={!editable}
+                          disabled={!canMutateEntry}
                           aria-label={`Edit virtual FK ${vfk.name}`}
                           onClick={() => handleOpenEditVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
@@ -2584,7 +2594,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                         <button
                           ref={getVirtualFkRemoveBtnRef(idx)}
                           type="button"
-                          disabled={!editable}
+                          disabled={!canMutateEntry}
                           aria-label={`Remove virtual FK ${vfk.name}`}
                           onClick={() => handleRemoveVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"

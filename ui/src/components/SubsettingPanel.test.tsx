@@ -4604,4 +4604,101 @@ describe('SubsettingPanel', () => {
       'vfk_policy_audit,vfk_migrated_encounters',
     );
   });
+
+  it('disables Edit and Remove for policy-level virtual FKs and never mutates legacy entries when onChangePolicyVirtualForeignKeys is omitted', async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+    const subsetting: PolicySubsettingConfig = {
+      targets: [
+        {
+          target_schema: 'dbo',
+          target_table: 'Patients',
+          sample_percent: 10,
+          root_predicate: null,
+        },
+      ],
+      seed_ref: 'readonly-policy-vfk-seed',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_legacy_encounters',
+          child_schema: 'dbo',
+          child_table: 'Encounters',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Patients',
+          parent_columns: ['patient_id'],
+        },
+      ],
+    };
+    const policyVfks = [
+      {
+        name: 'vfk_policy_audit',
+        child_schema: 'dbo',
+        child_table: 'AuditLogs',
+        child_columns: ['encounter_id'],
+        parent_schema: 'dbo',
+        parent_table: 'Encounters',
+        parent_columns: ['encounter_id'],
+      },
+    ];
+
+    const { rerender } = render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        policyVirtualForeignKeys={policyVfks}
+        editable={true}
+        onChange={onChange}
+      />,
+    );
+
+    // Policy-level entry cannot be edited or removed without onChangePolicyVirtualForeignKeys.
+    expect(screen.getByRole('button', { name: 'Edit virtual FK vfk_policy_audit' })).toBeDisabled();
+    expect(
+      screen.getByRole('button', { name: 'Remove virtual FK vfk_policy_audit' }),
+    ).toBeDisabled();
+
+    // Legacy entry remains editable and removable.
+    expect(
+      screen.getByRole('button', { name: 'Edit virtual FK vfk_legacy_encounters' }),
+    ).toBeEnabled();
+    expect(
+      screen.getByRole('button', { name: 'Remove virtual FK vfk_legacy_encounters' }),
+    ).toBeEnabled();
+
+    // If onChangePolicyVirtualForeignKeys is provided when opening Edit and then removed before Save,
+    // saving must not fall through into mutating legacyVirtualForeignKeys[editingTarget.sourceIndex].
+    rerender(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        policyVirtualForeignKeys={policyVfks}
+        editable={true}
+        onChange={onChange}
+        onChangePolicyVirtualForeignKeys={vi.fn()}
+      />,
+    );
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_policy_audit' }));
+    const editForm = screen.getByTestId('virtual-fk-editor');
+    const editName = within(editForm).getByRole('textbox', { name: 'Edge name' });
+    await user.clear(editName);
+    await user.type(editName, 'vfk_policy_audit_renamed');
+
+    rerender(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={subsetting}
+        policyVirtualForeignKeys={policyVfks}
+        editable={true}
+        onChange={onChange}
+      />,
+    );
+    await user.click(within(editForm).getByRole('button', { name: 'Save' }));
+    expect(onChange).not.toHaveBeenCalled();
+  });
 });
