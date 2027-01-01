@@ -27639,6 +27639,11 @@ impl MetadataStore for InMemoryStore {
         let req_destination_namespace_format = &req.destination_namespace_format;
         let req_destination_table_prefix = &req.destination_table_prefix;
         let req_include_destination_metadata_columns = req.include_destination_metadata_columns;
+        let req_dead_letter_policy = match req.dead_letter_policy {
+            Some(inner) => Some(crate::store::validate_dead_letter_policy(inner)?),
+            None => None,
+        };
+        let req_dead_letter_policy_ref = &req_dead_letter_policy;
         let req_tag_ids = &req.tag_ids;
         let req_link_to_parent = req.link_to_parent;
 
@@ -27946,7 +27951,10 @@ impl MetadataStore for InMemoryStore {
                         include_destination_metadata_columns:
                             req_include_destination_metadata_columns
                                 .unwrap_or(source.include_destination_metadata_columns),
-                        dead_letter_policy: source.dead_letter_policy.clone(),
+                        dead_letter_policy: match req_dead_letter_policy_ref {
+                            Some(override_policy) => override_policy.clone(),
+                            None => source.dead_letter_policy.clone(),
+                        },
                         tags: resolved_tags,
                         parent_pipeline_id: req_link_to_parent.then_some(source_pipeline_id),
                         parent_policy_update_available: None,
@@ -28779,6 +28787,7 @@ impl MetadataStore for InMemoryStore {
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
                 include_destination_metadata_columns: pipeline.include_destination_metadata_columns,
+                dead_letter_policy: Some(pipeline.dead_letter_policy.clone()),
                 backfill_new_columns: pipeline.backfill_new_columns,
                 tag_ids,
             },
@@ -28889,6 +28898,11 @@ impl MetadataStore for InMemoryStore {
         )?;
         let next_worker_zone = normalize_optional_worker_zone(cfg.worker_zone.as_deref())
             .map_err(ServerError::Validation)?;
+        let next_dead_letter_policy = match cfg.dead_letter_policy {
+            Some(inner) => Some(crate::store::validate_dead_letter_policy(inner)?),
+            None => None,
+        };
+        let next_dead_letter_policy_ref = &next_dead_letter_policy;
         let now = Timestamp::now();
         let activate_schedule = req.activate_schedule;
         let cfg_schedules = cfg.schedules;
@@ -29268,7 +29282,10 @@ impl MetadataStore for InMemoryStore {
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
-                                    dead_letter_policy: prev.dead_letter_policy.clone(),
+                                    dead_letter_policy: match next_dead_letter_policy_ref {
+                                        Some(policy) => policy.clone(),
+                                        None => prev.dead_letter_policy.clone(),
+                                    },
                                     tags: resolved_tags,
                                     parent_pipeline_id: prev.parent_pipeline_id,
                                     parent_policy_update_available: None,
@@ -29337,7 +29354,9 @@ impl MetadataStore for InMemoryStore {
                                     destination_table_prefix: naming.table_prefix,
                                     include_destination_metadata_columns:
                                         cfg_include_destination_metadata_columns,
-                                    dead_letter_policy: None,
+                                    dead_letter_policy: next_dead_letter_policy_ref
+                                        .clone()
+                                        .flatten(),
                                     tags: resolved_tags,
                                     parent_pipeline_id: None,
                                     parent_policy_update_available: None,
