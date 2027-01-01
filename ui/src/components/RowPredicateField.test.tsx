@@ -174,4 +174,65 @@ describe('RowPredicateField', () => {
     expect(postSpy).toHaveBeenCalledTimes(2);
     expect(input).not.toHaveAttribute('aria-invalid');
   });
+
+  it('suppresses server validation and disables Validate when editable is false, and classifies HTTP 429 and 403 responses', async () => {
+    const postSpy = vi.fn();
+    let statusToReturn = 429;
+    let bodyToReturn: Record<string, unknown> = {
+      error: { code: 'too_many_requests', message: 'rate limited' },
+    };
+
+    server.use(
+      http.post(`${API_BASE}/policies/validate-predicate`, () => {
+        postSpy();
+        return HttpResponse.json(bodyToReturn, { status: statusToReturn });
+      }),
+    );
+
+    const { unmount } = render(
+      <RowPredicateField
+        value="mrn RLIKE '^MRN-'"
+        tableName="dbo.Patients"
+        catalogColumnNames={['mrn']}
+        editable={false}
+        ariaLabel="SQL WHERE predicate for dbo.Patients"
+        showValidateButton={true}
+        statusBannerTestIds={{
+          checking: 'rpf-checking',
+          valid: 'rpf-valid',
+          invalid: 'rpf-invalid',
+          warning: 'rpf-warning',
+        }}
+        onChange={() => undefined}
+      />,
+    );
+
+    expect(screen.getByRole('button', { name: 'Validate' })).toBeDisabled();
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    await new Promise((resolve) => setTimeout(resolve, 350));
+    expect(postSpy).not.toHaveBeenCalled();
+    expect(screen.queryByTestId('rpf-invalid')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('rpf-warning')).not.toBeInTheDocument();
+    unmount();
+
+    // Editable: HTTP 429 and HTTP 403 produce classified warnings (not SQL syntax errors).
+    render(<FieldHarness layout="compact" showValidateButton={true} />);
+    const input = screen.getByRole('textbox', { name: /SQL WHERE predicate for dbo\.Patients/i });
+    fireEvent.change(input, { target: { value: "mrn RLIKE '^MRN-'" } });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('rpf-warning')).toHaveTextContent(
+        /busy|rate|too many requests|try again/i,
+      );
+    });
+    expect(screen.queryByTestId('rpf-invalid')).not.toBeInTheDocument();
+
+    statusToReturn = 403;
+    bodyToReturn = { error: { code: 'forbidden', message: 'Insufficient permission' } };
+    fireEvent.click(screen.getByRole('button', { name: 'Validate' }));
+    await waitFor(() => {
+      expect(screen.getByTestId('rpf-warning')).toHaveTextContent(/Insufficient permission/i);
+    });
+    expect(screen.queryByTestId('rpf-invalid')).not.toBeInTheDocument();
+  });
 });

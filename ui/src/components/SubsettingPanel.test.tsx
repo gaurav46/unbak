@@ -4,13 +4,14 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testi
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { API_BASE } from '../api/client';
+import { API_BASE, setBearerToken } from '../api/client';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
   setLazyImportInterceptor,
 } from '../lib/lazyWithRetry';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import type {
   CatalogTable,

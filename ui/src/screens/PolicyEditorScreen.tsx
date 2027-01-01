@@ -44,7 +44,7 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { errorMessage, formatPredicateValidationError } from '../api/client';
+import { errorMessage } from '../api/client';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import {
   restoreFocusOrFallback,
@@ -3931,9 +3931,9 @@ function PolicyVersionEditor({
                   setMessage({
                     tone: 'error',
                     text:
-                      rowResult.kind === 'unreachable'
-                        ? `Could not verify RLIKE row rule #${rowIdx + 1} (${kind}) for ${tKey} because the validation endpoint is unreachable. Try again before saving.`
-                        : `Invalid row rule #${rowIdx + 1} (${kind}) for ${tKey}: ${rowResult.message}`,
+                      rowResult.kind === 'invalid'
+                        ? `Invalid row rule #${rowIdx + 1} (${kind}) for ${tKey}: ${rowResult.message}`
+                        : rowResult.message,
                   });
                 }
                 handleSelectTable(tKey);
@@ -3971,9 +3971,9 @@ function PolicyVersionEditor({
                 setMessage({
                   tone: 'error',
                   text:
-                    subsetResult.kind === 'unreachable'
-                      ? `Could not verify RLIKE subsetting root predicate for ${targetKey} because the validation endpoint is unreachable. Try again before saving.`
-                      : `Invalid subsetting root predicate for ${targetKey}: ${subsetResult.message}`,
+                    subsetResult.kind === 'invalid'
+                      ? `Invalid subsetting root predicate for ${targetKey}: ${subsetResult.message}`
+                      : subsetResult.message,
                 });
               }
               setPendingSubsetPredicateFocus((prev) => ({
@@ -7407,6 +7407,7 @@ function TableRuleEditor({
     value: ruleExpr,
     tableName: currentTableRef,
     catalogColumnNames: tableCatalogColumnNames,
+    editable,
   });
 
   const tableFkStats = useMemo(() => {
