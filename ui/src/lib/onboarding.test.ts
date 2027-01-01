@@ -325,22 +325,39 @@ describe('computeNextSetupStep', () => {
 
 describe('onboarding dismissal storage', () => {
   afterEach(() => {
+    window.localStorage.clear();
     vi.restoreAllMocks();
   });
 
-  it('persists dismissal per userId in localStorage without affecting other users', () => {
-    expect(isOnboardingDismissed('user-a')).toBe(false);
-    expect(isOnboardingDismissed('user-b')).toBe(false);
+  it('persists dismissal per (userId, workspaceId) in localStorage without affecting other users or workspaces', () => {
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
+    expect(isOnboardingDismissed('user-a', 'ws-b')).toBe(false);
+    expect(isOnboardingDismissed('user-b', 'ws-a')).toBe(false);
 
-    dismissOnboarding('user-a');
-    expect(window.localStorage.getItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a`)).toBe(
+    dismissOnboarding('user-a', 'ws-a');
+    expect(window.localStorage.getItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a:ws-a`)).toBe(
       'true',
     );
-    expect(isOnboardingDismissed('user-a')).toBe(true);
-    expect(isOnboardingDismissed('user-b')).toBe(false);
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(true);
+    expect(isOnboardingDismissed('user-a', 'ws-b')).toBe(false);
+    expect(isOnboardingDismissed('user-b', 'ws-a')).toBe(false);
 
-    window.localStorage.removeItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a`);
-    expect(isOnboardingDismissed('user-a')).toBe(false);
+    window.localStorage.removeItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a:ws-a`);
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
+  });
+
+  it('normalizes blank/null workspaceId to default and ignores legacy unscoped v1 keys', () => {
+    window.localStorage.setItem('unbak.onboardingDismissed.v1:user-a', 'true');
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
+    expect(isOnboardingDismissed('user-a', null)).toBe(false);
+
+    dismissOnboarding('user-a', null);
+    expect(
+      window.localStorage.getItem(`${ONBOARDING_DISMISSED_STORAGE_PREFIX}user-a:default`),
+    ).toBe('true');
+    expect(isOnboardingDismissed('user-a', undefined)).toBe(true);
+    expect(isOnboardingDismissed('user-a', '  ')).toBe(true);
+    expect(isOnboardingDismissed('user-a', 'ws-b')).toBe(false);
   });
 
   it('degrades gracefully when localStorage throws', () => {
@@ -351,7 +368,7 @@ describe('onboarding dismissal storage', () => {
       throw new Error('storage blocked');
     });
 
-    expect(isOnboardingDismissed('user-a')).toBe(false);
-    expect(() => dismissOnboarding('user-a')).not.toThrow();
+    expect(isOnboardingDismissed('user-a', 'ws-a')).toBe(false);
+    expect(() => dismissOnboarding('user-a', 'ws-a')).not.toThrow();
   });
 });

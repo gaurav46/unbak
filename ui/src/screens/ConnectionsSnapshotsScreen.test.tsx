@@ -2867,7 +2867,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
   });
 
-  it('persists Next step dismissal per user in localStorage across reloads', async () => {
+  it('persists Next step dismissal per (user, workspace) in localStorage across reloads without hiding other workspaces', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
@@ -2877,16 +2877,19 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     const operatorSession = issueMockSession('riley.operator');
+    const defaultWorkspaceId = operatorSession.user.active_workspace_id ?? 'default';
     const firstMount = render(<App initialScreen="connections" initialSession={operatorSession} />);
     const onboarding = await screen.findByRole('region', { name: /next step/i });
     await user.click(within(onboarding).getByRole('button', { name: /dismiss next step/i }));
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     expect(
-      window.localStorage.getItem(`unbak.onboardingDismissed.v1:${operatorSession.user.id}`),
+      window.localStorage.getItem(
+        `unbak.onboardingDismissed.v2:${operatorSession.user.id}:${defaultWorkspaceId}`,
+      ),
     ).toBe('true');
     firstMount.unmount();
 
-    // Remounting as the same user keeps Next step dismissed.
+    // Remounting as the same user in the same workspace keeps Next step dismissed.
     const secondMount = render(
       <App initialScreen="connections" initialSession={operatorSession} />,
     );
@@ -2896,6 +2899,20 @@ describe('ConnectionsSnapshotsScreen', () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole('region', { name: /next step/i })).not.toBeInTheDocument();
     secondMount.unmount();
+
+    // Same user in a different workspace still sees Next step.
+    const otherWorkspaceSession = {
+      ...operatorSession,
+      user: {
+        ...operatorSession.user,
+        active_workspace_id: '00000000-0000-0000-0000-000000000002',
+      },
+    };
+    const thirdMount = render(
+      <App initialScreen="connections" initialSession={otherWorkspaceSession} />,
+    );
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+    thirdMount.unmount();
 
     // Another user in the same browser still sees Next step.
     renderAppAs('casey.admin', 'connections');
