@@ -519,8 +519,7 @@ async fn acquire_cancellable_with_in_flight(
     in_flight: &mut JoinSet<Result<CompletedFlush>>,
     totals: &mut WriteTotals,
 ) -> Result<BudgetPermit> {
-    let acquire_fut = ctx.budget().acquire_cancellable(bytes, ctx.cancel());
-    tokio::pin!(acquire_fut);
+    let mut acquire_fut = std::pin::pin!(ctx.budget().acquire_cancellable(bytes, ctx.cancel()));
 
     loop {
         tokio::select! {
@@ -3719,16 +3718,16 @@ SYSTEM REFRESH VIEW mv_two;
             arrow_schema::DataType::Int64,
             false,
         )]));
-        let schema = TargetSchema::new(
-            TableId::new("public", "orders"),
+        let schema = TargetSchema {
+            table: TableId::new("public", "orders"),
             arrow_schema,
-            vec!["id".to_owned()],
-        )
-        .with_destination_naming(DestinationNamingConfig {
-            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
-            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
-            table_prefix: Some("stg_".to_owned()),
-        });
+            primary_key: vec!["id".to_owned()],
+            destination_naming: Some(DestinationNamingConfig {
+                namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+                namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+                table_prefix: Some("stg_".to_owned()),
+            }),
+        };
 
         let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
         let ctx = Ctx::new(
@@ -3816,16 +3815,16 @@ SYSTEM REFRESH VIEW mv_two;
             arrow_schema::DataType::Int64,
             false,
         )]));
-        let schema = TargetSchema::new(
-            TableId::new("public", "orders"),
+        let schema = TargetSchema {
+            table: TableId::new("public", "orders"),
             arrow_schema,
-            vec!["id".to_owned()],
-        )
-        .with_destination_naming(DestinationNamingConfig {
-            namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
-            namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
-            table_prefix: Some("stg_".to_owned()),
-        });
+            primary_key: vec!["id".to_owned()],
+            destination_naming: Some(DestinationNamingConfig {
+                namespace_mode: unbak_core::DestinationNamespaceMode::Custom,
+                namespace_format: Some("staging_${SOURCE_NAMESPACE}".to_owned()),
+                table_prefix: Some("stg_".to_owned()),
+            }),
+        };
 
         let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
         let ctx = Ctx::new(RunId::new("run-ch-403"), budget, CancellationToken::new());

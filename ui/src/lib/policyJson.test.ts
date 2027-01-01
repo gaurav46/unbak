@@ -1887,4 +1887,167 @@ describe('parsePolicyImportJson', () => {
       expect(malformedTopLevel.error).toContain('virtual_foreign_keys must be an array');
     }
   });
+
+  it('validates action, key_name, and nested transform_params across all leaf rule branches', () => {
+    const buildPolicy = (action: string, transformParams: Record<string, unknown>) =>
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Records',
+            columns: [
+              {
+                column: 'payload',
+                action,
+                classification: 'phi.direct',
+                transform_params: transformParams,
+              },
+            ],
+            rows: [],
+          },
+        ],
+      });
+
+    const cases: Array<{
+      name: string;
+      action: string;
+      contextSuffix: string;
+      expectedActionError: string;
+      wrapLeaf: (leaf: Record<string, unknown>) => Record<string, unknown>;
+      extractLeaf: (params: Record<string, unknown>) => Record<string, unknown> | undefined;
+      baseFields?: Record<string, unknown>;
+    }> = [
+      {
+        name: 'path_rules',
+        action: 'json_mask',
+        contextSuffix: '.path_rules[0]',
+        expectedActionError: 'expected a supported composite leaf action.',
+        wrapLeaf: (leaf) => ({ path_rules: [{ path: '$.ssn', ...leaf }] }),
+        extractLeaf: (params) => (params.path_rules as Array<Record<string, unknown>>)?.[0],
+        baseFields: { path: '$.ssn' },
+      },
+      {
+        name: 'element_rule',
+        action: 'array_map',
+        contextSuffix: '.element_rule',
+        expectedActionError: 'expected a supported single-pass element action.',
+        wrapLeaf: (leaf) => ({ element_rule: leaf }),
+        extractLeaf: (params) => params.element_rule as Record<string, unknown> | undefined,
+      },
+      {
+        name: 'index_rules',
+        action: 'csv_mask',
+        contextSuffix: '.index_rules[0]',
+        expectedActionError: 'expected a supported composite leaf action.',
+        wrapLeaf: (leaf) => ({ index_rules: [{ index: 0, ...leaf }] }),
+        extractLeaf: (params) => (params.index_rules as Array<Record<string, unknown>>)?.[0],
+        baseFields: { index: 0 },
+      },
+      {
+        name: 'default_rule',
+        action: 'csv_mask',
+        contextSuffix: '.default_rule',
+        expectedActionError: 'expected a supported composite leaf action.',
+        wrapLeaf: (leaf) => ({ default_rule: leaf }),
+        extractLeaf: (params) => params.default_rule as Record<string, unknown> | undefined,
+      },
+      {
+        name: 'regex_rules.groups',
+        action: 'regex_mask',
+        contextSuffix: '.regex_rules[0].groups[0]',
+        expectedActionError: 'expected a supported composite leaf action.',
+        wrapLeaf: (leaf) => ({ regex_rules: [{ pattern: '(\\d+)', groups: [leaf] }] }),
+        extractLeaf: (params) =>
+          (params.regex_rules as Array<{ groups: Array<Record<string, unknown>> }>)?.[0]
+            ?.groups?.[0],
+      },
+    ];
+
+    for (const tc of cases) {
+      const invalidActionRes = parsePolicyImportJson(
+        buildPolicy(tc.action, tc.wrapLeaf({ action: 'geo' })),
+      );
+      expect(invalidActionRes.ok, `${tc.name} should reject unsupported action`).toBe(false);
+      if (!invalidActionRes.ok) {
+        expect(invalidActionRes.error).toContain(`${tc.contextSuffix}.action "geo"`);
+        expect(invalidActionRes.error).toContain(tc.expectedActionError);
+      }
+
+      const invalidKeyNameRes = parsePolicyImportJson(
+        buildPolicy(tc.action, tc.wrapLeaf({ action: 'tokenize', key_name: 42 })),
+      );
+      expect(invalidKeyNameRes.ok, `${tc.name} should reject non-string key_name`).toBe(false);
+      if (!invalidKeyNameRes.ok) {
+        expect(invalidKeyNameRes.error).toContain(
+          `${tc.contextSuffix}.key_name: expected a string or null.`,
+        );
+      }
+
+      const invalidNestedParamsRes = parsePolicyImportJson(
+        buildPolicy(
+          tc.action,
+          tc.wrapLeaf({ action: 'redact', transform_params: { keep_last: -1 } }),
+        ),
+      );
+      expect(
+        invalidNestedParamsRes.ok,
+        `${tc.name} should propagate invalid nested transform_params`,
+      ).toBe(false);
+      if (!invalidNestedParamsRes.ok) {
+        expect(invalidNestedParamsRes.error).toContain('keep_last');
+        expect(invalidNestedParamsRes.error).toContain(tc.contextSuffix);
+      }
+
+      const validWithNestedRes = parsePolicyImportJson(
+        buildPolicy(
+          tc.action,
+          tc.wrapLeaf({
+            action: 'tokenize',
+            key_name: 'leaf-key',
+            transform_params: { format_preserving: true },
+          }),
+        ),
+      );
+      expect(validWithNestedRes.ok, `${tc.name} should accept valid leaf rule`).toBe(true);
+      if (validWithNestedRes.ok) {
+        const parsedParams = validWithNestedRes.definition.tables[0]?.columns[0]
+          ?.transform_params as Record<string, unknown>;
+        expect(tc.extractLeaf(parsedParams)).toEqual({
+          ...(tc.baseFields ?? {}),
+          action: 'tokenize',
+          key_name: 'leaf-key',
+          transform_params: { format_preserving: true },
+        });
+      }
+
+      const validNullOptionalsRes = parsePolicyImportJson(
+        buildPolicy(
+          tc.action,
+          tc.wrapLeaf({
+            action: 'redact',
+            key_name: null,
+            transform_params: null,
+          }),
+        ),
+      );
+      expect(validNullOptionalsRes.ok, `${tc.name} should omit null optional fields`).toBe(true);
+      if (validNullOptionalsRes.ok) {
+        const parsedParams = validNullOptionalsRes.definition.tables[0]?.columns[0]
+          ?.transform_params as Record<string, unknown>;
+        expect(tc.extractLeaf(parsedParams)).toEqual({
+          ...(tc.baseFields ?? {}),
+          action: 'redact',
+        });
+      }
+    }
+
+    // Preserve existing behavior: index_rules and default_rule do not reject unknown keys.
+    const csvExtraKeysRes = parsePolicyImportJson(
+      buildPolicy('csv_mask', {
+        index_rules: [{ index: 0, action: 'redact', extra_note: 'ignored' }],
+        default_rule: { action: 'keep', extra_note: 'ignored' },
+      }),
+    );
+    expect(csvExtraKeysRes.ok).toBe(true);
+  });
 });

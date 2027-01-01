@@ -1,12 +1,4 @@
-import {
-  useEffect,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  type KeyboardEvent,
-  type SubmitEvent,
-} from 'react';
+import { useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import {
   CircleCheck,
   Info,
@@ -46,6 +38,7 @@ import {
   Select,
   TextInput,
 } from '../../components/FormControls';
+import { InlineConfirmStrip } from '../../components/InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from '../../components/LiveStatusRegion';
 import { ModalDialog } from '../../components/ModalDialog';
 import { QueryErrorBanner } from '../../components/QueryErrorBanner';
@@ -57,9 +50,9 @@ import {
   formatRowActionLabel,
   formatTimestamp,
 } from '../../lib/format';
-import { useCopyFeedback } from '../../lib/useCopyFeedback';
 import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { useUncopiedCredentialGuard } from '../../lib/useUncopiedCredentialGuard';
 import { groupPermissions, InlineErrorAlert, type FeedbackMessage } from './shared';
 
 const FORBIDDEN_OAUTH_SCOPES = new Set<Permission>([
@@ -156,8 +149,6 @@ export function ApplicationsTab({
 
   const createButtonRef = useRef<HTMLButtonElement>(null);
   const dismissBannerButtonRef = useRef<HTMLButtonElement>(null);
-  const cancelDismissButtonRef = useRef<HTMLButtonElement>(null);
-  const mountedRef = useRef(true);
   const nameInputRef = useRef<HTMLInputElement>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
   const ttlInputRef = useRef<HTMLInputElement>(null);
@@ -178,19 +169,6 @@ export function ApplicationsTab({
     returnFocusRef: createButtonRef,
   });
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  useEffect(() => {
-    if (confirmingDismiss) {
-      cancelDismissButtonRef.current?.focus();
-    }
-  }, [confirmingDismiss]);
-
   const clearRevealed = () => {
     setCopyError(null);
     setHasCopiedSecret(false);
@@ -198,53 +176,36 @@ export function ApplicationsTab({
     setRevealed(null);
   };
 
-  const { copy: copyForGuard } = useCopyFeedback({ allowExecCommandFallback: true });
-
-  const copySecretForGuard = async (): Promise<void> => {
-    if (!revealed) return;
-    const ok = await copyForGuard(revealed.clientSecret);
-    if (!ok) {
-      throw new Error(
-        'Clipboard unavailable. Stay on this page to select and copy the client secret manually.',
-      );
-    }
-    if (!mountedRef.current) return;
-    setCopyError(null);
-    setHasCopiedSecret(true);
-    setConfirmingDismiss(false);
-  };
-
-  const clearRevealedRef = useRef(clearRevealed);
-  const copySecretForGuardRef = useRef(copySecretForGuard);
-  useEffect(() => {
-    clearRevealedRef.current = clearRevealed;
-    copySecretForGuardRef.current = copySecretForGuard;
-  });
-
   const hasUncopiedSecret = revealed !== null && !hasCopiedSecret;
 
-  useEffect(() => {
-    if (!onRegisterDirtyGuard) return;
-    if (!hasUncopiedSecret || !revealed) {
-      onRegisterDirtyGuard(null);
-      return;
-    }
-    onRegisterDirtyGuard({
-      title: 'Uncopied OAuth2 client secret',
-      description: (
+  const uncopiedSecretDescription = useMemo(
+    () =>
+      revealed ? (
         <>
           You have not copied the client secret for <strong>{revealed.name}</strong> yet. Once you
           leave this view, the secret will not be shown again.
         </>
-      ),
-      discardLabel: 'Leave without copying',
-      saveLabel: 'Copy secret & continue',
-      canSave: true,
-      discard: () => clearRevealedRef.current(),
-      save: () => copySecretForGuardRef.current(),
-    });
-    return () => onRegisterDirtyGuard(null);
-  }, [hasUncopiedSecret, onRegisterDirtyGuard, revealed]);
+      ) : null,
+    [revealed],
+  );
+
+  useUncopiedCredentialGuard({
+    onRegisterDirtyGuard,
+    hasUncopiedCredential: hasUncopiedSecret,
+    secretValue: revealed?.clientSecret,
+    title: 'Uncopied OAuth2 client secret',
+    description: uncopiedSecretDescription,
+    saveLabel: 'Copy secret & continue',
+    clipboardUnavailableMessage:
+      'Clipboard unavailable. Stay on this page to select and copy the client secret manually.',
+    allowExecCommandFallback: true,
+    onDiscard: clearRevealed,
+    onCopySuccess: () => {
+      setCopyError(null);
+      setHasCopiedSecret(true);
+      setConfirmingDismiss(false);
+    },
+  });
 
   const handleDismissBanner = () => {
     if (hasCopiedSecret) {
@@ -253,28 +214,6 @@ export function ApplicationsTab({
       return;
     }
     setConfirmingDismiss(true);
-  };
-
-  const handleCancelDismiss = () => {
-    setConfirmingDismiss(false);
-    window.requestAnimationFrame(() => {
-      if (mountedRef.current) {
-        dismissBannerButtonRef.current?.focus();
-      }
-    });
-  };
-
-  const handleConfirmDismiss = () => {
-    armBannerDismissFocus();
-    clearRevealed();
-  };
-
-  const handleDismissGroupKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key === 'Escape' && !event.defaultPrevented) {
-      event.preventDefault();
-      event.stopPropagation();
-      handleCancelDismiss();
-    }
   };
 
   const isEditorPending = createApp.isPending || updateApp.isPending;
@@ -614,14 +553,12 @@ export function ApplicationsTab({
             </button>
           </div>
 
-          {confirmingDismiss && (
-            // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
-            <div
-              role="group"
-              aria-label="Confirm dismissing uncopied secret"
-              onKeyDown={handleDismissGroupKeyDown}
-              className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
-            >
+          <InlineConfirmStrip
+            open={confirmingDismiss}
+            onCancel={() => setConfirmingDismiss(false)}
+            onConfirm={clearRevealed}
+            groupLabel="Confirm dismissing uncopied secret"
+            summary={
               <div className="flex min-w-0 items-center gap-2">
                 <TriangleExclamationPoint
                   className="h-4 w-4 shrink-0 text-amber-700"
@@ -631,25 +568,15 @@ export function ApplicationsTab({
                   You have not copied this secret yet. Once dismissed, it cannot be recovered.
                 </p>
               </div>
-              <div className="flex shrink-0 items-center gap-2">
-                <OutlinedButton
-                  ref={cancelDismissButtonRef}
-                  type="button"
-                  size="sm"
-                  onClick={handleCancelDismiss}
-                >
-                  Cancel
-                </OutlinedButton>
-                <button
-                  type="button"
-                  onClick={handleConfirmDismiss}
-                  className="rounded-full bg-amber-800 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-900"
-                >
-                  Dismiss anyway
-                </button>
-              </div>
-            </div>
-          )}
+            }
+            cancelLabel="Cancel"
+            confirmLabel="Dismiss anyway"
+            returnFocusRef={dismissBannerButtonRef}
+            fallbackFocusRef={createButtonRef}
+            groupClassName="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2.5 text-xs text-amber-950"
+            actionsClassName="flex shrink-0 items-center gap-2"
+            confirmClassName="rounded-full bg-amber-800 px-3 py-1 text-xs font-semibold text-white transition-colors hover:bg-amber-900"
+          />
 
           <LiveStatusRegion
             message={copyError}

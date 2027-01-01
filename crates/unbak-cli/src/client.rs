@@ -12,6 +12,7 @@ use reqwest::{Method, StatusCode};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use unbak_core::Sensitive;
+use unbak_server::auth::WORKSPACE_HEADER;
 use unbak_server::models::{
     AbortRunRequest, ApiTokenSummary, ComplianceReport, Connection, CreateApiTokenRequest,
     CreateApiTokenResponse, CreateConnectionRequest, CreatePipelineRequest, CreatePolicyRequest,
@@ -21,7 +22,7 @@ use unbak_server::models::{
     PolicyVersionSummary, PqcChallengeResponse, PqcPublicKeysResponse, RevokeApiTokenResponse, Run,
     RunListResponse, SecretRef, SinkRecord, StartRunRequest, SystemStatusResponse,
     UpdateConnectionRequest, UpdatePipelineRequest, UpdatePolicyRequest, UpdateSinkRequest,
-    UserProfile,
+    UserProfile, WorkspaceSummary,
 };
 use uuid::Uuid;
 
@@ -35,6 +36,7 @@ pub struct UnbakClient {
     http: reqwest::Client,
     base_url: String,
     token: Option<Sensitive<String>>,
+    workspace: Option<String>,
 }
 
 impl std::fmt::Debug for UnbakClient {
@@ -42,6 +44,7 @@ impl std::fmt::Debug for UnbakClient {
         f.debug_struct("UnbakClient")
             .field("base_url", &self.base_url)
             .field("has_token", &self.token.is_some())
+            .field("workspace", &self.workspace)
             .finish()
     }
 }
@@ -83,7 +86,23 @@ impl UnbakClient {
             http,
             base_url: normalized,
             token,
+            workspace: None,
         })
+    }
+
+    /// Attach a session-scoped workspace slug or UUID sent via `x-unbak-workspace` on every request.
+    #[must_use]
+    pub fn with_workspace(mut self, workspace: Option<String>) -> Self {
+        self.workspace = workspace
+            .map(|w| w.trim().to_owned())
+            .filter(|w| !w.is_empty());
+        self
+    }
+
+    /// Return the configured workspace selector, if any.
+    #[must_use]
+    pub fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref()
     }
 
     /// Return the normalized control-plane base URL.
@@ -106,6 +125,9 @@ impl UnbakClient {
         let mut req = self.http.request(method.clone(), &url);
         if let Some(tok) = &self.token {
             req = req.bearer_auth(tok.expose_secret());
+        }
+        if let Some(workspace) = &self.workspace {
+            req = req.header(WORKSPACE_HEADER, workspace);
         }
         if let Some(payload) = body {
             req = req.json(payload);
@@ -142,6 +164,9 @@ impl UnbakClient {
         let mut req = self.http.request(method.clone(), &url);
         if let Some(tok) = &self.token {
             req = req.bearer_auth(tok.expose_secret());
+        }
+        if let Some(workspace) = &self.workspace {
+            req = req.header(WORKSPACE_HEADER, workspace);
         }
         let resp = req.send().await.map_err(|err| {
             anyhow::anyhow!(
@@ -205,6 +230,14 @@ impl UnbakClient {
             None,
         )
         .await
+    }
+
+    // ---- Workspaces ----
+
+    /// `GET /api/workspaces`
+    pub async fn list_workspaces(&self) -> anyhow::Result<Vec<WorkspaceSummary>> {
+        self.send_json::<(), Vec<WorkspaceSummary>>(Method::GET, "/api/workspaces", None)
+            .await
     }
 
     // ---- Connections ----
@@ -641,5 +674,52 @@ mod tests {
             "unexpected error: {err}"
         );
         server.await.expect("server task");
+    }
+
+    #[tokio::test]
+    async fn client_attaches_workspace_header_on_json_and_empty_requests() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("local_addr");
+        let server = tokio::spawn(async move {
+            let mut captured = Vec::new();
+            for response in [
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n[]"
+                    .as_slice(),
+                b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .as_slice(),
+            ] {
+                let (mut sock, _) = listener.accept().await.expect("accept");
+                let mut buf = [0u8; 2048];
+                let n = sock.read(&mut buf).await.expect("read");
+                captured.push(String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase());
+                sock.write_all(response).await.expect("write");
+            }
+            captured
+        });
+
+        let client = UnbakClient::new(
+            &format!("http://{addr}"),
+            Some(Sensitive::new("unbak_pqt_test".to_owned())),
+        )
+        .expect("build client")
+        .with_workspace(Some("analytics".to_owned()));
+        assert_eq!(client.workspace(), Some("analytics"));
+
+        let workspaces = client.list_workspaces().await.expect("list_workspaces");
+        assert!(workspaces.is_empty());
+        client.logout().await.expect("logout");
+
+        let captured = server.await.expect("server task");
+        assert_eq!(captured.len(), 2);
+        for req in captured {
+            assert!(
+                req.contains(&format!("{WORKSPACE_HEADER}: analytics")),
+                "expected {WORKSPACE_HEADER} header in request:\n{req}"
+            );
+        }
     }
 }

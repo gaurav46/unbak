@@ -1891,13 +1891,12 @@ impl WorkerRunner {
         // Scope `exec_fut` so that if the executor does not exit within `grace_period`, its
         // future (and any child tasks/permits it owns) is dropped immediately upon timeout.
         let (stop_reason, unwound_cleanly) = {
-            let exec_fut = executor(
+            let mut exec_fut = std::pin::pin!(executor(
                 part,
                 partition_cancel.clone(),
                 Arc::clone(&checkpoint_tracker),
                 Arc::clone(&partition_budget),
-            );
-            tokio::pin!(exec_fut);
+            ));
 
             let mut ticker = tokio::time::interval(heartbeat_interval);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

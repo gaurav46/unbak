@@ -274,6 +274,22 @@ impl Permission {
         matches!(self, Self::WorkerExecute)
     }
 
+    /// Returns `true` for permissions that are only enforceable by instance-level platform
+    /// administrators and must be omitted when projecting effective permissions for
+    /// non-platform-admin workspace sessions.
+    ///
+    /// Hybrid permissions such as [`Self::KeysManage`] and [`Self::NotificationsManage`] return
+    /// `false` so workspace-scoped roles retain access to workspace secrets and alert channels.
+    pub const fn requires_platform_admin(self) -> bool {
+        matches!(
+            self,
+            Self::UsersManage
+                | Self::RolesManage
+                | Self::SystemSettingsManage
+                | Self::WorkerExecute
+        )
+    }
+
     /// Construct rich metadata DTO describing this permission.
     pub fn info(self) -> PermissionInfo {
         PermissionInfo {
@@ -339,7 +355,7 @@ pub enum Role {
     DataSteward,
     /// Approve or reject policy versions and classifications; view unmasked samples (audited).
     Approver,
-    /// Configure connections and sinks; run and schedule pipelines; operate workers.
+    /// Configure connections and sinks; run and schedule pipelines.
     Operator,
     /// Manage users, roles, keys, retention, and audit inspection.
     Admin,
@@ -401,7 +417,7 @@ impl Role {
                 "Approve or reject policy versions (four-eyes), review classifications, view unmasked samples (audited), and inspect keys and audit logs."
             }
             Self::Operator => {
-                "Configure connections and sinks, manage and dry-run pipelines, and execute runs and workers."
+                "Configure connections and sinks, manage and dry-run pipelines, and execute runs."
             }
             Self::Admin => {
                 "Manage users, custom roles, granular permissions, encryption and PQC keys, and governance operations."
@@ -11265,6 +11281,13 @@ mod tests {
         assert!(Permission::WorkerExecute.is_high_risk());
         assert!(Permission::WorkerExecute.is_platform_only());
         assert!(!Permission::RunsExecute.is_platform_only());
+        assert!(Permission::UsersManage.requires_platform_admin());
+        assert!(Permission::RolesManage.requires_platform_admin());
+        assert!(Permission::SystemSettingsManage.requires_platform_admin());
+        assert!(Permission::WorkerExecute.requires_platform_admin());
+        assert!(!Permission::KeysManage.requires_platform_admin());
+        assert!(!Permission::NotificationsManage.requires_platform_admin());
+        assert!(!Permission::RunsExecute.requires_platform_admin());
         assert!(Permission::SystemSettingsManage.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
         assert!(

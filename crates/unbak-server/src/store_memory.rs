@@ -1482,26 +1482,16 @@ fn resolve_execution_limits(
     existing: Option<&Pipeline>,
 ) -> Result<ResolvedExecutionLimits> {
     let resolved = ResolvedExecutionLimits {
-        max_concurrent_partitions: match max_concurrent_partitions {
-            Some(v) => v,
-            None => existing.and_then(|p| p.max_concurrent_partitions),
-        },
-        run_timeout_secs: match run_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.run_timeout_secs),
-        },
-        partition_timeout_secs: match partition_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.partition_timeout_secs),
-        },
-        stall_timeout_secs: match stall_timeout_secs {
-            Some(v) => v,
-            None => existing.and_then(|p| p.stall_timeout_secs),
-        },
-        memory_limit_bytes: match memory_limit_bytes {
-            Some(v) => v,
-            None => existing.and_then(|p| p.memory_limit_bytes),
-        },
+        max_concurrent_partitions: max_concurrent_partitions
+            .unwrap_or_else(|| existing.and_then(|p| p.max_concurrent_partitions)),
+        run_timeout_secs: run_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.run_timeout_secs)),
+        partition_timeout_secs: partition_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.partition_timeout_secs)),
+        stall_timeout_secs: stall_timeout_secs
+            .unwrap_or_else(|| existing.and_then(|p| p.stall_timeout_secs)),
+        memory_limit_bytes: memory_limit_bytes
+            .unwrap_or_else(|| existing.and_then(|p| p.memory_limit_bytes)),
     };
     validate_execution_limits(
         resolved.max_concurrent_partitions,
@@ -1946,17 +1936,15 @@ fn validate_pipeline_schedule_policies(
     pipeline: &Pipeline,
     overrides: &PipelineSchedulePolicyOverrides,
 ) -> Result<ValidatedPipelineSchedulePolicies> {
-    let failure_warning_count = match overrides.failure_warning_count {
-        Some(v) => v,
-        None => pipeline.failure_warning_count,
-    };
+    let failure_warning_count = overrides
+        .failure_warning_count
+        .unwrap_or(pipeline.failure_warning_count);
     let failure_warning_window_hours = overrides
         .failure_warning_window_hours
         .unwrap_or(pipeline.failure_warning_window_hours);
-    let failure_auto_disable_count = match overrides.failure_auto_disable_count {
-        Some(v) => v,
-        None => pipeline.failure_auto_disable_count,
-    };
+    let failure_auto_disable_count = overrides
+        .failure_auto_disable_count
+        .unwrap_or(pipeline.failure_auto_disable_count);
     let failure_auto_disable_window_hours = overrides
         .failure_auto_disable_window_hours
         .unwrap_or(pipeline.failure_auto_disable_window_hours);
@@ -2648,6 +2636,52 @@ fn validate_scim_username(username: &str) -> Result<String> {
     Ok(trimmed.to_owned())
 }
 
+fn validate_scim_group_display_name(display_name: &str) -> Result<String> {
+    let trimmed = display_name.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn normalize_scim_external_id(external_id: Option<String>) -> Option<String> {
+    external_id
+        .map(|e| e.trim().to_owned())
+        .filter(|e| !e.is_empty())
+}
+
+fn build_scim_group_audit_event(
+    caller: &ScimTokenAuth,
+    action: &str,
+    group_id: Uuid,
+    group_name: &str,
+    target: &str,
+    outcome: String,
+    counts: &[(&str, usize)],
+) -> AuditEvent {
+    let mut metadata = serde_json::Map::new();
+    metadata.insert("token_id".to_owned(), json!(caller.token_id.to_string()));
+    metadata.insert("token_name".to_owned(), json!(caller.token_name));
+    metadata.insert("token_prefix".to_owned(), json!(caller.token_prefix));
+    metadata.insert("group_name".to_owned(), json!(group_name));
+    metadata.insert("target".to_owned(), json!(target));
+    for &(key, count) in counts {
+        metadata.insert(key.to_owned(), json!(count));
+    }
+    metadata.insert("outcome".to_owned(), serde_json::Value::String(outcome));
+    AuditEvent {
+        actor_id: None,
+        actor_role: "scim".to_owned(),
+        action: action.to_owned(),
+        resource_kind: "scim_group".to_owned(),
+        resource_id: group_id.to_string(),
+        metadata: serde_json::Value::Object(metadata),
+        ..Default::default()
+    }
+}
+
 fn scim_activity_from_audit_entry(entry: &AuditEntry) -> ScimActivityEntry {
     let meta = &entry.metadata;
     let target = meta
@@ -2863,14 +2897,59 @@ impl Hash for TokenHashKey {
     }
 }
 
-struct StoredWorkspaceMember {
+struct StoredWorkspaceBinding {
     roles: Vec<String>,
     added_at: Timestamp,
 }
 
-struct StoredWorkspaceGroupBinding {
-    roles: Vec<String>,
-    added_at: Timestamp,
+#[derive(Clone, Copy)]
+enum WorkspaceBindingKind {
+    Member,
+    Group,
+}
+
+impl WorkspaceBindingKind {
+    const fn principal_resource(self) -> &'static str {
+        match self {
+            Self::Member => "user",
+            Self::Group => "group",
+        }
+    }
+
+    const fn empty_roles_message(self) -> &'static str {
+        match self {
+            Self::Member => "at least one role must be assigned to a workspace member",
+            Self::Group => "at least one role must be assigned to a workspace group",
+        }
+    }
+
+    const fn binding_resource(self) -> &'static str {
+        match self {
+            Self::Member => "workspace_member",
+            Self::Group => "workspace_group",
+        }
+    }
+
+    const fn roles_updated_action(self) -> &'static str {
+        match self {
+            Self::Member => "workspace.member_roles_updated",
+            Self::Group => "workspace.group_roles_updated",
+        }
+    }
+
+    const fn removed_action(self) -> &'static str {
+        match self {
+            Self::Member => "workspace.member_removed",
+            Self::Group => "workspace.group_removed",
+        }
+    }
+
+    const fn audit_principal_key(self) -> &'static str {
+        match self {
+            Self::Member => "user_id",
+            Self::Group => "group_id",
+        }
+    }
 }
 
 struct StoredToken {
@@ -4707,8 +4786,8 @@ fn scim_match_group(group: &StoredScimGroup, clause: &ScimFilterClause) -> bool 
 struct StoreInner {
     workspaces: BTreeMap<Uuid, Workspace>,
     workspace_ids_by_slug: HashMap<String, Uuid>,
-    workspace_members: BTreeMap<(Uuid, Uuid), StoredWorkspaceMember>,
-    workspace_group_roles: BTreeMap<(Uuid, Uuid), StoredWorkspaceGroupBinding>,
+    workspace_members: BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding>,
+    workspace_group_roles: BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding>,
     workspace_permission_overrides: BTreeMap<(Uuid, Uuid), Vec<PermissionOverride>>,
     roles: BTreeMap<Uuid, StoredRole>,
     role_ids_by_name: HashMap<String, Uuid>,
@@ -6034,12 +6113,113 @@ impl StoreInner {
         Ok(())
     }
 
+    fn check_scim_group_uniqueness(
+        &self,
+        display_name: &str,
+        external_id: Option<&str>,
+        exclude_group_id: Option<Uuid>,
+    ) -> Result<()> {
+        if self.scim_groups.values().any(|g| {
+            exclude_group_id != Some(g.id) && g.display_name.eq_ignore_ascii_case(display_name)
+        }) {
+            return Err(ServerError::Conflict(format!(
+                "SCIM group '{display_name}' already exists"
+            )));
+        }
+        if let Some(ext) = external_id
+            && self
+                .scim_groups
+                .values()
+                .any(|g| exclude_group_id != Some(g.id) && g.external_id.as_deref() == Some(ext))
+        {
+            return Err(ServerError::Conflict(format!(
+                "SCIM group with externalId '{ext}' already exists"
+            )));
+        }
+        Ok(())
+    }
+
+    fn validate_scim_group_members(
+        &self,
+        member_ids: impl IntoIterator<Item = Uuid>,
+    ) -> Result<BTreeSet<Uuid>> {
+        let mut validated = BTreeSet::new();
+        for uid in member_ids {
+            let user = self.users.get(&uid).ok_or_else(|| ServerError::NotFound {
+                resource: "user",
+                id: uid.to_string(),
+            })?;
+            if user.is_service_account {
+                return Err(ServerError::Forbidden(
+                    "SCIM group membership cannot include local service accounts".to_owned(),
+                ));
+            }
+            validated.insert(uid);
+        }
+        Ok(validated)
+    }
+
+    fn apply_scim_group_update_with_role_sync(
+        &mut self,
+        group_id: Uuid,
+        display_name: String,
+        external_id: Option<String>,
+        member_ids: BTreeSet<Uuid>,
+        operation: &str,
+    ) -> Result<(ScimGroupRecord, Vec<Uuid>)> {
+        let (prev_display_name, prev_external_id, prev_members, prev_updated_at) = {
+            let group = self.scim_groups.get(&group_id).ok_or_else(|| {
+                ServerError::Internal("SCIM group vanished during update".to_owned())
+            })?;
+            (
+                group.display_name.clone(),
+                group.external_id.clone(),
+                group.member_ids.clone(),
+                group.updated_at,
+            )
+        };
+
+        let affected: Vec<Uuid> = prev_members
+            .symmetric_difference(&member_ids)
+            .copied()
+            .collect();
+        self.update_scim_group_fields(
+            group_id,
+            display_name,
+            external_id,
+            member_ids,
+            Timestamp::now(),
+        )?;
+
+        let changed = match self.sync_scim_roles_for_users(&affected) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = self.update_scim_group_fields(
+                    group_id,
+                    prev_display_name,
+                    prev_external_id,
+                    prev_members,
+                    prev_updated_at,
+                );
+                return Err(err);
+            }
+        };
+
+        let record = {
+            let g = self.scim_groups.get(&group_id).ok_or_else(|| {
+                ServerError::Internal(format!("SCIM group vanished after {operation}"))
+            })?;
+            self.scim_group_record(g)
+        };
+        Ok((record, changed))
+    }
+
     fn insert_user(&mut self, user: StoredUser) {
         self.index_user_roles(user.id, &user.roles);
         if !user.roles.is_empty() {
             self.workspace_members
                 .entry((DEFAULT_WORKSPACE_ID, user.id))
-                .or_insert_with(|| StoredWorkspaceMember {
+                .or_insert_with(|| StoredWorkspaceBinding {
                     roles: user.roles.clone(),
                     added_at: user.created_at,
                 });
@@ -6435,6 +6615,27 @@ impl StoreInner {
             workspace: summary,
             members,
             group_bindings,
+        }
+    }
+
+    fn has_workspace_binding_principal(
+        &self,
+        kind: WorkspaceBindingKind,
+        principal_id: Uuid,
+    ) -> bool {
+        match kind {
+            WorkspaceBindingKind::Member => self.users.contains_key(&principal_id),
+            WorkspaceBindingKind::Group => self.groups.contains_key(&principal_id),
+        }
+    }
+
+    fn workspace_bindings_mut(
+        &mut self,
+        kind: WorkspaceBindingKind,
+    ) -> &mut BTreeMap<(Uuid, Uuid), StoredWorkspaceBinding> {
+        match kind {
+            WorkspaceBindingKind::Member => &mut self.workspace_members,
+            WorkspaceBindingKind::Group => &mut self.workspace_group_roles,
         }
     }
 
@@ -21322,14 +21523,10 @@ impl MetadataStore for InMemoryStore {
                 &next_config,
                 self.allowed_backup_dir.as_deref(),
             )?;
-            let next_secret_id = match req.secret_id {
-                Some(opt) => opt,
-                None => existing.secret_id,
-            };
-            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
-                Some(opt) => opt,
-                None => existing.ssh_tunnel_secret_id,
-            };
+            let next_secret_id = req.secret_id.unwrap_or(existing.secret_id);
+            let next_ssh_tunnel_secret_id = req
+                .ssh_tunnel_secret_id
+                .unwrap_or(existing.ssh_tunnel_secret_id);
             validate_connector_ssh_tunnel_fields(
                 ProbeJobTargetKind::Connection,
                 &next_kind,
@@ -21377,10 +21574,7 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
-                worker_zone: match next_worker_zone_patch {
-                    Some(zone) => zone,
-                    None => existing.worker_zone.clone(),
-                },
+                worker_zone: next_worker_zone_patch.unwrap_or_else(|| existing.worker_zone.clone()),
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 latest_snapshot_id: None,
@@ -21654,20 +21848,15 @@ impl MetadataStore for InMemoryStore {
                 .map(str::trim)
                 .map(str::to_owned)
                 .unwrap_or_else(|| existing.kind.clone());
-            let next_object_store_url = match req.object_store_url {
-                Some(opt) => opt,
-                None => existing.object_store_url.clone(),
-            };
+            let next_object_store_url = req
+                .object_store_url
+                .unwrap_or_else(|| existing.object_store_url.clone());
             validate_sink_object_store_url(&next_kind, next_object_store_url.as_deref())?;
             let next_config = req.config.unwrap_or_else(|| existing.config.clone());
-            let next_secret_id = match req.secret_id {
-                Some(opt) => opt,
-                None => existing.secret_id,
-            };
-            let next_ssh_tunnel_secret_id = match req.ssh_tunnel_secret_id {
-                Some(opt) => opt,
-                None => existing.ssh_tunnel_secret_id,
-            };
+            let next_secret_id = req.secret_id.unwrap_or(existing.secret_id);
+            let next_ssh_tunnel_secret_id = req
+                .ssh_tunnel_secret_id
+                .unwrap_or(existing.ssh_tunnel_secret_id);
             validate_connector_ssh_tunnel_fields(
                 ProbeJobTargetKind::Sink,
                 &next_kind,
@@ -21703,10 +21892,7 @@ impl MetadataStore for InMemoryStore {
                 config: next_config,
                 secret_id: next_secret_id,
                 ssh_tunnel_secret_id: next_ssh_tunnel_secret_id,
-                worker_zone: match next_worker_zone_patch {
-                    Some(zone) => zone,
-                    None => existing.worker_zone.clone(),
-                },
+                worker_zone: next_worker_zone_patch.unwrap_or_else(|| existing.worker_zone.clone()),
                 created_by: existing.created_by,
                 created_at: existing.created_at,
                 is_sample: existing.is_sample,
@@ -26797,16 +26983,15 @@ impl MetadataStore for InMemoryStore {
         let policy = guard
             .get_policy_in_workspace(policy_id, workspace_id)?
             .clone();
-        let target_ver = match version {
-            Some(v) => v,
-            None => guard
+        let target_ver = version.unwrap_or_else(|| {
+            guard
                 .policy_versions
                 .range((policy_id, 0)..=(policy_id, u32::MAX))
                 .rev()
                 .find(|(_, pv)| pv.state == PolicyVersionState::Approved)
                 .map(|((_, v), _)| *v)
-                .unwrap_or(policy.latest_version),
-        };
+                .unwrap_or(policy.latest_version)
+        });
         guard
             .build_policy_export(&policy, target_ver)
             .ok_or(ServerError::NotFound {
@@ -37100,7 +37285,7 @@ impl MetadataStore for InMemoryStore {
                                 .map_or_else(Timestamp::now, |b| b.added_at);
                             guard.workspace_members.insert(
                                 (DEFAULT_WORKSPACE_ID, user_id),
-                                StoredWorkspaceMember {
+                                StoredWorkspaceBinding {
                                     roles: u_roles,
                                     added_at,
                                 },
@@ -38194,51 +38379,12 @@ impl MetadataStore for InMemoryStore {
         caller: &ScimTokenAuth,
         input: ScimGroupWriteInput,
     ) -> Result<ScimGroupMutationResult> {
-        let display_name = input.display_name.trim().to_owned();
-        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
-            return Err(ServerError::Validation(format!(
-                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-            )));
-        }
-        let external_id = input
-            .external_id
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty());
+        let display_name = validate_scim_group_display_name(&input.display_name)?;
+        let external_id = normalize_scim_external_id(input.external_id);
 
         self.audited_write(|guard| {
-            if guard
-                .scim_groups
-                .values()
-                .any(|g| g.display_name.eq_ignore_ascii_case(&display_name))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{display_name}' already exists"
-                )));
-            }
-            if let Some(ref ext) = external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
-
-            let mut member_ids = BTreeSet::new();
-            for uid in &input.member_ids {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-                member_ids.insert(*uid);
-            }
+            guard.check_scim_group_uniqueness(&display_name, external_id.as_deref(), None)?;
+            let member_ids = guard.validate_scim_group_members(input.member_ids)?;
 
             let now = Timestamp::now();
             let group_id = Uuid::new_v4();
@@ -38268,23 +38414,15 @@ impl MetadataStore for InMemoryStore {
                 guard.scim_group_record(g)
             };
 
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.created".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": display_name,
-                    "target": display_name,
-                    "member_count": member_ids.len(),
-                    "outcome": format!("Group created with {} member(s)", member_ids.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.created",
+                group_id,
+                &display_name,
+                &display_name,
+                format!("Group created with {} member(s)", member_ids.len()),
+                &[("member_count", member_ids.len())],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38303,16 +38441,8 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         input: ScimGroupWriteInput,
     ) -> Result<ScimGroupMutationResult> {
-        let display_name = input.display_name.trim().to_owned();
-        if display_name.is_empty() || display_name.len() > MAX_DISPLAY_NAME_LEN {
-            return Err(ServerError::Validation(format!(
-                "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-            )));
-        }
-        let external_id = input
-            .external_id
-            .map(|e| e.trim().to_owned())
-            .filter(|e| !e.is_empty());
+        let display_name = validate_scim_group_display_name(&input.display_name)?;
+        let external_id = normalize_scim_external_id(input.external_id);
 
         self.audited_write(|guard| {
             if !guard.scim_groups.contains_key(&group_id) {
@@ -38321,110 +38451,31 @@ impl MetadataStore for InMemoryStore {
                     id: group_id.to_string(),
                 });
             }
-            if guard
-                .scim_groups
-                .values()
-                .any(|g| g.id != group_id && g.display_name.eq_ignore_ascii_case(&display_name))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{display_name}' already exists"
-                )));
-            }
-            if let Some(ref ext) = external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
+            guard.check_scim_group_uniqueness(
+                &display_name,
+                external_id.as_deref(),
+                Some(group_id),
+            )?;
+            let next_members = guard.validate_scim_group_members(input.member_ids)?;
+            let member_count = next_members.len();
 
-            let mut next_members = BTreeSet::new();
-            for uid in &input.member_ids {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-                next_members.insert(*uid);
-            }
-
-            let prev_members = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.member_ids.clone())
-                .unwrap_or_default();
-            let prev_display_name = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.display_name.clone())
-                .unwrap_or_default();
-            let prev_external_id = guard
-                .scim_groups
-                .get(&group_id)
-                .and_then(|g| g.external_id.clone());
-            let prev_updated_at = guard
-                .scim_groups
-                .get(&group_id)
-                .map(|g| g.updated_at)
-                .unwrap_or_else(Timestamp::now);
-
-            guard.update_scim_group_fields(
+            let (record, changed) = guard.apply_scim_group_update_with_role_sync(
                 group_id,
                 display_name.clone(),
                 external_id,
-                next_members.clone(),
-                Timestamp::now(),
+                next_members,
+                "replace",
             )?;
 
-            let affected: Vec<Uuid> = prev_members
-                .symmetric_difference(&next_members)
-                .copied()
-                .collect();
-            let changed = match guard.sync_scim_roles_for_users(&affected) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = guard.update_scim_group_fields(
-                        group_id,
-                        prev_display_name,
-                        prev_external_id,
-                        prev_members,
-                        prev_updated_at,
-                    );
-                    return Err(err);
-                }
-            };
-
-            let record = {
-                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished after replace".to_owned())
-                })?;
-                guard.scim_group_record(g)
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.updated".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": display_name,
-                    "target": display_name,
-                    "member_count": next_members.len(),
-                    "outcome": format!("Group synchronized ({} member(s))", next_members.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.updated",
+                group_id,
+                &display_name,
+                &display_name,
+                format!("Group synchronized ({member_count} member(s))"),
+                &[("member_count", member_count)],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38443,14 +38494,11 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         patch: ScimGroupPatchInput,
     ) -> Result<ScimGroupMutationResult> {
-        if let Some(ref dn) = patch.display_name {
-            let trimmed = dn.trim();
-            if trimmed.is_empty() || trimmed.len() > MAX_DISPLAY_NAME_LEN {
-                return Err(ServerError::Validation(format!(
-                    "SCIM group displayName must be between 1 and {MAX_DISPLAY_NAME_LEN} characters"
-                )));
-            }
-        }
+        let next_display_name_override = patch
+            .display_name
+            .as_deref()
+            .map(validate_scim_group_display_name)
+            .transpose()?;
 
         self.audited_write(|guard| {
             let existing =
@@ -38462,87 +38510,39 @@ impl MetadataStore for InMemoryStore {
                         id: group_id.to_string(),
                     })?;
             let prev_members = existing.member_ids.clone();
-            let prev_display_name = existing.display_name.clone();
-            let prev_external_id = existing.external_id.clone();
-            let prev_updated_at = existing.updated_at;
             let mapped_role = existing.mapped_role.clone();
-
-            let next_display_name = patch
-                .display_name
-                .as_deref()
-                .map(|s| s.trim().to_owned())
-                .unwrap_or_else(|| prev_display_name.clone());
-            if guard.scim_groups.values().any(|g| {
-                g.id != group_id && g.display_name.eq_ignore_ascii_case(&next_display_name)
-            }) {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group '{next_display_name}' already exists"
-                )));
-            }
-
+            let next_display_name =
+                next_display_name_override.unwrap_or_else(|| existing.display_name.clone());
             let next_external_id = match patch.external_id {
-                Some(opt) => opt.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty()),
-                None => prev_external_id.clone(),
+                Some(opt) => normalize_scim_external_id(opt),
+                None => existing.external_id.clone(),
             };
-            if let Some(ref ext) = next_external_id
-                && guard
-                    .scim_groups
-                    .values()
-                    .any(|g| g.id != group_id && g.external_id.as_deref() == Some(ext.as_str()))
-            {
-                return Err(ServerError::Conflict(format!(
-                    "SCIM group with externalId '{ext}' already exists"
-                )));
-            }
 
-            let mut next_members = match patch.replace_members {
+            guard.check_scim_group_uniqueness(
+                &next_display_name,
+                next_external_id.as_deref(),
+                Some(group_id),
+            )?;
+
+            let mut candidate_members = match patch.replace_members {
                 Some(ids) => ids.into_iter().collect::<BTreeSet<Uuid>>(),
                 None => prev_members.clone(),
             };
             for uid in &patch.add_members {
-                next_members.insert(*uid);
+                candidate_members.insert(*uid);
             }
             for uid in &patch.remove_members {
-                next_members.remove(uid);
+                candidate_members.remove(uid);
             }
+            let next_members = guard.validate_scim_group_members(candidate_members)?;
 
-            for uid in &next_members {
-                let user = guard.users.get(uid).ok_or_else(|| ServerError::NotFound {
-                    resource: "user",
-                    id: uid.to_string(),
-                })?;
-                if user.is_service_account {
-                    return Err(ServerError::Forbidden(
-                        "SCIM group membership cannot include local service accounts".to_owned(),
-                    ));
-                }
-            }
-
-            guard.update_scim_group_fields(
+            let (record, changed) = guard.apply_scim_group_update_with_role_sync(
                 group_id,
                 next_display_name.clone(),
                 next_external_id,
                 next_members.clone(),
-                Timestamp::now(),
+                "patch",
             )?;
-
-            let affected: Vec<Uuid> = prev_members
-                .symmetric_difference(&next_members)
-                .copied()
-                .collect();
-            let changed = match guard.sync_scim_roles_for_users(&affected) {
-                Ok(c) => c,
-                Err(err) => {
-                    let _ = guard.update_scim_group_fields(
-                        group_id,
-                        prev_display_name,
-                        prev_external_id,
-                        prev_members,
-                        prev_updated_at,
-                    );
-                    return Err(err);
-                }
-            };
 
             let added: Vec<Uuid> = next_members.difference(&prev_members).copied().collect();
             let removed: Vec<Uuid> = prev_members.difference(&next_members).copied().collect();
@@ -38586,31 +38586,18 @@ impl MetadataStore for InMemoryStore {
                 )
             };
 
-            let record = {
-                let g = guard.scim_groups.get(&group_id).ok_or_else(|| {
-                    ServerError::Internal("SCIM group vanished after patch".to_owned())
-                })?;
-                guard.scim_group_record(g)
-            };
-
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: action.to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": next_display_name,
-                    "target": target,
-                    "added_count": added.len(),
-                    "removed_count": removed.len(),
-                    "outcome": outcome,
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                action,
+                group_id,
+                &next_display_name,
+                &target,
+                outcome,
+                &[
+                    ("added_count", added.len()),
+                    ("removed_count", removed.len()),
+                ],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -38629,12 +38616,13 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
     ) -> Result<ScimGroupMutationResult> {
         self.audited_write(|guard| {
-            let removed_group = guard.remove_scim_group(group_id).ok_or_else(|| {
-                ServerError::NotFound {
-                    resource: "scim_group",
-                    id: group_id.to_string(),
-                }
-            })?;
+            let removed_group =
+                guard
+                    .remove_scim_group(group_id)
+                    .ok_or_else(|| ServerError::NotFound {
+                        resource: "scim_group",
+                        id: group_id.to_string(),
+                    })?;
             let record = guard.scim_group_record(&removed_group);
             let former_members: Vec<Uuid> = removed_group.member_ids.iter().copied().collect();
             let changed = match guard.sync_scim_roles_for_users(&former_members) {
@@ -38645,22 +38633,18 @@ impl MetadataStore for InMemoryStore {
                 }
             };
 
-            let audit_event = AuditEvent {
-                actor_id: None,
-                actor_role: "scim".to_owned(),
-                action: "scim.group.deleted".to_owned(),
-                resource_kind: "scim_group".to_owned(),
-                resource_id: group_id.to_string(),
-                metadata: json!({
-                    "token_id": caller.token_id.to_string(),
-                    "token_name": caller.token_name,
-                    "token_prefix": caller.token_prefix,
-                    "group_name": record.display_name,
-                    "target": record.display_name,
-                    "outcome": format!("Group deleted ({} member(s) resynced)", former_members.len()),
-                }),
-                ..Default::default()
-            };
+            let audit_event = build_scim_group_audit_event(
+                caller,
+                "scim.group.deleted",
+                group_id,
+                &record.display_name,
+                &record.display_name,
+                format!(
+                    "Group deleted ({} member(s) resynced)",
+                    former_members.len()
+                ),
+                &[],
+            );
 
             Ok((
                 ScimGroupMutationResult {
@@ -40787,6 +40771,14 @@ impl MetadataStore for InMemoryStore {
             &user.permission_overrides,
             ws_overrides,
         );
+        if !is_platform_admin {
+            effective_perms.retain(|p| {
+                !p.requires_platform_admin()
+                    || (*p == Permission::WorkerExecute
+                        && user.is_service_account
+                        && caller.pinned_workspace_id.is_none())
+            });
+        }
         if caller.pinned_workspace_id.is_some() {
             effective_perms.retain(|p| !p.is_platform_only());
         }
@@ -40994,61 +40986,13 @@ impl MetadataStore for InMemoryStore {
         user_id: Uuid,
         req: SetWorkspaceMemberRolesRequest,
     ) -> Result<WorkspaceDetail> {
-        actor.require_platform_admin()?;
-        self.audited_write(|guard| {
-            if !guard.workspaces.contains_key(&workspace_id) {
-                return Err(ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                });
-            }
-            if !guard.users.contains_key(&user_id) {
-                return Err(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                });
-            }
-            let normalized_roles =
-                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
-            if normalized_roles.is_empty() {
-                return Err(ServerError::Validation(
-                    "at least one role must be assigned to a workspace member".to_owned(),
-                ));
-            }
-            let now = Timestamp::now();
-            guard
-                .workspace_members
-                .entry((workspace_id, user_id))
-                .and_modify(|m| m.roles = normalized_roles.clone())
-                .or_insert(StoredWorkspaceMember {
-                    roles: normalized_roles.clone(),
-                    added_at: now,
-                });
-            let ws = guard
-                .workspaces
-                .get(&workspace_id)
-                .ok_or_else(|| ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                })?
-                .clone();
-            let detail = guard.workspace_detail(&ws, actor);
-            let audit_event = AuditEvent {
-                workspace_id,
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "workspace.member_roles_updated".to_owned(),
-                resource_kind: "workspace".to_owned(),
-                resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "user_id": user_id,
-                    "roles": normalized_roles,
-                }),
-                ..Default::default()
-            };
-            Ok((detail, audit_event))
-        })
+        self.set_workspace_binding_roles(
+            actor,
+            WorkspaceBindingKind::Member,
+            workspace_id,
+            user_id,
+            &req.roles,
+        )
         .await
     }
 
@@ -41058,47 +41002,8 @@ impl MetadataStore for InMemoryStore {
         workspace_id: Uuid,
         user_id: Uuid,
     ) -> Result<RemoveWorkspaceBindingResponse> {
-        actor.require_platform_admin()?;
-        self.audited_write(|guard| {
-            if !guard.workspaces.contains_key(&workspace_id) {
-                return Err(ServerError::NotFound {
-                    resource: "workspace",
-                    id: workspace_id.to_string(),
-                });
-            }
-            let removed = guard
-                .workspace_members
-                .remove(&(workspace_id, user_id))
-                .is_some();
-            if !removed {
-                return Err(ServerError::NotFound {
-                    resource: "workspace_member",
-                    id: user_id.to_string(),
-                });
-            }
-            let audit_event = AuditEvent {
-                workspace_id,
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "workspace.member_removed".to_owned(),
-                resource_kind: "workspace".to_owned(),
-                resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "user_id": user_id,
-                }),
-                ..Default::default()
-            };
-            Ok((
-                RemoveWorkspaceBindingResponse {
-                    workspace_id,
-                    principal_id: user_id,
-                    removed: true,
-                },
-                audit_event,
-            ))
-        })
-        .await
+        self.remove_workspace_binding(actor, WorkspaceBindingKind::Member, workspace_id, user_id)
+            .await
     }
 
     async fn set_workspace_group_roles(
@@ -41108,6 +41013,36 @@ impl MetadataStore for InMemoryStore {
         group_id: Uuid,
         req: SetWorkspaceGroupRolesRequest,
     ) -> Result<WorkspaceDetail> {
+        self.set_workspace_binding_roles(
+            actor,
+            WorkspaceBindingKind::Group,
+            workspace_id,
+            group_id,
+            &req.roles,
+        )
+        .await
+    }
+
+    async fn remove_workspace_group(
+        &self,
+        actor: &AuthUser,
+        workspace_id: Uuid,
+        group_id: Uuid,
+    ) -> Result<RemoveWorkspaceBindingResponse> {
+        self.remove_workspace_binding(actor, WorkspaceBindingKind::Group, workspace_id, group_id)
+            .await
+    }
+}
+
+impl InMemoryStore {
+    async fn set_workspace_binding_roles(
+        &self,
+        actor: &AuthUser,
+        kind: WorkspaceBindingKind,
+        workspace_id: Uuid,
+        principal_id: Uuid,
+        roles: &[String],
+    ) -> Result<WorkspaceDetail> {
         actor.require_platform_admin()?;
         self.audited_write(|guard| {
             if !guard.workspaces.contains_key(&workspace_id) {
@@ -41116,25 +41051,24 @@ impl MetadataStore for InMemoryStore {
                     id: workspace_id.to_string(),
                 });
             }
-            if !guard.groups.contains_key(&group_id) {
+            if !guard.has_workspace_binding_principal(kind, principal_id) {
                 return Err(ServerError::NotFound {
-                    resource: "group",
-                    id: group_id.to_string(),
+                    resource: kind.principal_resource(),
+                    id: principal_id.to_string(),
                 });
             }
-            let normalized_roles =
-                normalize_workspace_role_names(&guard.role_ids_by_name, &req.roles)?;
+            let normalized_roles = normalize_workspace_role_names(&guard.role_ids_by_name, roles)?;
             if normalized_roles.is_empty() {
                 return Err(ServerError::Validation(
-                    "at least one role must be assigned to a workspace group".to_owned(),
+                    kind.empty_roles_message().to_owned(),
                 ));
             }
             let now = Timestamp::now();
             guard
-                .workspace_group_roles
-                .entry((workspace_id, group_id))
-                .and_modify(|g| g.roles = normalized_roles.clone())
-                .or_insert(StoredWorkspaceGroupBinding {
+                .workspace_bindings_mut(kind)
+                .entry((workspace_id, principal_id))
+                .and_modify(|binding| binding.roles = normalized_roles.clone())
+                .or_insert(StoredWorkspaceBinding {
                     roles: normalized_roles.clone(),
                     added_at: now,
                 });
@@ -41147,18 +41081,18 @@ impl MetadataStore for InMemoryStore {
                 })?
                 .clone();
             let detail = guard.workspace_detail(&ws, actor);
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("workspace_id".to_owned(), json!(workspace_id));
+            metadata.insert(kind.audit_principal_key().to_owned(), json!(principal_id));
+            metadata.insert("roles".to_owned(), json!(normalized_roles));
             let audit_event = AuditEvent {
                 workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
-                action: "workspace.group_roles_updated".to_owned(),
+                action: kind.roles_updated_action().to_owned(),
                 resource_kind: "workspace".to_owned(),
                 resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "group_id": group_id,
-                    "roles": normalized_roles,
-                }),
+                metadata: serde_json::Value::Object(metadata),
                 ..Default::default()
             };
             Ok((detail, audit_event))
@@ -41166,11 +41100,12 @@ impl MetadataStore for InMemoryStore {
         .await
     }
 
-    async fn remove_workspace_group(
+    async fn remove_workspace_binding(
         &self,
         actor: &AuthUser,
+        kind: WorkspaceBindingKind,
         workspace_id: Uuid,
-        group_id: Uuid,
+        principal_id: Uuid,
     ) -> Result<RemoveWorkspaceBindingResponse> {
         actor.require_platform_admin()?;
         self.audited_write(|guard| {
@@ -41181,32 +41116,32 @@ impl MetadataStore for InMemoryStore {
                 });
             }
             let removed = guard
-                .workspace_group_roles
-                .remove(&(workspace_id, group_id))
+                .workspace_bindings_mut(kind)
+                .remove(&(workspace_id, principal_id))
                 .is_some();
             if !removed {
                 return Err(ServerError::NotFound {
-                    resource: "workspace_group",
-                    id: group_id.to_string(),
+                    resource: kind.binding_resource(),
+                    id: principal_id.to_string(),
                 });
             }
+            let mut metadata = serde_json::Map::new();
+            metadata.insert("workspace_id".to_owned(), json!(workspace_id));
+            metadata.insert(kind.audit_principal_key().to_owned(), json!(principal_id));
             let audit_event = AuditEvent {
                 workspace_id,
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
-                action: "workspace.group_removed".to_owned(),
+                action: kind.removed_action().to_owned(),
                 resource_kind: "workspace".to_owned(),
                 resource_id: workspace_id.to_string(),
-                metadata: json!({
-                    "workspace_id": workspace_id,
-                    "group_id": group_id,
-                }),
+                metadata: serde_json::Value::Object(metadata),
                 ..Default::default()
             };
             Ok((
                 RemoveWorkspaceBindingResponse {
                     workspace_id,
-                    principal_id: group_id,
+                    principal_id,
                     removed: true,
                 },
                 audit_event,
@@ -91222,7 +91157,7 @@ mod tests {
             // Insert a dangling workspace_members key whose user record does not exist.
             guard.workspace_members.insert(
                 (ws_b.id, orphan_user_id),
-                StoredWorkspaceMember {
+                StoredWorkspaceBinding {
                     roles: vec!["viewer".to_owned()],
                     added_at: Timestamp::now(),
                 },
@@ -91331,7 +91266,7 @@ mod tests {
             for &uid in &shared_users {
                 guard.workspace_members.insert(
                     (ws_id, uid),
-                    StoredWorkspaceMember {
+                    StoredWorkspaceBinding {
                         roles: vec!["viewer".to_owned()],
                         added_at: now,
                     },
@@ -91340,7 +91275,7 @@ mod tests {
             for &gid in &shared_groups {
                 guard.workspace_group_roles.insert(
                     (ws_id, gid),
-                    StoredWorkspaceGroupBinding {
+                    StoredWorkspaceBinding {
                         roles: vec!["viewer".to_owned()],
                         added_at: now,
                     },
