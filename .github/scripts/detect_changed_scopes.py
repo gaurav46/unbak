@@ -121,6 +121,7 @@ _OPENAPI_EXACT: frozenset[str] = frozenset(
 _WORKFLOWS_EXACT: frozenset[str] = frozenset(
     {
         ".github/dependabot.yml",
+        ".github/required-checks.yml",
         "Dockerfile",
         "Dockerfile.release",
         "deploy/docker-compose.yml",

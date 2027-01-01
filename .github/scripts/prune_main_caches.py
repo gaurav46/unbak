@@ -6,6 +6,10 @@ Retention policy (applied to caches scoped to ``refs/heads/main``):
 - Keep the newest 2 ``v0-rust-integration-full-*`` entries.
 - Keep the newest 2 ``v0-rust-nightly-benchmarks-*`` entries.
 - Keep the newest 2 ``v0-rust-fuzz-*`` entries.
+- Keep the newest 1 ``v0-rust-build-binaries-release-*`` entry per release
+  target triple (falling back to a shared ``v0-rust-build-binaries-release-``
+  group if no known target triple prefix matches).
+- Delete legacy ``v0-rust-sbom-*`` entries on ``refs/heads/main``.
 - Keep the newest 2 ``codeql-overlay-base-database-*`` entries.
 - Keep the newest 2 ``node-cache-Linux-x64-npm-*`` entries.
 - Keep the newest 2 ``setup-go-*`` entries per ``setup-go-<os>-<arch>-`` prefix
@@ -28,6 +32,12 @@ Closed pull request policy (enabled by default; disable with
   GitHub Pull Requests API confirms ``state == "closed"``.
 - Keep caches for open pull requests, pull requests whose state lookup fails,
   and all other non-target refs.
+
+Release tag policy (enabled by default; disable with
+``--no-prune-release-tag-caches``):
+- Delete release cache entries (``v0-rust-build-binaries-release-*`` and
+  ``v0-rust-sbom-*``) scoped to ``refs/tags/v*``.
+- Keep caches on non-release tags/branches and any protected or unmanaged keys.
 """
 
 from __future__ import annotations
@@ -52,6 +62,7 @@ DEFAULT_RUST_KEEP = 2
 DEFAULT_INTEGRATION_FULL_KEEP = 2
 DEFAULT_NIGHTLY_BENCHMARKS_KEEP = 2
 DEFAULT_FUZZ_KEEP = 2
+DEFAULT_RELEASE_BINARIES_KEEP = 1
 DEFAULT_CODEQL_KEEP = 2
 DEFAULT_NPM_KEEP = 2
 DEFAULT_GO_KEEP = 2
@@ -65,11 +76,20 @@ REQUEST_TIMEOUT_SECONDS = 15
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 ISO_FRAC_RE = re.compile(r"(\.\d+)")
 PR_MERGE_REF_RE = re.compile(r"^refs/pull/([1-9]\d*)/merge$")
+RELEASE_TAG_REF_PREFIX = "refs/tags/v"
 
 RUST_WORKSPACE_PREFIX = "v0-rust-rust-workspace-"
 RUST_INTEGRATION_FULL_PREFIX = "v0-rust-integration-full-"
 RUST_NIGHTLY_BENCHMARKS_PREFIX = "v0-rust-nightly-benchmarks-"
 RUST_FUZZ_PREFIX = "v0-rust-fuzz-"
+RUST_RELEASE_BINARIES_PREFIX = "v0-rust-build-binaries-release-"
+RUST_SBOM_PREFIX = "v0-rust-sbom-"
+RELEASE_BINARY_TARGETS = (
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-gnu",
+)
 CODEQL_OVERLAY_PREFIX = "codeql-overlay-base-database-"
 NPM_CACHE_PREFIX = "node-cache-Linux-x64-npm-"
 SETUP_GO_CACHE_PREFIX = "setup-go-"
@@ -148,6 +168,30 @@ def extract_pr_number(ref: str) -> int | None:
     if match is None:
         return None
     return int(match.group(1))
+
+
+def is_release_tag_ref(ref: str) -> bool:
+    """Return True if ref is a release tag ref matching ``refs/tags/v*``."""
+    return ref.startswith(RELEASE_TAG_REF_PREFIX)
+
+
+def is_release_cache_key(key: str) -> bool:
+    """Return True if key is a release workflow Rust cache key."""
+    return key.startswith(RUST_RELEASE_BINARIES_PREFIX) or key.startswith(RUST_SBOM_PREFIX)
+
+
+def release_binaries_cache_group(key: str) -> str:
+    """Return the ``v0-rust-build-binaries-release-<target>-`` group prefix.
+
+    Matches known release target triples (which contain two or three hyphens)
+    and falls back to ``RUST_RELEASE_BINARIES_PREFIX`` when no known target
+    prefix matches.
+    """
+    remainder = key.removeprefix(RUST_RELEASE_BINARIES_PREFIX)
+    for target in RELEASE_BINARY_TARGETS:
+        if remainder == target or remainder.startswith(f"{target}-"):
+            return f"{RUST_RELEASE_BINARIES_PREFIX}{target}-"
+    return RUST_RELEASE_BINARIES_PREFIX
 
 
 def is_protected_cache_key(key: str) -> bool:
@@ -261,11 +305,13 @@ def plan_prune(
     integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
     nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
+    release_binaries_keep: int = DEFAULT_RELEASE_BINARIES_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     npm_keep: int = DEFAULT_NPM_KEEP,
     go_keep: int = DEFAULT_GO_KEEP,
     pip_keep: int = DEFAULT_PIP_KEEP,
     closed_pr_numbers: Collection[int] = (),
+    prune_release_tag_caches: bool = True,
     buildkit_cutoff: datetime | None = None,
 ) -> PrunePlan:
     """Compute which cache entries to keep and which superseded entries to delete."""
@@ -277,6 +323,8 @@ def plan_prune(
         raise ValueError("nightly_benchmarks_keep must be >= 1")
     if fuzz_keep < 1:
         raise ValueError("fuzz_keep must be >= 1")
+    if release_binaries_keep < 1:
+        raise ValueError("release_binaries_keep must be >= 1")
     if codeql_keep < 1:
         raise ValueError("codeql_keep must be >= 1")
     if npm_keep < 1:
@@ -290,10 +338,13 @@ def plan_prune(
     plan = PrunePlan()
 
     closed_pr_entries: list[CacheEntry] = []
+    release_tag_entries: list[CacheEntry] = []
     rust_entries: list[CacheEntry] = []
     integration_full_entries: list[CacheEntry] = []
     nightly_benchmarks_entries: list[CacheEntry] = []
     fuzz_entries: list[CacheEntry] = []
+    release_binaries_entries_by_group: dict[str, list[CacheEntry]] = {}
+    sbom_entries: list[CacheEntry] = []
     codeql_entries: list[CacheEntry] = []
     npm_entries: list[CacheEntry] = []
     go_entries_by_group: dict[str, list[CacheEntry]] = {}
@@ -309,6 +360,13 @@ def plan_prune(
             pr_number = extract_pr_number(entry.ref)
             if pr_number is not None and pr_number in closed_prs:
                 closed_pr_entries.append(entry)
+            elif (
+                prune_release_tag_caches
+                and is_release_tag_ref(entry.ref)
+                and is_release_cache_key(entry.key)
+                and not is_protected_cache_key(entry.key)
+            ):
+                release_tag_entries.append(entry)
             else:
                 plan.keep.append(entry)
             continue
@@ -324,6 +382,11 @@ def plan_prune(
             nightly_benchmarks_entries.append(entry)
         elif entry.key.startswith(RUST_FUZZ_PREFIX):
             fuzz_entries.append(entry)
+        elif entry.key.startswith(RUST_RELEASE_BINARIES_PREFIX):
+            group = release_binaries_cache_group(entry.key)
+            release_binaries_entries_by_group.setdefault(group, []).append(entry)
+        elif entry.key.startswith(RUST_SBOM_PREFIX):
+            sbom_entries.append(entry)
         elif entry.key.startswith(CODEQL_OVERLAY_PREFIX):
             codeql_entries.append(entry)
         elif entry.key.startswith(NPM_CACHE_PREFIX):
@@ -342,8 +405,10 @@ def plan_prune(
         else:
             plan.keep.append(entry)
 
-    # 0. Delete all caches belonging to verified closed pull requests.
+    # 0. Delete all caches belonging to verified closed pull requests and
+    #    release caches scoped to refs/tags/v* when enabled.
     plan.delete.extend(_sort_newest_first(closed_pr_entries))
+    plan.delete.extend(_sort_newest_first(release_tag_entries))
 
     # 1. Keep newest N v0-rust-rust-workspace-* entries.
     sorted_rust = _sort_newest_first(rust_entries)
@@ -364,6 +429,15 @@ def plan_prune(
     sorted_fuzz = _sort_newest_first(fuzz_entries)
     plan.keep.extend(sorted_fuzz[:fuzz_keep])
     plan.delete.extend(sorted_fuzz[fuzz_keep:])
+
+    # 4b. Keep newest N v0-rust-build-binaries-release-* entries per target triple.
+    for group in sorted(release_binaries_entries_by_group):
+        sorted_release = _sort_newest_first(release_binaries_entries_by_group[group])
+        plan.keep.extend(sorted_release[:release_binaries_keep])
+        plan.delete.extend(sorted_release[release_binaries_keep:])
+
+    # 4c. Delete legacy v0-rust-sbom-* entries on target_ref.
+    plan.delete.extend(_sort_newest_first(sbom_entries))
 
     # 5. Keep newest N codeql-overlay-base-database-* entries.
     sorted_codeql = _sort_newest_first(codeql_entries)
@@ -624,11 +698,13 @@ def prune_main_caches(
     integration_full_keep: int = DEFAULT_INTEGRATION_FULL_KEEP,
     nightly_benchmarks_keep: int = DEFAULT_NIGHTLY_BENCHMARKS_KEEP,
     fuzz_keep: int = DEFAULT_FUZZ_KEEP,
+    release_binaries_keep: int = DEFAULT_RELEASE_BINARIES_KEEP,
     codeql_keep: int = DEFAULT_CODEQL_KEEP,
     npm_keep: int = DEFAULT_NPM_KEEP,
     go_keep: int = DEFAULT_GO_KEEP,
     pip_keep: int = DEFAULT_PIP_KEEP,
     prune_closed_pr_caches: bool = True,
+    prune_release_tag_caches: bool = True,
     buildkit_cutoff: datetime | None = None,
     dry_run: bool = False,
     fetcher: JsonFetcher = _default_fetch_json,
@@ -647,7 +723,7 @@ def prune_main_caches(
         raise ValueError(f"unsupported API URL scheme: {api_url!r}")
 
     clean_token = token.strip()
-    list_ref = None if prune_closed_pr_caches else ref
+    list_ref = None if (prune_closed_pr_caches or prune_release_tag_caches) else ref
     entries = list_caches(
         api_url,
         repo,
@@ -702,11 +778,13 @@ def prune_main_caches(
         integration_full_keep=integration_full_keep,
         nightly_benchmarks_keep=nightly_benchmarks_keep,
         fuzz_keep=fuzz_keep,
+        release_binaries_keep=release_binaries_keep,
         codeql_keep=codeql_keep,
         npm_keep=npm_keep,
         go_keep=go_keep,
         pip_keep=pip_keep,
         closed_pr_numbers=closed_pr_numbers,
+        prune_release_tag_caches=prune_release_tag_caches,
         buildkit_cutoff=resolved_cutoff,
     )
     warnings.extend(plan.skipped_reasons)
@@ -778,6 +856,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=f"Number of newest v0-rust-fuzz-* caches to retain (default: {DEFAULT_FUZZ_KEEP}).",
     )
     parser.add_argument(
+        "--release-binaries-keep",
+        type=int,
+        default=DEFAULT_RELEASE_BINARIES_KEEP,
+        help=(
+            f"Number of newest {RUST_RELEASE_BINARIES_PREFIX}* caches to retain per target "
+            f"triple (default: {DEFAULT_RELEASE_BINARIES_KEEP})."
+        ),
+    )
+    parser.add_argument(
         "--codeql-keep",
         type=int,
         default=DEFAULT_CODEQL_KEEP,
@@ -806,6 +893,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         action=argparse.BooleanOptionalAction,
         default=True,
         help="Delete all caches scoped to verified closed pull request refs (default: enabled).",
+    )
+    parser.add_argument(
+        "--prune-release-tag-caches",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Delete release caches scoped to refs/tags/v* refs (default: enabled).",
     )
     parser.add_argument(
         "--buildkit-cutoff",
@@ -854,11 +947,13 @@ def main(
             integration_full_keep=args.integration_full_keep,
             nightly_benchmarks_keep=args.nightly_benchmarks_keep,
             fuzz_keep=args.fuzz_keep,
+            release_binaries_keep=args.release_binaries_keep,
             codeql_keep=args.codeql_keep,
             npm_keep=args.npm_keep,
             go_keep=args.go_keep,
             pip_keep=args.pip_keep,
             prune_closed_pr_caches=args.prune_closed_pr_caches,
+            prune_release_tag_caches=args.prune_release_tag_caches,
             buildkit_cutoff=cutoff,
             dry_run=dry_run,
             fetcher=fetcher,

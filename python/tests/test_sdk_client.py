@@ -67,11 +67,15 @@ def test_sync_client_all_endpoints_and_auth_header() -> None:
             assert request.url.params.get("q") == "orders"
             return httpx.Response(200, json=[make_pipeline_payload()])
         if request.method == "POST" and request.url.path == f"/api/pipelines/{PIPELINE_ID}/runs":
-            return httpx.Response(201, json=make_run_payload(status="planned", data_committed=False))
+            return httpx.Response(
+                201, json=make_run_payload(status="planned", data_committed=False)
+            )
         if request.method == "GET" and request.url.path == f"/api/runs/{RUN_ID}":
             return httpx.Response(200, json=make_run_payload(status="committed"))
         if request.method == "POST" and request.url.path == f"/api/runs/{RUN_ID}/abort":
-            return httpx.Response(200, json=make_run_payload(status="aborted", data_committed=False))
+            return httpx.Response(
+                200, json=make_run_payload(status="aborted", data_committed=False)
+            )
         if request.method == "GET" and request.url.path == f"/api/runs/{RUN_ID}/compliance-report":
             return httpx.Response(200, json=make_compliance_report_payload())
         if request.method == "GET" and request.url.path == f"/api/runs/{RUN_ID}/lineage":
@@ -146,13 +150,16 @@ def test_fail_fast_on_401_403_404_and_redacts_token(
         )
 
     sleeps: list[float] = []
-    with UnbakClient(
-        "https://unbak.example.com",
-        TEST_TOKEN,
-        retry_config=RetryConfig(max_retries=3, initial_delay=0.01, max_delay=0.05),
-        transport=httpx.MockTransport(handler),
-        sleep_fn=sleeps.append,
-    ) as client, pytest.raises(exc_type) as exc_info:
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            retry_config=RetryConfig(max_retries=3, initial_delay=0.01, max_delay=0.05),
+            transport=httpx.MockTransport(handler),
+            sleep_fn=sleeps.append,
+        ) as client,
+        pytest.raises(exc_type) as exc_info,
+    ):
         client.get_run(RUN_ID)
 
     assert attempts == 1, "401/403/404 must fail fast without retrying"
@@ -188,13 +195,16 @@ def test_retries_5xx_and_transport_errors_with_bounded_backoff() -> None:
 
 
 def test_exhausted_5xx_raises_server_error_and_transport_raises_transport_error() -> None:
-    with UnbakClient(
-        "https://unbak.example.com",
-        TEST_TOKEN,
-        retry_config=RetryConfig(max_retries=1, initial_delay=0.0, max_delay=0.0),
-        transport=httpx.MockTransport(lambda req: httpx.Response(502, text="bad gateway")),
-        sleep_fn=lambda _: None,
-    ) as client, pytest.raises(UnbakServerError):
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            retry_config=RetryConfig(max_retries=1, initial_delay=0.0, max_delay=0.0),
+            transport=httpx.MockTransport(lambda req: httpx.Response(502, text="bad gateway")),
+            sleep_fn=lambda _: None,
+        ) as client,
+        pytest.raises(UnbakServerError),
+    ):
         client.get_run(RUN_ID)
 
     def broken(request: httpx.Request) -> httpx.Response:
@@ -301,14 +311,17 @@ def test_wait_for_run_transitions_and_terminal_errors() -> None:
     ):
         client.wait_for_run(RUN_ID, poll_interval=0.01)
 
-    with UnbakClient(
-        "https://unbak.example.com",
-        TEST_TOKEN,
-        transport=httpx.MockTransport(
-            lambda req: httpx.Response(200, json=make_run_payload(status="aborted"))
-        ),
-        sleep_fn=lambda _: None,
-    ) as client, pytest.raises(UnbakRunAbortedError):
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            transport=httpx.MockTransport(
+                lambda req: httpx.Response(200, json=make_run_payload(status="aborted"))
+            ),
+            sleep_fn=lambda _: None,
+        ) as client,
+        pytest.raises(UnbakRunAbortedError),
+    ):
         client.wait_for_run(RUN_ID, poll_interval=0.01)
 
 
@@ -321,12 +334,15 @@ def test_wait_for_run_timeout_aborts_when_configured() -> None:
             return httpx.Response(200, json=make_run_payload(status="aborted"))
         return httpx.Response(200, json=make_run_payload(status="running", data_committed=False))
 
-    with UnbakClient(
-        "https://unbak.example.com",
-        TEST_TOKEN,
-        transport=httpx.MockTransport(handler),
-        sleep_fn=lambda _: None,
-    ) as client, pytest.raises(UnbakRunTimeoutError):
+    with (
+        UnbakClient(
+            "https://unbak.example.com",
+            TEST_TOKEN,
+            transport=httpx.MockTransport(handler),
+            sleep_fn=lambda _: None,
+        ) as client,
+        pytest.raises(UnbakRunTimeoutError),
+    ):
         client.wait_for_run(
             RUN_ID,
             poll_interval=0.01,
@@ -347,7 +363,9 @@ async def test_async_client_retries_and_wait_for_run() -> None:
         if calls == 1:
             return httpx.Response(500, json={"message": "transient"})
         if calls == 2:
-            return httpx.Response(200, json=make_run_payload(status="running", data_committed=False))
+            return httpx.Response(
+                200, json=make_run_payload(status="running", data_committed=False)
+            )
         return httpx.Response(200, json=make_run_payload(status="committed"))
 
     async def _no_sleep(_: float) -> None:

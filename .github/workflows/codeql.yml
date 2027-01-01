@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
   schedule:
     - cron: "41 4 * * 1"
   workflow_dispatch:
@@ -14,7 +15,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: codeql-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.merge_group.head_sha || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
@@ -157,3 +158,80 @@ jobs:
       - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: /language:go
+
+  codeql-required:
+    name: CodeQL · required
+    needs:
+      - detect
+      - actions
+      - rust
+      - typescript
+      - python
+      - go
+    if: always() && !cancelled() && vars.ENABLE_CODE_SCANNING == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check required CodeQL results
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          ACTIONS_RESULT: ${{ needs.actions.result }}
+          RUST_RESULT: ${{ needs.rust.result }}
+          TYPESCRIPT_RESULT: ${{ needs.typescript.result }}
+          PYTHON_RESULT: ${{ needs.python.result }}
+          GO_RESULT: ${{ needs.go.result }}
+          ACTIONS_ENABLED: ${{ needs.detect.outputs.actions }}
+          RUST_ENABLED: ${{ needs.detect.outputs.rust }}
+          FUZZ_ENABLED: ${{ needs.detect.outputs.fuzz }}
+          UI_ENABLED: ${{ needs.detect.outputs.ui }}
+          PYTHON_ENABLED: ${{ needs.detect.outputs.python }}
+          GO_ENABLED: ${{ needs.detect.outputs.go }}
+        run: |
+          set -euo pipefail
+
+          failures=()
+
+          check_always_required() {
+            local job="$1"
+            local result="$2"
+            if [ "$result" != "success" ]; then
+              failures+=("${job}: ${result:-unknown}")
+            fi
+          }
+
+          check_scoped() {
+            local job="$1"
+            local enabled="$2"
+            local result="$3"
+            if [ "$enabled" = "true" ]; then
+              if [ "$result" != "success" ]; then
+                failures+=("${job}: ${result:-unknown} (scope enabled)")
+              fi
+            else
+              case "$result" in
+                skipped|success) ;;
+                *) failures+=("${job}: ${result:-unknown} (scope disabled)") ;;
+              esac
+            fi
+          }
+
+          check_always_required "detect" "${DETECT_RESULT:-}"
+          check_scoped "actions" "${ACTIONS_ENABLED:-}" "${ACTIONS_RESULT:-}"
+          RUST_OR_FUZZ_ENABLED="false"
+          if [ "${RUST_ENABLED:-}" = "true" ] || [ "${FUZZ_ENABLED:-}" = "true" ]; then
+            RUST_OR_FUZZ_ENABLED="true"
+          fi
+          check_scoped "rust" "${RUST_OR_FUZZ_ENABLED}" "${RUST_RESULT:-}"
+          check_scoped "typescript" "${UI_ENABLED:-}" "${TYPESCRIPT_RESULT:-}"
+          check_scoped "python" "${PYTHON_ENABLED:-}" "${PYTHON_RESULT:-}"
+          check_scoped "go" "${GO_ENABLED:-}" "${GO_RESULT:-}"
+
+          if [ "${#failures[@]}" -gt 0 ]; then
+            echo "::error::Required CodeQL checks did not pass:"
+            for item in "${failures[@]}"; do
+              echo "  - ${item}"
+            done
+            exit 1
+          fi
+
+          echo "All required CodeQL checks passed (disabled scopes skipped cleanly)."
