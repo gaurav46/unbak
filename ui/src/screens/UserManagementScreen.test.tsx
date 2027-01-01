@@ -4013,6 +4013,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       expect(await screen.findByRole('heading', { name: /^workspaces$/i })).toBeInTheDocument();
 
       // Verify MSW /auth/me scopes workspace-admin roles without setting is_platform_admin,
+      // omits platform-only permissions while keeping workspace hybrid permissions,
       // and rejects workspace creation with 403 Forbidden.
       const meRes = await fetch(`${API_BASE}/auth/me`, {
         headers: {
@@ -4024,7 +4025,12 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
       const scopedProfile = (await meRes.json()) as UserProfile;
       expect(scopedProfile.is_platform_admin).toBe(false);
       expect(scopedProfile.roles).toContain('admin');
-      expect(scopedProfile.permissions).toContain('users:manage');
+      expect(scopedProfile.permissions).toContain('keys:manage');
+      expect(scopedProfile.permissions).toContain('notifications:manage');
+      expect(scopedProfile.permissions).not.toContain('users:manage');
+      expect(scopedProfile.permissions).not.toContain('roles:manage');
+      expect(scopedProfile.permissions).not.toContain('system:settings_manage');
+      expect(scopedProfile.permissions).not.toContain('worker:execute');
 
       const createWsRes = await fetch(`${API_BASE}/workspaces`, {
         method: 'POST',
