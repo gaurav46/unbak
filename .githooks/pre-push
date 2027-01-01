@@ -284,6 +284,12 @@ if [ "$check_python" -eq 1 ]; then
         require_cmd pytest "Install Python SDK tooling (see python/README.md and docs/ci.md) so pytest is on PATH or in .venv-python-sdk/bin/pytest."
         pytest_bin="$(command -v pytest)"
     fi
+    echo "pre-push: checking Python formatting with ruff..."
+    if ! (cd python && "$ruff_bin" format --check .); then
+        echo "pre-push: Python ruff format check failed." >&2
+        echo "Fix with: (cd python && ruff format .)" >&2
+        exit 1
+    fi
     echo "pre-push: linting Python packages with ruff..."
     if ! (cd python && "$ruff_bin" check .); then
         echo "pre-push: Python ruff check failed." >&2
@@ -299,7 +305,20 @@ if [ "$check_python" -eq 1 ]; then
 fi
 
 if [ "$check_terraform" -eq 1 ]; then
+    require_cmd gofmt "Install Go (see docs/ci.md and terraform-provider-unbak/go.mod) and ensure gofmt is on PATH."
     require_cmd go "Install Go (see docs/ci.md and terraform-provider-unbak/go.mod) and ensure go is on PATH."
+    echo "pre-push: checking Terraform provider Go formatting..."
+    if ! unformatted_go="$(cd terraform-provider-unbak && gofmt -l .)"; then
+        echo "pre-push: Terraform provider Go formatting check failed." >&2
+        echo "Fix Go syntax/formatting errors and re-run: (cd terraform-provider-unbak && gofmt -l .)" >&2
+        exit 1
+    fi
+    if [ -n "$unformatted_go" ]; then
+        echo "pre-push: unformatted Go file(s) in terraform-provider-unbak:" >&2
+        printf '%s\n' "$unformatted_go" >&2
+        echo "Fix with: (cd terraform-provider-unbak && gofmt -w .)" >&2
+        exit 1
+    fi
     echo "pre-push: running Terraform provider go vet..."
     if ! (cd terraform-provider-unbak && go vet ./...); then
         echo "pre-push: Terraform provider go vet failed." >&2

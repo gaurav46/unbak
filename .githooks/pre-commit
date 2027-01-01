@@ -153,6 +153,12 @@ if [ "$check_python" -eq 1 ] && [ -d python ]; then
         require_cmd ruff "Install Python SDK tooling (see python/README.md and docs/ci.md) so ruff is on PATH or in .venv-python-sdk/bin/ruff."
         ruff_bin="$(command -v ruff)"
     fi
+    echo "pre-commit: checking Python formatting with ruff..."
+    if ! (cd python && "$ruff_bin" format --check .); then
+        echo "pre-commit: Python ruff format check failed." >&2
+        echo "Fix with: (cd python && ruff format .)" >&2
+        exit 1
+    fi
     echo "pre-commit: linting Python packages with ruff..."
     if ! (cd python && "$ruff_bin" check .); then
         echo "pre-commit: Python ruff check failed." >&2
