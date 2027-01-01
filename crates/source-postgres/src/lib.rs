@@ -20,7 +20,6 @@ pub mod error;
 pub mod query;
 pub mod source;
 pub mod type_mapper;
-pub mod wal_cdc;
 
 pub use copy_binary::{
     CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, MAX_HEADER_EXTENSION_BYTES,
@@ -39,22 +38,10 @@ pub use query::{
 pub use source::InMemoryPostgresBackend;
 pub use source::{
     CopyRequest, DEFAULT_CATALOG_CACHE_TTL, DEFAULT_COPY_CHUNK_BYTES,
-    DEFAULT_STREAM_CHANNEL_CAPACITY, DEFAULT_TARGET_PARTITIONS, KeyBounds, PgCopyByteStream,
-    PostgresBackend, PostgresConfig, PostgresSource,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, DEFAULT_TARGET_PARTITIONS, KeyBounds,
+    MAX_PG_SNAPSHOT_NAME_LEN, PgCopyByteStream, PostgresBackend, PostgresConfig, PostgresSource,
+    validate_pg_snapshot_name,
 };
 pub use type_mapper::{
     DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, MAX_PG_TEMPORAL_SCALE, PostgresTypeMapper,
-};
-pub use wal_cdc::{
-    CDC_IS_DELETED_COLUMN, CDC_VERSION_COLUMN, DEFAULT_SLOT_LAG_WARNING_BYTES, InitialSnapshotMode,
-    MAX_PG_SNAPSHOT_NAME_LEN, MAX_WAL_COLUMNS, MAX_WAL_MESSAGE_BYTES, MAX_WAL_RELATIONS,
-    PgOutputColumn, PgOutputMessage, PgTupleColumn, PgWalByteStream, PgWalMessage,
-    WalCdcBatchDecoder, WalCdcConfig, WalPreflightReport, WalRunSummary, WalSlotInfo,
-    WalStreamRequest, attach_cdc_metadata_columns, build_wal_cdc_arrow_schema,
-    decode_pgoutput_message, validate_pg_snapshot_name,
-};
-#[cfg(any(test, feature = "test-support"))]
-pub use wal_cdc::{
-    encode_pgoutput_delete, encode_pgoutput_insert, encode_pgoutput_relation,
-    encode_pgoutput_update,
 };
