@@ -1,5 +1,4 @@
 import type {
-  ArrayElementRuleParam,
   ClassificationLabel,
   ColumnAction,
   CustomCategoryValue,
@@ -269,6 +268,56 @@ function validateLogicalTypeParam(
   };
 }
 
+type LeafRuleActionMode = 'composite' | 'array_element';
+
+interface ValidatedLeafRule {
+  action: ColumnAction;
+  key_name?: string;
+  transform_params?: TransformParams;
+}
+
+function validateLeafRule(
+  raw: Record<string, unknown>,
+  context: string,
+  actionMode: LeafRuleActionMode,
+): { ok: true; value: ValidatedLeafRule } | { ok: false; error: string } {
+  const allowedActions =
+    actionMode === 'array_element' ? ARRAY_MAP_ELEMENT_ACTION_SET : COMPOSITE_LEAF_ACTION_SET;
+  if (typeof raw.action !== 'string' || !allowedActions.has(raw.action)) {
+    if (actionMode === 'array_element') {
+      return {
+        ok: false,
+        error: `Invalid ${context}.action "${describeValue(raw.action)}": expected a supported single-pass element action.`,
+      };
+    }
+    return {
+      ok: false,
+      error:
+        raw.action === 'integer_key'
+          ? `Invalid ${context}.action "integer_key": integer_key is not supported inside composite transforms.`
+          : `Invalid ${context}.action "${describeValue(raw.action)}": expected a supported composite leaf action.`,
+    };
+  }
+  if (!isOptionalNullableString(raw.key_name)) {
+    return {
+      ok: false,
+      error: `Invalid ${context}.key_name: expected a string or null.`,
+    };
+  }
+  const subParamsRes = validateTransformParams(raw.transform_params, context);
+  if (!subParamsRes.ok) return subParamsRes;
+  const rule: ValidatedLeafRule = {
+    action: raw.action as ColumnAction,
+  };
+  if (raw.key_name !== undefined && raw.key_name !== null) {
+    rule.key_name = raw.key_name;
+  }
+  if (subParamsRes.value) {
+    rule.transform_params = subParamsRes.value;
+  }
+  return { ok: true, value: rule };
+}
+
 function validateTransformParams(
   raw: unknown,
   context: string,
@@ -519,34 +568,12 @@ function validateTransformParams(
           error: `Invalid ${entryCtx}.path: expected a non-empty string.`,
         };
       }
-      if (typeof entry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(entry.action)) {
-        return {
-          ok: false,
-          error:
-            entry.action === 'integer_key'
-              ? `Invalid ${entryCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
-              : `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a supported composite leaf action.`,
-        };
-      }
-      if (!isOptionalNullableString(entry.key_name)) {
-        return {
-          ok: false,
-          error: `Invalid ${entryCtx}.key_name: expected a string or null.`,
-        };
-      }
-      const subParamsRes = validateTransformParams(entry.transform_params, entryCtx);
-      if (!subParamsRes.ok) return subParamsRes;
-      const rule: PathRuleParam = {
+      const leafRes = validateLeafRule(entry, entryCtx, 'composite');
+      if (!leafRes.ok) return leafRes;
+      rules.push({
         path: entry.path,
-        action: entry.action as ColumnAction,
-      };
-      if (entry.key_name !== undefined && entry.key_name !== null) {
-        rule.key_name = entry.key_name;
-      }
-      if (subParamsRes.value) {
-        rule.transform_params = subParamsRes.value;
-      }
-      rules.push(rule);
+        ...leafRes.value,
+      });
     }
     params.path_rules = rules;
   }
@@ -578,33 +605,9 @@ function validateTransformParams(
         };
       }
     }
-    if (
-      typeof raw.element_rule.action !== 'string' ||
-      !ARRAY_MAP_ELEMENT_ACTION_SET.has(raw.element_rule.action)
-    ) {
-      return {
-        ok: false,
-        error: `Invalid ${elemCtx}.action "${describeValue(raw.element_rule.action)}": expected a supported single-pass element action.`,
-      };
-    }
-    if (!isOptionalNullableString(raw.element_rule.key_name)) {
-      return {
-        ok: false,
-        error: `Invalid ${elemCtx}.key_name: expected a string or null.`,
-      };
-    }
-    const subParamsRes = validateTransformParams(raw.element_rule.transform_params, elemCtx);
-    if (!subParamsRes.ok) return subParamsRes;
-    const elemRule: ArrayElementRuleParam = {
-      action: raw.element_rule.action as ColumnAction,
-    };
-    if (raw.element_rule.key_name !== undefined && raw.element_rule.key_name !== null) {
-      elemRule.key_name = raw.element_rule.key_name;
-    }
-    if (subParamsRes.value) {
-      elemRule.transform_params = subParamsRes.value;
-    }
-    params.element_rule = elemRule;
+    const leafRes = validateLeafRule(raw.element_rule, elemCtx, 'array_element');
+    if (!leafRes.ok) return leafRes;
+    params.element_rule = leafRes.value;
   }
   if (raw.preserve_null_elements !== undefined && raw.preserve_null_elements !== null) {
     if (typeof raw.preserve_null_elements !== 'boolean') {
@@ -682,34 +685,12 @@ function validateTransformParams(
           error: `Invalid ${entryCtx}.index: expected an integer in 0..1023.`,
         };
       }
-      if (typeof entry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(entry.action)) {
-        return {
-          ok: false,
-          error:
-            entry.action === 'integer_key'
-              ? `Invalid ${entryCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
-              : `Invalid ${entryCtx}.action "${describeValue(entry.action)}": expected a supported composite leaf action.`,
-        };
-      }
-      if (!isOptionalNullableString(entry.key_name)) {
-        return {
-          ok: false,
-          error: `Invalid ${entryCtx}.key_name: expected a string or null.`,
-        };
-      }
-      const subParamsRes = validateTransformParams(entry.transform_params, entryCtx);
-      if (!subParamsRes.ok) return subParamsRes;
-      const rule: NonNullable<TransformParams['index_rules']>[number] = {
+      const leafRes = validateLeafRule(entry, entryCtx, 'composite');
+      if (!leafRes.ok) return leafRes;
+      indexRules.push({
         index: entry.index,
-        action: entry.action as ColumnAction,
-      };
-      if (entry.key_name !== undefined && entry.key_name !== null) {
-        rule.key_name = entry.key_name;
-      }
-      if (subParamsRes.value) {
-        rule.transform_params = subParamsRes.value;
-      }
-      indexRules.push(rule);
+        ...leafRes.value,
+      });
     }
     params.index_rules = indexRules;
   }
@@ -721,36 +702,9 @@ function validateTransformParams(
         error: `Invalid ${defCtx}: expected an object.`,
       };
     }
-    if (
-      typeof raw.default_rule.action !== 'string' ||
-      !COMPOSITE_LEAF_ACTION_SET.has(raw.default_rule.action)
-    ) {
-      return {
-        ok: false,
-        error:
-          raw.default_rule.action === 'integer_key'
-            ? `Invalid ${defCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
-            : `Invalid ${defCtx}.action "${describeValue(raw.default_rule.action)}": expected a supported composite leaf action.`,
-      };
-    }
-    if (!isOptionalNullableString(raw.default_rule.key_name)) {
-      return {
-        ok: false,
-        error: `Invalid ${defCtx}.key_name: expected a string or null.`,
-      };
-    }
-    const subParamsRes = validateTransformParams(raw.default_rule.transform_params, defCtx);
-    if (!subParamsRes.ok) return subParamsRes;
-    const defRule: NonNullable<TransformParams['default_rule']> = {
-      action: raw.default_rule.action as ColumnAction,
-    };
-    if (raw.default_rule.key_name !== undefined && raw.default_rule.key_name !== null) {
-      defRule.key_name = raw.default_rule.key_name;
-    }
-    if (subParamsRes.value) {
-      defRule.transform_params = subParamsRes.value;
-    }
-    params.default_rule = defRule;
+    const leafRes = validateLeafRule(raw.default_rule, defCtx, 'composite');
+    if (!leafRes.ok) return leafRes;
+    params.default_rule = leafRes.value;
   }
   if (raw.preserve_case !== undefined && raw.preserve_case !== null) {
     if (typeof raw.preserve_case !== 'boolean') {
@@ -987,33 +941,9 @@ function validateTransformParams(
             };
           }
         }
-        if (typeof gEntry.action !== 'string' || !COMPOSITE_LEAF_ACTION_SET.has(gEntry.action)) {
-          return {
-            ok: false,
-            error:
-              gEntry.action === 'integer_key'
-                ? `Invalid ${gCtx}.action "integer_key": integer_key is not supported inside composite transforms.`
-                : `Invalid ${gCtx}.action "${describeValue(gEntry.action)}": expected a supported composite leaf action.`,
-          };
-        }
-        if (!isOptionalNullableString(gEntry.key_name)) {
-          return {
-            ok: false,
-            error: `Invalid ${gCtx}.key_name: expected a string or null.`,
-          };
-        }
-        const subParamsRes = validateTransformParams(gEntry.transform_params, gCtx);
-        if (!subParamsRes.ok) return subParamsRes;
-        const group: RegexCaptureGroupParam = {
-          action: gEntry.action as ColumnAction,
-        };
-        if (gEntry.key_name !== undefined && gEntry.key_name !== null) {
-          group.key_name = gEntry.key_name;
-        }
-        if (subParamsRes.value) {
-          group.transform_params = subParamsRes.value;
-        }
-        groups.push(group);
+        const leafRes = validateLeafRule(gEntry, gCtx, 'composite');
+        if (!leafRes.ok) return leafRes;
+        groups.push(leafRes.value);
       }
       regexRules.push({ pattern: entry.pattern, groups });
     }
