@@ -14,13 +14,13 @@ import { renderAppAs } from '../test/renderApp';
 import {
   defaultIncrementalConfig,
   evaluateIncrementalWatermarkValidation,
-  IncrementalTableModeConfig,
   isEligibleWatermarkClassification,
   isOrderableWatermarkType,
   isValidPostgresPublicationName,
   isValidPostgresReplicationSlot,
   type IncrementalSourceConnection,
-} from './IncrementalTableModeConfig';
+} from '../lib/incrementalTableMode';
+import { IncrementalTableModeConfig } from './IncrementalTableModeConfig';
 
 describe('IncrementalTableModeConfig helpers', () => {
   it('identifies orderable watermark logical types', () => {
@@ -202,7 +202,7 @@ describe('PolicyEditorScreen Incremental table mode and watermark reset', () => 
     expect(await screen.findByTestId('table-mode-watermark-badge')).toHaveTextContent(
       'Watermark active',
     );
-    const panel = screen.getByTestId('incremental-config-panel');
+    const panel = await screen.findByTestId('incremental-config-panel');
 
     // Watermark column dropdown should group eligible vs disabled ineligible columns and omit non-orderable diagnosis_code.
     const watermarkSelect = within(panel).getByLabelText('Watermark column');
