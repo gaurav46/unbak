@@ -1143,4 +1143,39 @@ describe('JsonDocumentViewModal', () => {
       unmount();
     }
   });
+
+  it('suppresses KeyReferenceField and inline leaf parameter authoring errors in read-only mode', () => {
+    const { unmount } = renderModal({
+      editable: false,
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'character_substitution',
+        },
+      ],
+      onApplyRules: vi.fn(),
+    });
+    const keyDialog = screen.getByRole('dialog');
+    const keySelect = within(keyDialog).getByLabelText<HTMLSelectElement>(
+      /Key reference\*\s*\(required\)/i,
+    );
+    expect(keySelect).not.toHaveAttribute('aria-invalid');
+    expect(within(keyDialog).queryByText(/Select a tokenization key/i)).not.toBeInTheDocument();
+    expect(within(keyDialog).queryByTestId('inspector-leaf-param-error')).not.toBeInTheDocument();
+    unmount();
+
+    renderModal({
+      editable: false,
+      pathRules: [
+        {
+          path: '$.patient.ssn',
+          action: 'random_number',
+          transform_params: { min: 50, max: 10 },
+        },
+      ],
+      onApplyRules: vi.fn(),
+    });
+    const paramDialog = screen.getByRole('dialog');
+    expect(within(paramDialog).queryByTestId('inspector-leaf-param-error')).not.toBeInTheDocument();
+  });
 });

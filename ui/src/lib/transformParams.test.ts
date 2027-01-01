@@ -3598,6 +3598,31 @@ describe('policyJson and policyDiff with transform_params', () => {
       expect(csvIssues[0]?.location).toBe('index_rules[0] (field 3)');
       expect(csvIssues[1]?.location).toBe('default_rule');
 
+      // csv_mask mirrors store.rs:7625,7653 by allowing find_and_replace when transform_params is omitted
+      expect(
+        collectCompositeLeafValidationIssues('csv_mask', {
+          index_rules: [{ index: 0, action: 'find_and_replace' }],
+          default_rule: { action: 'find_and_replace' },
+        }),
+      ).toEqual([]);
+      // Explicit invalid transform_params on csv_mask find_and_replace is still rejected
+      const csvExplicitFindReplaceIssues = collectCompositeLeafValidationIssues('csv_mask', {
+        index_rules: [
+          {
+            index: 1,
+            action: 'find_and_replace',
+            transform_params: { find: '', replace: 'X', use_regex: false },
+          },
+        ],
+        default_rule: {
+          action: 'find_and_replace',
+          transform_params: { find: '', replace: 'Y', use_regex: false },
+        },
+      });
+      expect(csvExplicitFindReplaceIssues).toHaveLength(2);
+      expect(csvExplicitFindReplaceIssues[0]?.location).toBe('index_rules[0] (field 1)');
+      expect(csvExplicitFindReplaceIssues[1]?.location).toBe('default_rule');
+
       const regexIssues = collectCompositeLeafValidationIssues('regex_mask', {
         regex_rules: [
           {

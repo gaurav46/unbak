@@ -286,7 +286,7 @@ describe('CompositeLeafSubRuleControls', () => {
     ).toBeInTheDocument();
   });
 
-  it('renders inline leaf parameter validation errors for custom_categorical, random_number, random_timestamp, fake, and find_and_replace including in read-only mode', () => {
+  it('renders inline leaf parameter validation errors for custom_categorical, random_number, random_timestamp, fake, and find_and_replace when editable', () => {
     const cases: Array<{
       action: ColumnAction;
       transformParams: CompositeLeafSubRuleControlsProps['transformParams'];
@@ -327,7 +327,7 @@ describe('CompositeLeafSubRuleControls', () => {
         action: testCase.action,
         keyName: undefined,
         transformParams: testCase.transformParams,
-        editable: false,
+        editable: true,
       });
 
       const alert = screen.getByTestId('composite-leaf-param-error');
@@ -335,6 +335,32 @@ describe('CompositeLeafSubRuleControls', () => {
       expect(alert).toHaveTextContent(testCase.expectedPattern);
       unmount();
     }
+  });
+
+  it('suppresses KeyReferenceField and inline leaf parameter authoring errors in read-only mode', () => {
+    const { unmount } = renderControls({
+      action: 'character_substitution',
+      keyName: undefined,
+      transformParams: null,
+      editable: false,
+    });
+
+    const keySelect = screen.getByLabelText(/Key reference\*\s*\(required\)/i);
+    expect(keySelect).not.toHaveAttribute('aria-invalid');
+    expect(
+      screen.queryByText(/Select a tokenization key for Character substitution\./i),
+    ).not.toBeInTheDocument();
+    expect(screen.queryByTestId('composite-leaf-param-error')).not.toBeInTheDocument();
+    unmount();
+
+    renderControls({
+      action: 'random_number',
+      keyName: undefined,
+      transformParams: { min: 100, max: 50 },
+      editable: false,
+    });
+    expect(screen.queryByTestId('composite-leaf-param-error')).not.toBeInTheDocument();
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 });
 
